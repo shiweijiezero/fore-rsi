@@ -308,7 +308,11 @@ class AgentRuntime(ABC):
         """Bind member identity, MCP tool definitions, and storage paths without starting processes.
 
         Called by `create_agent_runtime` during `BaseAgent` initialization. Initializes independent
-        locks for lifecycle transitions (`lifecycle`), serialized prompt dispatch (`message_lock`),
+        locks for lifecycle transitions (`lifecycle`), preemption/abort serialization (`preempt_lock`),
+        and serialized prompt dispatch (`message_lock`). Always acquire locks in the canonical
+        order `lifecycle -> preempt_lock -> message_lock` (and before any harness `changed`
+        condition) so teardown, archival, preemption, and prompt delivery never deadlock or leave
+        an unauthorized process running on an archived or closed conversation.
         and ordered sidebar badge updates (`pane_state_lock`).
         """
         self.workgroup_name = workgroup_name
@@ -676,7 +680,7 @@ class AgentRuntime(ABC):
             return
         if self.closed or self.turn_in_progress or self.dormant or not self.headless_active:
             return
-        async with self.lifecycle, self.message_lock:
+        async with self.lifecycle, self.preempt_lock, self.message_lock:
             if (
                 self.closed
                 or self.turn_in_progress
@@ -864,7 +868,7 @@ class AgentRuntime(ABC):
                 and (self.has_saved_conversation() or bool(self.conversation_files()))
                 and not await asyncio.to_thread(self.has_substantive_conversation_work)
             ):
-                async with self.message_lock:
+                async with self.preempt_lock, self.message_lock:
                     await self._purge_and_seal_unsettled_locked()
                     self.last_prompt_accepted = False
                     self._pushed_dormant_signature = None
@@ -878,10 +882,11 @@ class AgentRuntime(ABC):
             or self.dormant
             or self.turn_in_progress
             or self.lifecycle.locked()
+            or self.preempt_lock.locked()
             or self.message_lock.locked()
         ):
             return
-        async with self.lifecycle, self.message_lock:
+        async with self.lifecycle, self.preempt_lock, self.message_lock:
             if (
                 self.closed
                 or self.is_entry_pane
@@ -1034,7 +1039,7 @@ class AgentRuntime(ABC):
                 and not self.closed
                 and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
             )
-            async with self.message_lock:
+            async with self.preempt_lock, self.message_lock:
                 purged = await self._purge_and_seal_unsettled_locked()
                 self.last_prompt_accepted = False
                 self.pending_missing_session_briefing_reason = None
@@ -1049,7 +1054,7 @@ class AgentRuntime(ABC):
         """Archive the active native conversation so the next turn starts from clean zero context.
 
         Rotation flow:
-            hold `self.lifecycle` --> check `was_live_entry` --> hold `self.message_lock`
+            hold `self.lifecycle` --> check `was_live_entry` --> hold `self.preempt_lock`, `self.message_lock`
                 --> `prepare_for_conversation_reset()` --> `archive_active_conversation()`
                 --> suspend non-dormant pane --> rebind live entry pane without stealing focus
         """
@@ -1061,7 +1066,7 @@ class AgentRuntime(ABC):
                 and not self.closed
                 and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
             )
-            async with self.message_lock:
+            async with self.preempt_lock, self.message_lock:
                 await self.prepare_for_conversation_reset()
                 archived = await self.archive_active_conversation()
                 if self.workspace_id is not None and (archived or not self.dormant):
@@ -1398,11 +1403,11 @@ class AgentRuntime(ABC):
         """Stop the running agent process and unpublish its MCP route while keeping saved transcripts.
 
         Called by `BaseAgent.close` during workgroup teardown or session shutdown (`fast=True`).
-        Acquires both `self.lifecycle` and `self.message_lock` so no concurrent prompt dispatch or
-        `reconnect()` can race teardown, and latches `self.closed` so neither can reopen the
-        member afterwards.
+        Acquires `self.lifecycle`, `self.preempt_lock`, and `self.message_lock` in canonical order
+        so no concurrent prompt dispatch, preemption, abort, or `reconnect()` can race teardown,
+        and latches `self.closed` so none can reopen the member afterwards.
         """
-        async with self.lifecycle, self.message_lock:
+        async with self.lifecycle, self.preempt_lock, self.message_lock:
             self.closed = True
             await self._cancel_headless_preview_task()
             await self.release_runtime(
@@ -1646,7 +1651,7 @@ class AgentRuntime(ABC):
         self.notify_auth_required(False)
         if not self.dormant:
             if self.headless_active:
-                async with self.lifecycle:
+                async with self.lifecycle, self.preempt_lock, self.message_lock:
                     if self.closed:
                         return False
                     if self.headless_active and not self.dormant:
@@ -1718,7 +1723,7 @@ class AgentRuntime(ABC):
                     self.tool_mcp,
                     address_file=self.mcp_address_file(),
                 )
-                async with self.message_lock:
+                async with self.preempt_lock, self.message_lock:
                     await self.suspend_to_dormant_pane()
                 if target_dormant:
                     await asyncio.to_thread(
@@ -1729,7 +1734,7 @@ class AgentRuntime(ABC):
                 else:
                     await self.attach_live_pane_runtime()
                 return True
-            async with self.message_lock:
+            async with self.preempt_lock, self.message_lock:
                 await self.release_runtime(fast=True)
             await self.open_runtime(
                 self.workspace_id,

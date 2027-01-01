@@ -1308,9 +1308,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         """Interrupt Claude's active headless turn via `control_request`/tree-kill (or TUI preempt) and inject `message`."""
         async with self.preempt_lock:
             if not self.headless_active:
-                async with self.changed:
+                async with self.message_lock, self.changed:
                     if (
-                        self.dormant
+                        self.closed
+                        or self.abort_in_progress
+                        or self.dormant
                         or self.step_completed
                         or self.failure is not None
                         or not self.connected
@@ -1327,9 +1329,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             job = None
             target_turn_id: str | None = None
             target_result_seq = 0
-            async with self.changed:
+            async with self.message_lock, self.changed:
                 if (
                     self.closed
+                    or self.abort_in_progress
                     or self.dormant
                     or self.step_completed
                     or self.failure is not None
@@ -1369,7 +1372,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     async def abort_and_archive_turn(self) -> bool:
         """Kill any hung Claude process tree out-of-band on turn timeout and archive `.session` to history."""
-        async with self.preempt_lock:
+        async with self.lifecycle, self.preempt_lock:
             had_in_flight_turn = (
                 self.turn_in_progress
                 or self.active_turn is not None
@@ -1397,13 +1400,15 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 else:
                     with suppress(OSError):
                         await asyncio.to_thread(self.snapshot_active_transcript, profile_dir)
-                had_session = self.archive_active_session_file()
-                await self.finalize_aborted_pane_and_permits()
-                finalized = True
-                return had_session
+                async with self.message_lock:
+                    had_session = self.archive_active_session_file()
+                    await self.finalize_aborted_pane_and_permits()
+                    finalized = True
+                    return had_session
             finally:
                 if not finalized:
-                    await self.finalize_aborted_pane_and_permits()
+                    async with self.message_lock:
+                        await self.finalize_aborted_pane_and_permits()
                 async with self.changed:
                     self.failure = (
                         "Claude Code workflow turn terminated by wall-clock turn timeout abort."
@@ -1495,7 +1500,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if mode == "queue":
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
-        async with self.changed:
+        async with self.message_lock, self.changed:
+            if self.closed or self.abort_in_progress:
+                raise RuntimeError("Claude Code member is closed or aborting.")
+            if mode == "queue" and self.dormant:
+                raise RuntimeError("Claude Code member became dormant before dispatch.")
             if mode == "steer" and (
                 self.dormant
                 or self.step_completed

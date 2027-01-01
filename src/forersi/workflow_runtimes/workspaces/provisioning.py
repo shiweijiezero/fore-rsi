@@ -14,6 +14,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -298,6 +299,7 @@ def init_standalone_git_from_fetch(
     target_ref: str = "FETCH_HEAD",
     fallback_fetch_head: bool = False,
     overwrite_non_empty: bool = False,
+    shallow: bool = False,
 ) -> str | None:
     """Initialize a standalone Git repo at `dest`, fetch `refspec` from `source`, and detach onto `target_ref`.
 
@@ -312,12 +314,21 @@ def init_standalone_git_from_fetch(
         run_git(dest, ["config", "core.autocrlf", "false"], timeout=15, check=True)
         if os.name == "nt":
             run_git(dest, ["config", "core.longpaths", "true"], timeout=15, check=True)
-        run_git(
-            dest,
-            ["fetch", "--no-tags", "--quiet", str(source), refspec],
-            timeout=60,
-            check=True,
-        )
+        fetched = False
+        if shallow:
+            shallow_proc = run_git(
+                dest,
+                ["fetch", "--depth=1", "--no-tags", "--quiet", source.resolve().as_uri(), refspec],
+                timeout=60,
+            )
+            fetched = shallow_proc.returncode == 0
+        if not fetched:
+            run_git(
+                dest,
+                ["fetch", "--no-tags", "--quiet", str(source), refspec],
+                timeout=60,
+                check=True,
+            )
         candidate_refs = (
             (target_ref, "FETCH_HEAD")
             if fallback_fetch_head and target_ref != "FETCH_HEAD"
@@ -1022,6 +1033,37 @@ def is_ignored_fingerprint_rel_path(rel_str: str, *, untracked: bool = True) -> 
 # ------------------------------------------------------------------
 
 
+def _try_cow_copy_tree(src: Path, dest: Path) -> bool:
+    """Attempt an OS copy-on-write directory clone (`cp -cR` on macOS APFS, `cp -a --reflink=always` on Linux)."""
+    if sys.platform == "darwin":
+        cmd = ["cp", "-cR", str(src), str(dest)]
+    elif sys.platform.startswith("linux"):
+        cmd = ["cp", "-a", "--reflink=always", str(src), str(dest)]
+    else:
+        return False
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        remove_directory_tree(dest, ignore_errors=True)
+        return False
+    for ignored_name in IGNORED_OVERLAY_PARTS:
+        ignored_path = dest / ignored_name
+        if ignored_path.is_symlink() or ignored_path.is_file():
+            ignored_path.unlink(missing_ok=True)
+        elif ignored_path.is_dir():
+            remove_directory_tree(ignored_path, ignore_errors=True)
+    return True
+
+
 def materialize_workspace_checkout(
     source_workspace: Path,
     dest_workspace: Path,
@@ -1031,9 +1073,9 @@ def materialize_workspace_checkout(
 ) -> bool:
     """Provision a native Git worktree or standalone Git checkout at `dest_workspace`.
 
-    When `source_workspace` is a plain non-Git directory, copies its tree (preserving lightweight
-    symlinks for external datasets/read-only directories) into `dest_workspace` and initializes a
-    clean native Git repository at `dest_workspace` without mutating `source_workspace`.
+    When `source_workspace` is a plain non-Git directory, copies its tree via OS CoW clone when
+    supported (falling back to `shutil.copytree` preserving symlinks) into `dest_workspace` and
+    initializes a clean native Git repository at `dest_workspace` without mutating `source_workspace`.
     """
     if (
         not source_workspace.is_dir()
@@ -1126,11 +1168,53 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
         return False
 
 
-def clone_standalone_git_with_overlay(src: Path, dest: Path) -> bool:
-    """Clone `src` into a standalone Git repo at `dest` via read-only `git fetch`, replaying dirty files."""
-    if resolve_git_head(src) is None:
+def _init_standalone_git_with_alternates(dest: Path, src: Path, head_rev: str) -> bool:
+    """Fast-path standalone read-only Git checkout sharing `src`'s object store via read-only `alternates`."""
+    common_dir = resolve_git_common_dir(src)
+    if common_dir is None:
         return False
-    if init_standalone_git_from_fetch(dest, src, "HEAD", overwrite_non_empty=True) is None:
+    objects_dir = (common_dir / "objects").resolve()
+    if not objects_dir.is_dir():
+        return False
+    if not prepare_clean_destination(dest, overwrite_non_empty=True):
+        return False
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        run_git(dest, ["init", "--quiet"], timeout=30, check=True)
+        run_git(dest, ["config", "core.autocrlf", "false"], timeout=15, check=True)
+        alternates = dest / ".git" / "objects" / "info" / "alternates"
+        alternates.parent.mkdir(parents=True, exist_ok=True)
+        write_private_text(alternates, f"{objects_dir}\n", newline="\n")
+        run_git(
+            dest,
+            ["checkout", "--detach", "--force", "-q", head_rev],
+            timeout=60,
+            check=True,
+        )
+        return True
+    except (OSError, subprocess.SubprocessError):
+        remove_directory_tree(dest, ignore_errors=True)
+        return False
+
+
+def clone_standalone_git_with_overlay(src: Path, dest: Path) -> bool:
+    """Clone `src` into a standalone Git repo at `dest` via fast read-only alternates or shallow fetch, replaying dirty files."""
+    head_rev = resolve_git_head(src)
+    if head_rev is None:
+        return False
+    initialized = _init_standalone_git_with_alternates(dest, src, head_rev)
+    if not initialized:
+        initialized = (
+            init_standalone_git_from_fetch(
+                dest,
+                src,
+                "HEAD",
+                overwrite_non_empty=True,
+                shallow=True,
+            )
+            is not None
+        )
+    if not initialized:
         return False
     try:
         copy_git_dirty_overlay(src, dest)

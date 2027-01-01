@@ -1358,12 +1358,30 @@ async def commit_coordinator_task_submission(
         revision,
         task_file=workflow.config.task,
     )
-    if task_submission.reference_benchmarks:
+    if previous is None:
+        added_or_changed_benchmarks = list(task_submission.reference_benchmarks)
+        removed_benchmark_labels: list[str] = []
+    else:
+        prior_by_key = {
+            (b.condition, b.metric, b.label): b
+            for b in previous.task_submission.reference_benchmarks
+        }
+        current_by_key = {
+            (b.condition, b.metric, b.label): b for b in task_submission.reference_benchmarks
+        }
+        added_or_changed_benchmarks = [
+            b for key, b in current_by_key.items() if prior_by_key.get(key) != b
+        ]
+        removed_benchmark_labels = [
+            b.label for key, b in prior_by_key.items() if key not in current_by_key
+        ]
+    if added_or_changed_benchmarks or removed_benchmark_labels:
         try:
             await asyncio.to_thread(
                 write_discovered_landmarks,
                 workflow.session_directory,
-                task_submission.reference_benchmarks,
+                added_or_changed_benchmarks,
+                removed_benchmark_labels,
             )
         except OSError as error:
             logger.warning(

@@ -583,6 +583,41 @@ def publish_workflow_agent_states(
     completed_all: bool = False,
 ) -> None:
     """Persist `<session>/runtime/agent_states.json` and reconcile drifted resting worker badges."""
+    resolve_loop = getattr(workflow, "_resolve_event_loop", None)
+    if callable(resolve_loop):
+        loop, on_loop = resolve_loop()
+        if loop is not None and not on_loop:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(
+                    publish_workflow_agent_states,
+                    workflow,
+                    paused_all=paused_all,
+                    completed_all=completed_all,
+                )
+            return
+    lock = getattr(workflow, "_agent_states_lock", None)
+    if lock is not None:
+        with lock:
+            _publish_workflow_agent_states_locked(
+                workflow,
+                paused_all=paused_all,
+                completed_all=completed_all,
+            )
+        return
+    _publish_workflow_agent_states_locked(
+        workflow,
+        paused_all=paused_all,
+        completed_all=completed_all,
+    )
+
+
+def _publish_workflow_agent_states_locked(
+    workflow: BaseWorkflow,
+    *,
+    paused_all: bool = False,
+    completed_all: bool = False,
+) -> None:
+    """Serialized inner body of `publish_workflow_agent_states` (event-loop & lock held)."""
     shutdown_inactive = paused_all or completed_all
     is_completed_standby = (
         workflow.standby

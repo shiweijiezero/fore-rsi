@@ -229,6 +229,7 @@ class AgentScheduler:
         self.quota_tracked_pairs: set[tuple[CanonicalHarness, str | None]] = set()
         self.exhausted_reasons: dict[tuple[CanonicalHarness, str | None], str] = {}
         self.exhausted_harnesses: dict[CanonicalHarness, str] = {}
+        self._pair_exhaustion_generation: dict[tuple[CanonicalHarness, str | None], int] = {}
         self._synced_parent_models: set[tuple[CanonicalHarness, str | None]] = set()
         self._synced_parent_harnesses: set[CanonicalHarness] = set()
         self.quota_changed = asyncio.Event()
@@ -1211,16 +1212,19 @@ class AgentScheduler:
                     )
 
     def is_pair_exhausted(self, harness: CanonicalHarness, model: str | None) -> bool:
-        """Return whether `harness` as a whole or `(harness, model)` across session accounts is depleted."""
-        if harness in self.exhausted_harnesses:
-            return True
-        pair = (harness, model)
-        if pair not in self.exhausted_models:
-            return False
-        if pair in self.quota_tracked_pairs:
+        """Return whether `harness` as a whole or `(harness, model)` is marked exhausted (pure O(1))."""
+        return harness in self.exhausted_harnesses or (harness, model) in self.exhausted_models
+
+    def _probe_recovered_quota_pairs(
+        self,
+        pairs: Sequence[tuple[CanonicalHarness, str | None]],
+    ) -> list[tuple[CanonicalHarness, str | None]]:
+        """Run off-loop disk/account recovery checks for tracked exhausted `(harness, model)` pairs."""
+        recovered_pairs: list[tuple[CanonicalHarness, str | None]] = []
+        for harness, model in pairs:
             # Strict non-OAuth isolation: never clear an exhausted explicit or ambient API-key pair because host OAuth is healthy.
             if is_non_oauth_session_auth(harness, self.session_directory, default_model=model):
-                return True
+                continue
             if harness in ISOLATED_PROFILE_HARNESSES:
                 recovered = has_healthy_session_oauth_profile(
                     harness,
@@ -1233,17 +1237,8 @@ class AgentScheduler:
                     and inspect_local_harness_account(harness, profile_id="default").signed_in
                 )
             if recovered:
-                self.exhausted_models.discard(pair)
-                self.quota_tracked_pairs.discard(pair)
-                self.exhausted_reasons.pop(pair, None)
-                self.quota_changed.set()
-                self.quota_changed = asyncio.Event()
-                if self.scheduler_condition.locked():
-                    self.scheduler_condition.notify_all()
-                else:
-                    self._schedule_condition_wakeup()
-                return False
-        return True
+                recovered_pairs.append((harness, model))
+        return recovered_pairs
 
     def _healthy_session_donor_settings(
         self,
@@ -1320,8 +1315,6 @@ class AgentScheduler:
 
     def transfer_depleted_role_quotas(self) -> bool:
         """Project effective role slots from `_declared_slots`, auto-restoring recovered primary models."""
-        for pair in list(self.exhausted_models):
-            self.is_pair_exhausted(pair[0], pair[1])
         if not self._declared_slots:
             self._declared_slots = {role: dict(rs) for role, rs in self._slots.items()}
         effective_slots: dict[type[BaseAgent], dict[ModelSettings, _SlotSpec]] = {
@@ -1420,11 +1413,31 @@ class AgentScheduler:
         )
 
     async def reconcile_quota_recovery(self) -> bool:
-        """Sweep tracked exhausted models and restore primary baseline quotas once accounts/resets recover."""
+        """Sweep tracked exhausted models off-loop and restore primary baseline quotas once accounts recover."""
         if not self.has_depleted_quota_shift:
             return False
+        tracked_snapshot = tuple(
+            pair for pair in tuple(self.exhausted_models) if pair in self.quota_tracked_pairs
+        )
+        gen_snapshot = {
+            pair: self._pair_exhaustion_generation.get(pair, 0) for pair in tracked_snapshot
+        }
+        recovered_pairs = (
+            await asyncio.to_thread(self._probe_recovered_quota_pairs, tracked_snapshot)
+            if tracked_snapshot
+            else []
+        )
         async with self.scheduler_condition:
             prior_exhausted = set(self.exhausted_models)
+            for pair in recovered_pairs:
+                if (
+                    self._pair_exhaustion_generation.get(pair, 0) == gen_snapshot.get(pair, 0)
+                    and pair in self.exhausted_models
+                    and pair in self.quota_tracked_pairs
+                ):
+                    self.exhausted_models.discard(pair)
+                    self.quota_tracked_pairs.discard(pair)
+                    self.exhausted_reasons.pop(pair, None)
             quotas_mutated = self.transfer_depleted_role_quotas()
             exhaustion_cleared = self.exhausted_models != prior_exhausted
             if exhaustion_cleared or quotas_mutated:
@@ -1528,10 +1541,7 @@ class AgentScheduler:
         self.transfer_depleted_role_quotas()
         self.quota_changed.set()
         self.quota_changed = asyncio.Event()
-        if self.scheduler_condition.locked():
-            self.scheduler_condition.notify_all()
-        else:
-            self._schedule_condition_wakeup()
+        self._schedule_condition_wakeup()
         return [str(hk) for hk in cleared]
 
     def _resolve_agent_exhaustion_target(
@@ -1748,36 +1758,59 @@ class AgentScheduler:
         session_dir = self.session_directory or agent.agent_runtime.workflow_directory
         now = time.time()
 
+        sibling_candidates: list[tuple[CanonicalHarness, str | None]] = []
+        if current_profile_id != SIGNED_OUT_PROFILE_ID:
+            for role_slots in tuple(self._slots.values()):
+                for slot_harness, slot_model, _ in tuple(role_slots):
+                    sibling_pair = (slot_harness, slot_model)
+                    if (
+                        slot_harness != exhausted_harness
+                        or (slot_model is None and slot_harness not in ISOLATED_PROFILE_HARNESSES)
+                        or sibling_pair == exhausted_pair
+                        or sibling_pair in self.exhausted_models
+                        or sibling_pair in sibling_candidates
+                    ):
+                        continue
+                    sibling_candidates.append(sibling_pair)
+
+        def _probe_exhausted_siblings() -> list[tuple[CanonicalHarness, str | None]]:
+            return [
+                sibling_pair
+                for sibling_pair in sibling_candidates
+                if is_profile_model_exhausted(
+                    exhausted_harness, current_profile_id, sibling_pair[1], now=now
+                )
+                and not has_healthy_session_oauth_profile(
+                    exhausted_harness,
+                    session_dir,
+                    model=sibling_pair[1],
+                    now=now,
+                )
+            ]
+
+        exhausted_siblings = (
+            await asyncio.to_thread(_probe_exhausted_siblings) if sibling_candidates else []
+        )
+
         async with self.scheduler_condition:
             newly_exhausted = exhausted_pair not in self.exhausted_models
             self.exhausted_models.add(exhausted_pair)
+            self._pair_exhaustion_generation[exhausted_pair] = (
+                self._pair_exhaustion_generation.get(exhausted_pair, 0) + 1
+            )
             if current_profile_id != SIGNED_OUT_PROFILE_ID:
                 self.quota_tracked_pairs.add(exhausted_pair)
-                for role_slots in tuple(self._slots.values()):
-                    for slot_harness, slot_model, _ in tuple(role_slots):
-                        sibling_pair = (slot_harness, slot_model)
-                        if (
-                            slot_harness != exhausted_harness
-                            or (
-                                slot_model is None
-                                and slot_harness not in ISOLATED_PROFILE_HARNESSES
-                            )
-                            or sibling_pair in self.exhausted_models
-                        ):
-                            continue
-                        if is_profile_model_exhausted(
-                            exhausted_harness, current_profile_id, slot_model, now=now
-                        ) and not has_healthy_session_oauth_profile(
-                            exhausted_harness,
-                            session_dir,
-                            model=slot_model,
-                            now=now,
-                        ):
-                            self.exhausted_models.add(sibling_pair)
-                            self.quota_tracked_pairs.add(sibling_pair)
-                            if raw_reason:
-                                self.exhausted_reasons.setdefault(sibling_pair, raw_reason)
-                            newly_exhausted = True
+                for sibling_pair in exhausted_siblings:
+                    if sibling_pair in self.exhausted_models:
+                        continue
+                    self.exhausted_models.add(sibling_pair)
+                    self.quota_tracked_pairs.add(sibling_pair)
+                    self._pair_exhaustion_generation[sibling_pair] = (
+                        self._pair_exhaustion_generation.get(sibling_pair, 0) + 1
+                    )
+                    if raw_reason:
+                        self.exhausted_reasons.setdefault(sibling_pair, raw_reason)
+                    newly_exhausted = True
             if raw_reason:
                 self.exhausted_reasons[exhausted_pair] = raw_reason
             quotas_mutated = self.transfer_depleted_role_quotas()
@@ -1845,6 +1878,10 @@ class AgentScheduler:
             self._synced_parent_models = set(src_models)
             self._synced_parent_harnesses = set(src_harnesses)
             self.quota_tracked_pairs.update(src_tracked)
+            for src_pair in src_models:
+                self._pair_exhaustion_generation[src_pair] = (
+                    self._pair_exhaustion_generation.get(src_pair, 0) + 1
+                )
             self.exhausted_models.update(src_models)
             self.exhausted_harnesses.update(src_harnesses)
             self.exhausted_reasons.update(src_reasons)

@@ -748,10 +748,31 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         role_quotas: Mapping[str, int | Literal["unlimited"]],
         reason: str,
     ) -> dict[str, object]:
-        return await self._execute_lead_watchdog_pool_repair(
+        from .supervision_loop import _rollback_observing_candidate_if_active
+
+        rollback_notes: list[str] = []
+        target_ids = list(
+            dict.fromkeys(
+                cleaned
+                for raw_id in (*invalidate_node_ids, *demote_mature_node_ids)
+                if (cleaned := raw_id.strip().lstrip("#")) and cleaned != BASELINE_ID
+            )
+        )
+        for nid in target_ids:
+            note = await _rollback_observing_candidate_if_active(self, nid)
+            if note:
+                rollback_notes.append(note)
+        result = await self._execute_lead_watchdog_pool_repair(
             invalidate_node_ids=invalidate_node_ids,
             demote_mature_node_ids=demote_mature_node_ids,
             role_quotas=role_quotas,
             reason=reason,
             active_id_attr="observing_candidate_id",
         )
+        if rollback_notes:
+            if "watchdog_invalidated_rolled_back" not in self.checkpoint.pending_wake_reasons:
+                self.checkpoint.pending_wake_reasons.append("watchdog_invalidated_rolled_back")
+            await self.save_checkpoint_async()
+            self.operator_interrupt.set()
+            result["rollback_notes"] = rollback_notes
+        return result

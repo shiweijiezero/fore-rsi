@@ -1662,8 +1662,28 @@ class ExperimenterAgent(BaseAgent):
             raise ToolError("Pass `result={...}` or non-empty `results=[...]` to `submit_result`.")
 
         settled: list[dict[str, object]] = []
+        skipped_retired: list[dict[str, object]] = []
         for entry in batch:
-            self._record_turn_candidate_id(entry.candidate_id)
+            cid = entry.candidate_id.strip().lstrip("#")
+            self._record_turn_candidate_id(cid)
+            try:
+                item = self.workflow.exploration_pool.get(cid, viewer="experimenter")
+            except FileNotFoundError as error:
+                raise ToolError(str(error)) from error
+            if item.status in ("retired", "rejected"):
+                self.workflow.experiments.remove_from_queue(cid)
+                skipped_retired.append(
+                    {
+                        "candidate_id": cid,
+                        "status": item.status,
+                        "skipped": True,
+                        "reason": (
+                            item.branch_stop_reason
+                            or f"Node #{cid} was already {item.status} while evaluation was in flight."
+                        ),
+                    }
+                )
+                continue
             try:
                 outcome = await asyncio.to_thread(
                     self.workflow.experiments.record_result,
@@ -1673,10 +1693,34 @@ class ExperimenterAgent(BaseAgent):
                     keep_queued=keep_queued,
                 )
             except DOMAIN_TOOL_ERRORS as error:
+                # Re-check whether the candidate was retired concurrently during `record_result`.
+                with suppress(FileNotFoundError):
+                    live_after = self.workflow.exploration_pool.get(cid, viewer="experimenter")
+                    if live_after.status in ("retired", "rejected"):
+                        self.workflow.experiments.remove_from_queue(cid)
+                        skipped_retired.append(
+                            {
+                                "candidate_id": cid,
+                                "status": live_after.status,
+                                "skipped": True,
+                                "reason": (
+                                    live_after.branch_stop_reason
+                                    or f"Node #{cid} was concurrently {live_after.status} during batch evaluation."
+                                ),
+                            }
+                        )
+                        continue
                 raise ToolError(str(error)) from error
             settled.append(outcome)
         self.made_progress_in_turn = True
-        return {"submitted": len(settled), "keep_queued": keep_queued, "results": settled}
+        response: dict[str, object] = {
+            "submitted": len(settled),
+            "keep_queued": keep_queued,
+            "results": settled,
+        }
+        if skipped_retired:
+            response["skipped_retired"] = skipped_retired
+        return response
 
     async def schedule_checkin(
         self,

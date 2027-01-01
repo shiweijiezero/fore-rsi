@@ -47,9 +47,12 @@ from forersi.workflow_runtimes.coordinator_agent import (
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
     SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationNameInput,
+    ExplorationPool,
     ExplorationSubmission,
     validate_and_select_parent_anchors,
 )
@@ -563,6 +566,7 @@ class SupervisorAgent(BaseAgent):
                     else default_horizon
                 ),
             )
+            pre_switch_ids = await asyncio.to_thread(snapshot_inner_non_baseline_ids, inner_dir)
             hyp = FirstLapHypothesis(
                 switched_workflow_dir=str(cand_dir),
                 previous_workflow_dir=prev_dir,
@@ -573,6 +577,7 @@ class SupervisorAgent(BaseAgent):
                 or "Expected behavioral delta absent in inner trajectories.",
                 verification_horizon_sec=eff_horizon,
                 switched_at_elapsed=elapsed,
+                pre_switch_node_ids=pre_switch_ids,
             )
             (
                 self.workflow.checkpoint.observing_candidate_id,
@@ -607,6 +612,22 @@ class SupervisorAgent(BaseAgent):
             ),
             "recorded": "true",
         }
+
+
+def snapshot_inner_non_baseline_ids(inner_dir: Path | None) -> list[str]:
+    """Return sorted non-baseline exploration IDs currently present in `inner_dir`."""
+    if (
+        inner_dir is None
+        or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        return []
+    with suppress(OSError, sqlite3.Error, ValueError):
+        return sorted(
+            it.exploration_id
+            for it in ExplorationPool(inner_dir, read_only=True).list()
+            if it.exploration_id and it.exploration_id != BASELINE_ID
+        )
+    return []
 
 
 class CheckerAgent(BaseAgent):

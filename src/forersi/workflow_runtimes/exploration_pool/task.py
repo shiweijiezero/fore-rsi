@@ -21,7 +21,7 @@ from time import monotonic, time
 from typing import TYPE_CHECKING, Annotated
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt, model_validator
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.usage.pricing import (
@@ -243,13 +243,18 @@ class TaskConstraints(BaseModel):
             "spot-checks (defaults to `1800` = 30m; set to `0` to disable)."
         ),
     )
-    work_checkin_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
-        default=DEFAULT_CHECKER_SPOT_CHECK_INTERVAL_SECONDS,
-        description=(
-            "Legacy alias for `checker_spot_check_interval_seconds` retained for saved revisions "
-            "(defaults to `1800` = 30m; set to `0` to disable)."
-        ),
-    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_spot_check_alias(cls, data: object) -> object:
+        """Fold retired `work_checkin_interval_seconds` into `checker_spot_check_interval_seconds` once."""
+        if not isinstance(data, Mapping) or "work_checkin_interval_seconds" not in data:
+            return data
+        updated = dict(data)
+        legacy_val = updated.pop("work_checkin_interval_seconds")
+        if "checker_spot_check_interval_seconds" not in updated and legacy_val is not None:
+            updated["checker_spot_check_interval_seconds"] = legacy_val
+        return updated
 
     def normalized_harness_budgets(self) -> dict[str, HarnessBudgetSpec]:
         """Return `{canonical_harness: HarnessBudgetSpec}`, conservatively merging colliding aliases."""

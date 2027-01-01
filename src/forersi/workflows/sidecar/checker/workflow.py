@@ -61,6 +61,7 @@ from .checker import (
     PublicationVerdict,
     is_verified_zero_code_diff_candidate,
     provision_verification_workspace,
+    verification_workspace_path,
 )
 from .checkpoint import (
     CHECKERS_WORKGROUP_NAME,
@@ -219,21 +220,34 @@ class SidecarCheckerWorkflow(
                                 item,
                                 is_baseline=is_base,
                             )
-                            verify_ws = (
-                                await asyncio.to_thread(
-                                    provision_verification_workspace,
-                                    self.workspaces_directory,
-                                    Path(item.code_workspace_path),
-                                    sequence_number=base_review_number * 100 + seq_idx,
-                                    exploration_id=item.exploration_id,
-                                )
-                                if not zero_diff
+                            verify_ws: Path | None = None
+                            if (
+                                not zero_diff
                                 and item.code_workspace_path
                                 and Path(item.code_workspace_path).is_dir()
-                                else None
-                            )
-                            if verify_ws is not None:
-                                provisioned_dirs.append(verify_ws)
+                            ):
+                                seq_num = base_review_number * 100 + seq_idx
+                                planned_ws = verification_workspace_path(
+                                    self.workspaces_directory,
+                                    sequence_number=seq_num,
+                                    exploration_id=item.exploration_id,
+                                )
+                                provisioned_dirs.append(planned_ws)
+                                provision_task = asyncio.create_task(
+                                    asyncio.to_thread(
+                                        provision_verification_workspace,
+                                        self.workspaces_directory,
+                                        Path(item.code_workspace_path),
+                                        sequence_number=seq_num,
+                                        exploration_id=item.exploration_id,
+                                    )
+                                )
+                                try:
+                                    verify_ws = await asyncio.shield(provision_task)
+                                except asyncio.CancelledError:
+                                    with suppress(Exception):
+                                        await provision_task
+                                    raise
                             specs.append(
                                 PublicationCandidateSpec(
                                     exploration_id=item.exploration_id,
@@ -267,7 +281,9 @@ class SidecarCheckerWorkflow(
                     finally:
                         for verify_dir in provisioned_dirs:
                             with suppress(OSError, subprocess.SubprocessError):
-                                await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
+                                await asyncio.shield(
+                                    asyncio.to_thread(remove_provisioned_workspace, verify_dir)
+                                )
 
             await asyncio.gather(*(_run_batch_worker() for _ in range(worker_count)))
 

@@ -39,6 +39,7 @@ class FirstLapHypothesis(BaseModel):
     falsification_signal: str = ""
     verification_horizon_sec: int = Field(default=1800, ge=60)
     switched_at_elapsed: float = 0.0
+    pre_switch_node_ids: list[str] = Field(default_factory=list)
 
 
 class RsiCheckpoint(LeadCheckerCheckpoint):

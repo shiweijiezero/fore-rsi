@@ -1002,8 +1002,7 @@ class BaseAgent:
                     loop_state.transient_failures = 0
                     loop_state.sent_this_attempt = False
                     with suppress(OSError, ValueError, sqlite3.Error):
-                        await asyncio.to_thread(
-                            self.base_workflow.record_member_turn_usage,
+                        await self.base_workflow.record_member_turn_usage_async(
                             self,
                             node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                         )
@@ -1081,8 +1080,7 @@ class BaseAgent:
         """
         # Flush partial-turn token/cost accounting before recovery or purge so tail-turn 429s never leak billing.
         with suppress(OSError, ValueError, sqlite3.Error):
-            await asyncio.to_thread(
-                self.base_workflow.record_member_turn_usage,
+            await self.base_workflow.record_member_turn_usage_async(
                 self,
                 node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
             )
@@ -2027,8 +2025,7 @@ class BaseAgent:
                         archived = await rt.abort_and_archive_turn()
                 finally:
                     with suppress(OSError, ValueError, sqlite3.Error):
-                        await asyncio.to_thread(
-                            self.base_workflow.record_member_turn_usage,
+                        await self.base_workflow.record_member_turn_usage_async(
                             self,
                             node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                         )
@@ -2132,8 +2129,7 @@ class BaseAgent:
             except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
                 steer_error = error
             with suppress(OSError, ValueError, sqlite3.Error):
-                await asyncio.to_thread(
-                    self.base_workflow.record_member_turn_usage,
+                await self.base_workflow.record_member_turn_usage_async(
                     self,
                     node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                 )

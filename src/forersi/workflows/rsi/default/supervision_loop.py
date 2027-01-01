@@ -81,6 +81,7 @@ from .tools import (
     read_inner_workflow_dir,
     reload_inner_session_with_workflow,
     run_detached_inner_cli,
+    snapshot_inner_non_baseline_ids,
     stage_managed_inner_session_files,
     supervisor_principle_file_paths,
     validate_non_recursive_inner_session,
@@ -341,14 +342,19 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         workflow.checkpoint.last_reviewed_issues_bytes = _inner_issues_bytes(inner_dir)
         if decision.first_lap_hypothesis is not None:
             new_hyp = decision.first_lap_hypothesis
+            prev_hyp = workflow.checkpoint.first_lap_hypothesis
+            same_switched_dir = (
+                prev_hyp is not None
+                and Path(prev_hyp.switched_workflow_dir).expanduser().resolve()
+                == Path(new_hyp.switched_workflow_dir).expanduser().resolve()
+            )
+            hyp_updates: dict[str, object] = {}
             if new_hyp.switched_at_elapsed <= 0.0:
-                prev_hyp = workflow.checkpoint.first_lap_hypothesis
                 preserved_elapsed: float | None = None
                 if (
-                    prev_hyp is not None
+                    same_switched_dir
+                    and prev_hyp is not None
                     and prev_hyp.switched_at_elapsed > 0.0
-                    and Path(prev_hyp.switched_workflow_dir).expanduser().resolve()
-                    == Path(new_hyp.switched_workflow_dir).expanduser().resolve()
                 ):
                     preserved_elapsed = prev_hyp.switched_at_elapsed
                 else:
@@ -356,9 +362,16 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         _read_inner_elapsed_seconds, inner_dir
                     )
                 if preserved_elapsed is not None and preserved_elapsed > 0.0:
-                    new_hyp = new_hyp.model_copy(
-                        update={"switched_at_elapsed": round(float(preserved_elapsed), 3)}
+                    hyp_updates["switched_at_elapsed"] = round(float(preserved_elapsed), 3)
+            if not new_hyp.pre_switch_node_ids:
+                if same_switched_dir and prev_hyp is not None and prev_hyp.pre_switch_node_ids:
+                    hyp_updates["pre_switch_node_ids"] = list(prev_hyp.pre_switch_node_ids)
+                else:
+                    hyp_updates["pre_switch_node_ids"] = await asyncio.to_thread(
+                        snapshot_inner_non_baseline_ids, inner_dir
                     )
+            if hyp_updates:
+                new_hyp = new_hyp.model_copy(update=hyp_updates)
             workflow.checkpoint.first_lap_hypothesis = new_hyp
         if decision.observing_candidate_id is not None:
             workflow.checkpoint.observing_candidate_id = decision.observing_candidate_id
@@ -827,8 +840,10 @@ async def _sleep_until_macro_wakeup(
     await sync_workflow_sidebar_panes(workflow)
 
     inner_dir = _resolve_active_inner_dir(workflow)
-    pre_settled = await asyncio.to_thread(_settled_non_baseline_count, inner_dir)
-    wave_target = max(1, int(workflow.checkpoint.wake_after_inner_events))
+    pre_settled_ids = await asyncio.to_thread(_settled_non_baseline_ids, inner_dir)
+    wave_target = max(
+        workflow.default_outer_wave_events(), workflow.checkpoint.wake_after_inner_events
+    )
     was_running = workflow.has_live_running_inner_session()
     if was_running:
         last_pre_paused_alert = None
@@ -948,12 +963,18 @@ async def _sleep_until_macro_wakeup(
                 alert_key = (str(inner_dir), snap.state)
                 if alert_key != last_pre_paused_alert:
                     return [f"inner_session_pre_{snap.state}"], None, alert_key
-        if (
-            await asyncio.to_thread(_settled_non_baseline_count, inner_dir) - pre_settled
-        ) >= wave_target:
+        active_hyp = workflow.checkpoint.first_lap_hypothesis
+        # When observing a switched candidate `v1`, exclude all `v0`-era nodes that existed before
+        # the switch so in-flight `v0` waves settling after the switch never pollute `v1`'s count.
+        excluded_ids = (
+            frozenset(active_hyp.pre_switch_node_ids)
+            if (active_hyp is not None and active_hyp.pre_switch_node_ids)
+            else pre_settled_ids
+        )
+        current_settled_ids = await asyncio.to_thread(_settled_non_baseline_ids, inner_dir)
+        if len(current_settled_ids - excluded_ids) >= wave_target:
             return [f"inner_wave_settled(+{wave_target})"], None, last_pre_paused_alert
         inner_elapsed = await asyncio.to_thread(_read_inner_elapsed_seconds, inner_dir)
-        active_hyp = workflow.checkpoint.first_lap_hypothesis
         if (
             active_hyp is not None
             and inner_elapsed is not None
@@ -1000,19 +1021,21 @@ def _inner_issues_bytes(inner_dir: Path | None) -> int:
     return 0
 
 
-def _settled_non_baseline_count(inner_dir: Path | None) -> int:
+def _settled_non_baseline_ids(inner_dir: Path | None) -> frozenset[str]:
     if (
         inner_dir is None
         or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
     ):
-        return 0
+        return frozenset()
     with suppress(OSError, sqlite3.Error, ValueError):
-        return sum(
-            1
+        return frozenset(
+            it.exploration_id
             for it in ExplorationPool(inner_dir, read_only=True).list()
-            if it.exploration_id != BASELINE_ID and it.status in SETTLED_EXPLORATION_STATUSES
+            if it.exploration_id
+            and it.exploration_id != BASELINE_ID
+            and it.status in SETTLED_EXPLORATION_STATUSES
         )
-    return 0
+    return frozenset()
 
 
 def _drain_wake_reasons(workflow: RsiDefaultWorkflow, base: Sequence[str]) -> list[str]:

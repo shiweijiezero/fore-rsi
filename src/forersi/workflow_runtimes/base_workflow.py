@@ -405,6 +405,7 @@ class BaseWorkflow(ABC):
         self._startup_ready_fired: bool = False
         self._on_startup_ready: Callable[[], None] | None = None
         self._usage_lock = threading.RLock()
+        self._agent_states_lock = threading.RLock()
         self._event_loop: asyncio.AbstractEventLoop | None = None
         with suppress(RuntimeError):
             self._event_loop = asyncio.get_running_loop()
@@ -1789,6 +1790,103 @@ class BaseWorkflow(ABC):
             ),
         )
 
+    def _collect_member_turn_usage_off_loop(
+        self,
+        *,
+        workgroup_name: str,
+        agent_name: str,
+        short_harness: str,
+        node_ids: Sequence[str] = (),
+    ) -> tuple[MemberUsage | None, int, SessionUsageSummary | None]:
+        """Read one member's transcript usage off-loop, update `self.usage_ledger`, and coalesce `usage.json`."""
+        self.ensure_node_usage_loaded()
+        live_member = collect_single_member_usage(
+            self.session_directory,
+            workgroup=workgroup_name,
+            agent=agent_name,
+            harness=short_harness,
+            role_names=self.agent_roles.keys(),
+        )
+        if live_member is None:
+            return None, 0, self.usage_ledger.cached_summary
+
+        fallback_latest_prompt = (
+            latest_member_prompt_tokens(
+                self.session_directory,
+                workgroup_name,
+                agent_name,
+                short_harness,
+            )
+            if live_member.active_prompt_trace is None
+            else 0
+        )
+        delta, updated = self.usage_ledger.record_member_snapshot(
+            live_member,
+            node_ids=node_ids,
+            active_seconds=self.resolved_live_active_seconds(),
+        )
+        if (delta.total_tokens > 0 or delta.cost_usd > 0.0) and not updated.is_empty:
+            self.persist_usage_coalesced(updated)
+        return live_member, fallback_latest_prompt, updated
+
+    def _apply_member_turn_usage_on_loop(
+        self,
+        agent: BaseAgent,
+        matched: MemberUsage | None,
+        fallback_latest_prompt: int,
+        updated: SessionUsageSummary | None,
+    ) -> None:
+        """Apply collected prompt/model metrics and notify listeners strictly on the event loop."""
+        if matched is None:
+            if updated is not None:
+                self.notify_usage_listeners(updated)
+            return
+        self.seed_runtime_model_from_usage(agent, matched.active_prompt_trace)
+        trace = matched.active_prompt_trace
+        observe_prompt = getattr(agent, "observe_turn_prompt_tokens", None)
+        if callable(observe_prompt):
+            if trace is not None and (
+                trace.latest_prompt_tokens > 0
+                or trace.compaction_events > 0
+                or trace.call_count > 0
+            ):
+                observe_prompt(
+                    trace.latest_prompt_tokens,
+                    compaction_events=trace.compaction_events,
+                    call_count=trace.call_count,
+                    conversation_key=trace.conversation_key,
+                )
+            elif trace is None and fallback_latest_prompt > 0:
+                observe_prompt(fallback_latest_prompt)
+        if updated is not None:
+            self.notify_usage_listeners(updated)
+
+    async def record_member_turn_usage_async(
+        self,
+        agent: BaseAgent,
+        *,
+        node_ids: Sequence[str] = (),
+    ) -> None:
+        """Read member transcript usage off-loop and commit in-memory agent/state updates on the event loop."""
+        with suppress(OSError, ValueError):
+            short_harness = normalize_short_harness(agent.agent_runtime.harness_name)
+            workgroup_name = agent.workgroup.workgroup_name
+            agent_name = agent.agent_name
+            clean_nodes = tuple(node_ids)
+            matched, fallback_latest_prompt, updated = await asyncio.to_thread(
+                self._collect_member_turn_usage_off_loop,
+                workgroup_name=workgroup_name,
+                agent_name=agent_name,
+                short_harness=short_harness,
+                node_ids=clean_nodes,
+            )
+            self._apply_member_turn_usage_on_loop(
+                agent,
+                matched,
+                fallback_latest_prompt,
+                updated,
+            )
+
     def record_member_turn_usage(
         self,
         agent: BaseAgent,
@@ -1797,56 +1895,32 @@ class BaseWorkflow(ABC):
     ) -> None:
         """Append a member's newly consumed tokens/cost since its last watermark into `self.usage_ledger`."""
         with suppress(OSError, ValueError):
-            self.ensure_node_usage_loaded()
             short_harness = normalize_short_harness(agent.agent_runtime.harness_name)
             workgroup_name = agent.workgroup.workgroup_name
             agent_name = agent.agent_name
-
-            live_member = collect_single_member_usage(
-                self.session_directory,
-                workgroup=workgroup_name,
-                agent=agent_name,
-                harness=short_harness,
-                role_names=self.agent_roles.keys(),
-            )
-            if live_member is None:
-                if (cached_summary := self.usage_ledger.cached_summary) is not None:
-                    self.notify_usage_listeners(cached_summary)
-                return
-
-            delta, updated = self.usage_ledger.record_member_snapshot(
-                live_member,
+            matched, fallback_latest_prompt, updated = self._collect_member_turn_usage_off_loop(
+                workgroup_name=workgroup_name,
+                agent_name=agent_name,
+                short_harness=short_harness,
                 node_ids=node_ids,
-                active_seconds=self.resolved_live_active_seconds(),
             )
-            self.seed_runtime_model_from_usage(agent, live_member.active_prompt_trace)
-            trace = live_member.active_prompt_trace
-            observe_prompt = getattr(agent, "observe_turn_prompt_tokens", None)
-            if callable(observe_prompt):
-                if trace is not None and (
-                    trace.latest_prompt_tokens > 0
-                    or trace.compaction_events > 0
-                    or trace.call_count > 0
-                ):
-                    observe_prompt(
-                        trace.latest_prompt_tokens,
-                        compaction_events=trace.compaction_events,
-                        call_count=trace.call_count,
-                        conversation_key=trace.conversation_key,
+            loop, on_loop = self._resolve_event_loop()
+            if loop is not None and not on_loop:
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(
+                        self._apply_member_turn_usage_on_loop,
+                        agent,
+                        matched,
+                        fallback_latest_prompt,
+                        updated,
                     )
-                elif trace is None:
-                    latest_prompt = latest_member_prompt_tokens(
-                        self.session_directory,
-                        workgroup_name,
-                        agent_name,
-                        short_harness,
-                    )
-                    if latest_prompt > 0:
-                        observe_prompt(latest_prompt)
-
-            if (delta.total_tokens > 0 or delta.cost_usd > 0.0) and not updated.is_empty:
-                self.persist_usage_coalesced(updated)
-            self.notify_usage_listeners(updated)
+                return
+            self._apply_member_turn_usage_on_loop(
+                agent,
+                matched,
+                fallback_latest_prompt,
+                updated,
+            )
 
     def seal_discarded_member_usage(
         self,
@@ -3343,7 +3417,7 @@ class BaseWorkflow(ABC):
                     prior_tokens = agent.last_observed_prompt_tokens
                     prior_calls = agent.observed_call_count
                     with suppress(OSError, ValueError, sqlite3.Error):
-                        await asyncio.to_thread(self.record_member_turn_usage, agent)
+                        await self.record_member_turn_usage_async(agent)
                     if (
                         agent.observed_compaction_events != prior_compactions
                         or agent.last_observed_prompt_tokens != prior_tokens

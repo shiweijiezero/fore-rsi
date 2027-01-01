@@ -351,7 +351,11 @@ class ExplorerPoolDriver:
             prior_bound, eid = agent.temporary_bound_node_ids, slot.active_item_id
             agent.temporary_bound_node_ids = (eid,) if (eid and eid != BASELINE_ID) else ()
             try:
-                submitted = await agent.request_submission(prompt, spec.expected_tool_calls())
+                submitted = await agent.request_submission(
+                    prompt,
+                    spec.expected_tool_calls(),
+                    is_step_complete=_slot_invalidated_externally,
+                )
             finally:
                 agent.temporary_bound_node_ids = prior_bound
             if _slot_invalidated_externally():

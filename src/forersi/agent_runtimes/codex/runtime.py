@@ -675,9 +675,10 @@ class CodexAgentRuntime(AgentRuntime):
 
     async def abort_and_archive_turn(self) -> bool:
         """Kill `codex app-server` and its child tool/subagent tree out-of-band on turn timeout and archive thread."""
-        async with self.preempt_lock:
+        async with self.lifecycle, self.preempt_lock:
             self.abort_in_progress = True
             self.abort_done_event.clear()
+            finalized = False
             try:
                 with suppress(OSError):
                     await asyncio.to_thread(self.snapshot_active_thread)
@@ -685,10 +686,16 @@ class CodexAgentRuntime(AgentRuntime):
                     with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
                         await super().stop_agent_runtime(fast=True)
                 await self.close_app_server()
-                return await self.archive_active_conversation()
+                async with self.message_lock:
+                    archived = await self.archive_active_conversation()
+                    await self.finalize_aborted_pane_and_permits()
+                    finalized = True
+                    return archived
             finally:
                 try:
-                    await self.finalize_aborted_pane_and_permits()
+                    if not finalized:
+                        async with self.message_lock:
+                            await self.finalize_aborted_pane_and_permits()
                 finally:
                     self.abort_in_progress = False
                     self.abort_done_event.set()
@@ -704,7 +711,13 @@ class CodexAgentRuntime(AgentRuntime):
         if delivery is DeliveryMode.STEER_PREEMPT:
             async with self.preempt_lock:
                 server = self.app_server
-                if self.closed or self.dormant or server is None or not self.turn_active:
+                if (
+                    self.closed
+                    or self.abort_in_progress
+                    or self.dormant
+                    or server is None
+                    or not self.turn_active
+                ):
                     raise RuntimeError("Codex member has no active workflow turn to preempt.")
                 await server.preempt_and_steer_turn(message)
             return
@@ -725,6 +738,13 @@ class CodexAgentRuntime(AgentRuntime):
         try:
             if mode == "steer":
                 async with server.register_input() as client_id, self.message_lock:
+                    if (
+                        self.closed
+                        or self.abort_in_progress
+                        or self.dormant
+                        or self.app_server is not server
+                    ):
+                        raise RuntimeError("The Codex member is no longer running.")
                     if not self.headless_active and await self.get_agent() is None:
                         raise RuntimeError("The Codex member is no longer running.")
                     # The workflow already bounds steering and queues undelivered notices.
@@ -736,6 +756,13 @@ class CodexAgentRuntime(AgentRuntime):
                     # concurrent steers or lifecycle recovery cannot deadlock.
                     await server.wait_for_idle_turn()
                     async with self.message_lock:
+                        if (
+                            self.closed
+                            or self.abort_in_progress
+                            or self.dormant
+                            or self.app_server is not server
+                        ):
+                            raise RuntimeError("The Codex member is no longer running.")
                         if server.has_active_turn():
                             continue
                         if not self.headless_active and await self.get_agent() is None:
@@ -753,7 +780,7 @@ class CodexAgentRuntime(AgentRuntime):
 
     async def recover_idle_server(self, server: CodexAppServer, *, timed_out: bool = False) -> None:
         """Release idle headless workers or let the workflow reconnect an unresponsive pane."""
-        async with self.lifecycle, self.message_lock:
+        async with self.lifecycle, self.preempt_lock, self.message_lock:
             if (
                 self.app_server is not server
                 or self.closed

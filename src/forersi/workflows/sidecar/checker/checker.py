@@ -106,6 +106,7 @@ __all__ = [
     "persist_checker_verdict",
     "persist_spot_check_verdict",
     "provision_verification_workspace",
+    "verification_workspace_path",
 ]
 
 UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS = 1800.0
@@ -660,12 +661,24 @@ class CheckerAgent(BaseAgent):
             exploration_id=primary_eid,
         )
 
+    def refresh_spot_check_system_prompt(self, *, exploration_id: str | None = None) -> None:
+        """Render the lightweight (~1.5 KB) spot-check system prompt without final-review rules."""
+        self.update_system_prompt(
+            self.workflow.render_role_prompt(
+                "checker/spot_check_system.j2",
+                {"role_name": self.role_name},
+                exploration_id=exploration_id,
+            )
+        )
+
     def build_spot_check_prompt(
         self,
         exploration_id: str,
         *,
         checkout_path: Path,
         active_work_seconds: float,
+        local_operator_intent_path: Path | None = None,
+        steering_feedback: str | None = None,
     ) -> str:
         """Assemble clean firsthand paths + `text=`/`full=` transcript views for a 30m spot-check."""
         target_dir = self.workflow.resolve_target_session_dir()
@@ -710,6 +723,9 @@ class CheckerAgent(BaseAgent):
             "checker/spot_check_node.j2",
             {
                 "target_session_directory": target_dir,
+                "operator_intent_path": operator_intent_file_path(target_dir),
+                "local_operator_intent_path": local_operator_intent_path,
+                "steering_feedback": steering_feedback,
                 "exploration_id": exploration_id,
                 "node_name": item.name,
                 "node_status": item.status,
@@ -740,8 +756,13 @@ class CheckerAgent(BaseAgent):
     ) -> SpotCheckVerdict:
         """Run a fresh zero-context non-blocking mid-flight spot-check on one active node."""
         async with self._review_lock:
+            target_dir = self.workflow.resolve_target_session_dir()
+            local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
+                self,
+                target_dir,
+            )
             await self._prepare_fresh_blind_conversation()
-            self.refresh_system_prompt(exploration_id=exploration_id)
+            self.refresh_spot_check_system_prompt(exploration_id=exploration_id)
             self.sync_accessible_directories()
             request = _SpotCheckRequest(exploration_id=exploration_id)
             self._active_spot_check_request = request
@@ -753,6 +774,8 @@ class CheckerAgent(BaseAgent):
                     exploration_id,
                     checkout_path=checkout_path,
                     active_work_seconds=active_work_seconds,
+                    local_operator_intent_path=local_intent_path,
+                    steering_feedback=steering_feedback,
                 )
 
                 def _spot_retry_prompt() -> str:
@@ -778,6 +801,10 @@ class CheckerAgent(BaseAgent):
                         agent=self,
                         step=self.spot_check_tools.step,
                     )
+                await self.workflow.commit_consumed_steering_feedback(
+                    steering_feedback,
+                    checker=self,
+                )
                 return request.verdict
             finally:
                 self.temporary_bound_node_ids = prior_bound
@@ -815,6 +842,11 @@ class CheckerAgent(BaseAgent):
                 raise ToolError(
                     f"Spot-check `{field_name}` must not reference `.private_eval` or private holdout paths."
                 )
+        if active_req.exploration_id == BASELINE_ID and verdict.action == "retire_node":
+            raise ToolError(
+                "Baseline #0 cannot be retired via `retire_node`; use `action='message'` "
+                "with `urgent=true` for critical `#0` defects."
+            )
         if verdict.action == "message" and not verdict.message:
             raise ToolError("`action='message'` requires a non-empty plain-language `message`.")
 
@@ -1481,6 +1513,23 @@ def _write_candidate_author_claim_file(
     return claim_path
 
 
+def verification_workspace_path(
+    sidecar_workspaces_dir: Path,
+    *,
+    sequence_number: int,
+    exploration_id: str,
+) -> Path:
+    """Return the deterministic verification checkout path `<sidecar>/workspaces/<n>-verify-node-<id>`."""
+    workspaces_root = sidecar_workspaces_dir.resolve()
+    safe_id = _safe_node_token(exploration_id)
+    target = (workspaces_root / f"{sequence_number}-verify-node-{safe_id}").resolve()
+    if not target.is_relative_to(workspaces_root) or target == workspaces_root:
+        raise ValueError(
+            f"Refusing verification workspace outside {workspaces_root} for exploration {exploration_id!r}."
+        )
+    return target
+
+
 def provision_verification_workspace(
     sidecar_workspaces_dir: Path,
     source_workspace: Path,
@@ -1491,13 +1540,11 @@ def provision_verification_workspace(
     """Create an isolated verification checkout `<sidecar>/workspaces/<n>-verify-node-<id>/`."""
     if not source_workspace.is_dir():
         return None
-    workspaces_root = sidecar_workspaces_dir.resolve()
-    safe_id = _safe_node_token(exploration_id)
-    target = (workspaces_root / f"{sequence_number}-verify-node-{safe_id}").resolve()
-    if not target.is_relative_to(workspaces_root) or target == workspaces_root:
-        raise ValueError(
-            f"Refusing verification workspace outside {workspaces_root} for exploration {exploration_id!r}."
-        )
+    target = verification_workspace_path(
+        sidecar_workspaces_dir,
+        sequence_number=sequence_number,
+        exploration_id=exploration_id,
+    )
     remove_provisioned_workspace(target)
     target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     with acquire_live_clone_source(source_workspace) as pinned:
