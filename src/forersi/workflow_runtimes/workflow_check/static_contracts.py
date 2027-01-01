@@ -5,13 +5,16 @@
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import json
 import sys
 import tempfile
+import types
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from importlib.machinery import ModuleSpec
 from pathlib import Path
 from typing import Any
 
@@ -69,22 +72,92 @@ def verify_workflow_contracts(
         sys.dont_write_bytecode = prior_no_bytecode
 
 
-def verify_all_builtin_workflows() -> dict[str, WorkflowCheckBundle]:
-    """Verify every built-in workflow discovered under `src/forersi/workflows/`."""
+def _mount_external_workflows_root(workflows_root: Path) -> str:
+    """Mount `workflows_root` as an isolated synthetic package so relative `from ..` imports resolve."""
+    synthetic_root = f"_forersi_ext_workflows_{next(loader.DYNAMIC_MODULE_SEQ)}"
+    root_spec = ModuleSpec(synthetic_root, None, is_package=True)
+    root_spec.submodule_search_locations = [str(workflows_root)]
+    root_module = types.ModuleType(synthetic_root)
+    root_module.__path__ = [str(workflows_root)]
+    root_module.__package__ = synthetic_root
+    root_module.__spec__ = root_spec
+    sys.modules[synthetic_root] = root_module
+    return synthetic_root
+
+
+def _load_external_builtin_workflow_class(
+    workflows_root: Path,
+    decl: loader.BuiltinWorkflowDeclaration,
+    synthetic_root: str,
+) -> type[BaseWorkflow]:
+    """Import `decl`'s workflow class under `synthetic_root` preserving multi-level package hierarchy."""
+    rel_parts = decl.package_dir.resolve().relative_to(workflows_root).parts
+    module_name = ".".join((synthetic_root, *rel_parts, "workflow"))
+    module = importlib.import_module(module_name)
+    workflow_cls = getattr(module, decl.class_name, None)
+    if (
+        not isinstance(workflow_cls, type)
+        or not issubclass(workflow_cls, BaseWorkflow)
+        or inspect.isabstract(workflow_cls)
+    ):
+        raise ValueError(
+            f"External built-in workflow `{decl.workflow_name}` in `{decl.package_dir}` "
+            f"did not export concrete BaseWorkflow subclass `{decl.class_name}`."
+        )
+    return workflow_cls
+
+
+def verify_all_builtin_workflows(
+    *,
+    workflows_root: Path | None = None,
+    include_hygiene: bool = True,
+) -> dict[str, WorkflowCheckBundle]:
+    """Verify every built-in workflow discovered under `workflows_root` (defaulting to package root)."""
+    resolved_workflows_root = (
+        workflows_root.expanduser().resolve() if workflows_root is not None else None
+    )
+    use_external_root = (
+        resolved_workflows_root is not None
+        and resolved_workflows_root != loader.BUILTIN_WORKFLOWS_ROOT
+    )
+    discovered = loader.discover_builtin_workflows(resolved_workflows_root)
     prior_no_bytecode = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
+    synthetic_root: str | None = None
     try:
+        if use_external_root:
+            assert resolved_workflows_root is not None
+            synthetic_root = _mount_external_workflows_root(resolved_workflows_root)
         with tempfile.TemporaryDirectory(prefix="frsi-builtin-check-") as temp_root:
             root = Path(temp_root).resolve()
-            return {
-                workflow_name: _verify_loaded_workflow(
-                    loader.load_workflow_class(workflow_name),
+            bundles: dict[str, WorkflowCheckBundle] = {}
+            for workflow_name in sorted(discovered):
+                decl = discovered[workflow_name]
+                if use_external_root:
+                    assert resolved_workflows_root is not None and synthetic_root is not None
+                    workflow_cls = _load_external_builtin_workflow_class(
+                        resolved_workflows_root,
+                        decl,
+                        synthetic_root,
+                    )
+                else:
+                    workflow_cls = loader.load_workflow_class(workflow_name)
+                bundles[workflow_name] = _verify_loaded_workflow(
+                    workflow_cls,
                     workflow_name,
                     root / workflow_name,
+                    package_dir_override=decl.package_dir if use_external_root else None,
+                    include_hygiene=include_hygiene,
                 )
-                for workflow_name in sorted(loader.discover_builtin_workflows())
-            }
+            return bundles
     finally:
+        if synthetic_root is not None:
+            for key in [
+                name
+                for name in list(sys.modules)
+                if name == synthetic_root or name.startswith(f"{synthetic_root}.")
+            ]:
+                sys.modules.pop(key, None)
         sys.dont_write_bytecode = prior_no_bytecode
 
 
@@ -349,6 +422,8 @@ def _verify_loaded_workflow(
     skills: Sequence[str] = (),
     knowledge: Sequence[str] = (),
     reference_workflow_specs: Sequence[str] = (),
+    package_dir_override: Path | None = None,
+    include_hygiene: bool = True,
 ) -> WorkflowCheckBundle:
     workflow_name = workflow_cls.workflow_name
     outputs_dir = sandbox_root / "outputs"
@@ -372,9 +447,13 @@ def _verify_loaded_workflow(
 
     builtins = loader.discover_builtin_workflows()
     package_dir = (
-        builtins[workflow_spec].package_dir.resolve()
-        if workflow_spec in builtins
-        else loader.resolve_local_workflow_directory(workflow_spec)
+        package_dir_override.resolve()
+        if package_dir_override is not None
+        else (
+            builtins[workflow_spec].package_dir.resolve()
+            if workflow_spec in builtins
+            else loader.resolve_local_workflow_directory(workflow_spec)
+        )
     )
     if package_dir is None:
         with suppress(OSError, TypeError):
@@ -382,7 +461,7 @@ def _verify_loaded_workflow(
                 package_dir = Path(source_file).resolve().parent
 
     violations: list[str] = []
-    if package_dir is not None and package_dir.is_dir():
+    if include_hygiene and package_dir is not None and package_dir.is_dir():
         hygiene = check_workflow_hygiene(package_dir, knowledge_source="builtin")
         violations.extend(f"[{workflow_name}::hygiene] {item}" for item in hygiene.violations)
 
