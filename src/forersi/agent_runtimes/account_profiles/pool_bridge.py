@@ -46,10 +46,16 @@ from .account_pool import (
     _owning_session_dir,
     _SessionOAuthPoolSnapshot,
     _set_session_profile_enabled,
+    _set_session_profile_order,
     _set_session_seat_assignment,
+    delete_named_account_pool,
     describe_session_oauth_pool,
+    effective_account_concurrency_cap,
+    list_named_account_pools,
     list_session_enabled_profiles,
     resolve_member_session_oauth_profile_id,
+    save_named_account_pool,
+    set_session_account_concurrency_cap,
 )
 from .profile_store import (
     ISOLATED_PROFILE_HARNESSES,
@@ -146,6 +152,10 @@ _FAMILY_SLUGS: dict[tuple[str, str], tuple[str, ...]] = {
     ("pi", "Google Ultra"): ("google-ai-ultra/gemini-4-neon", "google-ai-ultra/gemini-4-carbon"),
     ("pi", "Google Pro"): ("google/gemini-3.1-pro-preview",),
     ("pi", "Google Flash"): ("google/gemini-3-flash-preview",),
+    ("pi", "Gemini CLI Pro"): ("google-gemini-cli/gemini-2.5-pro",),
+    ("pi", "Gemini CLI Flash"): ("google-gemini-cli/gemini-2.5-flash",),
+    ("pi", "Google Antigravity Pro"): ("google-antigravity/gemini-2.5-pro",),
+    ("pi", "Google Antigravity Flash"): ("google-antigravity/gemini-2.5-flash",),
     ("pi", "Codex"): ("openai-codex/gpt-5.4",),
     ("pi", "Codex Spark"): ("openai-codex/gpt-5.3-codex-spark",),
 }
@@ -247,6 +257,12 @@ class _HarnessAccountPoolView(BaseModel):
     active_quota: AccountQuota | None = None
     profiles: tuple[SavedAccountProfile, ...] = ()
     enabled_profile_ids: frozenset[str] = frozenset()
+    ordered_profile_ids: tuple[str, ...] = ()
+    active_pool_name: str | None = None
+    active_pool_order: tuple[str, ...] = ()
+    explicit_all: bool = False
+    named_pools: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    concurrency_cap: int = WorkflowConfig.DEFAULT_ACCOUNT_CONCURRENCY_CAP
     quotas_by_profile: dict[str, AccountQuota | None] = Field(default_factory=dict)
     pool_health: _SessionOAuthPoolHealth = Field(default_factory=_SessionOAuthPoolHealth)
     seat_bindings: tuple[SeatAccountBinding, ...] = ()
@@ -333,9 +349,19 @@ def load_account_pool_snapshot(
         (normalize_budget_harness_key(target_harness),) if target_harness else _HARNESS_ORDER
     )
     if remote_ssh and session_directory is not None:
-        raw = read_stat_cached_json(
-            session_directory / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_POOLS_FILENAME
-        )
+        raw: object = None
+        owning_remote = _owning_session_dir("antigravity", session_directory)
+        for candidate_dir in dict.fromkeys(
+            (session_directory.expanduser().resolve(), owning_remote)
+        ):
+            candidate_raw = read_stat_cached_json(
+                candidate_dir / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_POOLS_FILENAME
+            )
+            if isinstance(candidate_raw, Mapping) and isinstance(
+                candidate_raw.get("harnesses"), Mapping
+            ):
+                raw = candidate_raw
+                break
         if isinstance(raw, Mapping) and isinstance(harness_map := raw.get("harnesses"), Mapping):
             remote_node = str(raw.get("node_label") or node_label)
             views = {
@@ -356,10 +382,12 @@ def load_account_pool_snapshot(
         )
 
     local_views: dict[str, _HarnessAccountPoolView] = {}
+    session_cap = effective_account_concurrency_cap(session_directory)
     for harness in harnesses:
         local_account = inspect_local_harness_account(harness, home=home)
         auth = describe_session_auth(harness, session_directory)
         pool = describe_session_oauth_pool(harness, session_directory, home=home, now=base_now)
+        named_pools, _ = list_named_account_pools(harness, home=home)
         profiles = (
             list_account_profiles(harness, home=home, now=base_now)
             if harness in ISOLATED_PROFILE_HARNESSES
@@ -395,6 +423,12 @@ def load_account_pool_snapshot(
             active_quota=active_quota,
             profiles=profiles,
             enabled_profile_ids=frozenset(pool.configured_profile_ids),
+            ordered_profile_ids=pool.configured_profile_ids,
+            active_pool_name=pool.pool_name,
+            active_pool_order=pool.pool_order,
+            explicit_all=pool.explicit_all,
+            named_pools=named_pools,
+            concurrency_cap=session_cap,
             quotas_by_profile=quotas,
             pool_health=health,
             seat_bindings=seats,
@@ -470,13 +504,24 @@ def apply_account_pool_action(
         seat_session_name = str(action_payload.get("seat_session_name") or "").strip()
         target_dir = owning_dir
         if seat_session_name:
-            for candidate in (
-                owning_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / seat_session_name,
-                owning_dir.parent / seat_session_name,
-            ):
-                if candidate.is_dir():
-                    target_dir = candidate
-                    break
+            coupled_match = next(
+                (
+                    candidate
+                    for candidate in _coupled_session_dirs(owning_dir)
+                    if candidate.name == seat_session_name
+                ),
+                None,
+            )
+            if coupled_match is not None:
+                target_dir = coupled_match
+            else:
+                for candidate in (
+                    owning_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / seat_session_name,
+                    owning_dir.parent / seat_session_name,
+                ):
+                    if candidate.is_dir():
+                        target_dir = candidate
+                        break
         raw_model = action_payload.get("model")
         raw_node = action_payload.get("node_label")
         pool, deferred = _set_session_seat_assignment(
@@ -510,6 +555,63 @@ def apply_account_pool_action(
             harness, profile_id, _opt_float(action_payload.get("expires_at"))
         )
         return (updated, False, 1 if updated else 0)
+    if action == "select_pool" and harness in ISOLATED_PROFILE_HARNESSES:
+        raw_pool_name = str(action_payload.get("pool_name") or "").strip()
+        raw_pool_order = action_payload.get("pool_order")
+        if isinstance(raw_pool_order, Sequence) and not isinstance(raw_pool_order, str | bytes):
+            requested_names = [str(item).strip() for item in raw_pool_order if str(item).strip()]
+        else:
+            requested_names = [part.strip() for part in raw_pool_name.split(",") if part.strip()]
+        if not requested_names or requested_names == ["all"]:
+            pool = _configure_session_oauth_profiles(harness, owning_dir, explicit_all=True)
+            return (True, False, len(pool.enabled_profiles))
+        named_pools, _ = list_named_account_pools(harness)
+        missing = [name for name in requested_names if name not in named_pools]
+        if missing:
+            raise ValueError(f"Unknown {harness} account pool(s): {', '.join(missing)}.")
+        expanded = list(dict.fromkeys(pid for name in requested_names for pid in named_pools[name]))
+        pool = _configure_session_oauth_profiles(
+            harness,
+            owning_dir,
+            pool_order=requested_names,
+            enabled_profile_ids=expanded,
+            explicit_all=False,
+        )
+        return (True, False, len(pool.enabled_profiles))
+    if action == "set_profile_order" and harness in ISOLATED_PROFILE_HARNESSES:
+        raw_order = action_payload.get("ordered_profile_ids")
+        if not isinstance(raw_order, Sequence) or isinstance(raw_order, str | bytes):
+            return (False, False, 0)
+        ordered_ids = [str(item).strip() for item in raw_order if str(item).strip()]
+        pool = _set_session_profile_order(harness, owning_dir, ordered_ids)
+        return (True, False, len(pool.enabled_profiles))
+    if action == "save_pool" and harness in ISOLATED_PROFILE_HARNESSES:
+        pool_name = str(action_payload.get("pool_name") or "").strip()
+        raw_ids = action_payload.get("profile_ids")
+        if not isinstance(raw_ids, Sequence) or isinstance(raw_ids, str | bytes):
+            raise ValueError("Specify at least one profile ID to save an account pool.")
+        ids = [str(item).strip() for item in raw_ids if str(item).strip()]
+        pools, _ = save_named_account_pool(
+            harness,
+            pool_name,
+            ids,
+            set_default=bool(action_payload.get("set_default", False)),
+        )
+        return (True, False, len(pools.get(pool_name, ())))
+    if action == "delete_pool" and harness in ISOLATED_PROFILE_HARNESSES:
+        pool_name = str(action_payload.get("pool_name") or "").strip()
+        if not pool_name:
+            return (False, False, 0)
+        delete_named_account_pool(harness, pool_name)
+        return (True, False, 1)
+    if action == "set_concurrency_cap":
+        raw_cap = action_payload.get("concurrency_cap")
+        if isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap < 1:
+            raise ValueError("--account-concurrency-cap must be at least 1.")
+        applied_cap = set_session_account_concurrency_cap(
+            owning_dir, raw_cap, sync_coupled_sessions=True
+        )
+        return (True, False, applied_cap)
     if action == "delete_profile" and harness in ISOLATED_PROFILE_HARNESSES:
         return (delete_account_profile(harness, profile_id), False, 1)
     if action == "sign_out" and harness in ISOLATED_PROFILE_HARNESSES:
@@ -535,10 +637,16 @@ def run_remote_account_cli(argv: Sequence[str] | None = None) -> int:
         _snapshot_remote_account_pools(Path(args.snapshot_remote_accounts))
         return 0
     if args.apply_account_control:
+        import sys
+
         session_dir, payload_b64 = args.apply_account_control
-        decoded = json.loads(base64.b64decode(payload_b64).decode("utf-8"))
-        if isinstance(decoded, Mapping):
-            _apply_remote_account_control(Path(session_dir), decoded)
+        try:
+            decoded = json.loads(base64.b64decode(payload_b64).decode("utf-8"))
+            if isinstance(decoded, Mapping):
+                _apply_remote_account_control(Path(session_dir), decoded)
+        except (ValueError, OSError, TimeoutError) as error:
+            print(str(error), file=sys.stderr)
+            return 1
         return 0
     return 2
 
@@ -848,21 +956,33 @@ def _snapshot_remote_account_pools(
         harnesses = (
             (normalize_budget_harness_key(target_harness),) if target_harness else _HARNESS_ORDER
         )
-        for harness in harnesses:
-            profiles = list_session_enabled_profiles(harness, session_directory)
-            if profiles:
-                try:
-                    _run_coro_sync(
+        refresh_targets = [
+            (harness, profiles)
+            for harness in harnesses
+            if (profiles := list_session_enabled_profiles(harness, session_directory))
+        ]
+        if refresh_targets:
+            checked_at = time.time()
+
+            async def _refresh_all() -> None:
+                results = await asyncio.gather(
+                    *(
                         ensure_session_pool_quotas_fresh(
-                            session_directory, harness, profiles, min_checked_at=time.time()
+                            session_directory, harness, profiles, min_checked_at=checked_at
                         )
-                    )
-                except Exception as error:
-                    logger.warning(
-                        "Failed to refresh remote account pool quotas for {}: {}",
-                        harness,
-                        error,
-                    )
+                        for harness, profiles in refresh_targets
+                    ),
+                    return_exceptions=True,
+                )
+                for (harness, _), outcome in zip(refresh_targets, results, strict=True):
+                    if isinstance(outcome, Exception):
+                        logger.warning(
+                            "Failed to refresh remote account pool quotas for {}: {}",
+                            harness,
+                            outcome,
+                        )
+
+            _run_coro_sync(_refresh_all())
     snapshot = load_account_pool_snapshot(session_directory, target_harness=None)
     dumped = snapshot.model_dump(
         mode="json",
@@ -882,8 +1002,7 @@ def _apply_remote_account_control(
         return _snapshot_remote_account_pools(
             session_directory, refresh_quotas=True, target_harness=raw_harness or None
         )
-    with suppress(ValueError, OSError):
-        apply_account_pool_action(session_directory, action_payload, remote_ssh=False)
+    apply_account_pool_action(session_directory, action_payload, remote_ssh=False)
     return _snapshot_remote_account_pools(session_directory, refresh_quotas=False)
 
 

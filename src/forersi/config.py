@@ -62,6 +62,7 @@ class WorkflowConfig:
 
     DEFAULT_WORKFLOW_NAME: ClassVar[str] = "rsi-default"
     LEGACY_SAVED_WORKFLOW_FALLBACK: ClassVar[str] = "task-default"
+    DEFAULT_ACCOUNT_CONCURRENCY_CAP: ClassVar[int] = 25
     GLOBAL_WORKGROUP_NAME: ClassVar[str] = "global"
     WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
     SUBWORKFLOWS_DIR_NAME: ClassVar[str] = "subworkflows"
@@ -108,6 +109,16 @@ class WorkflowConfig:
         tuple[str, ...],
         arg(name="account-profile", prefix_name=False, help_behavior_hint=""),
     ] = ()
+    # Optional user-defined named ordered OAuth account pool(s) (`[<harness>:]<pool_name>[,...]` or `<harness>:all`) from `pools.json`.
+    account_pools: Annotated[
+        tuple[str, ...],
+        arg(name="account-pool", prefix_name=False, help_behavior_hint=""),
+    ] = ()
+    # Soft weighted concurrency cap per account before spilling seats to the next healthy account in pool order.
+    account_concurrency_cap: Annotated[
+        int,
+        arg(name="account-concurrency-cap", prefix_name=False),
+    ] = DEFAULT_ACCOUNT_CONCURRENCY_CAP
     # Agent CLI backend: pi, codex, claude, or agy (auto-detected when omitted).
     harness: Annotated[
         str | None,
@@ -131,6 +142,8 @@ class WorkflowConfig:
         """Validate positive retry threshold and normalize comma-separated `--reference` names."""
         if type(self.max_attempts) is not int or self.max_attempts < 1:
             raise ValueError("--max-attempts must be at least 1.")
+        if type(self.account_concurrency_cap) is not int or self.account_concurrency_cap < 1:
+            raise ValueError("--account-concurrency-cap must be at least 1.")
         if self.attach_inner is not None:
             self.attach_inner = self.attach_inner.strip() or None
         normalized_refs: list[str] = []
@@ -176,6 +189,13 @@ class WorkflowConfig:
                 if cleaned and cleaned not in normalized_profiles:
                     normalized_profiles.append(cleaned)
         self.account_profiles = tuple(normalized_profiles)
+        normalized_pools: list[str] = []
+        for entry in self.account_pools:
+            for part in entry.split(";"):
+                cleaned = part.strip()
+                if cleaned and cleaned not in normalized_pools:
+                    normalized_pools.append(cleaned)
+        self.account_pools = tuple(normalized_pools)
 
     @property
     def harness_or_default(self) -> str:

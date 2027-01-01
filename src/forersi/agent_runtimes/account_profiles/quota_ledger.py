@@ -4,51 +4,58 @@
 """Quota ledger, waterfall deadline drain, control weights, and fault classification.
 
 Single state owner for:
-  - Deterministic `quota_state.json` exhaustion ledger and 4-harness quota-family matching;
+  - Deterministic `quota_state.json` exhaustion & burst-429 ledger and 4-harness quota-family matching;
   - Strict separation of local lock timeouts vs genuine `401` / expired OAuth (`#86`);
   - High-level cached snapshot read/persist/reconcile API for `quota_monitor.py` (zero cross-package
     private imports) plus `#47` active-burn jittered refresh policy;
-  - Waterfall drain ranking by `min(weekly_reset_at, membership_expires_at)`, draining accounts to
-    natural exhaustion (`<= 0.5%`) or live `429` while deprioritizing the local active Desktop
-    account within the same wave and applying lightweight control-seat weights (`0.25`).
+  - Pure user-ordered pool and within-pool waterfall drain by `min(weekly_reset_at, membership_expires_at)`
+    down to natural exhaustion (`<= 0.5%`) or live `429` with lightweight control-seat weights (`0.25`).
 """
 
 from __future__ import annotations
 
 import json
 import math
-import os
 import re
 import socket
 import time
-import tomllib
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal
 
-from loguru import logger
 from pydantic import BaseModel, Field
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
+from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
+from .adapters import (
+    CODEX_SPARK_TIER_TOKENS,
+    GEMINI_FLASH_TIER_TOKENS,
+    adapter_for_harness,
+    canonical_harness_or_none,
+    is_agy_third_party,
+    is_codex_spark,
+    normalize_model_token,
+    word_tokens,
+)
 from .profile_store import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     SavedAccountProfile,
     _current_default_profile_identity,
-    _desktop_agy_identity_fingerprint,
     _is_promoted_profile_dir,
     _pi_profile_model_tier,
     _profile_credential_mtime_ns,
     _quota_state_path,
     _read_profile_exhausted_tuples,
     _resolve_effective_profile_id,
+    _write_quota_state_payload,
     account_key,
     account_profile_lock_path,
     active_account_profile_id,
@@ -82,10 +89,10 @@ __all__ = [
     "AccountQuota",
     "ProfileRunwayAssessment",
     "QuotaReading",
-    "QuotaWindowPolicy",
     "active_profile_weighted_loads",
     "classify_harness_model_quota_family",
     "classify_profile_quota_or_auth_fault",
+    "clear_profile_burst_cooldown",
     "clear_profile_quota_exhaustion",
     "compact_reset_eta",
     "currency_pool_matches_model",
@@ -105,10 +112,11 @@ __all__ = [
     "parse_burst_retry_delay_seconds",
     "peek_cached_account_quota",
     "persist_quota_snapshot",
+    "profile_burst_cooldown_until",
     "profile_exhausted_models",
     "quota_pool_matches_model",
-    "quota_window_policy_for_harness",
     "read_fresh_quota_snapshot",
+    "record_profile_burst_cooldown",
     "record_profile_quota_exhausted",
     "resolve_effective_harness_model",
     "resolve_quota_exhaustion_key",
@@ -128,8 +136,8 @@ _GOOGLE_AI_ULTRA_POOL_KEY = "google-ai-ultra/*"
 _GOOGLE_AI_ULTRA_MODELS = frozenset(
     {"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"}
 )
-CODEX_SPARK_TIER_TOKENS: frozenset[str] = frozenset({"spark", "bengalfox"})
-GEMINI_FLASH_TIER_TOKENS: frozenset[str] = frozenset({"flash", "lite", "helium", "hydrogen"})
+_BURST_COOLDOWN_MIN_SECONDS = 15.0
+_BURST_COOLDOWN_MAX_SECONDS = 90.0
 
 CACHE_SECONDS = 300.0
 _CACHE_JITTER_RANGE: tuple[float, float] = (0.85, 1.20)
@@ -138,7 +146,6 @@ _ACTIVE_BURN_REFRESH_JITTER_RANGE: tuple[float, float] = (0.80, 1.25)
 HEAVY_ACTIVE_BURN_SEAT_THRESHOLD = 10.0
 HEAVY_ACTIVE_BURN_REFRESH_SECONDS = 210.0
 _HEAVY_ACTIVE_BURN_JITTER_RANGE: tuple[float, float] = (0.86, 1.14)
-_URGENT_SHORT_IGNITION_SLACK_SECONDS = 21_600.0
 _DEPLETED_PCT = 0.5
 _ACTIVE_OCCUPANCY_FILENAME = "active_occupancy.json"
 _OCCUPANCY_TTL_SECONDS = 1800.0
@@ -153,7 +160,6 @@ _CONTROL_GROUPS = frozenset(
     {"global", "watchdogs", "auditors", "supervisors", "knowledge", "checkers"}
 )
 
-_THINKING_SUFFIX_RE = re.compile(r":(?:minimal|low|medium|high|xhigh|max|off)$")
 _ETA_NUM, _ETA_UNIT = (
     r"\d+(?:\.\d+)?",
     r"(?:days?|hrs?|hours?|mins?|minutes?|secs?|seconds?|[dhms])",
@@ -236,25 +242,25 @@ SESSION_AUTH_EXPIRED_RE = re.compile(
     r"|re-authenticate|please sign in|sign in again",
     re.IGNORECASE,
 )
-_PI_FAMILY_LABELS = {
-    "deepseek": "DeepSeek",
-    "openrouter": "OpenRouter",
-    "moonshot": "Moonshot",
-    "moonshotai": "Moonshot",
-    "moonshotai-cn": "Moonshot",
-    "openai": "OpenAI",
-    "anthropic": "Anthropic",
-    "xai": "xAI",
-    "groq": "Groq",
-    "mistral": "Mistral",
-    "kimi-coding": "Kimi",
-    "github-copilot": "Copilot",
-}
 _SHARED_FAMILIES = {
     "antigravity": frozenset({"Gemini", "Claude"}),
     "codex": frozenset({"Codex", "Codex Spark"}),
     "claude": frozenset({"Claude Sonnet", "Claude Opus", "Claude Haiku"}),
-    "pi": frozenset({"Google Ultra", "Codex", "Codex Spark", "DeepSeek", "Moonshot"}),
+    "pi": frozenset(
+        {
+            "Google Ultra",
+            "Google Pro",
+            "Google Flash",
+            "Gemini CLI Pro",
+            "Gemini CLI Flash",
+            "Google Antigravity Pro",
+            "Google Antigravity Flash",
+            "Codex",
+            "Codex Spark",
+            "DeepSeek",
+            "Moonshot",
+        }
+    ),
 }
 _GENERIC_POOL_TOKENS = frozenset(
     {"weekly", "5h", "daily", "session", "all", "claude", "code", "codex", "3p", "gemini"}
@@ -268,15 +274,6 @@ _BUCKET_PROBES = {
 
 class AccountLockTimeoutError(TimeoutError):
     """Raised on local account/singleflight lock contention — strictly distinct from genuine 401."""
-
-
-class _LeaseAnchor(Protocol):
-    @property
-    def profile_id(self) -> str: ...
-    @property
-    def anchor_long_reset_at(self) -> int | None: ...
-    @property
-    def post_long_reset_turn_at(self) -> float | None: ...
 
 
 class QuotaReading(BaseModel, frozen=True, allow_inf_nan=False):
@@ -295,47 +292,14 @@ class AccountQuota(BaseModel, frozen=True, allow_inf_nan=False):
 
 
 @dataclass(frozen=True, slots=True)
-class QuotaWindowPolicy:
-    harness: str
-    short_to_long_capacity_ratio: float | None
-    lazy_countdown_ignition: bool
-    default_short_window_seconds: float = 18_000.0
-    default_long_window_seconds: float = 604_800.0
-    burn_duration_per_short_window_seconds: float = 2_400.0
-
-
-@dataclass(frozen=True, slots=True)
 class ProfileRunwayAssessment:
+    """Healthy account evaluation carrying waterfall deadline (`min(weekly_reset, membership_expires_at)`)."""
+
     profile: SavedAccountProfile
     pi_tier: int
-    has_quota_windows: bool
-    snapshot_checked_at: float | None
-    long_remaining_fraction: float | None
-    short_remaining_fraction: float | None
     long_resets_at: int | None
-    short_resets_at: int | None
-    crossed_long_reset_at: int | None
-    required_short_resets: int
-    min_runway_seconds: float | None
-    slack_seconds: float | None
-    needs_long_ignition: bool
-    needs_urgent_short_ignition: bool
     active_seat_count: float
     effective_deadline_at: float | None = None
-    is_desktop_active: bool = False
-
-
-_POLICIES: dict[str, QuotaWindowPolicy] = {
-    "antigravity": QuotaWindowPolicy("antigravity", 0.225, True, 18_000.0, 604_800.0, 2_400.0),
-    "claude": QuotaWindowPolicy("claude", None, False, 18_000.0, 604_800.0, 2_400.0),
-    "codex": QuotaWindowPolicy("codex", None, False, 18_000.0, 604_800.0, 2_400.0),
-    "pi": QuotaWindowPolicy("pi", None, False, 18_000.0, 2_592_000.0, 3_600.0),
-}
-
-
-def quota_window_policy_for_harness(harness_key: str) -> QuotaWindowPolicy:
-    normalized = normalize_budget_harness_key(harness_key)
-    return _POLICIES.get(normalized, QuotaWindowPolicy(normalized, None, False))
 
 
 def seat_load_weight(workgroup_name: str, agent_name: str) -> float:
@@ -463,28 +427,19 @@ def extract_quota_reset_hint(reason: str, *, now: float | None = None) -> str | 
 
 
 def _normalize_quota_model_key(model: str | None) -> str:
-    cleaned = (model or "").strip().lower().removesuffix("[1m]").strip()
-    return _THINKING_SUFFIX_RE.sub("", cleaned).strip() or _WILD_MODEL_KEY
+    return normalize_model_token(model)
 
 
 def _word_tokens(text: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9]+", text.lower()))
+    return word_tokens(text)
 
 
 def _is_agy_third_party(key: str) -> bool:
-    low = key.lower()
-    return (
-        low == _AGY_3P_POOL_KEY
-        or "claude" in low
-        or low.startswith(("3p/", "3p-", "3p_", "anthropic/", "openai/"))
-        or bool(_word_tokens(low) & {"gpt", "o3", "o4", "3p"})
-    )
+    return is_agy_third_party(key)
 
 
 def _is_codex_spark(key: str) -> bool:
-    return key != _CODEX_STANDARD_POOL_KEY and (
-        key == _CODEX_SPARK_POOL_KEY or bool(_word_tokens(key) & CODEX_SPARK_TIER_TOKENS)
-    )
+    return is_codex_spark(key)
 
 
 def _readonly_profile_dir(
@@ -546,35 +501,18 @@ def resolve_effective_harness_model(
         ):
             return _normalize_quota_model_key(adapted)
         return cleaned
-    if normalized == "antigravity":
-        return "gemini-pro"
+    if canonical_harness_or_none(normalized) is None:
+        return normalized
+    adapter = adapter_for_harness(normalized)
     if config_dir is None:
-        return {
-            "codex": "codex-main",
-            "claude": "claude-sonnet",
-            "pi": _GOOGLE_AI_ULTRA_POOL_KEY,
-        }.get(normalized, normalized)
+        return adapter.default_model(
+            None,
+            default_dir=default_harness_config_dir(normalized, home=home),
+            is_default=is_default,
+        )
     default_dir = default_harness_config_dir(normalized, home=home)
     if normalized == "codex":
-        cfg_file = (
-            config_dir / "config.toml"
-            if ((config_dir / "config.toml").is_file() or is_default)
-            else default_dir / "config.toml"
-        )
-        if cfg_file.is_file():
-            with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
-                if (
-                    isinstance(
-                        raw_model := tomllib.loads(cfg_file.read_text(encoding="utf-8")).get(
-                            "model"
-                        ),
-                        str,
-                    )
-                    and raw_model.strip()
-                    and (norm_model := _normalize_quota_model_key(raw_model)) != _WILD_MODEL_KEY
-                ):
-                    return norm_model
-        return "codex-main"
+        return adapter.default_model(config_dir, default_dir=default_dir, is_default=is_default)
     settings_path = (
         config_dir / "settings.json"
         if ((config_dir / "settings.json").is_file() or is_default)
@@ -582,49 +520,33 @@ def resolve_effective_harness_model(
     )
     raw_settings = read_stat_cached_json(settings_path)
     settings: Mapping[str, object] = raw_settings if isinstance(raw_settings, Mapping) else {}
-    if normalized == "claude":
-        cfg_env: Mapping[str, object] = (
-            raw_env if isinstance(raw_env := settings.get("env"), Mapping) else {}
-        )
-        candidates = (
-            cfg_env.get("ANTHROPIC_MODEL"),
-            os.environ.get("ANTHROPIC_MODEL") if is_default else None,
-            settings.get("model"),
-            cfg_env.get("ANTHROPIC_DEFAULT_MODEL"),
-            os.environ.get("ANTHROPIC_DEFAULT_MODEL") if is_default else None,
-        )
-        for cand in candidates:
-            if (
-                isinstance(cand, str)
-                and cand.strip()
-                and (norm_model := _normalize_quota_model_key(cand)) != _WILD_MODEL_KEY
-            ):
-                return norm_model
-        return "claude-sonnet"
     if normalized == "pi":
-        def_prov, def_model = (
-            str(settings.get("defaultProvider") or "").strip().lower(),
-            str(settings.get("defaultModel") or "").strip(),
-        )
         providers = configured_pi_providers(config_dir, include_ambient=is_default)
-        if def_prov and def_model:
-            combined = f"{def_prov}/{def_model}"
+        raw_default = adapter.default_model(
+            config_dir,
+            default_dir=default_dir,
+            is_default=is_default,
+            configured_providers=providers,
+            settings=settings,
+        )
+        if "/" in raw_default and not raw_default.endswith("/*"):
             return _normalize_quota_model_key(
-                adapt_pi_google_model_provider(combined, config_dir=config_dir, home=home)
-                or combined
+                adapt_pi_google_model_provider(raw_default, config_dir=config_dir, home=home)
+                or raw_default
             )
-        if def_prov:
-            if def_prov in ("google-ai-ultra", "google") and def_prov not in providers:
+        if raw_default in ("google-ai-ultra/*", "google/*"):
+            def_prov = raw_default[:-2]
+            if def_prov not in providers:
                 alternate = "google" if def_prov == "google-ai-ultra" else "google-ai-ultra"
                 if alternate in providers:
                     return f"{alternate}/*"
-            return f"{def_prov}/*"
-        return (
-            _GOOGLE_AI_ULTRA_POOL_KEY
-            if ("google-ai-ultra" in providers or len(providers) != 1)
-            else f"{next(iter(providers))}/*"
-        )
-    return normalized
+        return raw_default
+    return adapter.default_model(
+        config_dir,
+        default_dir=default_dir,
+        is_default=is_default,
+        settings=settings,
+    )
 
 
 def resolve_quota_exhaustion_key(
@@ -668,7 +590,7 @@ def resolve_quota_exhaustion_key(
             return _AGY_GEMINI_POOL_KEY
         return effective
     if normalized == "pi":
-        if live.startswith("google/"):
+        if live.startswith(("google/", "google-antigravity/", "google-gemini-cli/")):
             return live
         if (
             configured == _GOOGLE_AI_ULTRA_POOL_KEY
@@ -729,42 +651,9 @@ def classify_harness_model_quota_family(
         is_default_profile=is_default_profile,
         home=home,
     )
+    if canonical_harness_or_none(normalized) is not None:
+        return adapter_for_harness(normalized).classify_family(effective)
     tokens = _word_tokens(effective)
-    if normalized == "codex":
-        return "Codex Spark" if _is_codex_spark(effective) else "Codex"
-    if normalized == "claude":
-        if effective == "claude-opus/*" or ("opus" in tokens and effective != "opusplan"):
-            return "Claude Opus"
-        if effective == "claude-haiku/*" or "haiku" in tokens:
-            return "Claude Haiku"
-        if (
-            effective in (_CLAUDE_DEFAULT_POOL_KEY, "claude-sonnet/*")
-            or "claude" in tokens
-            or effective in {"sonnet", "default", "best", "opusplan", "fable"}
-        ):
-            return "Claude Sonnet"
-    if normalized == "pi":
-        if effective in (_GOOGLE_AI_ULTRA_POOL_KEY, _PI_DEFAULT_POOL_KEY) or effective.startswith(
-            "google-ai-ultra/"
-        ):
-            return "Google Ultra"
-        if effective.startswith("google/"):
-            return "Google Flash" if (tokens & GEMINI_FLASH_TIER_TOKENS) else "Google Pro"
-        if effective.startswith("openai-codex/"):
-            return "Codex Spark" if (tokens & CODEX_SPARK_TIER_TOKENS) else "Codex"
-        if "/" in effective:
-            prefix = effective.split("/", 1)[0].strip().lower()
-            return _PI_FAMILY_LABELS.get(prefix) or (prefix.capitalize() if prefix else "Default")
-        if mapped := _PI_FAMILY_LABELS.get(effective):
-            return mapped
-        if "gemini" in tokens:
-            return "Google Ultra"
-    if normalized == "antigravity" and _is_agy_third_party(effective):
-        return "Claude"
-    if effective == _AGY_GEMINI_POOL_KEY:
-        return "Gemini"
-    if normalized == "antigravity" and ("gemini" in tokens or "gemma" in tokens or not tokens):
-        return "Gemini"
     if "gemini" in tokens or "gemma" in tokens:
         return "Gemini"
     if "claude" in tokens:
@@ -778,10 +667,10 @@ def classify_harness_model_quota_family(
     )
 
 
-def _google_model_slug(key: str) -> str | None:
-    for prefix in ("google-ai-ultra/", "google/"):
+def _google_provider_and_slug(key: str) -> tuple[str, str] | None:
+    for prefix in ("google-ai-ultra/", "google-antigravity/", "google-gemini-cli/", "google/"):
         if key.startswith(prefix) and (slug := key[len(prefix) :].strip()) and slug != "*":
-            return slug
+            return prefix[:-1], slug
     return None
 
 
@@ -834,9 +723,9 @@ def models_match_quota_key(configured_model: str | None, recorded_key: str) -> b
     if _pool_key_matches(recorded, configured) or _pool_key_matches(configured, recorded):
         return True
     if (
-        (cfg_slug := _google_model_slug(configured))
-        and (rec_slug := _google_model_slug(recorded))
-        and cfg_slug == rec_slug
+        (cfg_pair := _google_provider_and_slug(configured))
+        and (rec_pair := _google_provider_and_slug(recorded))
+        and cfg_pair == rec_pair
     ):
         return True
     return configured.endswith(f"/{recorded}") or recorded.endswith(f"/{configured}")
@@ -868,9 +757,9 @@ def harness_model_matches_quota_key(
     )
     if (
         normalized == "pi"
-        and (cfg_slug := _google_model_slug(effective))
-        and (rec_slug := _google_model_slug(recorded))
-        and cfg_slug == rec_slug
+        and (cfg_pair := _google_provider_and_slug(effective))
+        and (rec_pair := _google_provider_and_slug(recorded))
+        and cfg_pair == rec_pair
     ):
         return True
     if shared := _SHARED_FAMILIES.get(normalized):
@@ -918,8 +807,8 @@ def quota_pool_matches_model(pool: str, model: str | None, *, harness: str | Non
         return "spark" not in model_tokens and (
             not model_tokens
             or not norm_harness
-            or norm_harness in ("codex", "pi")
-            or bool(model_tokens & {"codex", "gpt", "o1", "o3", "o4"})
+            or norm_harness == "codex"
+            or bool(model_tokens & {"openai", "codex", "gpt", "o1", "o3", "o4"})
         )
     if pool_lower == "claude":
         return (
@@ -927,6 +816,7 @@ def quota_pool_matches_model(pool: str, model: str | None, *, harness: str | Non
             or not norm_harness
             or norm_harness == "claude"
             or "claude" in model_tokens
+            or (norm_harness == "antigravity" and is_agy_third_party(model_clean))
             or model_clean == _AGY_3P_POOL_KEY
         )
     if not model_tokens:
@@ -1017,81 +907,226 @@ def _valid_epoch(value: object, *, after: float = 0.0) -> float | None:
 
 def _load_locked_quota_ledger(
     normalized: str, *, now: float, grace_seconds: float = 0.0, home: Path | None = None
-) -> tuple[dict[str, dict[str, dict[str, object]]], bool]:
-    """Read and prune `quota_state.json` directly from disk (uncached) while holding the ledger lock."""
+) -> tuple[
+    dict[str, dict[str, dict[str, object]]],
+    dict[str, dict[str, dict[str, object]]],
+    bool,
+]:
+    """Read and prune both `profiles` and `burst_cooldowns` in `quota_state.json` under lock."""
     raw = read_json_object(_quota_state_path(normalized, home=home))
-    profiles_map = raw.get("profiles") if isinstance(raw, Mapping) else None
-    if not isinstance(profiles_map, Mapping):
-        return {}, False
+    if not isinstance(raw, Mapping):
+        return {}, {}, False
+    profiles_map = raw.get("profiles")
+    burst_raw = raw.get("burst_cooldowns")
     cleaned: dict[str, dict[str, dict[str, object]]] = {}
+    cleaned_bursts: dict[str, dict[str, dict[str, object]]] = {}
     mutated = False
     live_default: str | None = None
-    for profile_id, bucket in profiles_map.items():
-        if not isinstance(profile_id, str) or not isinstance(bucket, Mapping):
-            mutated = True
-            continue
-        kept: dict[str, dict[str, object]] = {}
-        for model_key, entry in bucket.items():
-            if not isinstance(model_key, str) or not isinstance(entry, Mapping):
+    if isinstance(profiles_map, Mapping):
+        for profile_id, bucket in profiles_map.items():
+            if not isinstance(profile_id, str) or not isinstance(bucket, Mapping):
                 mutated = True
                 continue
-            reset_at = _valid_epoch(entry.get("resets_at"))
-            if reset_at is not None:
-                if reset_at + grace_seconds <= now:
+            kept: dict[str, dict[str, object]] = {}
+            for model_key, entry in bucket.items():
+                if not isinstance(model_key, str) or not isinstance(entry, Mapping):
                     mutated = True
                     continue
-            else:
-                exhausted_at = _valid_epoch(entry.get("exhausted_at"))
-                if exhausted_at is None or exhausted_at + 86400.0 <= now:
+                reset_at = _valid_epoch(entry.get("resets_at"))
+                if reset_at is not None:
+                    if reset_at + grace_seconds <= now:
+                        mutated = True
+                        continue
+                else:
+                    exhausted_at = _valid_epoch(entry.get("exhausted_at"))
+                    if exhausted_at is None or exhausted_at + 86400.0 <= now:
+                        mutated = True
+                        continue
+                rec_mtime = entry.get("cred_mtime_ns")
+                if (
+                    entry.get("auth_expired") is True
+                    and isinstance(rec_mtime, int)
+                    and not isinstance(rec_mtime, bool)
+                    and _profile_credential_mtime_ns(normalized, profile_id, home=home) > rec_mtime
+                ):
                     mutated = True
                     continue
-            rec_mtime = entry.get("cred_mtime_ns")
-            if (
-                entry.get("auth_expired") is True
-                and isinstance(rec_mtime, int)
-                and not isinstance(rec_mtime, bool)
-                and _profile_credential_mtime_ns(normalized, profile_id, home=home) > rec_mtime
-            ):
+                if profile_id == "default" and (
+                    recorded_id := str(entry.get("identity") or "").strip().lower()
+                ):
+                    if live_default is None:
+                        live_default = _current_default_profile_identity(normalized, home=home)
+                    if live_default and live_default != recorded_id:
+                        mutated = True
+                        continue
+                kept[model_key] = dict(entry)
+            if kept:
+                cleaned[profile_id] = kept
+    elif profiles_map is not None:
+        mutated = True
+
+    if isinstance(burst_raw, Mapping):
+        for profile_id, bucket in burst_raw.items():
+            if not isinstance(profile_id, str) or not isinstance(bucket, Mapping):
                 mutated = True
                 continue
-            if profile_id == "default" and (
-                recorded_id := str(entry.get("identity") or "").strip().lower()
-            ):
-                if live_default is None:
-                    live_default = _current_default_profile_identity(normalized, home=home)
-                if live_default and live_default != recorded_id:
+            kept_burst: dict[str, dict[str, object]] = {}
+            for model_key, entry in bucket.items():
+                if not isinstance(model_key, str) or not isinstance(entry, Mapping):
                     mutated = True
                     continue
-            kept[model_key] = dict(entry)
-        if kept:
-            cleaned[profile_id] = kept
-    return cleaned, mutated
+                cooldown_until = _valid_epoch(entry.get("cooldown_until"))
+                if cooldown_until is None or cooldown_until <= now:
+                    mutated = True
+                    continue
+                kept_burst[model_key] = dict(entry)
+            if kept_burst:
+                cleaned_bursts[profile_id] = kept_burst
+    elif burst_raw is not None:
+        mutated = True
+
+    return cleaned, cleaned_bursts, mutated
 
 
 def _persist_quota_state(
     normalized: str,
     profiles_map: Mapping[str, Mapping[str, Mapping[str, object]]],
+    burst_cooldowns: Mapping[str, Mapping[str, Mapping[str, object]]] = {},
     *,
     home: Path | None = None,
 ) -> None:
-    path = _quota_state_path(normalized, home=home)
-    try:
-        if not profiles_map:
-            path.unlink(missing_ok=True)
-        else:
-            write_private_text(
-                path,
-                json.dumps(
-                    {"profiles": {p: dict(b) for p, b in profiles_map.items()}},
-                    indent=2,
-                    ensure_ascii=False,
-                )
-                + "\n",
-            )
-    except OSError as error:
-        logger.warning("Failed to persist quota state at {}: {}", path, error)
-    finally:
-        invalidate_stat_cached_json(path)
+    _write_quota_state_payload(
+        normalized,
+        profiles_map=profiles_map,
+        burst_cooldowns=burst_cooldowns,
+        home=home,
+    )
+
+
+def record_profile_burst_cooldown(
+    harness_key: str,
+    profile_id: str,
+    *,
+    model: str | None = None,
+    reason: str = "",
+    retry_after_seconds: float | None = None,
+    home: Path | None = None,
+    now: float | None = None,
+) -> float:
+    """Record a short burst-429 cooldown in `quota_state.json` without marking hard exhaustion."""
+    normalized = normalize_budget_harness_key(harness_key)
+    clean_id = profile_id.strip() or "default"
+    base_now = time.time() if now is None else now
+    default_cd = (
+        adapter_for_harness(normalized).quota_characteristics.burst_cooldown_default_seconds
+        if canonical_harness_or_none(normalized) is not None
+        else 60.0
+    )
+    raw_duration = (
+        retry_after_seconds
+        if (retry_after_seconds is not None and retry_after_seconds > 0.0)
+        else (parse_burst_retry_delay_seconds(reason) or default_cd)
+    )
+    duration = min(_BURST_COOLDOWN_MAX_SECONDS, max(_BURST_COOLDOWN_MIN_SECONDS, raw_duration))
+    cooldown_until = base_now + duration
+    model_key = resolve_quota_exhaustion_key(
+        normalized,
+        model,
+        reason=reason,
+        profile_id=clean_id,
+        home=home,
+    )
+    with exclusive_file_lock(
+        account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
+    ):
+        profiles_map, burst_map, _ = _load_locked_quota_ledger(
+            normalized, now=base_now, grace_seconds=86400.0, home=home
+        )
+        bucket = burst_map.setdefault(clean_id, {})
+        prev_until = _valid_epoch((bucket.get(model_key) or {}).get("cooldown_until"))
+        effective_until = max(cooldown_until, prev_until or 0.0)
+        bucket[model_key] = {
+            "recorded_at": base_now,
+            "cooldown_until": effective_until,
+            "reason": reason.strip()[:300],
+        }
+        _persist_quota_state(normalized, profiles_map, burst_map, home=home)
+    return effective_until
+
+
+def clear_profile_burst_cooldown(
+    harness_key: str,
+    profile_id: str,
+    *,
+    model: str | None = None,
+    max_recorded_at: float | None = None,
+    home: Path | None = None,
+    now: float | None = None,
+) -> None:
+    """Clear active burst-429 cooldowns for `(harness_key, profile_id)` after a healthy turn."""
+    normalized = normalize_budget_harness_key(harness_key)
+    clean_id = profile_id.strip() or "default"
+    base_now = time.time() if now is None else now
+    if not _quota_state_path(normalized, home=home).is_file():
+        return
+    with exclusive_file_lock(
+        account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
+    ):
+        profiles_map, burst_map, mutated = _load_locked_quota_ledger(
+            normalized, now=base_now, grace_seconds=86400.0, home=home
+        )
+        if bucket := burst_map.get(clean_id):
+            for key in list(bucket):
+                entry = bucket[key]
+                recorded_at = _valid_epoch(entry.get("recorded_at"))
+                if (
+                    max_recorded_at is not None
+                    and recorded_at is not None
+                    and recorded_at > max_recorded_at
+                ):
+                    continue
+                if model is not None and not harness_model_matches_quota_key(
+                    normalized, model, key, profile_id=clean_id, home=home
+                ):
+                    continue
+                bucket.pop(key, None)
+                mutated = True
+            if not bucket:
+                burst_map.pop(clean_id, None)
+                mutated = True
+        if mutated:
+            _persist_quota_state(normalized, profiles_map, burst_map, home=home)
+
+
+def profile_burst_cooldown_until(
+    harness_key: str,
+    profile_id: str,
+    *,
+    model: str | None = None,
+    home: Path | None = None,
+    now: float | None = None,
+) -> float | None:
+    """Return the latest active burst-429 cooldown expiry epoch for `(profile_id, model)`."""
+    normalized = normalize_budget_harness_key(harness_key)
+    clean_id = profile_id.strip() or "default"
+    base_now = time.time() if now is None else now
+    raw = read_stat_cached_json(_quota_state_path(normalized, home=home))
+    burst_raw = raw.get("burst_cooldowns") if isinstance(raw, Mapping) else None
+    bucket = burst_raw.get(clean_id) if isinstance(burst_raw, Mapping) else None
+    if not isinstance(bucket, Mapping):
+        return None
+    latest: float | None = None
+    for key, entry in bucket.items():
+        if not isinstance(key, str) or not isinstance(entry, Mapping):
+            continue
+        cooldown_until = _valid_epoch(entry.get("cooldown_until"), after=base_now)
+        if cooldown_until is None:
+            continue
+        if model is None or harness_model_matches_quota_key(
+            normalized, model, key, profile_id=clean_id, home=home
+        ):
+            latest = cooldown_until if latest is None else max(latest, cooldown_until)
+    return latest
 
 
 def record_profile_quota_exhausted(
@@ -1117,7 +1152,7 @@ def record_profile_quota_exhausted(
     with exclusive_file_lock(
         account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
     ):
-        state, _ = _load_locked_quota_ledger(
+        state, burst_map, _ = _load_locked_quota_ledger(
             normalized, now=base_now, grace_seconds=86400.0, home=home
         )
         bucket = state.setdefault(clean_id, {})
@@ -1169,7 +1204,7 @@ def record_profile_quota_exhausted(
             )
         ):
             bucket[_normalize_quota_model_key(model)] = dict(entry)
-        _persist_quota_state(normalized, state, home=home)
+        _persist_quota_state(normalized, state, burst_map, home=home)
     return valid_reset
 
 
@@ -1194,7 +1229,7 @@ def clear_profile_quota_exhaustion(
     with exclusive_file_lock(
         account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
     ):
-        state, mutated = _load_locked_quota_ledger(
+        state, burst_map, mutated = _load_locked_quota_ledger(
             normalized, now=base_now, grace_seconds=86400.0, home=home
         )
         target_ids = [clean_id]
@@ -1258,7 +1293,7 @@ def clear_profile_quota_exhaustion(
                     state.pop(target_id, None)
                     mutated = True
         if mutated:
-            _persist_quota_state(normalized, state, home=home)
+            _persist_quota_state(normalized, state, burst_map, home=home)
 
 
 def profile_exhausted_models(
@@ -1298,6 +1333,7 @@ def earliest_profile_quota_reset(
     profile_ids: Collection[str] | None = None,
     home: Path | None = None,
 ) -> tuple[str, float] | None:
+    """Return `(profile_id, earliest_unlock_epoch)` across ledger exhaustions, burst cooldowns, and cached probes."""
     normalized, cutoff = (
         normalize_budget_harness_key(harness_key),
         max_exhausted_at if max_exhausted_at is not None else time.time(),
@@ -1319,6 +1355,9 @@ def earliest_profile_quota_reset(
     target_models = tuple(candidate_models) if candidate_models else (model,)
     best: tuple[str, float] | None = None
     for profile_id, exhausted in entries:
+        cached_quota = peek_cached_account_quota(
+            normalized, profile_id=profile_id, home=home, now=cutoff
+        )
         for target_model in target_models:
             hits = [
                 reset_at
@@ -1327,8 +1366,27 @@ def earliest_profile_quota_reset(
                     normalized, target_model, key, profile_id=profile_id, home=home
                 )
             ]
-            if hits and all(reset_at is not None for reset_at in hits):
-                unlock_at = max(reset_at for reset_at in hits if reset_at is not None)
+            cached_reset = depleted_quota_reset_timestamp(
+                cached_quota, model=target_model, now=cutoff, harness=normalized
+            )
+            burst_until = profile_burst_cooldown_until(
+                normalized, profile_id, model=target_model, home=home, now=cutoff
+            )
+            unlock_candidates: list[float] = []
+            if hits:
+                known_hits = [reset_at for reset_at in hits if reset_at is not None]
+                if len(known_hits) == len(hits):
+                    unlock_candidates.append(max(known_hits))
+                elif cached_reset is not None:
+                    unlock_candidates.append(cached_reset)
+                else:
+                    continue
+            elif cached_reset is not None:
+                unlock_candidates.append(cached_reset)
+            if burst_until is not None and burst_until > cutoff:
+                unlock_candidates.append(burst_until)
+            if unlock_candidates:
+                unlock_at = max(unlock_candidates)
                 if best is None or unlock_at < best[1]:
                     best = (profile_id, unlock_at)
     return best
@@ -1704,28 +1762,6 @@ def peek_cached_account_quota(
     )
 
 
-def _is_desktop_active_profile(
-    normalized: str,
-    profile: SavedAccountProfile,
-    *,
-    desktop_identity: tuple[str, str] | None = None,
-    home: Path | None = None,
-) -> bool:
-    if normalized != "antigravity":
-        return False
-    desktop_fp, desktop_email = (
-        desktop_identity
-        if desktop_identity is not None
-        else _desktop_agy_identity_fingerprint(home=home)
-    )
-    if not desktop_fp:
-        return False
-    return bool(
-        (profile.fingerprint and profile.fingerprint == desktop_fp)
-        or (desktop_email and profile.label.strip().lower() == desktop_email)
-    )
-
-
 def has_depleted_model_bucket(
     harness_key: str,
     profile: SavedAccountProfile | None,
@@ -1844,13 +1880,11 @@ def evaluate_profile_runway_slack(
     profile: SavedAccountProfile,
     *,
     model: str | None = None,
-    lease: _LeaseAnchor | None = None,
     active_seat_count: float = 0.0,
-    desktop_identity: tuple[str, str] | None = None,
     home: Path | None = None,
     now: float | None = None,
 ) -> ProfileRunwayAssessment | None:
-    """Evaluate waterfall `min(weekly_reset, membership_expires_at)` runway slack for an account profile."""
+    """Evaluate health and waterfall deadline `min(weekly_reset, membership_expires_at)` for `profile`."""
     normalized, base_now, is_default = (
         normalize_budget_harness_key(harness_key),
         time.time() if now is None else now,
@@ -1882,13 +1916,20 @@ def evaluate_profile_runway_slack(
         normalized, profile.profile_id, effective_model, now=base_now, home=home
     ):
         return None
+    if (
+        profile_burst_cooldown_until(
+            normalized,
+            profile.profile_id,
+            model=effective_model,
+            home=home,
+            now=base_now,
+        )
+        is not None
+    ):
+        return None
     if (pi_tier := _pi_profile_model_tier(profile, model) if normalized == "pi" else 0) is None:
         return None
 
-    desktop_active = _is_desktop_active_profile(
-        normalized, profile, desktop_identity=desktop_identity, home=home
-    )
-    policy = quota_window_policy_for_harness(normalized)
     raw_snap = _read_raw_cached_account_quota(
         normalized,
         profile_id=profile.profile_id,
@@ -1909,7 +1950,6 @@ def evaluate_profile_runway_slack(
     )
 
     active_pct: list[QuotaReading] = []
-    expired_long: list[int] = []
     if overlaid is not None:
         for row in overlaid.readings:
             if row.unit != "%":
@@ -1922,152 +1962,28 @@ def evaluate_profile_runway_slack(
                 continue
             if row.resets_at is None or row.resets_at > base_now:
                 active_pct.append(row)
-            elif row.minutes is None or row.minutes >= 1440:
-                expired_long.append(row.resets_at)
 
     for window in active_pct:
         if window.remaining <= _DEPLETED_PCT:
             return None
 
-    lease_matches = lease is not None and lease.profile_id == profile.profile_id
-    crossed_long = max(
-        (
-            c
-            for c in (
-                lease.anchor_long_reset_at if lease_matches and lease else None,
-                max(expired_long, default=None),
-            )
-            if c is not None and base_now >= c
-        ),
+    long_min = (
+        adapter_for_harness(normalized).quota_characteristics.long_window_min_minutes
+        if canonical_harness_or_none(normalized) is not None
+        else 1440
+    )
+    long_windows = [w for w in active_pct if w.minutes is None or w.minutes >= long_min]
+    long_reset = min(
+        (w.resets_at for w in long_windows if w.resets_at and w.resets_at > base_now),
         default=None,
     )
-    post_turn = lease.post_long_reset_turn_at if lease_matches and lease else None
-    locked_post_reset = bool(
-        crossed_long is not None and post_turn is not None and post_turn >= crossed_long
-    )
-
-    short_windows = [w for w in active_pct if w.minutes is not None and w.minutes < 1440]
-    long_windows = [w for w in active_pct if w.minutes is None or w.minutes >= 1440]
-    short_remaining = (
-        min(max(0.0, min(1.0, w.remaining / 100.0)) for w in short_windows)
-        if short_windows
-        else None
-    )
-    long_remaining = (
-        min(max(0.0, min(1.0, w.remaining / 100.0)) for w in long_windows) if long_windows else None
-    )
-    short_reset = min(
-        (w.resets_at for w in short_windows if w.resets_at and w.resets_at > base_now), default=None
-    )
-    long_reset = min(
-        (w.resets_at for w in long_windows if w.resets_at and w.resets_at > base_now), default=None
-    )
-    if (
-        long_reset is None
-        and policy.lazy_countdown_ignition
-        and locked_post_reset
-        and post_turn is not None
-    ):
-        long_reset = int(post_turn + policy.default_long_window_seconds)
-        long_remaining = long_remaining if long_remaining is not None else 1.0
-
     effective_deadline = _min_deadline(long_reset, profile.membership_expires_at)
-    needs_long_ignition = bool(
-        policy.lazy_countdown_ignition
-        and (
-            (crossed_long is not None and not locked_post_reset and long_reset is None)
-            or any(
-                w.remaining >= 99.5 and not (w.resets_at and w.resets_at > base_now)
-                for w in long_windows
-            )
-        )
-    )
-
-    required_resets = 0
-    min_runway: float | None = None
-    slack: float | None = None
-    if effective_deadline is not None:
-        eff_long = (
-            long_remaining
-            if long_remaining is not None
-            else (short_remaining if short_remaining is not None else 1.0)
-        )
-        eff_short = max(0.0, short_remaining if short_remaining is not None else 1.0)
-        if policy.short_to_long_capacity_ratio is not None and (
-            long_windows or long_reset is not None
-        ):
-            ratio = policy.short_to_long_capacity_ratio
-            rem_after = max(0.0, eff_long - min(eff_long, eff_short * ratio))
-            required_resets = math.ceil(round(rem_after / ratio, 9)) if rem_after > 1e-9 else 0
-            if required_resets == 0:
-                min_runway = (
-                    min(1.0, eff_long / ratio) * policy.burn_duration_per_short_window_seconds
-                )
-            else:
-                first_wait = (
-                    max(0.0, float(short_reset) - base_now)
-                    if short_reset
-                    else policy.default_short_window_seconds
-                )
-                min_runway = (
-                    first_wait
-                    + (required_resets - 1) * policy.default_short_window_seconds
-                    + policy.burn_duration_per_short_window_seconds
-                )
-        else:
-            dynamic_burn = max(
-                policy.default_short_window_seconds,
-                min(
-                    policy.default_long_window_seconds * 0.20,
-                    4.0 * policy.default_short_window_seconds,
-                ),
-            )
-            min_runway = eff_long * (
-                dynamic_burn
-                if (long_windows or long_reset)
-                else policy.burn_duration_per_short_window_seconds
-            )
-        slack = (effective_deadline - base_now) - min_runway
-
-    short_unignited = bool(
-        policy.lazy_countdown_ignition
-        and (
-            not short_windows
-            or any(
-                w.resets_at is None
-                or (
-                    w.remaining >= 99.9
-                    and (w.resets_at - base_now) >= policy.default_short_window_seconds - 5.0
-                )
-                for w in short_windows
-            )
-        )
-    )
-    urgent_short = bool(
-        policy.lazy_countdown_ignition
-        and required_resets >= 1
-        and short_unignited
-        and slack is not None
-        and slack <= _URGENT_SHORT_IGNITION_SLACK_SECONDS
-    )
     return ProfileRunwayAssessment(
-        profile,
-        pi_tier,
-        slack is not None or needs_long_ignition,
-        checked_at,
-        long_remaining,
-        short_remaining,
-        long_reset,
-        short_reset,
-        crossed_long,
-        required_resets,
-        min_runway,
-        slack,
-        needs_long_ignition,
-        urgent_short,
-        active_seat_count,
-        effective_deadline,
-        desktop_active,
+        profile=profile,
+        pi_tier=pi_tier,
+        long_resets_at=long_reset,
+        active_seat_count=active_seat_count,
+        effective_deadline_at=effective_deadline,
     )
 
 
@@ -2134,22 +2050,6 @@ def _active_occupancy_path(harness_key: str, *, home: Path | None = None) -> Pat
     return harness_profiles_root(harness_key, home=home) / _ACTIVE_OCCUPANCY_FILENAME
 
 
-def _is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
-    return True
-
-
 def _occupancy_entry_is_live(entry: Mapping[str, object], *, now: float) -> bool:
     """Validate occupancy against PID liveness, real `workflow.json` (`state`), and `agent_states.json`."""
     updated_at = _valid_epoch(entry.get("updated_at"), after=-1.0)
@@ -2162,7 +2062,7 @@ def _occupancy_entry_is_live(entry: Mapping[str, object], *, now: float) -> bool
         isinstance(raw_pid, int)
         and not isinstance(raw_pid, bool)
         and (not entry_host or entry_host == current_host)
-        and not _is_pid_alive(raw_pid)
+        and not is_pid_alive(raw_pid)
     ):
         return False
     session_dir_raw = str(entry.get("session_dir") or "").strip()

@@ -109,17 +109,21 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--attach-inner SESSION` | 无 | 启动（`rsi-default`） | 让新开的外层 `rsi-default` 直接接管并监督一个已跑到一半的底层任务会话（会话名或目录），无需从头重跑底层实验；若旧外层已停机则自动安全交接归属 |
 | `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按短名、分类相对路径或本地目录路径挂载一个或多个可选 Agent Skill（检索 `local/skills/`、`<user_config_dir>/skills/` 与 `skills/`；仅在 `--task` 任务书里提名字不会加载技能）；支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在全部四个 CLI 后端上隔离宿主机无关个人技能，且不挂载至独立审查 `Checker` 与 `check` 只读走查 |
 | `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按包名、`<pkg>/<category>` 子专题切片或目录路径挂载只读知识包，依次检索 `local/knowledge/`、`knowledge/` 与 `<user_config_dir>/knowledge/`。校验九小节 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立审查 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
-| `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）限定当前会话启用的 OAuth 账号子集或绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
+| `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）按显式优先顺序限定当前会话启用的 OAuth 账号子集，或独立绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定，`<harness>:all` 启用全部已保存账号），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
+| `--account-pool SPEC [...]` | 已保存默认池或全部账号 | 启动 / 恢复 | 从 `<user_state_dir>/account_profiles/<harness>/pools.json` 选择一个或多个命名有序账号池（`[<harness>:]<pool_name>[,...]` 或 `<harness>:all`）；重复传参按顺序合并消耗 |
+| `--account-concurrency-cap INT` | `25` | 启动 / 恢复 | 单个账号的加权并发软上限（至少为 `1`），达到上限后新席位溢出到池内下一个健康账号 |
 | `--harness {pi,codex,claude,agy}` | 自动探测 | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（兼容 `antigravity` 全称；省略时自动选择本机首个已安装且已登录的 CLI） |
 | `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（省略时直接沿用所选 CLI 自身的原生默认模型） |
 | `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度档位（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；`agy` 默认 `high`，其余后端默认 `medium`） |
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大重试次数（至少为 `1`） |
 | `--elastic-slots` | `False` | 启动 / 恢复 | 允许角色在前序成员等待下游实验或审查时，按需弹性扩展至最高 2 倍并发槽位 |
 
-每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/account_profiles.json`，不改写宿主机全局 `active.json`。可传入启用账号列表（如 `codex:default,acct-99a1b2c3`），也可单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代（其余席位继续共享其他已保存账号）；在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则恢复启用全部已保存账号并清空旧绑定：
+每条 `--account-profile` 或 `--account-pool` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/account_profiles.json`，不改写宿主机全局 `active.json`。命名有序账号池（`--account-pool agy:primary --account-pool agy:backup`）、显式账号顺序列表（`codex:default,acct-99a1b2c3`）、单席位固定绑定（`<seat>=<profile>` 与全局账号池完全正交，不会清空 `--account-pool`，其余席位继续按池顺序调度）、`<seat>=all` 解除单席位绑定以及 `agy:all` 显式启用全部已保存账号（不回退到 `default_pool`）可自由组合：
 
 ```bash
 forersi --session multi-acct --harness agy \
+  --account-pool agy:primary \
+  --account-concurrency-cap 25 \
   --account-profile agy:explorers/explorer-1=alice@example.com \
   --account-profile codex:default,acct-99a1b2c3
 ```
@@ -159,7 +163,7 @@ forersi --session multi-acct --harness agy \
 | --- | --- |
 | `0` | 命令正常完成、`--help`、`--version`，或 `forersi check` 第 1 层零违规且第 2 层三项支柱全部为 `READY`（或带 `--allow-risk` 确认放行 `RISK`） |
 | `1` | 登录取消、`forersi check` 未通过（第 1 层静态违规、第 2 层任一支柱为 `BLOCKED`、三支柱裁决表不完整、预检超时、触达 `--budget` 预算上限，或当前后端与模型不支持 `--budget`），或工作流运行时异常 |
-| `2` | 命令语法错误、参数组合冲突，`--skill`、`--knowledge` 或 `--account-profile` 未找到、结构不合法或存在歧义，或会话目标不合法 |
+| `2` | 命令语法错误、参数组合冲突，`--skill`、`--knowledge`、`--account-profile`、`--account-pool` 或 `--account-concurrency-cap` 未找到、结构不合法或存在歧义，或会话目标不合法 |
 | `3` | `forersi check` 未传入 `--allow-risk` 时，第 2 层无 `BLOCKED` 阻断但至少一项支柱报告了 `RISK` 条件性风险 |
 | `128 + signal` | 进程收到系统信号终止：`129`（`SIGHUP`）、`130`（`SIGINT` / `Ctrl+C`）或 `143`（`SIGTERM`） |
 

@@ -568,7 +568,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 self.session_directory,
                 resolved,
                 fallback_specs=self.config.account_profiles,
+                fallback_pool_specs=self.config.account_pools,
                 default_harness=self.config.harness_or_default,
+                account_concurrency_cap=None,
             )
             self.sync_outer_operator_intent_to_inner(resolved)
 

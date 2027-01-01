@@ -339,11 +339,11 @@ Every backend row in Accounts & Budgets also includes an `[API Key]` toggle for 
 - Deterministic slot pinning: When you supply multiple comma- or space-separated keys (on `pi`, prefix keys with the provider name when needed, such as `deepseek:sk-...`), each member slot binds deterministically to one key across turns. That keeps per-member prompt caches warm while multiplying per-key request and spend-rate ceilings.
 - 1-token generation check and cap quarantine: Applying keys runs a concurrent 1-token generation check against each key. Keys rejected with `401` or `403` block the update with per-key diagnostics, while keys hitting a `429` monthly cap alongside healthy keys quarantine automatically into `disabled_keys`.
 
-### Shard seats across multiple subscription accounts
+### Drain seats across ordered subscription account pools
 
-When two or more saved OAuth profiles are enabled for a session, ForeRSI distributes concurrent seats across distinct accounts and records sticky leases in `<session>/runtime/harnesses/<harness>/account_profiles.json`. Each base seat (`explorer-1` across `-2` and `-3` rotations) stays on its leased account across turns so local transcripts and cloud prompt caches remain warm.
+When two or more saved OAuth profiles are enabled for a session, ForeRSI drains accounts in your specified pool order (`--account-pool`) and waterfall-drains accounts inside each pool by `min(weekly_reset, subscription_expiry)` up to `--account-concurrency-cap` (default `25` weighted seats per account; control seats count as `0.25`) before spilling incoming seats to the next healthy account. Sticky leases live in `<session>/runtime/harnesses/<harness>/account_profiles.json` so each base seat (`explorer-1` across `-2` and `-3` rotations) keeps local transcripts and cloud prompt caches warm across turns.
 
-When one account hits a `429` quota limit, ForeRSI cools only the depleted model-family bucket on that account (for example, Antigravity Gemini Pro, Gemini Flash, and Claude cool independently) and moves affected seats in place with the same member name and conversation ID.
+When one account hits a `429` quota limit, ForeRSI cools only the depleted model-family bucket on that account (for example, Antigravity Gemini and third-party Claude/OpenAI buckets cool independently) and moves affected seats in place with the same member name and conversation ID. Short per-minute burst `429` rate limits apply a brief burst cooldown and shift seats onto a healthy sibling account without contaminating long-window exhaustion state.
 
 If an account's OAuth login expires, every seat on that account shifts onto healthy backup accounts across all model families until you sign in again.
 
@@ -353,15 +353,17 @@ Toggle `[✓ In pool]` on any saved profile card in Accounts & Budgets to add or
 
 Click `[⇄ Account]` on any row to cycle that seat between `Auto` routing and saved profiles, or click `[Reset all to Auto]` to clear manual pins. Idle seats rebind immediately; a seat with an in-flight node finishes that node first, yields to live terminal typing, and rebinds in place at the next clean boundary while preserving its history.
 
-Managed inner sessions launched by `rsi-default` share the outer session's enabled account pool while keeping outer and inner per-seat pins separate. You can also restrict the pool or pin seats at launch or on `forersi resume`:
+Managed inner sessions launched by `rsi-default` share the outer session's enabled account pool and concurrency cap while keeping outer and inner per-seat pins separate. You can also configure pool order, concurrency cap, or orthogonal seat pins at launch or on `forersi resume`:
 
 ```bash
 forersi --session multi-acct --harness agy \
+  --account-pool agy:primary \
+  --account-concurrency-cap 25 \
   --account-profile agy:explorers/explorer-1=alice@example.com \
   --account-profile codex:default,bob@example.com
 ```
 
-When assigning a fresh seat in `Auto` mode, ForeRSI prefers accounts whose weekly or short quota windows expire sooner so expiring allowances are used before reset. After an account crosses its seven-day reset, any active mid-node conversation finishes uninterrupted before the seat yields to an earlier-expiring account at its next fresh conversation start.
+When assigning a fresh seat in `Auto` mode, ForeRSI drains pools in user-specified order and prefers accounts within each pool whose weekly reset or subscription expiry arrives sooner so expiring allowances are never wasted. Warm mid-conversation seats stay pinned to protect prompt cache unless their account exceeds the concurrency cap, yielding onto an earlier pool or earlier-expiring account at their next fresh conversation boundary.
 
 ### Run detached, reattach, and use elastic slots
 

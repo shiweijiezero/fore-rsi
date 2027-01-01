@@ -370,6 +370,7 @@ class SavedProfileRow(Vertical):
         self.node_label, self.node_labels = "local", ()
         self.profiles: tuple[SavedAccountProfile, ...] = ()
         self.enabled_profile_ids: set[str] = set()
+        self.ordered_profile_ids: tuple[str, ...] = ()
         self.seats_by_profile: dict[str, tuple[str, ...]] = {}
         self.seat_bindings: tuple[SeatAccountBinding, ...] = ()
         self._api_key_mode = False
@@ -384,6 +385,7 @@ class SavedProfileRow(Vertical):
 
     def _apply_pool_view(self, view: Any) -> bool:
         ne, na = set(view.enabled_profile_ids), view.auth_mode == "api_key"
+        no = tuple(getattr(view, "ordered_profile_ids", ()) or ())
         ns = self._group_seats(view.seat_bindings)
         for pid, q in view.quotas_by_profile.items():
             if q is not None or pid not in self.quotas_by_profile:
@@ -392,6 +394,7 @@ class SavedProfileRow(Vertical):
             [(p.profile_id, p.is_active, p.label) for p in view.profiles]
             != [(p.profile_id, p.is_active, p.label) for p in self.profiles]
             or ne != self.enabled_profile_ids
+            or no != self.ordered_profile_ids
             or na != self._api_key_mode
             or ns != self.seats_by_profile
             or view.seat_bindings != self.seat_bindings
@@ -403,6 +406,7 @@ class SavedProfileRow(Vertical):
             view.profiles,
         )
         self.enabled_profile_ids, self._api_key_mode = ne, na
+        self.ordered_profile_ids = no
         self.seat_bindings, self.seats_by_profile = view.seat_bindings, ns
         return changed
 
@@ -438,10 +442,24 @@ class SavedProfileRow(Vertical):
 
     @property
     def display_profiles(self) -> list[SavedAccountProfile]:
-        ordered = [p for p in self.profiles if p.is_active] + [
-            p for p in self.profiles if not p.is_active
-        ]
-        return ordered if len(ordered) >= 2 else []
+        if len(self.profiles) < 2:
+            return []
+        by_id = {p.profile_id: p for p in self.profiles}
+        ordered: list[SavedAccountProfile] = []
+        seen: set[str] = set()
+        for pid in self.ordered_profile_ids:
+            if pid in by_id and pid not in seen:
+                ordered.append(by_id[pid])
+                seen.add(pid)
+        for p in self.profiles:
+            if p.is_active and p.profile_id not in seen:
+                ordered.append(p)
+                seen.add(p.profile_id)
+        for p in self.profiles:
+            if p.profile_id not in seen:
+                ordered.append(p)
+                seen.add(p.profile_id)
+        return ordered
 
     @property
     def shows_pool_cards(self) -> bool:
@@ -990,7 +1008,7 @@ async def execute_seat_account_assignment(
     payload = {
         "action": "set_seat_assignment",
         "harness": seat.harness,
-        "seat_session_name": seat.session_directory.name if seat.session_directory != own else "",
+        "seat_session_name": seat.session_scope_label,
         "workgroup": seat.workgroup,
         "active_agent": seat.active_agent,
         "profile_id": target_profile_id,

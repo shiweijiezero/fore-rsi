@@ -55,6 +55,8 @@ from forersi.utils.paths import (
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
+from .adapters import HARNESS_ORDER, adapter_for_harness, canonical_harness_or_none
+
 __all__ = [
     "AUTH_PROBE_CACHE_FILENAME",
     "CLAUDE_SECRET_ENV_KEYS",
@@ -115,16 +117,11 @@ ISOLATED_PROFILE_HARNESSES: frozenset[str] = frozenset({"antigravity", "codex", 
 _AGY_FORCE_FILE_TOKEN_ENV = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 _AGY_FILE_TOKEN_FILENAME = "antigravity-oauth-token"
 _AGY_UNIFIED_TOKEN_FILENAME = "antigravity-oauth-token-unified"
-_HARNESS_DIR_ENV_VAR = {
-    "codex": "CODEX_HOME",
-    "claude": "CLAUDE_CONFIG_DIR",
-    "pi": "PI_CODING_AGENT_DIR",
+_HARNESS_DIR_ENV_VAR: dict[str, str] = {
+    str(h): env_var for h in HARNESS_ORDER if (env_var := adapter_for_harness(h).config_env_var)
 }
-_HARNESS_SUBPATHS = {
-    "antigravity": (".gemini", "antigravity-cli"),
-    "codex": (".codex",),
-    "claude": (".claude",),
-    "pi": (".pi", "agent"),
+_HARNESS_SUBPATHS: dict[str, tuple[str, ...]] = {
+    str(h): adapter_for_harness(h).default_subpath for h in HARNESS_ORDER
 }
 _PI_ENV_TO_PROVIDER = {
     "OPENAI_API_KEY": "openai",
@@ -149,24 +146,6 @@ _CLAUDE_CLOUD_FLAGS = (
     "CLAUDE_CODE_USE_FOUNDRY",
 )
 _CLAUDE_SECRET_SETTINGS = frozenset({"apiKeyHelper", "awsAuthRefresh", "gcpAuthRefresh"})
-_SHARED_LAYOUT: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
-    "antigravity": (
-        ("conversations", "brain"),
-        ("builtin", "plugin_bin", "plugin_cli_shims", "plugin_data"),
-        (),
-    ),
-    "codex": (
-        ("sessions", "archived_sessions"),
-        ("skills", "rules", "memories", "memories_v2", "plugins", "packages"),
-        ("AGENTS.md", "hooks.json", "herdr-agent-state.sh"),
-    ),
-    "pi": (
-        (),
-        ("bin", "skills", "extensions", "prompts"),
-        ("settings.json", "models.json", "models-store.json", "trust.json"),
-    ),
-    "claude": ((), ("skills", "hooks", "plugins", "agents", "commands"), ("CLAUDE.md",)),
-}
 _ENDPOINT_FALLBACK_ENV = {
     "anthropic": "ANTHROPIC_BASE_URL",
     "google": "GEMINI_API_BASE_URL",
@@ -704,13 +683,18 @@ def inspect_profile_directory(
             else f"codex-oauth:{json.dumps(dict(tokens), sort_keys=True)}"
         )
         seed = oauth_seed if has_oauth else (f"codex-key:{file_key}" if file_key else "")
+        quota_seed = (
+            json.dumps([account_id or None, email.lower() or None])
+            if (has_oauth and (account_id or email))
+            else (json.dumps([None, access_token]) if (has_oauth and access_token) else "")
+        )
         return ProfileDirectoryInspection(
             has_oauth or has_api_key,
             has_oauth,
             has_api_key,
             email if has_oauth else ("api-key" if file_key and not is_default else ""),
             sha256(seed.encode()).hexdigest() if seed else "",
-            json.dumps([account_id or None, access_token]) if access_token else "",
+            quota_seed,
             account_id or (email.lower() if "@" in email else ""),
         )
     if normalized == "claude":
@@ -1522,9 +1506,10 @@ def provision_profile_directory(
             resolved_dir = isolated_dir.resolve()
             _sync_isolated_profile_links(normalized, resolved_dir, default_dir)
             return resolved_dir
-    for subdir in _SHARED_LAYOUT.get(normalized, ((), (), ()))[0]:
-        with suppress(OSError):
-            (default_dir / subdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+    if canonical_harness_or_none(normalized) is not None:
+        for subdir in adapter_for_harness(normalized).shared_layout.local_dirs:
+            with suppress(OSError):
+                (default_dir / subdir).mkdir(mode=0o700, parents=True, exist_ok=True)
     return default_dir
 
 
@@ -1997,7 +1982,14 @@ def _sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_di
         )
         is_alt_home = is_pool_profile and primary_home != default_home.expanduser().resolve()
         profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        shared_subs, shared_dirs, shared_files = _SHARED_LAYOUT.get(normalized, ((), (), ()))
+        layout = (
+            adapter_for_harness(normalized).shared_layout
+            if canonical_harness_or_none(normalized) is not None
+            else None
+        )
+        shared_subs = layout.local_dirs if layout is not None else ()
+        shared_dirs = layout.shared_dirs if layout is not None else ()
+        shared_files = layout.shared_files if layout is not None else ()
 
         for subdir in shared_subs:
             profile_sub = profile_dir / subdir
@@ -2122,6 +2114,33 @@ def _observed_fingerprint_ns(
         return changed
 
 
+def _write_quota_state_payload(
+    normalized: str,
+    *,
+    profiles_map: Mapping[str, Mapping[str, Mapping[str, object]]],
+    burst_cooldowns: Mapping[str, Mapping[str, Mapping[str, object]]] = {},
+    home: Path | None = None,
+) -> None:
+    """Single-owner atomic writer for `quota_state.json`, preserving both `profiles` and `burst_cooldowns`."""
+    path = _quota_state_path(normalized, home=home)
+    clean_profiles = {p: dict(b) for p, b in profiles_map.items() if b}
+    clean_bursts = {p: dict(b) for p, b in burst_cooldowns.items() if b}
+    try:
+        if not clean_profiles and not clean_bursts:
+            path.unlink(missing_ok=True)
+        else:
+            payload: dict[str, object] = {}
+            if clean_profiles:
+                payload["profiles"] = clean_profiles
+            if clean_bursts:
+                payload["burst_cooldowns"] = clean_bursts
+            write_private_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    finally:
+        invalidate_stat_cached_json(path)
+
+
 def _clear_raw_quota_entry(
     normalized: str, profile_id: str, *, exact_key: str | None = None, home: Path | None = None
 ) -> None:
@@ -2132,27 +2151,50 @@ def _clear_raw_quota_entry(
         account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
     ):
         raw = read_json_object(path)
-        if (
-            not isinstance(raw, dict)
-            or not isinstance(profiles_map := raw.get("profiles"), dict)
-            or not isinstance(bucket := profiles_map.get(profile_id), dict)
-        ):
+        if not isinstance(raw, dict):
             return
+        raw_profiles = raw.get("profiles")
+        profiles_map: dict[str, dict[str, dict[str, object]]] = (
+            {
+                pid: {mk: dict(entry) for mk, entry in bucket.items() if isinstance(entry, Mapping)}
+                for pid, bucket in raw_profiles.items()
+                if isinstance(pid, str) and isinstance(bucket, Mapping)
+            }
+            if isinstance(raw_profiles, Mapping)
+            else {}
+        )
+        raw_bursts = raw.get("burst_cooldowns")
+        burst_map: dict[str, dict[str, dict[str, object]]] = (
+            {
+                pid: {mk: dict(entry) for mk, entry in bucket.items() if isinstance(entry, Mapping)}
+                for pid, bucket in raw_bursts.items()
+                if isinstance(pid, str) and isinstance(bucket, Mapping)
+            }
+            if isinstance(raw_bursts, Mapping)
+            else {}
+        )
+        mutated = False
         if exact_key is None:
-            profiles_map.pop(profile_id, None)
-        else:
-            bucket.pop(exact_key, None)
-            if not bucket:
+            if profile_id in profiles_map:
                 profiles_map.pop(profile_id, None)
-        invalidate_stat_cached_json(path)
-        with suppress(OSError):
-            if not profiles_map:
-                path.unlink(missing_ok=True)
-            else:
-                write_private_text(
-                    path,
-                    json.dumps({"profiles": profiles_map}, indent=2, ensure_ascii=False) + "\n",
-                )
+                mutated = True
+            if profile_id in burst_map:
+                burst_map.pop(profile_id, None)
+                mutated = True
+        else:
+            bucket = profiles_map.get(profile_id)
+            if bucket is not None and exact_key in bucket:
+                bucket.pop(exact_key, None)
+                if not bucket:
+                    profiles_map.pop(profile_id, None)
+                mutated = True
+        if mutated:
+            _write_quota_state_payload(
+                normalized,
+                profiles_map=profiles_map,
+                burst_cooldowns=burst_map,
+                home=home,
+            )
 
 
 def _agy_launch_overrides(
@@ -2484,7 +2526,7 @@ def _resolve_primary_home(
             for entry_dir in sorted(profiles_dir.iterdir()):
                 if not entry_dir.is_dir() or is_link_or_junction(entry_dir):
                     continue
-                for sub in _SHARED_LAYOUT[harness][0]:
+                for sub in adapter_for_harness(harness).shared_layout.local_dirs:
                     link_path = entry_dir / sub
                     if is_link_or_junction(link_path) and link_path.is_dir():
                         target = link_path.resolve()

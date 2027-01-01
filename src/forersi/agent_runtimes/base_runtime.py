@@ -25,20 +25,25 @@ from mcp.server.mcpserver.exceptions import ToolError
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
+    CredentialMode,
     SessionApiKeyEntry,
     SessionAuthMode,
     active_account_profile_stamp,
     bind_member_session_oauth_lease,
     classify_profile_quota_or_auth_fault,
+    clear_profile_burst_cooldown,
     clear_profile_quota_exhaustion,
     describe_session_auth,
     extract_quota_reset_timestamp,
     has_explicit_env_credentials,
     infer_enclosing_session_dir,
     is_burst_rate_limit_fault,
+    is_non_oauth_auth_mode,
+    is_non_oauth_session_auth,
     list_session_enabled_profiles,
     parse_burst_retry_delay_seconds,
     probe_session_api_key_pool,
+    record_profile_burst_cooldown,
     record_profile_quota_exhausted,
     resolve_member_session_oauth_profile_id,
     resolve_quota_exhaustion_key,
@@ -1425,7 +1430,9 @@ class AgentRuntime(ABC):
               --> `asyncio.to_thread(bind_member_session_oauth_lease, ...)`
         """
         normalized = normalize_budget_harness_key(self.harness_name)
-        if normalized not in ISOLATED_PROFILE_HARNESSES or self.session_auth_mode() == "api_key":
+        if normalized not in ISOLATED_PROFILE_HARNESSES or is_non_oauth_auth_mode(
+            self.session_auth_mode(), normalized
+        ):
             return
         enabled = await asyncio.to_thread(
             list_session_enabled_profiles,
@@ -1448,22 +1455,25 @@ class AgentRuntime(ABC):
             default_model=self.agent_config.model,
         )
 
-    def resolve_member_oauth_profile_id(self, *, allow_edf_preempt: bool = True) -> str:
+    def resolve_member_oauth_profile_id(self, *, allow_preempt: bool = True) -> str:
         """Resolve this member seat's sticky isolated OAuth `profile_id` in `<0.05ms` read-only."""
-        if self.session_auth_mode() == "api_key" and self.resolve_member_api_key_entry() is None:
+        auth_mode = self.session_auth_mode()
+        if auth_mode == CredentialMode.API_KEY:
             return SIGNED_OUT_PROFILE_ID
+        if auth_mode == CredentialMode.DEFAULT and has_explicit_env_credentials(self.harness_name):
+            return "default"
         return resolve_member_session_oauth_profile_id(
             self.harness_name,
             self.workflow_directory,
             self.workgroup_name,
             self.agent_name,
             default_model=self.agent_config.model,
-            allow_edf_preempt=allow_edf_preempt,
+            allow_preempt=allow_preempt,
         )
 
     def current_credential_stamp(self) -> tuple[str, int, int, str]:
         """Return `(profile_id, generation, mtime_ns, session_cred_tag)` in `<0.1ms`."""
-        member_profile_id = self.resolve_member_oauth_profile_id(allow_edf_preempt=False)
+        member_profile_id = self.resolve_member_oauth_profile_id(allow_preempt=False)
         profile_id, generation, stamp_ns = active_account_profile_stamp(
             self.harness_name,
             profile_id=member_profile_id,
@@ -2595,9 +2605,8 @@ class AgentRuntime(ABC):
         )
         shard_seed = f"{cwd}:{prompt[:256]}"
         prior_usage: EphemeralSubagentResult | None = None
-        if supports_profiles and (
-            describe_session_auth(harness_key, inferred_session, default_model=model).mode
-            != "api_key"
+        if supports_profiles and not is_non_oauth_session_auth(
+            harness_key, inferred_session, default_model=model
         ):
             enabled_ephemeral = await asyncio.to_thread(
                 list_session_enabled_profiles,
@@ -2614,6 +2623,7 @@ class AgentRuntime(ABC):
 
         total_attempts = 0
         pending_next_profile: str | None = None
+        burst_cooled_profiles: set[str] = set()
         while True:
             total_attempts += 1
             if total_attempts > _MAX_EPHEMERAL_FAILOVER_ATTEMPTS:
@@ -2627,7 +2637,13 @@ class AgentRuntime(ABC):
             auth_mode = describe_session_auth(
                 harness_key, inferred_session, default_model=model
             ).mode
-            if supports_profiles and auth_mode != "api_key":
+            if auth_mode == CredentialMode.API_KEY:
+                pending_next_profile = None
+                current_profile = SIGNED_OUT_PROFILE_ID
+            elif not supports_profiles or is_non_oauth_auth_mode(auth_mode, harness_key):
+                pending_next_profile = None
+                current_profile = "default"
+            else:
                 if (
                     pending_next_profile is not None
                     and pending_next_profile != SIGNED_OUT_PROFILE_ID
@@ -2635,20 +2651,17 @@ class AgentRuntime(ABC):
                 ):
                     current_profile = pending_next_profile
                 else:
-                    current_profile = select_ephemeral_session_oauth_profile(
-                        harness_key,
-                        (context_scope_root, cwd, *extra_directories),
-                        shard_seed=shard_seed,
-                        default_model=model,
-                        exclude_profile_ids=tried_profiles,
+                    current_profile = (
+                        await asyncio.to_thread(
+                            select_ephemeral_session_oauth_profile,
+                            harness_key,
+                            (context_scope_root, cwd, *extra_directories),
+                            shard_seed=shard_seed,
+                            default_model=model,
+                            exclude_profile_ids=tried_profiles,
+                        )
                     )[0]
                 pending_next_profile = None
-            elif auth_mode == "api_key":
-                pending_next_profile = None
-                current_profile = SIGNED_OUT_PROFILE_ID
-            else:
-                pending_next_profile = None
-                current_profile = "default"
             tried_profiles.add(current_profile)
             if timeout_seconds is not None:
                 remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
@@ -2768,6 +2781,13 @@ class AgentRuntime(ABC):
                         context_scope_root=context_scope_root,
                         profile_id=current_profile if supports_profiles else None,
                     )
+                if current_profile in burst_cooled_profiles:
+                    await asyncio.to_thread(
+                        clear_profile_burst_cooldown,
+                        harness_key,
+                        current_profile,
+                        model=resolved_model or model,
+                    )
                 return merge_ephemeral_results(prior_usage, attempt_result)
             except ToolError as error:
                 if isinstance(error, EphemeralSubagentError) and error.partial_result is not None:
@@ -2794,6 +2814,44 @@ class AgentRuntime(ABC):
                 detail = str(error)
                 if is_burst_rate_limit_fault(detail) and burst_retries < 4:
                     burst_retries += 1
+                    burst_auth = describe_session_auth(
+                        harness_key, inferred_session, default_model=model
+                    )
+                    if (
+                        supports_profiles
+                        and not is_non_oauth_auth_mode(burst_auth.mode, harness_key)
+                        and current_profile != SIGNED_OUT_PROFILE_ID
+                    ):
+                        burst_now = time.time()
+                        await asyncio.to_thread(
+                            record_profile_burst_cooldown,
+                            harness_key,
+                            current_profile,
+                            model=resolved_model or model,
+                            reason=detail,
+                            retry_after_seconds=parse_burst_retry_delay_seconds(detail),
+                            now=burst_now,
+                        )
+                        burst_cooled_profiles.add(current_profile)
+                        next_burst_profile = (
+                            await asyncio.to_thread(
+                                select_ephemeral_session_oauth_profile,
+                                harness_key,
+                                (context_scope_root, cwd, *extra_directories),
+                                shard_seed=shard_seed,
+                                default_model=resolved_model or model,
+                                exclude_profile_ids=tried_profiles,
+                                allow_unassessed_fallback=False,
+                                now=burst_now,
+                            )
+                        )[0]
+                        if (
+                            next_burst_profile
+                            and next_burst_profile != SIGNED_OUT_PROFILE_ID
+                            and next_burst_profile not in tried_profiles
+                        ):
+                            pending_next_profile = next_burst_profile
+                            continue
                     base_retry_delay = max(
                         _MIN_EPHEMERAL_BURST_BACKOFF_SECONDS,
                         parse_burst_retry_delay_seconds(detail)
@@ -2818,6 +2876,7 @@ class AgentRuntime(ABC):
                         )
                         await asyncio.sleep(retry_delay)
                         tried_profiles.discard(current_profile)
+                        pending_next_profile = current_profile
                         continue
                 is_quota_fault, is_auth_fault = classify_profile_quota_or_auth_fault(detail)
                 if is_quota_fault or is_auth_fault:
@@ -2850,11 +2909,7 @@ class AgentRuntime(ABC):
                             continue
                     if (
                         supports_profiles
-                        and session_snap.mode != "api_key"
-                        and not (
-                            session_snap.mode == "default"
-                            and has_explicit_env_credentials(harness_key)
-                        )
+                        and not is_non_oauth_auth_mode(session_snap.mode, harness_key)
                         and current_profile != SIGNED_OUT_PROFILE_ID
                     ):
                         now = time.time()
@@ -2893,14 +2948,17 @@ class AgentRuntime(ABC):
                                 or model
                                 or (exhausted_key if exhausted_key != "*" else None)
                             )
-                        next_profile = select_ephemeral_session_oauth_profile(
-                            harness_key,
-                            (context_scope_root, cwd, *extra_directories),
-                            shard_seed=shard_seed,
-                            default_model=target_model,
-                            exclude_profile_ids=tried_profiles,
-                            allow_unassessed_fallback=False,
-                            now=now,
+                        next_profile = (
+                            await asyncio.to_thread(
+                                select_ephemeral_session_oauth_profile,
+                                harness_key,
+                                (context_scope_root, cwd, *extra_directories),
+                                shard_seed=shard_seed,
+                                default_model=target_model,
+                                exclude_profile_ids=tried_profiles,
+                                allow_unassessed_fallback=False,
+                                now=now,
+                            )
                         )[0]
                         if (
                             next_profile
@@ -2986,14 +3044,18 @@ def resolve_ephemeral_subagent_auth(
         None
         if key_entry is not None
         else (
-            profile_id
-            if profile_id is not None
-            else select_ephemeral_session_oauth_profile(
-                harness_key,
-                scope_paths,
-                shard_seed=shard_seed,
-                default_model=model,
-            )[0]
+            "default"
+            if is_non_oauth_auth_mode(auth_mode, harness_key)
+            else (
+                profile_id
+                if profile_id is not None
+                else select_ephemeral_session_oauth_profile(
+                    harness_key,
+                    scope_paths,
+                    shard_seed=shard_seed,
+                    default_model=model,
+                )[0]
+            )
         )
     )
     key_overrides = session_key_launch_overrides(

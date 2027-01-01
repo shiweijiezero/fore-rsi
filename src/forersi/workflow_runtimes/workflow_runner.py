@@ -1064,6 +1064,43 @@ class WorkflowRunner:
             else:
                 if not set(requested_kb_slugs).issubset(set(saved_kb_slugs)):
                     conflicts.append("--knowledge")
+        if "--account-pool" in supplied_options:
+            from forersi.agent_runtimes.account_profiles import (
+                describe_session_oauth_pool,
+                validate_cli_account_pool_specs,
+            )
+
+            effective_default_harness = requested.harness or str(
+                record.get("harness") or requested.harness_or_default
+            )
+            try:
+                requested_named_pools = validate_cli_account_pool_specs(
+                    requested.account_pools,
+                    default_harness=effective_default_harness,
+                )
+            except ValueError:
+                conflicts.append("--account-pool")
+            else:
+                for harness_name, (req_pool_order, req_ids) in requested_named_pools.items():
+                    saved_pool = describe_session_oauth_pool(harness_name, session_root)
+                    if req_pool_order == ("all",):
+                        if not saved_pool.explicit_all:
+                            conflicts.append("--account-pool")
+                            break
+                    else:
+                        saved_ids = tuple(p.profile_id for p in saved_pool.enabled_profiles)
+                        if saved_pool.pool_order != req_pool_order or saved_ids != req_ids:
+                            conflicts.append("--account-pool")
+                            break
+        if "--account-concurrency-cap" in supplied_options:
+            saved_cap = int(
+                record.get(
+                    "account_concurrency_cap",
+                    WorkflowConfig.DEFAULT_ACCOUNT_CONCURRENCY_CAP,
+                )
+            )
+            if requested.account_concurrency_cap != saved_cap:
+                conflicts.append("--account-concurrency-cap")
         if "--account-profile" in supplied_options:
             from forersi.agent_runtimes.account_profiles import (
                 describe_session_oauth_pool,
@@ -1085,13 +1122,7 @@ class WorkflowRunner:
                     saved_pool = describe_session_oauth_pool(harness_name, session_root)
                     saved_ids = [p.profile_id for p in saved_pool.enabled_profiles]
                     ids_conflict = bool(req_ids) and (
-                        (
-                            req_ids == ["all"]
-                            and (
-                                saved_pool.restrict_profiles
-                                or any(k not in req_assign for k in saved_pool.assignments)
-                            )
-                        )
+                        (req_ids == ["all"] and not saved_pool.explicit_all)
                         or (
                             req_ids != ["all"]
                             and (not saved_pool.restrict_profiles or req_ids != saved_ids)
@@ -1288,6 +1319,17 @@ class WorkflowRunner:
             knowledge=(overrides.knowledge if "--knowledge" in supplied_options else ()),
             account_profiles=(
                 overrides.account_profiles if "--account-profile" in supplied_options else ()
+            ),
+            account_pools=(overrides.account_pools if "--account-pool" in supplied_options else ()),
+            account_concurrency_cap=(
+                overrides.account_concurrency_cap
+                if "--account-concurrency-cap" in supplied_options
+                else int(
+                    record.get(
+                        "account_concurrency_cap",
+                        overrides.account_concurrency_cap,
+                    )
+                )
             ),
             harness=str(record.get("harness") or AgentConfig.harness),
             entry_model=(
@@ -1954,21 +1996,47 @@ class WorkflowRunner:
                 with suppress(OSError, UnicodeError, json.JSONDecodeError):
                     prior_stat = self.record_path.stat()
                     prior_raw = json.loads(self.record_path.read_text(encoding="utf-8"))
-                    if (
-                        isinstance(prior_raw, dict)
-                        and state != WorkflowState.RUNNING
-                        and str(prior_raw.get("state") or "") != WorkflowState.RUNNING.value
-                    ):
-                        saved_paused_at = prior_raw.get("paused_at")
+                    if isinstance(prior_raw, dict):
                         if (
-                            isinstance(saved_paused_at, int | float)
-                            and not isinstance(saved_paused_at, bool)
-                            and math.isfinite(float(saved_paused_at))
-                            and float(saved_paused_at) > 0.0
+                            self.initial_record_written
+                            or standby
+                            or process is None
+                            or self.workflow.standby
                         ):
-                            prior_paused_at = float(saved_paused_at)
-                        else:
-                            prior_paused_at = prior_stat.st_mtime_ns / 1_000_000_000.0
+                            saved_cap = prior_raw.get("account_concurrency_cap")
+                            if (
+                                isinstance(saved_cap, int)
+                                and not isinstance(saved_cap, bool)
+                                and saved_cap >= 1
+                            ):
+                                workflow_config.account_concurrency_cap = saved_cap
+                        if (
+                            state != WorkflowState.RUNNING
+                            and str(prior_raw.get("state") or "") != WorkflowState.RUNNING.value
+                        ):
+                            saved_paused_at = prior_raw.get("paused_at")
+                            if (
+                                isinstance(saved_paused_at, int | float)
+                                and not isinstance(saved_paused_at, bool)
+                                and math.isfinite(float(saved_paused_at))
+                                and float(saved_paused_at) > 0.0
+                            ):
+                                prior_paused_at = float(saved_paused_at)
+                            else:
+                                prior_paused_at = prior_stat.st_mtime_ns / 1_000_000_000.0
+
+            elif (
+                not self.initial_record_written
+                and workflow_config.account_concurrency_cap
+                == WorkflowConfig.DEFAULT_ACCOUNT_CONCURRENCY_CAP
+            ):
+                from forersi.agent_runtimes.account_profiles import (
+                    effective_account_concurrency_cap,
+                )
+
+                inherited_cap = effective_account_concurrency_cap(self.session_dir)
+                if inherited_cap >= 1:
+                    workflow_config.account_concurrency_cap = inherited_cap
 
             record: dict[str, object] = {
                 "session_name": self.session_name,
@@ -1978,6 +2046,7 @@ class WorkflowRunner:
                 "entry_model": workflow_config.entry_model,
                 "entry_effort": workflow_config.entry_effort,
                 "max_attempts": workflow_config.max_attempts,
+                "account_concurrency_cap": workflow_config.account_concurrency_cap,
                 "elastic_slots": workflow_config.elastic_slots,
                 "supports_progress_charts": self.workflow.has_progress_charts(),
                 "task": str(workflow_config.task) if workflow_config.task is not None else None,

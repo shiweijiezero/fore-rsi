@@ -18,7 +18,11 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
-from forersi.agent_runtimes.account_profiles import export_session_account_profile_specs
+from forersi.agent_runtimes.account_profiles import (
+    effective_account_concurrency_cap,
+    export_session_account_pool_specs,
+    export_session_account_profile_specs,
+)
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.manager import (
@@ -1208,12 +1212,20 @@ async def _bootstrap_inner_zero_token(workflow: RsiDefaultWorkflow) -> str | Non
                 cmd.extend(["--task", dt])
             elif workflow.config.task and workflow.config.task.is_file():
                 cmd.extend(["--task", str(workflow.config.task.resolve())])
+            for spec in export_session_account_pool_specs(
+                workflow.session_directory,
+                fallback_specs=workflow.config.account_pools,
+            ):
+                cmd.extend(["--account-pool", spec])
             for spec in export_session_account_profile_specs(
                 workflow.session_directory,
                 fallback_specs=workflow.config.account_profiles,
                 include_assignments=False,
             ):
                 cmd.extend(["--account-profile", spec])
+            live_cap = effective_account_concurrency_cap(workflow.session_directory)
+            if live_cap != WorkflowConfig.DEFAULT_ACCOUNT_CONCURRENCY_CAP:
+                cmd.extend(["--account-concurrency-cap", str(live_cap)])
             ok, _ = await run_detached_inner_cli(inner_dir, cmd, cwd=workflow.working_directory)
             if not ok:
                 raise RuntimeError("Detached inner bootstrap did not reach RUNNING.")
