@@ -50,6 +50,7 @@ jobs:
               echo "e2e=true"
               echo "terminal=true"
               echo "knowledge=true"
+              echo "site=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -68,6 +69,11 @@ jobs:
             echo "knowledge=true" >> "$GITHUB_OUTPUT"
           else
             echo "knowledge=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$CHANGED" | grep -qE '^(site/|scripts/build_site\.py$|docs/|tasks/|knowledge/README(_zh)?\.md$|skills/README(_zh)?\.md$|(README|CONTRIBUTING)(_zh)?\.md$|\.github/workflows/(ci|pages)\.yaml$)'; then
+            echo "site=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "site=false" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: astral-sh/setup-uv@v7
@@ -121,6 +127,15 @@ jobs:
             SKIP=forersi-terminal-format,forersi-terminal-clippy uvx pre-commit run --all-files --show-diff-on-failure
           fi
 
+      - name: Smoke-test static site build
+        if: steps.changes.outputs.site == 'true'
+        run: |
+          set -euo pipefail
+          uv run --no-sync python scripts/build_site.py --out "$RUNNER_TEMP/site-smoke"
+          for required in index.html docs/index.html docs/zh/index.html docs/search-en.json docs/search-zh.json; do
+            test -s "$RUNNER_TEMP/site-smoke/$required"
+          done
+
       - name: Run knowledge verification probes
         if: steps.changes.outputs.knowledge == 'true' || steps.changes.outputs.e2e == 'true'
         run: uv run --no-sync python scripts/verify_local.py --knowledge-probes-only
@@ -138,6 +153,32 @@ jobs:
           set -euo pipefail
           uv build --out-dir dist
           uvx twine check --strict dist/*
+          uv run --no-sync python -c '
+          import glob, tarfile
+          sdists = sorted(glob.glob("dist/*.tar.gz"))
+          assert sdists, "no sdist produced"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              members = [m.split("/", 1)[1] for m in tf.getnames() if "/" in m]
+          member_set = set(members)
+          required = (
+              "setup.py",
+              "pyproject.toml",
+              "MANIFEST.in",
+              "scripts/verify_local.py",
+              "scripts/build_site.py",
+              "terminal/Cargo.toml",
+              "terminal/Cargo.lock",
+              "terminal/scripts/ensure_zig.py",
+              "tasks/kaggle/data/ames_housing.csv.gz",
+          )
+          missing = [p for p in required if p not in member_set]
+          assert not missing, f"sdist missing required files: {missing}"
+          forbidden = [
+              p for p in members
+              if any(seg in p.split("/") for seg in (".zig-cache", "zig-pkg", "node_modules", "__pycache__"))
+          ]
+          assert not forbidden, f"sdist contains forbidden cache files: {forbidden[:10]}"
+          '
           WHEEL=$(ls "$GITHUB_WORKSPACE"/dist/*.whl)
           cd "$RUNNER_TEMP"
           uv run --isolated --no-project --python 3.13 --with "$WHEEL" --with pytest --with pytest-asyncio \

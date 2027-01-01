@@ -8,10 +8,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import http.client
 import json
+import os
 import re
 import shutil
 import urllib.request
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote
@@ -19,7 +22,9 @@ from urllib.parse import unquote
 import markdown
 
 GITHUB_BLOB_BASE = "https://github.com/shiweijiezero/fore-rsi/blob/main/"
-MERMAID_CDN_URL = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"
+MERMAID_VERSION = "11.12.0"
+MERMAID_CDN_URL = f"https://cdn.jsdelivr.net/npm/mermaid@{MERMAID_VERSION}/dist/mermaid.min.js"
+_MERMAID_MIN_BYTES = 100_000
 
 
 @dataclass(frozen=True)
@@ -353,18 +358,36 @@ def stamp_homepage_asset_versions(out_dir: Path) -> dict[str, str]:
     return versions
 
 
+def _is_valid_mermaid_bundle(payload: bytes) -> bool:
+    """Verify downloaded or cached Mermaid bytes are a non-empty JS bundle rather than an HTML error page."""
+    if len(payload) < _MERMAID_MIN_BYTES:
+        return False
+    head = payload[:512].lstrip()
+    if head.startswith(b"<"):
+        return False
+    return b"mermaid" in payload[:65_536].lower()
+
+
 def resolve_mermaid_script(out_dir: Path) -> str:
-    """Vendor `mermaid.min.js` into `_site/docs-assets/` (cached locally) so pages avoid third-party CDN latency."""
-    cache_file = Path.home() / ".cache" / "forersi" / "site" / "mermaid-11.min.js"
+    """Vendor pinned `mermaid.min.js` into `_site/docs-assets/` (cached locally) to avoid CDN drift and latency."""
+    cache_file = Path.home() / ".cache" / "forersi" / "site" / f"mermaid-{MERMAID_VERSION}.min.js"
     dest_file = out_dir / "docs-assets" / "mermaid.min.js"
+    tmp_file = cache_file.with_name(f".{cache_file.name}.{os.getpid()}.tmp")
     try:
-        if not cache_file.exists() or cache_file.stat().st_size < 100_000:
+        cached_valid = cache_file.is_file() and _is_valid_mermaid_bundle(cache_file.read_bytes())
+        if not cached_valid:
             cache_file.parent.mkdir(parents=True, exist_ok=True)
             with urllib.request.urlopen(MERMAID_CDN_URL, timeout=15) as resp:
-                cache_file.write_bytes(resp.read())
+                payload = resp.read()
+            if not _is_valid_mermaid_bundle(payload):
+                return "cdn"
+            tmp_file.write_bytes(payload)
+            tmp_file.replace(cache_file)
         shutil.copy2(cache_file, dest_file)
         return "local"
-    except OSError:
+    except (OSError, http.client.HTTPException):
+        with suppress(OSError):
+            tmp_file.unlink(missing_ok=True)
         return "cdn"
 
 
