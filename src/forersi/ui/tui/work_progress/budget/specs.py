@@ -127,7 +127,6 @@ def parse_role_allocations_spec(
     if not chunks:
         raise ValueError("Each role requires at least one model allocation.")
     def_sub = prior_allocations[0].max_subagents if prior_allocations else None
-    def_elastic = prior_allocations[0].elastic_slots if prior_allocations else None
     used_prior: set[int] = set()
     out: list[AgentAllocation] = []
     for idx, chunk in enumerate(chunks):
@@ -197,7 +196,6 @@ def parse_role_allocations_spec(
                     effort=cast("ReasoningEffort", eff),
                     quota=cast("Any", quota),
                     max_subagents=sub,
-                    elastic_slots=def_elastic,
                 )
             )
     return out

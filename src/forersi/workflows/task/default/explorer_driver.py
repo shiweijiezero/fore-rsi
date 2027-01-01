@@ -375,6 +375,74 @@ class ExplorerPoolDriver:
             return None
         return agent
 
+    async def retire_active_node(
+        self,
+        exploration_id: str,
+        *,
+        reason: str,
+        sender: str,
+    ) -> bool:
+        """Retire an active non-baseline node cleanly under single-owner slot locking."""
+        if exploration_id == BASELINE_ID:
+            return False
+        wf = self.workflow
+        pool = wf.exploration_pool
+        try:
+            live_item = pool.get(exploration_id)
+        except FileNotFoundError:
+            return False
+        if live_item.status not in ("exploring", "queued_for_experiment", "experimenting"):
+            return False
+        stop_reason = f"Spot-check retirement ({sender}): {reason}"
+        pool.update(
+            exploration_id,
+            status="retired",
+            branch_stop_reason=stop_reason,
+            checker_conclusion=f"Spot-check retired: {reason}",
+            checker_name=sender,
+        )
+        wf.experiments.remove_from_queue(exploration_id)
+        notice = (
+            f"Node #{exploration_id} was retired by independent Checker spot-check: "
+            f"{reason}. Move on to a fresh direction."
+        )
+        matched_slots = [
+            slot for slot in tuple(self.slots) if slot.active_item_id == exploration_id
+        ]
+        for slot in matched_slots:
+            slot_agent = slot.agent
+            mid_turn = (
+                slot_agent is not None
+                and not slot_agent.agent_runtime.closed
+                and (
+                    slot_agent.state == AgentState.RUNNING
+                    or slot_agent.foreground_turn_lock.locked()
+                    or bool(getattr(slot_agent.agent_runtime, "turn_active", False))
+                )
+            )
+            if mid_turn and slot_agent is not None:
+                await wf.deliver_agent_notice(
+                    slot_agent,
+                    notice,
+                    sender=sender,
+                    steer=True,
+                )
+            else:
+                async with self._slot_lock(slot.slot_index):
+                    self._release_slot_if_active_item_settled(slot, default_feedback=notice)
+                if slot_agent is not None and not slot_agent.agent_runtime.closed:
+                    await wf.deliver_agent_notice(
+                        slot_agent,
+                        notice,
+                        sender=sender,
+                        steer=False,
+                    )
+        self.wake_all()
+        wf.notify_knowledge_curation_progress()
+        wf.request_workspace_reclamation()
+        wf.request_report_refresh()
+        return True
+
     def _release_slot_if_active_item_settled(
         self,
         slot: ExplorerSlot,
@@ -1132,7 +1200,6 @@ class ExplorerPoolDriver:
             baseline_ready=bool(cp.baseline_settled),
             requested_directions_count=self._pending_directions_count(),
             in_flight_bound_slots=sum(1 for s in self.slots if s.active_item_id is not None),
-            greenfield_baseline_pending=(wf.is_greenfield_task() and not cp.baseline_settled),
             base_role_quota=base_q,
             passive_waiting_slots=sum(1 for s in self.slots if s.is_waiting_externally)
             if elastic
@@ -1235,7 +1302,6 @@ class ExplorerPoolDriver:
             ),
             "reference_directories": [str(r.directory.resolve()) for r in wf.reference_sessions],
             "time_budget_seconds": _ts.resolve_effective_time_budget(wf.session_directory),
-            "is_greenfield": wf.is_greenfield_task(),
             "has_baseline": not is_opening_baseline,
             "compaction_reanchor_due": compaction_due,
             "principle_reanchor_paths": reanchor,
@@ -1497,12 +1563,17 @@ class ExplorerPoolDriver:
         *,
         fault_guard: _te.MemberTurnFaultGuard,
     ) -> None:
+        wf = self.workflow
         eid = slot.active_item_id
         streak = fault_guard.record_local_fault(f"{slot.state}:{eid or 'unbound'}")
         reason = f"Conversation turn fault in {slot.state}: {error}"
+        if streak == 1:
+            await _te.isolate_local_worker_fault(agent, reason=f"{slot.state}: {error}")
+            wf.save_checkpoint()
+            return
         if eid and streak == 2 and eid != BASELINE_ID:
             cfg = agent.agent_runtime.agent_config
-            active = self.workflow.agent_scheduler.active_agents.get(agent)
+            active = wf.agent_scheduler.active_agents.get(agent)
             fallback = (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
             slot.preferred_settings = active[1] if active else fallback
             slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge)
@@ -1511,11 +1582,55 @@ class ExplorerPoolDriver:
             )
             await self._handoff_slot_seat(slot, agent, reason=reason, briefing=doc, planned=False)
             return
-        await _te.isolate_local_worker_fault(agent, reason=f"{slot.state}: {error}")
-        self.workflow.save_checkpoint()
-        if streak != 1:
-            fault_guard.reset()
-            raise error
+
+        # Never crash sibling Explorer slots on one Explorer's conversation-local fault:
+        # isolate/retire this failing branch cleanly, notify Watchdog, and open a fresh seat.
+        fault_guard.reset()
+        isolation_reason = (
+            f"Retired branch after {streak} consecutive conversation-local faults in "
+            f"{slot.state}: {error}"
+        )
+        if eid and eid != BASELINE_ID:
+            with suppress(FileNotFoundError):
+                live_item = wf.exploration_pool.get(eid)
+                if live_item.status not in SETTLED_EXPLORATION_STATUSES:
+                    wf.exploration_pool.update(
+                        eid,
+                        status="retired",
+                        branch_stop_reason=isolation_reason,
+                    )
+            wf.experiments.remove_from_queue(eid)
+            slot.active_item_id = None
+            slot.pending_check = None
+            slot.experiment_return_step = None
+            slot.state = self.default_reset_origin()
+            slot.feedback = (
+                f"Previous branch #{eid} was retired after repeated local turn faults ({error}). "
+                "Start a fresh direction."
+            )
+            wf.request_workspace_reclamation()
+            wf.request_report_refresh()
+
+        if agent.agent_name in agent.workgroup.agents and not agent.state.is_terminal:
+            await self._handoff_slot_seat(
+                slot,
+                agent,
+                reason=isolation_reason,
+                briefing=None,
+                planned=False,
+            )
+        else:
+            await _te.isolate_local_worker_fault(agent, reason=isolation_reason)
+            if slot.agent is agent:
+                slot.agent = None
+        wf.request_watchdog_review(
+            f"explorer_local_fault_isolated(slot={slot.slot_index},node=#{eid or 'unbound'},"
+            f"streak={streak}): {error}",
+            urgent=True,
+        )
+        wf.save_checkpoint()
+        wf.publish_agent_states()
+        self.wake_all()
 
     async def _handoff_slot_seat(
         self,

@@ -2,8 +2,6 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
-{{ change_ledger_headline | default("Objective change ledger: unavailable") }}
-
 Zero-history blind Infrastructure review for task revision {{ revision }} (`{{ task_file }}`{% if is_finish is defined and is_finish %}; final closeout sign-off{% endif %}).
 - Candidate `#{{ candidate.exploration_id }}` (`{{ candidate.name }}`) worktree: `{{ worktree_path }}` (do not modify this worktree; pre/post git fingerprint is enforced).
 - Repository root: `{{ repository_root }}` | Remote PR actions: `{{ "allowed" if (allow_remote_pr_actions | default(false)) else "disabled" }}`.

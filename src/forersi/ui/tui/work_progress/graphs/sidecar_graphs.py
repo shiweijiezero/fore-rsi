@@ -1392,28 +1392,7 @@ def _checker_durs(cdir: Path) -> tuple[dict[str, tuple[str, str, float]], dict[s
 
 
 def _wd_interval(pdir: Path, wdir: Path, wckpt: Mapping[str, Any]) -> int:
-    if (ov := _strict_int(wckpt.get("watchdog_reflection_interval_override"))) is not None:
-        return max(0, ov)
-    for owner in (pdir, wdir):
-        if (
-            pov := _strict_int(_ckpt(owner).get("watchdog_reflection_interval_override"))
-        ) is not None:
-            return max(0, pov)
-        tdir, rev, latest = owner / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME, 1, None
-        while (c := tdir / f"revision_{rev}.json").is_file():
-            latest, rev = c, rev + 1
-        if (
-            latest
-            and (
-                ri := _strict_int(
-                    _as_map(_as_map(read_json_object(latest)).get("constraints")).get(
-                        "watchdog_reflection_interval"
-                    )
-                )
-            )
-            is not None
-        ):
-            return max(0, ri)
+    _ = pdir, wdir, wckpt
     return 5
 
 

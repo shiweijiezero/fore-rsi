@@ -54,7 +54,6 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
-    compute_proportional_pacing,
     ensure_inner_session_attachable,
     is_owned_by_outer_session,
     parent_outer_session_path,
@@ -70,7 +69,6 @@ from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-from forersi.workflow_runtimes.workspaces.change_ledger import compute_directory_overlay_ledger
 
 from .tools import (
     CheckerAgent,
@@ -246,23 +244,10 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             supervisor = await workflow.ensure_lead_member(workspace_id)
         supervisor.refresh_system_prompt()
         inner_dir = _resolve_active_inner_dir(workflow)
-        base_dir = workflow.baseline_workspace_path()
         live_inner_wf_raw = (
             await asyncio.to_thread(read_inner_workflow_dir, inner_dir) if inner_dir else None
         )
         live_inner_wf_dir = Path(live_inner_wf_raw).resolve() if live_inner_wf_raw else None
-        live_v0_ledger_headline: str | None = None
-        if (
-            live_inner_wf_dir
-            and base_dir
-            and live_inner_wf_dir.is_dir()
-            and live_inner_wf_dir != base_dir
-        ):
-            live_v0_ledger_headline = (
-                await asyncio.to_thread(
-                    compute_directory_overlay_ledger, live_inner_wf_dir, base_dir
-                )
-            ).format_headline()
         prompt_ctx: dict[str, Any] = {
             "revision": rev.revision_number,
             "task_file": rev.revision_file_path.resolve(),
@@ -285,7 +270,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 else None
             ),
             "live_inner_workflow_dir": str(live_inner_wf_dir) if live_inner_wf_dir else None,
-            "live_v0_ledger_headline": live_v0_ledger_headline,
             "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
             "inner_launch_defaults": _inner_launch_defaults(workflow),
             "observing_candidate_id": workflow.checkpoint.observing_candidate_id,
@@ -685,11 +669,6 @@ async def _run_blind_checker(
         else None
     )
     base_dir = workflow.baseline_workspace_path()
-    headline = "Objective change ledger vs clean v0: session finish review"
-    if cand_dir and base_dir and cand_dir != base_dir:
-        headline = (
-            await asyncio.to_thread(compute_directory_overlay_ledger, cand_dir, base_dir)
-        ).format_headline()
     inner_dir = _resolve_active_inner_dir(workflow)
     inner_header = (
         await asyncio.to_thread(build_checker_header, inner_dir)
@@ -742,7 +721,6 @@ async def _run_blind_checker(
             prompt = workflow.render_role_prompt(
                 "checker/review.j2",
                 {
-                    "change_ledger_headline": headline,
                     "inner_telemetry_header": inner_header,
                     "revision": rev.revision_number,
                     "task_file": rev.revision_file_path.resolve(),
@@ -778,23 +756,10 @@ async def _run_blind_checker(
 
 
 def _default_outer_sleep_seconds(workflow: RsiDefaultWorkflow) -> float:
-    """Derive continuous proportional outer sleep window from budget horizon and elapsed time."""
+    """Return transparent default outer sleep window when Supervisor omits `next_check_after_seconds`."""
     rev = workflow.task.current_task
     time_budget = rev.task_submission.constraints.time_budget if rev is not None else None
-    pacing = compute_proportional_pacing(
-        time_budget_seconds=time_budget,
-        elapsed_seconds=workflow.task.elapsed_seconds,
-        is_coupled_rsi=True,
-        configured_watchdog_default=1800,
-    )
-    return float(
-        max(
-            60,
-            round(
-                max(pacing.outer_min_review_gap_seconds, pacing.outer_verification_horizon_seconds)
-            ),
-        )
-    )
+    return float(min(1800, max(60, int(time_budget / 3))) if time_budget else 1800)
 
 
 def _read_inner_elapsed_seconds(inner_dir: Path | None) -> float | None:
@@ -865,9 +830,7 @@ async def _sleep_until_macro_wakeup(
 
     inner_dir = _resolve_active_inner_dir(workflow)
     pre_settled = await asyncio.to_thread(_settled_non_baseline_count, inner_dir)
-    wave_target = max(
-        workflow.default_outer_wave_events(), workflow.checkpoint.wake_after_inner_events
-    )
+    wave_target = max(1, int(workflow.checkpoint.wake_after_inner_events))
     was_running = workflow.has_live_running_inner_session()
     if was_running:
         last_pre_paused_alert = None
@@ -1135,13 +1098,7 @@ def _inner_launch_tokens(workflow: RsiDefaultWorkflow) -> list[str]:
         tokens.extend(["--knowledge", kb_spec])
     for skill_spec in dict.fromkeys(s.strip() for s in workflow.config.skills if s and s.strip()):
         tokens.extend(["--skill", skill_spec])
-    rev = workflow.task.current_task
-    effective_elastic = (
-        rev.task_submission.agent_team.elastic_slots
-        if rev is not None and rev.task_submission.agent_team.elastic_slots is not None
-        else workflow.config.elastic_slots
-    )
-    if effective_elastic:
+    if workflow.config.elastic_slots:
         tokens.append("--elastic-slots")
     return tokens
 

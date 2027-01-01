@@ -80,11 +80,7 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     check_team_backends_ready,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
-    is_cadence_override_superseded,
-    knowledge_curation_requests_path,
     normalize_budget_harness_key,
-    pop_knowledge_curation_request,
-    read_task_cadence_revisions,
 )
 from forersi.workflow_runtimes.handoffs.briefing import HandoffSection
 from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
@@ -129,7 +125,6 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
         "min_non_merge_nodes_between_syntheses": True,
         "max_concurrent_direction_selections": True,
         "knowledge_curation_interval": True,
-        "watchdog_reflection_interval": True,
     },
     "extra_knowledge": True,
 }
@@ -976,7 +971,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         async with self.agent_scheduler.role_quota_update(
             effective,
             auto_compact_tokens=team.effective_auto_compact_tokens,
-            elastic_slots=team.elastic_slots,
         ):
             pass
         return updated_quotas
@@ -997,8 +991,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         )
         sub = revision.task_submission
         team = sub.agent_team
-        if team.elastic_slots is not None:
-            self.config.elastic_slots = bool(team.elastic_slots)
         effective = await self.with_standby_harness_allocations(
             self.effective_revision_team_roles(revision),
             constraints=sub.constraints,
@@ -1006,7 +998,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         async with self.agent_scheduler.role_quota_update(
             effective,
             auto_compact_tokens=team.effective_auto_compact_tokens,
-            elastic_slots=team.elastic_slots,
         ):
             pass
         if cleared_harnesses:
@@ -1386,7 +1377,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         min_non_merge_nodes_between_syntheses: int | None = None,
         max_concurrent_direction_selections: int | None = None,
         knowledge_curation_interval: int | None = None,
-        watchdog_reflection_interval: int | None = None,
         persist_synthesis_fields: bool = False,
     ) -> dict[str, int]:
         """Validate Watchdog cadence values and persist supported `*_override` fields onto `self.checkpoint`."""
@@ -1407,7 +1397,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 True,
             ),
             ("knowledge_curation_interval", knowledge_curation_interval, 0, True, False),
-            ("watchdog_reflection_interval", watchdog_reflection_interval, 0, True, False),
         )
         applied: dict[str, int] = {}
         persisted_any = False
@@ -1428,8 +1417,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 setattr(ckpt, f"{field_name}_override", cleaned)
                 persisted_any = True
         if persisted_any and ckpt is not None:
-            rev = self.task.current_task
-            ckpt.exploration_policy_revision = rev.revision_number if rev is not None else 1
             self.save_checkpoint()
         if "knowledge_curation_interval" in applied:
             self.notify_knowledge_curation_progress()
@@ -1442,53 +1429,21 @@ class TaskPoolWorkflow(BaseWorkflow):
         previous: TaskRevision | None = None,
         current: TaskRevision | None = None,
     ) -> TaskRevision | None:
-        """Yield Watchdog cadence overrides on `self.checkpoint` when superseded by `TaskConstraints`."""
+        """Clear a Watchdog cadence override on `self.checkpoint` when a newer revision edits that field."""
         rev = current or self.task.current_task
         ckpt: Any = getattr(self, "checkpoint", None)
-        if rev is None or ckpt is None:
+        if rev is None or ckpt is None or previous is None:
             return rev
-        tracked = [f for f in fields if hasattr(ckpt, f"{f}_override")]
-        if not tracked:
-            return rev
-        if not any(getattr(ckpt, f"{f}_override", None) is not None for f in tracked):
-            if hasattr(ckpt, "exploration_policy_revision"):
-                ckpt.exploration_policy_revision = 0
-            return rev
-        policy_rev = int(getattr(ckpt, "exploration_policy_revision", 0) or 0)
-        recorded_rev = (
-            next(
-                (cand for cand in self.task.task_revisions if cand.revision_number == policy_rev),
-                previous,
-            )
-            if policy_rev > 0
-            else previous
-        )
-        recorded_c = recorded_rev.task_submission.constraints if recorded_rev is not None else None
+        prev_c = previous.task_submission.constraints
         curr_c = rev.task_submission.constraints
-        explicit_revs = read_task_cadence_revisions(self.session_directory)
-        eff_policy_rev = (
-            policy_rev
-            if policy_rev > 0
-            else (previous.revision_number if previous is not None else 0)
-        )
-        for field_name in tracked:
-            if is_cadence_override_superseded(
-                field_name,
-                policy_revision=eff_policy_rev,
-                latest_revision=rev.revision_number,
-                current_value=getattr(curr_c, field_name),
-                recorded_value=(
-                    getattr(recorded_c, field_name) if recorded_c is not None else None
-                ),
-                explicit_cadence_revisions=explicit_revs,
-                has_recorded_revision=(
-                    recorded_c is not None if field_name == "knowledge_curation_interval" else True
-                ),
+        for field_name in fields:
+            override_attr = f"{field_name}_override"
+            if (
+                hasattr(ckpt, override_attr)
+                and getattr(ckpt, override_attr, None) is not None
+                and getattr(curr_c, field_name) != getattr(prev_c, field_name)
             ):
-                setattr(ckpt, f"{field_name}_override", None)
-        if hasattr(ckpt, "exploration_policy_revision"):
-            still_has = any(getattr(ckpt, f"{f}_override", None) is not None for f in tracked)
-            ckpt.exploration_policy_revision = rev.revision_number if still_has else 0
+                setattr(ckpt, override_attr, None)
         return rev
 
     def _apply_coordinator_prompt_defaults(
@@ -1904,7 +1859,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         while not self.shutting_down:
             await self._poll_external_task_revision()
             if self.active_event.is_set() and not self.shutting_down:
-                self.drain_external_knowledge_curation_requests()
                 if not is_attached:
                     await self.reconcile_live_quota_recovery()
                 now_mono = time.monotonic()
@@ -1947,33 +1901,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 self.request_operator_stop(reason, finish_task=finish_task)
                 return
             await asyncio.sleep(poll_interval)
-
-    def drain_external_knowledge_curation_requests(self) -> bool:
-        """Consume cross-process `knowledge_curation_requests.json` once `TaskRevision` #1 is persisted."""
-        if self.task.current_task is None:
-            return False
-        flush_hook = getattr(self, "request_knowledge_curation_flush", None)
-        if not callable(flush_hook):
-            return False
-        if not knowledge_curation_requests_path(self.session_directory).is_file():
-            return False
-        req = pop_knowledge_curation_request(self.session_directory)
-        if req is None:
-            return False
-        if req.scout_focuses:
-            for idx, focus in enumerate(req.scout_focuses):
-                flush_hook(
-                    reason=req.reason,
-                    scout_focus=focus,
-                    flush_unsettled_batch=(req.flush_unsettled_batch and idx == 0),
-                )
-        elif req.flush_unsettled_batch:
-            flush_hook(
-                reason=req.reason,
-                scout_focus=None,
-                flush_unsettled_batch=True,
-            )
-        return True
 
     async def watch_resume_requests(self) -> None:
         """Watch `<session>/runtime/.resume-request` and client presence while in standby."""
@@ -2600,8 +2527,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         )
         with suppress(OSError):
             clear_coordinator_events(session_directory)
-        with suppress(OSError):
-            knowledge_curation_requests_path(session_directory).unlink(missing_ok=True)
         reclaim_retired_workspaces(
             pool,
             (session_directory / cls.WORKSPACES_DIR_NAME).resolve(),

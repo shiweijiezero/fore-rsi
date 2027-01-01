@@ -303,7 +303,6 @@ def compute_desired_active_explorers(
     baseline_ready: bool,
     requested_directions_count: int,
     in_flight_bound_slots: int,
-    greenfield_baseline_pending: bool = False,
     base_role_quota: int | None = None,
     passive_waiting_slots: int = 0,
     elastic_slots: bool = False,
@@ -312,16 +311,14 @@ def compute_desired_active_explorers(
 
     Scaling rules:
       1. Never exceed `authorized_max_slots` (or `base_role_quota` when `elastic_slots=False`).
-      2. Greenfield `#0`: keep 1 active Explorer (`Explorer-1`) until `#0` builds, runs, and
-         settles; once `#0` stands up, fan out all configured slots.
-      3. Steady state: honor `base_role_quota`, expanding onto passive waiting headroom strictly
+      2. Steady state: honor `base_role_quota`, expanding onto passive waiting headroom strictly
          when `elastic_slots=True`.
     """
     cap = max(1, int(authorized_max_slots))
     quota_floor = max(0, int(base_role_quota)) if base_role_quota is not None else 0
     if not elastic_slots and base_role_quota is not None:
         cap = min(cap, max(1, quota_floor))
-    if cap == 1 or greenfield_baseline_pending:
+    if cap == 1:
         return 1
     base_cap = min(cap, max(1, quota_floor)) if quota_floor > 0 else cap
     default_parallel = min(base_cap, max(2, quota_floor))

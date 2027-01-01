@@ -907,25 +907,7 @@ def summarize_evaluation_turnaround_telemetry(
         )
     if oldest_queued_wait_seconds > 0:
         clauses.append(f"oldest queued wait {oldest_queued_wait_seconds}s")
-    if not clauses:
-        return ""
-
-    flags: list[str] = []
-    if ratio is not None and ratio >= 0.55:
-        flags.append(
-            f"`t_screen/t_full`={ratio:.2f} (>=0.55: two separate passes spend nearly 2x wall-clock; "
-            "consider folding opening invariant/regression early-stop gates into a single-pass `full` pipeline or trimming `screen` cost)"
-        )
-    if startup_share is not None and startup_share >= 0.45:
-        flags.append(
-            f"startup/load={round(startup_share * 100.0)}% (>=45%: amortize via `<0.1s` offline-prechecked `warm_reuse`/`hot_reload` batches or single-pass progressive early-stop `full` runs)"
-        )
-    ref_dur = t_full or t_screen or 180
-    if oldest_queued_wait_seconds >= max(300, round(ref_dur * 1.5)):
-        flags.append(
-            f"oldest queued wait {oldest_queued_wait_seconds}s exceeds 1.5x median run ({ref_dur}s)"
-        )
-    return "; ".join(clauses) + (f" [{' ; '.join(flags)}]" if flags else "")
+    return "; ".join(clauses)
 
 
 def format_item_execution_efficiency(

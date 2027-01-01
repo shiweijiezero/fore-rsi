@@ -16,7 +16,6 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
-from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
@@ -63,10 +62,9 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 from forersi.workflow_runtimes.workspaces.reclamation import (
     ensure_pool_item_workspace_git_metadata,
     provision_workspace_from_parent,
-    reclaim_retired_workspaces,
 )
 
-from .checkpoint import EXPLORERS_WORKGROUP_NAME, EvaluationMode
+from .checkpoint import EvaluationMode
 from .state_machine import (
     ExplorerSlot,
     ExplorerStep,
@@ -666,7 +664,6 @@ class ExplorerAgent(BaseAgent):
         external_refs: list[str] | None = None,
         knowledge_refs: list[str] | None = None,
         experiment_spec: str | None = None,
-        supersede_queued_ids: list[str] | None = None,
         queue_experiment: bool = False,
     ) -> dict[str, object]:
         """Commit direction on `#N` (`selecting` -> `exploring`) and enter `WORK`.
@@ -689,7 +686,6 @@ class ExplorerAgent(BaseAgent):
                 external_refs=external_refs,
                 knowledge_refs=knowledge_refs,
                 experiment_spec=experiment_spec,
-                supersede_queued_ids=supersede_queued_ids,
                 queue_experiment=queue_experiment,
             )
 
@@ -708,7 +704,6 @@ class ExplorerAgent(BaseAgent):
         external_refs: list[str] | None,
         knowledge_refs: list[str] | None,
         experiment_spec: str | None,
-        supersede_queued_ids: list[str] | None,
         queue_experiment: bool,
     ) -> dict[str, object]:
         slot = self.bound_slot
@@ -816,7 +811,6 @@ class ExplorerAgent(BaseAgent):
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
 
-        validated_supersede_ids: tuple[str, ...] = ()
         if not is_baseline and parents:
             pool_items_now = self.workflow.exploration_pool.list()
             items_by_id = {
@@ -824,18 +818,11 @@ class ExplorerAgent(BaseAgent):
                 for existing in pool_items_now
                 if (item_id := (existing.exploration_id or "").strip())
             }
-            if supersede_queued_ids:
-                validated_supersede_ids = self._validate_direction_supersede_ids(
-                    supersede_queued_ids,
-                    candidate_parents=parents,
-                    items_by_id=items_by_id,
-                )
             if is_multi_parent_synthesis(parents, items_by_id):
                 self._enforce_synthesis_cadence_guard(
                     parents,
                     pool_items=pool_items_now,
                     items_by_id=items_by_id,
-                    superseded_queued_ids=validated_supersede_ids,
                     exclude_exploration_id=existing_eid,
                 )
 
@@ -956,10 +943,6 @@ class ExplorerAgent(BaseAgent):
 
             restored_reclaimed_parent = await asyncio.to_thread(_maybe_restore_reclaimed_parent)
 
-        if validated_supersede_ids:
-            await self._retire_superseded_queued_items(
-                validated_supersede_ids, superseded_by_id=eid
-            )
         slot.active_item_id = eid
         consumed_direction = False
         if (
@@ -1030,7 +1013,6 @@ class ExplorerAgent(BaseAgent):
         probe_command: str | None = None,
         probe_summary: str | None = None,
         parent_notes: list[ParentExplorationNote] | None = None,
-        supersede_queued_ids: list[str] | None = None,
         parent_exploration_ids: list[str] | None = None,
         causal_notes: str | None = None,
         external_refs: list[str] | None = None,
@@ -1049,7 +1031,6 @@ class ExplorerAgent(BaseAgent):
                 probe_command=probe_command,
                 probe_summary=probe_summary,
                 parent_notes=parent_notes,
-                supersede_queued_ids=supersede_queued_ids,
                 parent_exploration_ids=parent_exploration_ids,
                 causal_notes=causal_notes,
                 external_refs=external_refs,
@@ -1069,7 +1050,6 @@ class ExplorerAgent(BaseAgent):
         probe_command: str | None,
         probe_summary: str | None,
         parent_notes: list[ParentExplorationNote] | None,
-        supersede_queued_ids: list[str] | None,
         parent_exploration_ids: list[str] | None,
         causal_notes: str | None,
         external_refs: list[str] | None,
@@ -1125,33 +1105,17 @@ class ExplorerAgent(BaseAgent):
             evaluation_mode=evaluation_mode,
         )
 
-        validated_supersede_ids: tuple[str, ...] = ()
-        pool_items_now: list[ExplorationItem] | None = None
-        items_by_id: dict[str, ExplorationItem] | None = None
-        if supersede_queued_ids or (parent_exploration_ids is not None and eid != BASELINE_ID):
+        if (
+            parent_exploration_ids is not None
+            and eid != BASELINE_ID
+            and item_preview.parent_exploration_ids
+        ):
             pool_items_now = self.workflow.exploration_pool.list()
             items_by_id = {
                 item_id: existing
                 for existing in pool_items_now
                 if (item_id := (existing.exploration_id or "").strip())
             }
-        if supersede_queued_ids and items_by_id is not None:
-            validated_supersede_ids = tuple(
-                sup_id
-                for sup_id in self._validate_direction_supersede_ids(
-                    supersede_queued_ids,
-                    candidate_parents=item_preview.parent_exploration_ids,
-                    items_by_id=items_by_id,
-                )
-                if sup_id != eid
-            )
-        if (
-            parent_exploration_ids is not None
-            and eid != BASELINE_ID
-            and item_preview.parent_exploration_ids
-            and pool_items_now is not None
-            and items_by_id is not None
-        ):
             was_merge = is_multi_parent_synthesis(item.parent_exploration_ids, items_by_id)
             new_parents = item_preview.parent_exploration_ids
             if is_multi_parent_synthesis(new_parents, items_by_id) and (
@@ -1161,7 +1125,6 @@ class ExplorerAgent(BaseAgent):
                     new_parents,
                     pool_items=pool_items_now,
                     items_by_id=items_by_id,
-                    superseded_queued_ids=validated_supersede_ids,
                     exclude_exploration_id=eid,
                     check_cadence_limits=not was_merge,
                 )
@@ -1174,11 +1137,6 @@ class ExplorerAgent(BaseAgent):
             evaluation_mode=evaluation_mode,
             return_step=slot.state,
         )
-        if validated_supersede_ids:
-            await self._retire_superseded_queued_items(
-                validated_supersede_ids,
-                superseded_by_id=eid,
-            )
         return {
             "exploration_id": eid,
             "status": "queued_for_experiment",
@@ -1577,68 +1535,16 @@ class ExplorerAgent(BaseAgent):
                 )
         return updates
 
-    def _validate_direction_supersede_ids(
-        self,
-        raw_supersede_ids: Sequence[str] | None,
-        *,
-        candidate_parents: Sequence[str],
-        items_by_id: Mapping[str, ExplorationItem],
-    ) -> tuple[str, ...]:
-        if not raw_supersede_ids:
-            return ()
-        cleaned_ids = tuple(
-            dict.fromkeys(
-                clean_id
-                for raw_id in raw_supersede_ids
-                if isinstance(raw_id, str) and (clean_id := raw_id.strip().lstrip("#"))
-            )
-        )
-        parent_set = set(candidate_parents)
-        is_merge = is_multi_parent_synthesis(candidate_parents, items_by_id)
-        for sup_id in cleaned_ids:
-            if sup_id == BASELINE_ID:
-                raise ToolError("Baseline `#0` cannot be superseded via `supersede_queued_ids`.")
-            sup_item = items_by_id.get(sup_id)
-            if sup_item is None:
-                raise ToolError(f"`supersede_queued_ids` item `#{sup_id}` does not exist.")
-            if sup_item.status != "queued_for_experiment":
-                raise ToolError(
-                    f"`supersede_queued_ids` item `#{sup_id}` has status `{sup_item.status}`; "
-                    "only `queued_for_experiment` drafts can be superseded."
-                )
-            sup_parents = {
-                clean_p
-                for raw_p in sup_item.parent_exploration_ids
-                if isinstance(raw_p, str) and (clean_p := raw_p.strip().lstrip("#"))
-            }
-            if is_merge:
-                if not sup_parents or not (sup_parents <= parent_set):
-                    raise ToolError(
-                        f"Multi-parent merge cannot supersede queued `#{sup_id}` whose parents are not covered."
-                    )
-            elif (
-                resolve_logical_seat_identity(
-                    EXPLORERS_WORKGROUP_NAME, sup_item.explorer_name or ""
-                )[0]
-                != resolve_logical_seat_identity(EXPLORERS_WORKGROUP_NAME, self.agent_name)[0]
-                and sup_parents != parent_set
-            ):
-                raise ToolError(
-                    f"Single-parent submission cannot supersede peer queued item `#{sup_id}`."
-                )
-        return cleaned_ids
-
     def _enforce_synthesis_cadence_guard(
         self,
         parents: Sequence[str],
         *,
         pool_items: Sequence[ExplorationItem],
         items_by_id: Mapping[str, ExplorationItem],
-        superseded_queued_ids: Sequence[str] = (),
         exclude_exploration_id: str | None = None,
         check_cadence_limits: bool = True,
     ) -> None:
-        excluded_ids = set(superseded_queued_ids)
+        excluded_ids: set[str] = set()
         if exclude_exploration_id:
             excluded_ids.add(exclude_exploration_id.strip().lstrip("#"))
         filtered = [
@@ -1692,38 +1598,6 @@ class ExplorerAgent(BaseAgent):
                 f"Synthesis spacing requires {policy.min_non_merge_nodes_between_syntheses} non-merge "
                 f"nodes since `#{cadence.last_merge_id}` (have {cadence.non_merge_nodes_since_last_merge}). "
                 f"{_SINGLE_ANCHOR_BRANCH_GUIDANCE}"
-            )
-
-    async def _retire_superseded_queued_items(
-        self,
-        supersede_ids: Sequence[str],
-        *,
-        superseded_by_id: str,
-    ) -> None:
-        retired_any = False
-        for sup_id in supersede_ids:
-            if not sup_id or sup_id in (superseded_by_id, BASELINE_ID):
-                continue
-            with suppress(FileNotFoundError):
-                if self.workflow.experiments._claim_owner_for_candidate(sup_id):
-                    continue
-                sup_item = self.workflow.exploration_pool.get(sup_id)
-                if sup_item.status == "queued_for_experiment":
-                    self.workflow.exploration_pool.update(
-                        sup_id,
-                        status="retired",
-                        branch_stop_reason=f"Superseded by #{superseded_by_id}",
-                    )
-                    self.workflow.experiments.remove_from_queue(sup_id)
-                    retired_any = True
-        if retired_any:
-            await asyncio.to_thread(
-                reclaim_retired_workspaces,
-                self.workflow.exploration_pool,
-                self.workflow.workspaces_directory,
-                protected_parent_ids=self.workflow.live_protected_workspace_ids(),
-                protected_ids_provider=self.workflow.live_protected_workspace_ids,
-                shared_cache=self.workflow.shared_cache,
             )
 
 

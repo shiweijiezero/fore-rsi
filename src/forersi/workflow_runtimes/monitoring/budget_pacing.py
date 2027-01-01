@@ -39,7 +39,6 @@ from forersi.sessions.location import (
 )
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import (
-    DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
     TaskBudgets,
@@ -58,9 +57,6 @@ DEFAULT_COMBINED_COST_BUDGET_USD = 80.0
 PARENT_OUTER_SESSION_FILENAME = "parent_outer_session.json"
 OPERATOR_PAUSE_STATE_DIR_NAME = "operator_pause"
 MAX_SIBLING_OUTER_SESSION_SCAN = 128
-REFERENCE_HORIZON_SECONDS = 3600.0
-_SPEND_CONFIDENCE_TOKENS = 200_000.0
-_MIN_PROACTIVE_KNOWLEDGE_CYCLES = 1.25
 
 __all__ = [
     "AUTH_STOP_KEYWORDS",
@@ -70,13 +66,11 @@ __all__ = [
     "EffectiveSessionBudgetSnapshot",
     "OperatorPauseState",
     "OversightSpendBreakdown",
-    "ProportionalPacingSnapshot",
     "arm_operator_pause_after_cost",
     "check_and_latch_operator_pause_state",
     "clear_triggered_operator_pause_state",
     "collect_richer_session_usage",
     "compute_oversight_spend_breakdown",
-    "compute_proportional_pacing",
     "ensure_inner_session_attachable",
     "exhausted_budget_axes",
     "find_managed_inner_directories",
@@ -338,18 +332,6 @@ class OversightSpendBreakdown:
         return self.worker_usage.add(self.oversight_usage).add(self.knowledge_usage)
 
 
-@dataclass(frozen=True, slots=True)
-class ProportionalPacingSnapshot:
-    """Continuous physical-ratio pacing parameters derived from task horizon, eval speed, and spend share."""
-
-    overhead_dilation: float
-    watchdog_fallback_seconds: int
-    outer_min_review_gap_seconds: float
-    outer_verification_horizon_seconds: int
-    proactive_knowledge_scout_allowed: bool
-    default_knowledge_curation_interval: int
-
-
 def _finite_non_negative(value: float | None, *, default: float = 0.0) -> float:
     """Return a finite non-negative float, falling back to `default` on `None`, `NaN`, or `inf`."""
     if value is None:
@@ -368,125 +350,6 @@ def _finite_positive(value: float | None) -> float | None:
     if not math.isfinite(numeric) or numeric <= 0.0:
         return None
     return numeric
-
-
-def horizon_depth_scale(time_budget_seconds: float | None) -> float:
-    """Map finite `time_budget_seconds` smoothly into `(0, 1]` via `B / (B + 3600)` (`1.0` unbounded)."""
-    budget = _finite_positive(time_budget_seconds)
-    if budget is None:
-        return 1.0
-    return budget / (budget + REFERENCE_HORIZON_SECONDS)
-
-
-def _compute_overhead_dilation(
-    actual_share: float,
-    target_share: float,
-    *,
-    confidence: float,
-) -> float:
-    """Compute smooth `>= 1.0` routine wakeup dilation when overhead exceeds its proportional share."""
-    clamped_actual = min(1.0, _finite_non_negative(actual_share))
-    clamped_target = min(0.95, max(0.05, _finite_non_negative(target_share, default=0.2)))
-    clamped_conf = min(1.0, _finite_non_negative(confidence))
-    if clamped_actual <= clamped_target or clamped_conf <= 0.0:
-        return 1.0
-    excess = (clamped_actual - clamped_target) / max(0.05, 1.0 - clamped_target)
-    return 1.0 + 4.0 * clamped_conf * (excess**1.5)
-
-
-def compute_proportional_pacing(
-    *,
-    time_budget_seconds: float | None,
-    elapsed_seconds: float = 0.0,
-    total_tokens: int = 0,
-    worker_share: float = 0.0,
-    oversight_share: float = 0.0,
-    knowledge_share: float = 0.0,
-    outer_spend_share: float = 0.0,
-    is_coupled_rsi: bool = False,
-    eval_duration_p50_seconds: float | None = None,
-    node_duration_p50_seconds: float | None = None,
-    explorer_slots: int = 1,
-    configured_watchdog_default: int = 1800,
-) -> ProportionalPacingSnapshot:
-    """Derive cliff-free continuous pacing parameters from physical horizon, node cycle, and overhead shares."""
-    _ = worker_share
-    valid_budget = _finite_positive(time_budget_seconds)
-    safe_elapsed = _finite_non_negative(elapsed_seconds)
-    h_scale = horizon_depth_scale(valid_budget)
-
-    remaining_time: float | None = (
-        max(0.0, valid_budget - safe_elapsed) if valid_budget is not None else None
-    )
-
-    eval_p50 = _finite_positive(eval_duration_p50_seconds) or 0.0
-    node_p50 = _finite_positive(node_duration_p50_seconds) or 0.0
-    if node_p50 > 0.0:
-        est_cycle = max(node_p50, 2.0 * eval_p50, 60.0)
-    elif eval_p50 > 0.0:
-        est_cycle = max(120.0, 3.0 * eval_p50)
-    else:
-        est_cycle = 180.0
-
-    est_remaining_cycles = (remaining_time / est_cycle) if remaining_time is not None else None
-
-    safe_tokens = max(0, int(total_tokens))
-    confidence = safe_tokens / (safe_tokens + _SPEND_CONFIDENCE_TOKENS) if safe_tokens > 0 else 0.0
-    clamped_oversight = min(1.0, _finite_non_negative(oversight_share))
-    clamped_knowledge = min(1.0, _finite_non_negative(knowledge_share))
-    non_exec_share = min(1.0, clamped_oversight + clamped_knowledge)
-    clamped_outer = min(1.0, _finite_non_negative(outer_spend_share))
-
-    base_non_exec_target = 0.26 if is_coupled_rsi else 0.18
-    target_non_exec = base_non_exec_target * (0.55 + 0.45 * h_scale)
-    target_knowledge = 0.06 * (0.65 + 0.35 * h_scale)
-    target_outer = 0.14 * (0.55 + 0.45 * h_scale)
-
-    dilation = _compute_overhead_dilation(non_exec_share, target_non_exec, confidence=confidence)
-    outer_dilation = _compute_overhead_dilation(clamped_outer, target_outer, confidence=confidence)
-
-    base_default = max(60, int(configured_watchdog_default))
-    if valid_budget is None:
-        base_wd = base_default
-        max_wd = base_default * 2
-    else:
-        # Smooth continuous scaling: ~0.43*B on short sprints, saturating at configured_default on multi-hour runs.
-        raw_wd = valid_budget * (0.45 - 0.15 * h_scale)
-        base_wd = min(base_default, max(min(120, round(valid_budget * 0.45)), round(raw_wd)))
-        max_wd = max(base_wd, min(base_default, round(valid_budget * 0.75)))
-    wd_fallback = max(60, min(max_wd, round(base_wd * dilation)))
-
-    outer_base_gap = max(est_cycle, 180.0 + 420.0 * h_scale)
-    outer_min_gap = outer_base_gap * outer_dilation
-    if valid_budget is not None:
-        outer_min_gap = min(outer_min_gap, max(120.0, valid_budget * 0.55))
-
-    outer_verif_horizon = round(max(est_cycle * 1.25, 180.0 + 300.0 * h_scale))
-    if valid_budget is not None:
-        outer_verif_horizon = min(outer_verif_horizon, max(120, round(valid_budget * 0.5)))
-
-    has_cycle_headroom = (
-        est_remaining_cycles is None or est_remaining_cycles >= _MIN_PROACTIVE_KNOWLEDGE_CYCLES
-    )
-    has_knowledge_headroom = confidence < 0.35 or clamped_knowledge <= (target_knowledge * 1.5)
-    has_combined_headroom = confidence < 0.35 or non_exec_share <= (target_non_exec + 0.18)
-    proactive_kb_allowed = bool(
-        has_cycle_headroom and has_knowledge_headroom and has_combined_headroom
-    )
-    long_kb_interval = max(DEFAULT_KNOWLEDGE_CURATION_INTERVAL, max(1, int(explorer_slots)))
-    default_kb_interval = max(
-        2,
-        round(1.5 + (long_kb_interval - 1.5) * (h_scale**1.25)),
-    )
-
-    return ProportionalPacingSnapshot(
-        overhead_dilation=round(dilation, 3),
-        watchdog_fallback_seconds=int(wd_fallback),
-        outer_min_review_gap_seconds=round(outer_min_gap, 1),
-        outer_verification_horizon_seconds=int(outer_verif_horizon),
-        proactive_knowledge_scout_allowed=proactive_kb_allowed,
-        default_knowledge_curation_interval=default_kb_interval,
-    )
 
 
 def compute_oversight_spend_breakdown(

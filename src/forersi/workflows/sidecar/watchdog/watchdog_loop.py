@@ -46,11 +46,6 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
-from forersi.workflow_runtimes.monitoring.budget_pacing import (
-    collect_richer_session_usage,
-    compute_oversight_spend_breakdown,
-    compute_proportional_pacing,
-)
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     SessionSnapshot,
     capture_session_snapshot,
@@ -66,18 +61,12 @@ from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .checkpoint import (
     DEFAULT_PATROL_INTERVAL_SECONDS,
-    MAX_BACKOFF_PATROL_INTERVAL_SECONDS,
     MAX_PATROL_INTERVAL_SECONDS,
     MIN_PATROL_INTERVAL_SECONDS,
     WATCHDOG_CAUSAL_RESET_FILENAME,
     InvalidatedNodeBackup,
-    SidecarWatchdogCheckpoint,
     WatchdogActionKind,
-    WatchdogInterventionRecord,
-    compute_adaptive_patrol_interval_seconds,
     format_watchdog_self_telemetry,
-    reconcile_pending_interventions,
-    snapshot_activity_counts,
 )
 from .tools import WatchdogAgent, WatchdogDecision, resolve_target_task_declaration_path
 
@@ -93,6 +82,7 @@ __all__ = [
 
 _WATCHDOG_INBOX_FILENAME = "watchdog_inbox.jsonl"
 _OPENING_POLL_SECONDS = 3.0
+_WATCHDOG_REFLECTION_INTERVAL = 5
 
 
 def _classify_watchdog_action(decision: WatchdogDecision) -> WatchdogActionKind:
@@ -149,24 +139,20 @@ def _is_baseline_settled_lightweight(target_dir: Path) -> bool:
     return False
 
 
-def _resolve_watchdog_patrol_pacing(
+def _default_patrol_interval_seconds(
     workflow: SidecarWatchdogWorkflow,
     target_dir: Path,
-) -> tuple[int, float]:
-    """Derive `(proportional_default_seconds, overhead_dilation)` from budget, spend share, and team config."""
+) -> int:
+    """Return transparent default patrol interval when Watchdog omits `next_check_after_seconds`."""
     parent = workflow.attached_parent
     time_budget: float | None = None
-    elapsed_seconds = 0.0
-    is_rsi_outer = False
     configured_default = DEFAULT_PATROL_INTERVAL_SECONDS
     if parent is not None:
-        is_rsi_outer = getattr(parent, "workflow_name", "") == "rsi-default"
         if (parent_rev := parent.task.current_task) is not None:
             time_budget = parent_rev.task_submission.constraints.time_budget
             raw_wd_interval = parent_rev.task_submission.agent_team.watchdog_interval_seconds
             if raw_wd_interval is not None:
                 configured_default = int(raw_wd_interval)
-        elapsed_seconds = float(parent.task.elapsed_seconds)
     else:
         raw_rev = read_latest_task_revision(target_dir)
         if isinstance(raw_rev, dict):
@@ -181,43 +167,12 @@ def _resolve_watchdog_patrol_pacing(
                     configured_default = raw_wd_interval
     if time_budget is None:
         time_budget = resolve_effective_time_budget(target_dir)
-    usage = collect_richer_session_usage(target_dir)
-    if (
-        parent is not None
-        and parent.cached_usage_summary is not None
-        and parent.cached_usage_summary.total.total_tokens > usage.total.total_tokens
-    ):
-        usage = parent.cached_usage_summary
-    inner_dir = workflow.resolve_managed_inner_session_dir(target_dir)
-    breakdown = compute_oversight_spend_breakdown(
-        target_dir,
-        usage,
-        companion_session_directory=inner_dir,
+    default_interval = (
+        min(configured_default, max(MIN_PATROL_INTERVAL_SECONDS, int(time_budget / 3)))
+        if time_budget is not None and time_budget > 0
+        else configured_default
     )
-    pacing = compute_proportional_pacing(
-        time_budget_seconds=time_budget,
-        elapsed_seconds=elapsed_seconds,
-        total_tokens=breakdown.total_usage.total_tokens,
-        worker_share=breakdown.worker_share_pct / 100.0,
-        oversight_share=breakdown.oversight_share_pct / 100.0,
-        knowledge_share=breakdown.knowledge_share_pct / 100.0,
-        is_coupled_rsi=is_rsi_outer,
-        configured_watchdog_default=configured_default,
-    )
-    ceiling = max(MAX_PATROL_INTERVAL_SECONDS, configured_default)
-    default_interval = max(
-        MIN_PATROL_INTERVAL_SECONDS,
-        min(ceiling, int(pacing.watchdog_fallback_seconds)),
-    )
-    return default_interval, max(1.0, float(pacing.overhead_dilation))
-
-
-def _default_patrol_interval_seconds(
-    workflow: SidecarWatchdogWorkflow,
-    target_dir: Path,
-) -> int:
-    """Derive continuous proportional patrol interval from the target session's budget, spend share, and team config."""
-    return _resolve_watchdog_patrol_pacing(workflow, target_dir)[0]
+    return max(MIN_PATROL_INTERVAL_SECONDS, min(MAX_PATROL_INTERVAL_SECONDS, default_interval))
 
 
 async def _wait_for_watchdog_patrol(
@@ -363,44 +318,6 @@ async def _sleep_until_signal(
         await asyncio.wait_for(workflow.wait_for_first_signal(*waiters), timeout=max(0.1, timeout))
 
 
-def _update_activity_and_detect_spike(
-    ckpt: SidecarWatchdogCheckpoint,
-    *,
-    snapshot: SessionSnapshot,
-    inner_snapshot: SessionSnapshot | None,
-) -> bool:
-    """Record current activity watermarks and return `True` on a new settled/submitted spike."""
-    outer_settled, outer_submitted = snapshot_activity_counts(snapshot)
-    prev_outer_settled = ckpt.last_activity_settled_count
-    prev_outer_submitted = ckpt.last_activity_submitted_count
-    ckpt.last_activity_settled_count = outer_settled
-    ckpt.last_activity_submitted_count = outer_submitted
-
-    spike = False
-    if prev_outer_settled is not None and prev_outer_submitted is not None:
-        delta_outer_settled = max(0, outer_settled - prev_outer_settled)
-        delta_outer_submitted = max(0, outer_submitted - prev_outer_submitted)
-        outer_threshold = 1 if inner_snapshot is not None else 2
-        if delta_outer_settled >= outer_threshold or delta_outer_submitted >= outer_threshold:
-            spike = True
-
-    if inner_snapshot is not None:
-        inner_settled, inner_submitted = snapshot_activity_counts(inner_snapshot)
-        prev_inner_settled = ckpt.last_inner_activity_settled_count
-        prev_inner_submitted = ckpt.last_inner_activity_submitted_count
-        ckpt.last_inner_activity_settled_count = inner_settled
-        ckpt.last_inner_activity_submitted_count = inner_submitted
-        if prev_inner_settled is not None and prev_inner_submitted is not None:
-            delta_inner_settled = max(0, inner_settled - prev_inner_settled)
-            delta_inner_submitted = max(0, inner_submitted - prev_inner_submitted)
-            if delta_inner_settled >= 2 or delta_inner_submitted >= 2:
-                spike = True
-        elif inner_settled > 0 or inner_submitted > 0:
-            spike = True
-
-    return spike
-
-
 async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str) -> None:
     """Drive the continuous KV-cached `Watchdog` patrol loop with periodic strategic self-audit.
 
@@ -463,7 +380,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 workspace_id=workspace_id,
             )
             dispatched_feedback = workflow.checkpoint.pending_feedback
-            had_unread_inbox = bool(watchdog.inbox)
             if dispatched_feedback:
                 watchdog.add_to_inbox(
                     format_direct_speaker_note("coordinator", dispatched_feedback),
@@ -492,20 +408,10 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     transcript_text_view_dir=text_view_dir,
                 )
 
-            followups, still_open = reconcile_pending_interventions(
-                workflow.checkpoint.pending_interventions,
-                snapshot=snapshot,
-                inner_snapshot=inner_snap,
-            )
-            reflection_interval = workflow.effective_watchdog_reflection_interval(
-                target_dir,
-                inner_dir=inner_target_dir,
-            )
             is_reflection = bool(
-                reflection_interval > 0
-                and rev_num > 1
+                rev_num > 1
                 and (rev_num - workflow.checkpoint.last_reflection_review_number)
-                >= reflection_interval
+                >= _WATCHDOG_REFLECTION_INTERVAL
             )
             reflection_cycle = (workflow.checkpoint.reflection_count + 1) if is_reflection else 0
 
@@ -516,7 +422,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 sidecar_dir=workflow.session_directory,
                 inner_dir=inner_target_dir,
                 review_number=rev_num,
-                reflection_interval=reflection_interval,
+                reflection_interval=_WATCHDOG_REFLECTION_INTERVAL,
             )
             intent_path = operator_intent_file_path(target_dir)
             raw_decl_path = resolve_target_task_declaration_path(target_dir) or (
@@ -532,7 +438,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "is_opening_check": is_opening_check,
                     "is_reflection": is_reflection,
                     "reflection_cycle": reflection_cycle,
-                    "reflection_interval": reflection_interval,
+                    "reflection_interval": _WATCHDOG_REFLECTION_INTERVAL,
                     "standalone_readonly_mode": standalone_one_shot,
                     "target_session_directory": target_dir,
                     "inner_session_directory": inner_target_dir,
@@ -551,7 +457,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "operator_intent_exists": intent_path.is_file(),
                     "raw_task_declaration_path": raw_decl_path,
                     "wake_reasons": wake_reasons,
-                    "intervention_followups": followups,
                     "reversible_invalidations": [
                         (f"{rec.layer}:#{rec.node_id}" if inner_target_dir is not None else nid)
                         for nid, rec in workflow.checkpoint.invalidated_nodes.items()
@@ -642,7 +547,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             decision = watchdog.pending_decision
             action_kind = _classify_watchdog_action(decision)
             target_nodes, target_seats = _extract_decision_targets(decision)
-            new_interventions, published_report = await _apply_watchdog_decision(
+            published_report = await _apply_watchdog_decision(
                 workflow,
                 watchdog,
                 decision,
@@ -650,54 +555,21 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 snapshot=snapshot,
                 review_number=rev_num,
                 inner_target_dir=inner_target_dir,
-                inner_snapshot=inner_snap,
             )
 
             now_wall = time.time()
-            proportional_default, overhead_dilation = await asyncio.to_thread(
-                _resolve_watchdog_patrol_pacing,
-                workflow,
-                target_dir,
-            )
-            requested_interval = decision.next_check_after_seconds or proportional_default
-            if (
-                decision.next_check_after_seconds is not None
-                and not decision.has_intervention
-                and not is_opening_check
-                and overhead_dilation >= 1.15
-            ):
-                requested_interval = round(requested_interval * overhead_dilation)
-            base_ceiling = max(
-                MAX_PATROL_INTERVAL_SECONDS,
-                proportional_default,
-                MAX_BACKOFF_PATROL_INTERVAL_SECONDS if overhead_dilation >= 1.15 else 0,
-            )
-            base_interval = max(
-                MIN_PATROL_INTERVAL_SECONDS,
-                min(base_ceiling, requested_interval),
-            )
-            ckpt = workflow.checkpoint
-            activity_spike = _update_activity_and_detect_spike(
-                ckpt,
-                snapshot=snapshot,
-                inner_snapshot=inner_snap,
-            )
-            had_non_scheduled_wake = any(reason != "scheduled_patrol" for reason in wake_reasons)
-            should_reset_backoff = (
-                decision.has_intervention
-                or had_non_scheduled_wake
-                or bool(dispatched_feedback)
-                or had_unread_inbox
-                or activity_spike
-            )
-            if should_reset_backoff:
-                ckpt.consecutive_clean_patrols = 0
+            if decision.next_check_after_seconds is not None:
+                next_interval = max(
+                    MIN_PATROL_INTERVAL_SECONDS,
+                    min(MAX_PATROL_INTERVAL_SECONDS, int(decision.next_check_after_seconds)),
+                )
             else:
-                ckpt.consecutive_clean_patrols += 1
-            next_interval = compute_adaptive_patrol_interval_seconds(
-                base_interval,
-                consecutive_clean_patrols=ckpt.consecutive_clean_patrols,
-            )
+                next_interval = await asyncio.to_thread(
+                    _default_patrol_interval_seconds,
+                    workflow,
+                    target_dir,
+                )
+            ckpt = workflow.checkpoint
             ckpt.review_number = rev_num
             is_rsi_outer = (
                 getattr(workflow.attached_parent, "workflow_name", "") == "rsi-default"
@@ -714,7 +586,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             ckpt.next_check_at_epoch = now_wall + float(next_interval)
             ckpt.fault_backoff_until_epoch = None
             ckpt.last_summary = decision.summary.strip()[:240]
-            ckpt.pending_interventions = [*still_open, *new_interventions][-16:]
             if dispatched_feedback and ckpt.pending_feedback == dispatched_feedback:
                 ckpt.pending_feedback = None
             ckpt.record_checkin(
@@ -804,28 +675,16 @@ async def _apply_watchdog_decision(
     snapshot: SessionSnapshot,
     review_number: int,
     inner_target_dir: Path | None = None,
-    inner_snapshot: SessionSnapshot | None = None,
-) -> tuple[list[WatchdogInterventionRecord], Path | None]:
+) -> Path | None:
     """Execute `WatchdogDecision` actions cleanly across outer and managed inner sessions."""
     parent = workflow.attached_parent
     resolved_inner_dir = inner_target_dir or workflow.resolve_managed_inner_session_dir(target_dir)
-    outer_members = {m.member: m for m in snapshot.members}
-    inner_members = {m.member: m for m in inner_snapshot.members} if inner_snapshot else {}
-    interventions: list[WatchdogInterventionRecord] = []
+    _ = snapshot
     report_lines: list[str] = []
 
     # 1. Direct natural human messages to any seat (independent high-priority Watchdog channel).
     for idx, msg_entry in enumerate(decision.messages, start=1):
         plain_text = format_direct_speaker_note(watchdog.get_full_name(), msg_entry.message)
-        effective_layer = msg_entry.layer or (
-            "inner"
-            if (
-                resolved_inner_dir is not None
-                and _target_belongs_to_inner_session(resolved_inner_dir, msg_entry.target)
-                and msg_entry.target not in outer_members
-            )
-            else "outer"
-        )
         delivered = await _deliver_watchdog_message(
             workflow,
             target=msg_entry.target,
@@ -836,24 +695,6 @@ async def _apply_watchdog_decision(
             layer=msg_entry.layer,
             inner_dir=resolved_inner_dir,
         )
-        if delivered:
-            m_snap = (
-                inner_members.get(msg_entry.target)
-                if effective_layer == "inner"
-                else (outer_members.get(msg_entry.target) or inner_members.get(msg_entry.target))
-            )
-            interventions.append(
-                WatchdogInterventionRecord(
-                    review_number=review_number,
-                    kind="urgent_message" if msg_entry.urgent else "message",
-                    target=msg_entry.target,
-                    summary=plain_text,
-                    layer="inner" if effective_layer == "inner" else "outer",
-                    baseline_step=m_snap.step if m_snap is not None else "",
-                    baseline_tool_calls=m_snap.tool_calls if m_snap is not None else 0,
-                    baseline_turn_started_at=m_snap.turn_started_at_seconds if m_snap else None,
-                )
-            )
         mode_lbl = "urgent interrupt" if msg_entry.urgent else "queued note"
         report_lines.append(
             f"- Sent {mode_lbl} to `{msg_entry.target}` (delivered={delivered}): {plain_text}"
@@ -935,17 +776,6 @@ async def _apply_watchdog_decision(
             else:
                 outer_ids.append(nid)
                 outer_reasons.append(f"#{nid}: {entry.evidence}")
-            interventions.append(
-                WatchdogInterventionRecord(
-                    review_number=review_number,
-                    kind="invalidate",
-                    target=f"{target_layer}:#{nid}"
-                    if resolved_inner_dir is not None
-                    else f"#{nid}",
-                    summary=entry.evidence,
-                    layer=target_layer,
-                )
-            )
         if outer_ids:
             reason_text = "; ".join(outer_reasons)
             repair_hook = getattr(parent, "execute_watchdog_pool_repair", None)
@@ -1055,15 +885,6 @@ async def _apply_watchdog_decision(
                     reason=quota_reason,
                 )
             report_lines.append(f"- Adjusted role quotas: {outer_quotas}")
-            interventions.append(
-                WatchdogInterventionRecord(
-                    review_number=review_number,
-                    kind="role_quotas",
-                    target=", ".join(f"{r}={q}" for r, q in outer_quotas.items()),
-                    summary=quota_reason[:140],
-                    layer="outer",
-                )
-            )
         if inner_quotas and resolved_inner_dir is not None:
             await asyncio.to_thread(
                 _enqueue_cross_process_watchdog_action,
@@ -1076,15 +897,6 @@ async def _apply_watchdog_decision(
                 },
             )
             report_lines.append(f"- Adjusted inner role quotas: {inner_quotas}")
-            interventions.append(
-                WatchdogInterventionRecord(
-                    review_number=review_number,
-                    kind="role_quotas",
-                    target=", ".join(f"{r}={q}" for r, q in inner_quotas.items()),
-                    summary=quota_reason[:140],
-                    layer="inner",
-                )
-            )
 
     # 5b. Dynamically tune Explorer SELECT_DIRECTION concurrency (default 2; 0 resets override) when requested.
     if decision.max_concurrent_direction_selections is not None and parent is not None:
@@ -1101,29 +913,11 @@ async def _apply_watchdog_decision(
                 },
             )
             report_lines.append(f"- Queued inner `max_concurrent_direction_selections={cap_desc}`.")
-            interventions.append(
-                WatchdogInterventionRecord(
-                    review_number=review_number,
-                    kind="direction_concurrency",
-                    target=f"max_concurrent_direction_selections={cap_desc}",
-                    summary=decision.summary.strip()[:140] or "Watchdog cadence override",
-                    layer="inner",
-                )
-            )
         else:
             cadence_hook = getattr(parent, "apply_watchdog_exploration_policy", None)
             if callable(cadence_hook):
                 cadence_hook(max_concurrent_direction_selections=new_dir_cap)
                 report_lines.append(f"- Updated `max_concurrent_direction_selections={cap_desc}`.")
-                interventions.append(
-                    WatchdogInterventionRecord(
-                        review_number=review_number,
-                        kind="direction_concurrency",
-                        target=f"max_concurrent_direction_selections={cap_desc}",
-                        summary=decision.summary.strip()[:140] or "Watchdog cadence override",
-                        layer="outer",
-                    )
-                )
 
     # 6. Record verified platform issues into `<session>/upstream_issues.md`.
     cleaned_grad = (decision.upstream_graduation_note or "").strip()
@@ -1146,7 +940,7 @@ async def _apply_watchdog_decision(
     cleaned_summary = decision.summary.strip()
     should_publish = bool(parent is None or decision.has_intervention or cleaned_summary)
     if not should_publish:
-        return interventions, None
+        return None
 
     def _publish_report_sync() -> Path:
         report_root = target_dir if parent is not None else workflow.session_directory
@@ -1170,8 +964,7 @@ async def _apply_watchdog_decision(
             is_intervention=decision.has_intervention,
         )
 
-    published_path = await asyncio.to_thread(_publish_report_sync)
-    return interventions, published_path
+    return await asyncio.to_thread(_publish_report_sync)
 
 
 async def _deliver_watchdog_message_on_workflow(

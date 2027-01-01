@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Git worktree provisioning, diff ledger, archival, hygiene, and `upstream_issues.md` helpers."""
+"""Git worktree provisioning, archival, hygiene, and `upstream_issues.md` helpers."""
 
 from __future__ import annotations
 
@@ -28,11 +28,6 @@ from forersi.workflow_runtimes.workflow_check.hygiene import (
     check_workflow_hygiene,
     find_stray_build_artifacts,
 )
-from forersi.workflow_runtimes.workspaces.change_ledger import (
-    WorkspaceChangeLedger,
-    compute_workspace_change_ledger,
-    run_git_query,
-)
 from forersi.workflow_runtimes.workspaces.provisioning import (
     acquire_git_worktree_lock,
     compute_workspace_fingerprint,
@@ -40,6 +35,7 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
     provision_workspace_checkout,
     remove_provisioned_workspace,
     resolve_git_common_dir,
+    resolve_git_head,
 )
 from forersi.workflow_runtimes.workspaces.reclamation import archive_pool_item_workspace
 
@@ -49,7 +45,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "archive_and_retire_candidate",
-    "compute_candidate_change_ledger",
     "discover_upstream_issues_paths",
     "enforce_worktree_cleanliness",
     "provision_candidate_git_worktree",
@@ -129,7 +124,9 @@ def resolve_git_repository_root(candidate_path: Path) -> Path:
     resolved = candidate_path.expanduser().resolve()
     if not resolved.exists():
         raise ToolError(f"Repository path does not exist: {resolved}")
-    if not (top := run_git_query(resolved, ["rev-parse", "--show-toplevel"]).strip()):
+    proc = _run_git(resolved, ["rev-parse", "--show-toplevel"])
+    top = proc.stdout.strip() if proc.returncode == 0 else ""
+    if not top:
         raise ToolError(f"`{resolved}` is not inside a Git repository.")
     return Path(top).resolve()
 
@@ -241,30 +238,14 @@ def resolve_worktree_base_revision(
     ):
         return rec
     parent = resolve_parent_worktree_path(workflow, worktree_base, candidate_item)
-    if (
-        parent
-        and (parent / ".git").exists()
-        and (sha := run_git_query(parent, ["rev-parse", "HEAD"]).strip())
-    ):
+    if parent and (parent / ".git").exists() and (sha := resolve_git_head(parent)):
         return sha
     if (
         workflow.checkpoint.repository_root
         and ((repo := Path(workflow.checkpoint.repository_root).resolve()) / ".git").exists()
     ):
-        return run_git_query(repo, ["rev-parse", "HEAD"]).strip() or None
+        return resolve_git_head(repo)
     return None
-
-
-def compute_candidate_change_ledger(
-    workflow: ForersiMaintainWorkflow, worktree_dir: Path, candidate_item: ExplorationItem
-) -> tuple[str | None, Path | None, WorkspaceChangeLedger]:
-    base_rev = resolve_worktree_base_revision(workflow, worktree_dir, candidate_item)
-    parent_wt = resolve_parent_worktree_path(workflow, worktree_dir, candidate_item)
-    return (
-        base_rev,
-        parent_wt,
-        compute_workspace_change_ledger(worktree_dir, base_directory=parent_wt, git_base=base_rev),
-    )
 
 
 def enforce_worktree_cleanliness(worktree_base: Path) -> None:

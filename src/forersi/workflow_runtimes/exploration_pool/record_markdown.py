@@ -49,16 +49,6 @@ _PROSE_KNOWLEDGE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_./:-])/?(?:[A-Za-z0-9_.:-]++/)*?(?:(?:runtime|local)/)?knowledge/"
     r"[A-Za-z0-9_-]++(?:/[A-Za-z0-9_-]++(?:\.[A-Za-z0-9_-]++)*+)++"
 )
-_KNOWLEDGE_DISPROOF_CUE_RE = re.compile(
-    r"(?:disprov|falsif|invalidat|contradict|outdated|supersed|counter-?evidence|"
-    r"refut(?:e[ds]?|ing)\s+(?:the\s+)?(?:card|claim|prior|assumption|premise|knowledge/|it\b|this\b)|"
-    r"(?:card|claim|prior|assumption|premise)\s+(?:is|was|were)\s+refuted|"
-    r"narrow(?:s|ed|ing)?\s+(?:the\s+)?(?:card|claim|scope|applicability|premise|assumption|boundary|knowledge/)|"
-    r"(?:card|claim|scope|applicability|premise|assumption)\s+(?:is|was|were|must\s+be|should\s+be)\s+narrowed|"
-    r"证伪|推翻|反证|不成立|失效|过时|"
-    r"收窄(?:了|该|此|原|旧)?\s*(?:卡|卡片|结论|前提|适用|范围|边界|knowledge/))",
-    re.IGNORECASE,
-)
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _FENCE_MARKER_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 _STRUCTURED_STATUS_LINE_RE = re.compile(
@@ -117,29 +107,23 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
         )
         record_ref(norm_path, explicit_disproved)
 
-    for text_block, allow_prose_disproof in (
-        (item.checker_conclusion or "", True),
-        (item.causal_notes, True),
-        (item.branch_stop_reason or "", True),
-        (item.analysis_summary or "", True),
-        (item.probe_summary, True),
-        (item.description, False),
+    for text_block in (
+        item.checker_conclusion or "",
+        item.causal_notes,
+        item.branch_stop_reason or "",
+        item.analysis_summary or "",
+        item.probe_summary,
+        item.description,
     ):
         if not text_block or "knowledge/" not in text_block.replace("\\", "/").lower():
             continue
         norm_block = text_block.replace("\\", "/")
-        for clause in re.split(r"[\n;；。]+|\.\s+", norm_block):
-            if "knowledge/" not in clause.lower():
-                continue
-            clause_disproved = allow_prose_disproof and bool(
-                _KNOWLEDGE_DISPROOF_CUE_RE.search(clause)
+        for match in _PROSE_KNOWLEDGE_PATH_RE.finditer(norm_block):
+            norm_path, explicit_disproved = normalize_knowledge_ref_entry(
+                match.group(0),
+                allow_bare_category=False,
             )
-            for match in _PROSE_KNOWLEDGE_PATH_RE.finditer(clause):
-                norm_path, explicit_disproved = normalize_knowledge_ref_entry(
-                    match.group(0),
-                    allow_bare_category=False,
-                )
-                record_ref(norm_path, explicit_disproved or clause_disproved)
+            record_ref(norm_path, explicit_disproved)
 
     return tuple((path, disproved_by_path[path]) for path in ordered)
 

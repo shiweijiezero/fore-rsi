@@ -43,7 +43,6 @@ from forersi.workflow_runtimes.coordinator_agent import (
     normalize_and_validate_team_allocations,
     record_task_submission_intent,
     resolve_coordinator_task_submission,
-    scrub_unauthorized_quota_switches,
 )
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import (
@@ -542,18 +541,9 @@ class SupervisorAgent(BaseAgent):
                 self.workflow.checkpoint.first_lap_hypothesis
             ) = None
         else:
-            from forersi.workflow_runtimes.monitoring.budget_pacing import (
-                compute_proportional_pacing,
-            )
-
             rev = self.workflow.task.current_task
             time_budget = rev.task_submission.constraints.time_budget if rev is not None else None
-            default_horizon = compute_proportional_pacing(
-                time_budget_seconds=time_budget,
-                elapsed_seconds=self.workflow.task.elapsed_seconds,
-                is_coupled_rsi=True,
-                configured_watchdog_default=1800,
-            ).outer_verification_horizon_seconds
+            default_horizon = min(1800, max(60, int(time_budget / 3))) if time_budget else 1800
             eff_horizon = max(
                 60,
                 int(
@@ -1166,13 +1156,9 @@ async def _validate_inner_submission(
     workflow: RsiDefaultWorkflow, inner_submission: TaskSubmission
 ) -> tuple[TaskSubmission, dict[str, list[AgentAllocation]]]:
     raw_roles = _zero_inner_watchdog_roles(inner_submission.agent_team.roles)
-    sub, scrubbed = scrub_unauthorized_quota_switches(
-        workflow,
-        inner_submission,
-        raw_roles,
-    )
+    sub = inner_submission
     scrubbed = normalize_and_validate_team_allocations(
-        workflow, scrubbed, error_prefix="Inner task declaration was not accepted"
+        workflow, raw_roles, error_prefix="Inner task declaration was not accepted"
     )
     scrubbed = _zero_inner_watchdog_roles(scrubbed)
     outer_rev = workflow.task.current_task

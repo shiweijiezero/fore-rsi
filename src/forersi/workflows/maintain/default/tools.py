@@ -38,18 +38,22 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.workspaces.change_ledger import run_git_query
-from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
+from forersi.workflow_runtimes.workspaces.change_summary import is_git_workspace_zero_diff
+from forersi.workflow_runtimes.workspaces.provisioning import (
+    compute_workspace_fingerprint,
+    resolve_git_head,
+    run_git,
+)
 from forersi.workflow_runtimes.workspaces.reclamation import provision_workspace_from_parent
 
 from .worktree import (
-    compute_candidate_change_ledger,
     enforce_worktree_cleanliness,
     provision_candidate_git_worktree,
     prune_upstream_issue_lines,
     remote_git_push_policy_env,
     require_maintenance_candidate_item,
     resolve_git_repository_root,
+    resolve_worktree_base_revision,
     slugify_candidate_name,
     sync_remote_git_push_policy,
 )
@@ -296,7 +300,7 @@ async def create_maintenance_candidate(
     actor_model = maintainer.agent_runtime.agent_config.model
 
     if wf.exploration_pool.is_empty():
-        sha = (await asyncio.to_thread(run_git_query, repo_root, ["rev-parse", "HEAD"])).strip()
+        sha = await asyncio.to_thread(resolve_git_head, repo_root)
         fp = (
             f"git:{sha}"
             if sha
@@ -376,13 +380,12 @@ async def create_maintenance_candidate(
             exclude_workspace=wt_dir,
         )
         if parent_snap is not None:
-            verified_sha = (
-                await asyncio.to_thread(
-                    run_git_query,
-                    wt_dir,
-                    ["rev-parse", "--verify", f"{parent_snap.commit_sha}^{{commit}}"],
-                )
-            ).strip()
+            verify_proc = await asyncio.to_thread(
+                run_git,
+                wt_dir,
+                ["rev-parse", "--verify", f"{parent_snap.commit_sha}^{{commit}}"],
+            )
+            verified_sha = verify_proc.stdout.strip() if verify_proc.returncode == 0 else ""
             if verified_sha:
                 reclaimed_parent_base_sha = verified_sha
     else:
@@ -410,10 +413,7 @@ async def create_maintenance_candidate(
         task_revision_number=rev.revision_number,
         record_entry=f"# Candidate #{next_id}: {submission.name}\n\n{submission.description}\n",
     )
-    base_sha = (
-        reclaimed_parent_base_sha
-        or (await asyncio.to_thread(run_git_query, wt_dir, ["rev-parse", "HEAD"])).strip()
-    )
+    base_sha = reclaimed_parent_base_sha or await asyncio.to_thread(resolve_git_head, wt_dir)
     if base_sha:
         wf.checkpoint.candidate_base_revisions[cid] = base_sha
     maintainer.active_candidate_id = wf.checkpoint.active_candidate_id = cid
@@ -475,7 +475,8 @@ def commit_maintenance_turn(
             if not cand.code_workspace_path or not Path(cand.code_workspace_path).is_dir():
                 raise ToolError(f"Candidate #{cid} worktree directory is missing on disk.")
             enforce_worktree_cleanliness(wt := Path(cand.code_workspace_path).resolve())
-            if not compute_candidate_change_ledger(wf, wt, cand)[2].has_code_or_doc_changes:
+            base_rev = resolve_worktree_base_revision(wf, wt, cand)
+            if is_git_workspace_zero_diff(wt, diff_ref=base_rev or "HEAD"):
                 raise ToolError(
                     f"Candidate #{cid} has zero Git diff; verify changes in the isolated worktree or retire the candidate."
                 )

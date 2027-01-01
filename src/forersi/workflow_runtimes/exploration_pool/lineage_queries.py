@@ -488,7 +488,6 @@ def build_comparison_catalog(
 
 WATCHDOG_RESPAWN_STOP_PREFIX = "Watchdog circuit-breaker respawn:"
 SUPERSEDED_STOP_PREFIX = "Superseded by #"
-_SUBSTANTIVE_LOCAL_WORK_SECONDS = 300
 _ADMIN_LOCAL_RETIRE_PREFIXES: tuple[str, ...] = (
     "Retired locally after ",
     "Retired deterministically without cross-family continuation",
@@ -514,7 +513,7 @@ def _is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
 
 
 def _has_local_probe_disproof(item: ExplorationItem) -> bool:
-    """Return `True` when a zero-hardware retired node executed a real local probe or substantive work."""
+    """Return `True` when a zero-hardware retired node recorded real local-probe or artifact evidence."""
     if not _is_zero_hardware_local_retirement(item):
         return False
     if _is_superseded_zero_hw_draft(item):
@@ -522,26 +521,18 @@ def _has_local_probe_disproof(item: ExplorationItem) -> bool:
     stop_reason = (item.branch_stop_reason or "").strip()
     if stop_reason.startswith(_ADMIN_LOCAL_RETIRE_PREFIXES):
         return False
-    if (
+    return bool(
         item.probe_command.strip()
         or item.probe_summary.strip()
         or item.causal_notes.strip()
         or item.knowledge_refs
-    ):
-        return True
-    duration_secs = item.node_duration_seconds()
-    return duration_secs is not None and duration_secs >= _SUBSTANTIVE_LOCAL_WORK_SECONDS
+        or item.profile_paths
+        or any(rec.artifacts for rec in item.experiment_results)
+    )
 
 
 def is_unprobed_draft_retirement(item: ExplorationItem) -> bool:
-    """Return `True` strictly for zero-hardware `retired` nodes lacking local-probe evidence or substantive work.
-
-    Separates throwaway/cancelled empty drafts, queue deduplications (`Superseded by #...`), and
-    administrative harness/family aborts from real local-probe falsifications (`has_experiment=False`
-    backed by `probe_command`, `probe_summary`, `causal_notes`, `knowledge_refs`, or `>= 300s` of
-    active exploration work) so substantive local disproofs count normally toward external-reference
-    lag, `Watchdog` settled batches, and `sidecar-knowledge-live` curation.
-    """
+    """Return `True` strictly for zero-hardware `retired` nodes lacking local-probe or artifact evidence."""
     if item.checker_name is not None:
         return False
     return _is_zero_hardware_local_retirement(item) and not _has_local_probe_disproof(item)

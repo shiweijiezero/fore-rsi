@@ -39,7 +39,6 @@ from .tools import (
 )
 from .worktree import (
     archive_and_retire_candidate,
-    compute_candidate_change_ledger,
     discover_upstream_issues_paths,
     reset_maintenance_worktree_to_base,
     resolve_parent_worktree_path,
@@ -510,9 +509,6 @@ async def run_blind_check(
             if candidate.code_workspace_path and Path(candidate.code_workspace_path).is_dir()
             else repo_root
         )
-        _, _, ledger = await asyncio.to_thread(
-            compute_candidate_change_ledger, workflow, audit_base, candidate
-        )
         author_claim_path: Path | None = None
         cleaned_summary = (decision.analysis_summary or "").strip()
         cleaned_stop_claim = (decision.confirmed_stop_condition or "").strip()
@@ -547,7 +543,6 @@ async def run_blind_check(
         )
         ctx = {
             **_shared_prompt_ctx(workflow, revision, principle_root=audit_base),
-            "change_ledger_headline": ledger.format_headline(),
             "candidate": candidate,
             "worktree_path": str(audit_base),
             "is_finish": decision.action == "finish",

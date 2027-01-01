@@ -22,7 +22,7 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
-from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.handoffs.roster import (
     KERNEL_INFERENCE_OR_RSI_KEYWORDS,
@@ -73,8 +73,6 @@ __all__ = [
 
 ATTACHED_SIDECAR_NAME = "sidecar-checker"
 REVIEW_DURATIONS_FILENAME = "review_durations.jsonl"
-FAST_DECISION_SECONDS_THRESHOLD = 45.0
-FAST_DECISION_DRIFT_STREAK = 3
 
 
 class AttachedCheckerSidecar:
@@ -103,7 +101,6 @@ class AttachedCheckerSidecar:
         ) = None
         self._initial_sync_done = False
         self.verification_seq = 0
-        self.fast_decision_streak = 0
         self._active_reviews = 0
         self._active_review_ids: set[str] = set()
         self._inflight_spot_checks: dict[str, asyncio.Task[None]] = {}
@@ -688,78 +685,36 @@ class AttachedCheckerSidecar:
                         steer=True,
                     )
                 return
+            retire_fn = getattr(self.parent, "retire_active_node", None)
+            if callable(retire_fn):
+                await retire_fn(
+                    exploration_id,
+                    reason=verdict.reason,
+                    sender=checker_name,
+                )
+                return
+            explorers = getattr(self.parent, "explorers", None)
+            driver_retire_fn = (
+                getattr(explorers, "retire_active_node", None) if explorers is not None else None
+            )
+            if callable(driver_retire_fn):
+                await driver_retire_fn(
+                    exploration_id,
+                    reason=verdict.reason,
+                    sender=checker_name,
+                )
+                return
             pool = self.parent.exploration_pool
             with suppress(FileNotFoundError):
                 live_item = pool.get(exploration_id)
                 if live_item.status in ("exploring", "queued_for_experiment", "experimenting"):
-                    stop_reason = f"Spot-check retirement ({checker_name}): {verdict.reason}"
                     pool.update(
                         exploration_id,
                         status="retired",
-                        branch_stop_reason=stop_reason,
+                        branch_stop_reason=f"Spot-check retirement ({checker_name}): {verdict.reason}",
                         checker_conclusion=f"Spot-check retired: {verdict.reason}",
                         checker_name=checker_name,
                     )
-                    experiments = getattr(self.parent, "experiments", None)
-                    if experiments is not None:
-                        experiments.remove_from_queue(exploration_id)
-                    notice = (
-                        f"Node #{exploration_id} was retired by independent Checker spot-check: "
-                        f"{verdict.reason}. Move on to a fresh direction."
-                    )
-                    explorers = getattr(self.parent, "explorers", None)
-                    matched_slots = [
-                        slot
-                        for slot in tuple(getattr(explorers, "slots", ()) or ())
-                        if getattr(slot, "active_item_id", None) == exploration_id
-                    ]
-                    if matched_slots and explorers is not None:
-                        for slot in matched_slots:
-                            slot_agent = getattr(slot, "agent", None)
-                            mid_turn = (
-                                slot_agent is not None
-                                and not slot_agent.agent_runtime.closed
-                                and (
-                                    slot_agent.state == AgentState.RUNNING
-                                    or slot_agent.foreground_turn_lock.locked()
-                                    or bool(getattr(slot_agent.agent_runtime, "turn_active", False))
-                                )
-                            )
-                            if mid_turn:
-                                await self.parent.deliver_agent_notice(
-                                    slot_agent,
-                                    notice,
-                                    sender=checker_name,
-                                    steer=True,
-                                )
-                            else:
-                                lock_fn = getattr(explorers, "_slot_lock", None)
-                                release_fn = getattr(
-                                    explorers, "_release_slot_if_active_item_settled", None
-                                )
-                                if callable(lock_fn) and callable(release_fn):
-                                    async with lock_fn(slot.slot_index):
-                                        release_fn(slot, default_feedback=notice)
-                                elif callable(release_fn):
-                                    release_fn(slot, default_feedback=notice)
-                                if slot_agent is not None and not slot_agent.agent_runtime.closed:
-                                    await self.parent.deliver_agent_notice(
-                                        slot_agent,
-                                        notice,
-                                        sender=checker_name,
-                                        steer=False,
-                                    )
-                        if callable(wake_fn := getattr(explorers, "wake_all", None)):
-                            wake_fn()
-                    else:
-                        target_agent = self._resolve_active_explorer_for_node(exploration_id)
-                        if target_agent is not None and not target_agent.agent_runtime.closed:
-                            await self.parent.deliver_agent_notice(
-                                target_agent,
-                                notice,
-                                sender=checker_name,
-                                steer=True,
-                            )
                     self.parent.notify_knowledge_curation_progress()
                     self.parent.request_workspace_reclamation()
                     self.parent.request_report_refresh()
@@ -1103,7 +1058,7 @@ class AttachedCheckerSidecar:
         *,
         queue_wait_seconds: float = 0.0,
     ) -> None:
-        """Append `review_durations.jsonl` and alert Watchdog on fast rubber-stamp streaks."""
+        """Append `review_durations.jsonl` telemetry for completed blind Checker reviews."""
         sub_wf = self.subworkflow
         if sub_wf is None:
             return
@@ -1129,32 +1084,6 @@ class AttachedCheckerSidecar:
                 handle.write(json.dumps(row) + "\n")
         except OSError as error:
             logger.warning("Failed to append Checker review duration to {}: {}", log_path, error)
-
-        spec_by_id = {s.exploration_id: s for s in specs}
-        all_expected_fast_zero_diff = all(
-            (spec := spec_by_id.get(v.exploration_item_id)) is not None
-            and spec.is_zero_code_diff
-            and v.outcome in ("reference", "retire")
-            for v in non_base
-        )
-        all_rubber_stampable = all(v.outcome in ("mature", "reference", "retire") for v in non_base)
-        if (
-            not all_expected_fast_zero_diff
-            and all_rubber_stampable
-            and elapsed_seconds < FAST_DECISION_SECONDS_THRESHOLD
-        ):
-            self.fast_decision_streak += 1
-            if self.fast_decision_streak >= FAST_DECISION_DRIFT_STREAK:
-                notify_fn = getattr(self.parent, "request_watchdog_review", None)
-                if callable(notify_fn):
-                    notify_fn(
-                        f"Checker settled {self.fast_decision_streak} reviews in a row under "
-                        f"{FAST_DECISION_SECONDS_THRESHOLD:.0f}s; spot-check recently accepted "
-                        "and retired nodes against raw artifacts.",
-                        urgent=True,
-                    )
-        elif not all_expected_fast_zero_diff:
-            self.fast_decision_streak = 0
 
 
 def _is_kernel_inference_or_rsi_task(

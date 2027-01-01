@@ -13,12 +13,12 @@ budget cap, or Checker-confirmed stop condition via `wait_for_stop()`.
 import asyncio
 import json
 import math
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from subprocess import CalledProcessError
 from time import monotonic, time
-from typing import TYPE_CHECKING, Annotated, Any, Self
+from typing import TYPE_CHECKING, Annotated
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
@@ -44,14 +44,11 @@ from forersi.utils.paths import (
 )
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task_state import (
-    CADENCE_CONSTRAINT_FIELDS,
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
-    DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
     REFERENCE_LANDMARKS_FILENAME,
-    TASK_CADENCE_REVISIONS_FILENAME,
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
     TASK_STOP_FILENAME,
@@ -68,7 +65,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     parse_task_budgets,
     read_reference_landmarks,
     read_task_budgets,
-    read_task_cadence_revisions,
     read_task_stop,
     resolve_exploration_cadence_policy,
     write_discovered_landmarks,
@@ -87,7 +83,6 @@ __all__ = [
     "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
-    "DEFAULT_WATCHDOG_REFLECTION_INTERVAL",
     "REFERENCE_LANDMARKS_FILENAME",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
@@ -241,23 +236,10 @@ class TaskConstraints(BaseModel):
     knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] | None = Field(
         default=None,
         description=(
-            "Optional number of newly settled empirical exploration nodes between background "
-            "`sidecar-knowledge-live` curation waves into `<session>/knowledge/`. Omit (leave "
-            "`null`) by default so `ProportionalPacingSnapshot` continuously scales curation "
-            "stride (`2..max(6, explorer_slots)`), opening-scout scope (`1..3` cards), and "
-            "knowledge spend headroom to `time_budget` and evaluation speed without silencing "
-            "the knowledge sidecar. Set to `0` only when the user explicitly requests disabling "
-            "automatic live knowledge curation and opening scouting (instant `is_disproved=True` "
-            "card repair still runs), or set an explicit positive integer when requested."
-        ),
-    )
-    watchdog_reflection_interval: Annotated[int, Field(strict=True, ge=0)] = Field(
-        default=DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
-        description=(
-            "Number of Watchdog (or outer Supervisor) check-ins between full-owner strategic "
-            "reflections (`review_number % watchdog_reflection_interval == 0`; defaults to `5`; "
-            "set to `0` on short fast-iteration sprints to keep lean incremental circuit-breaker "
-            "check-ins active without extra strategic reflection overhead)."
+            "Optional live knowledge curation setting for `sidecar-knowledge-live`. Omit (`null`) "
+            "for the default 3-way semantic wakes (`#0` opening pioneer, direct messages, and calm "
+            "periodic digests), or set to `0` only when the user explicitly requests disabling "
+            "automatic live knowledge curation."
         ),
     )
     checker_spot_check_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
@@ -291,19 +273,6 @@ class TaskConstraints(BaseModel):
             )
         return merged
 
-    def model_copy(
-        self,
-        *,
-        update: Mapping[str, Any] | None = None,
-        deep: bool = False,
-    ) -> Self:
-        """Track only explicitly updated cadence fields across `model_copy(update=...)` revisions."""
-        copied = super().model_copy(update=update, deep=deep)
-        if update is not None:
-            untouched_cadence = {f for f in CADENCE_CONSTRAINT_FIELDS if f not in update}
-            copied.__pydantic_fields_set__ = copied.__pydantic_fields_set__ - untouched_cadence
-        return copied
-
 
 class AgentTeam(BaseModel):
     """Role model/quota allocations, auto-compaction trigger policy, Watchdog cadence, and team guidance."""
@@ -320,20 +289,9 @@ class AgentTeam(BaseModel):
     watchdog_interval_seconds: PositiveInt | None = Field(
         default=DEFAULT_WATCHDOG_INTERVAL_SECONDS,
         description=(
-            "Seconds between Watchdog progress reviews. Omit (or leave at default 1800) so the "
-            "runtime continuously scales Watchdog cadence and pre-baseline cold-start silence to "
-            "`time_budget` and live overhead share via `ProportionalPacingSnapshot`; set a custom "
-            "positive integer only when the operator explicitly requested a baseline check-in "
-            "interval (pre-`#0` cold-start floor and smooth overhead dilation still protect short "
-            "or oversight-heavy runs), or null only when Watchdog is disabled or paused with quota 0."
-        ),
-    )
-    elastic_slots: Annotated[bool, Field(strict=True)] | None = Field(
-        default=None,
-        description=(
-            "Default across team roles for whether members passively awaiting queued or running "
-            "downstream work may open elastic slots up to `2 * quota` (per-role `AgentAllocation.elastic_slots` "
-            "overrides this; defaults to workflow config `--elastic-slots`, `false` when omitted or null)."
+            "Default patrol interval in seconds when Watchdog omits `next_check_after_seconds` "
+            "(defaults to 1800, or `min(1800, max(60, int(time_budget / 3)))` when `time_budget` "
+            "is set; set null when Watchdog is disabled with quota 0)."
         ),
     )
     team_comments: list[str]
@@ -473,7 +431,6 @@ class Task:
         task_submission: TaskSubmission,
         *,
         allow_clear_stop: bool = False,
-        explicit_cadence_fields: Collection[str] = (),
         force_new_revision: bool = False,
     ) -> TaskRevision:
         """Validate intake state, persist a new revision if changed, and wake revision observers.
@@ -484,10 +441,9 @@ class Task:
             [intake closed]                              --> raise ValueError
             [time/token/cost budget already exhausted]   --> raise ValueError with accumulated usage
             [task stopped & !allow_clear]                --> raise ValueError
-            [identical to current & live & no override]  --> return `current_task` (idempotent replay)
+            [identical to current & live]                --> return `current_task` (idempotent replay)
             [first, modified, or unstopped]              --> clear `runtime/task/stop.json` if needed
                                                          --> write `runtime/task/revision_<N>.json`
-                                                         --> stamp `runtime/task/cadence_revisions.json`
                                                          --> start active clock (when `auto_start_clock`)
                                                          --> append revision & wake observers
         """
@@ -516,37 +472,20 @@ class Task:
                 f"Session estimated cost has already reached ${bound}; increase "
                 f"constraints.cost_budget above {bound} or set it to null to continue."
             )
-        cadence_fields = frozenset(
-            f for f in explicit_cadence_fields if f in CADENCE_CONSTRAINT_FIELDS
-        )
         self.directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         with exclusive_file_lock(self.directory / ".task-revision.lock"):
             self.reload_external_revisions()
             current = self.current_task
-            overrides_active_on_explicit = False
-            if current is not None and cadence_fields:
-                active_pol = resolve_exploration_cadence_policy(
-                    self.session_directory,
-                    revision_payload=current.task_submission.model_dump(mode="json"),
-                    revision_number=current.revision_number,
-                )
-                overrides_active_on_explicit = active_pol.has_overrides or any(
-                    getattr(active_pol, f) != getattr(task_submission.constraints, f)
-                    for f in cadence_fields
-                )
             if (
                 current is not None
                 and not had_stop
                 and not force_new_revision
-                and not overrides_active_on_explicit
                 and current.task_submission == task_submission
             ):
                 return current
             if had_stop:
                 self.clear_stop()
             revision = self.write_task_revision(len(self.task_revisions) + 1, task_submission)
-            if cadence_fields:
-                self._record_explicit_cadence_revisions(revision.revision_number, cadence_fields)
             self.task_revisions.append(revision)
         if self.auto_start_clock:
             self.start_clock()
@@ -557,13 +496,11 @@ class Task:
     def update_runtime_preferences(
         self,
         *,
-        elastic_slots: bool | None = None,
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
         max_concurrent_direction_selections: int | None = None,
         knowledge_curation_interval: int | None = None,
         clear_knowledge_curation_interval: bool = False,
-        watchdog_reflection_interval: int | None = None,
         team_roles: Mapping[str, Sequence[AgentAllocation]] | None = None,
         time_budget: float | None = None,
         cost_budget: float | None = None,
@@ -580,7 +517,6 @@ class Task:
             if current is None or self.submissions_closed:
                 return current
             constraint_updates: dict[str, object] = {}
-            explicit_cadence: list[str] = []
             current_constraints = current.task_submission.constraints
             active_policy = resolve_exploration_cadence_policy(self.session_directory)
             if add_time_budget_seconds is not None:
@@ -628,7 +564,6 @@ class Task:
                     or active_policy.max_inflight_syntheses != clean_max
                 ):
                     constraint_updates["max_inflight_syntheses"] = clean_max
-                    explicit_cadence.append("max_inflight_syntheses")
             if min_non_merge_nodes_between_syntheses is not None:
                 clean_gap = int(min_non_merge_nodes_between_syntheses)
                 if clean_gap < 0:
@@ -638,7 +573,6 @@ class Task:
                     or active_policy.min_non_merge_nodes_between_syntheses != clean_gap
                 ):
                     constraint_updates["min_non_merge_nodes_between_syntheses"] = clean_gap
-                    explicit_cadence.append("min_non_merge_nodes_between_syntheses")
             if max_concurrent_direction_selections is not None:
                 clean_dir = int(max_concurrent_direction_selections)
                 if clean_dir < 1:
@@ -648,7 +582,6 @@ class Task:
                     or active_policy.max_concurrent_direction_selections != clean_dir
                 ):
                     constraint_updates["max_concurrent_direction_selections"] = clean_dir
-                    explicit_cadence.append("max_concurrent_direction_selections")
             if clear_knowledge_curation_interval and knowledge_curation_interval is not None:
                 raise ValueError(
                     "Cannot pass both `knowledge_curation_interval` and `clear_knowledge_curation_interval=True`."
@@ -659,7 +592,6 @@ class Task:
                     or active_policy.has_overrides
                 ):
                     constraint_updates["knowledge_curation_interval"] = None
-                    explicit_cadence.append("knowledge_curation_interval")
             elif knowledge_curation_interval is not None:
                 clean_kb_interval = int(knowledge_curation_interval)
                 if clean_kb_interval < 0:
@@ -669,27 +601,11 @@ class Task:
                     or active_policy.knowledge_curation_interval != clean_kb_interval
                 ):
                     constraint_updates["knowledge_curation_interval"] = clean_kb_interval
-                    explicit_cadence.append("knowledge_curation_interval")
-            if watchdog_reflection_interval is not None:
-                clean_wd_interval = int(watchdog_reflection_interval)
-                if clean_wd_interval < 0:
-                    raise ValueError("`watchdog_reflection_interval` must be >= 0.")
-                if (
-                    current_constraints.watchdog_reflection_interval != clean_wd_interval
-                    or active_policy.watchdog_reflection_interval != clean_wd_interval
-                ):
-                    constraint_updates["watchdog_reflection_interval"] = clean_wd_interval
-                    explicit_cadence.append("watchdog_reflection_interval")
 
             updates: dict[str, object] = {}
             if constraint_updates:
                 updates["constraints"] = current_constraints.model_copy(update=constraint_updates)
             team_updates: dict[str, object] = {}
-            if (
-                elastic_slots is not None
-                and current.task_submission.agent_team.elastic_slots != elastic_slots
-            ):
-                team_updates["elastic_slots"] = elastic_slots
             if team_roles:
                 merged_roles = {
                     rname: list(rallocs)
@@ -714,8 +630,6 @@ class Task:
                 len(self.task_revisions) + 1,
                 current.task_submission.model_copy(update=updates),
             )
-            if explicit_cadence:
-                self._record_explicit_cadence_revisions(revision.revision_number, explicit_cadence)
             self.task_revisions.append(revision)
             if (
                 clear_stop_if_extended
@@ -1297,27 +1211,6 @@ class Task:
             task_submission=task_submission,
         )
 
-    def _record_explicit_cadence_revisions(
-        self,
-        revision_number: int,
-        fields: Iterable[str],
-    ) -> None:
-        """Persist explicit `Coordinator` or preference cadence revision numbers to `cadence_revisions.json`."""
-        existing = read_task_cadence_revisions(self.session_directory)
-        changed = False
-        for field_name in fields:
-            if (
-                field_name in CADENCE_CONSTRAINT_FIELDS
-                and existing.get(field_name) != revision_number
-            ):
-                existing[field_name] = revision_number
-                changed = True
-        if changed:
-            write_private_text(
-                self.directory / TASK_CADENCE_REVISIONS_FILENAME,
-                json.dumps(existing, indent=2) + "\n",
-            )
-
 
 async def check_team_backends_ready(
     workflow: "BaseWorkflow",
@@ -1360,7 +1253,6 @@ async def check_team_backends_ready(
     }
     installed_harnesses: set[str] = set()
     is_top_level_workflow = getattr(workflow, "attached_parent", None) is None
-    operator_text: str | None = None
     entry_harness = canonical_harness_name(
         workflow.config.harness or workflow.default_agent_config.harness
     )
@@ -1395,24 +1287,6 @@ async def check_team_backends_ready(
             is_non_oauth_session_auth,
             summarize_session_oauth_pool_health,
         )
-        from forersi.workflow_runtimes.handoffs.roster import is_opus_model
-
-        if is_opus_model(model) and not is_opus_model(entry_model):
-            if operator_text is None:
-                from forersi.workflow_runtimes.coordinator_agent import extract_operator_raw_texts
-                from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
-
-                operator_text = (
-                    extract_operator_raw_texts(workflow)
-                    if isinstance(workflow, TaskPoolWorkflow)
-                    else ""
-                )
-            if "opus" not in operator_text:
-                return (
-                    f"model {model!r} is an Opus tier model, which is disabled by default unless "
-                    "explicitly requested by the user via `--model` or task instructions. "
-                    "Assign a healthy non-Opus model instead."
-                )
 
         target_family = classify_harness_model_quota_family(target_harness, model)
         auth_snap = describe_session_auth(

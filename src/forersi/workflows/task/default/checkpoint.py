@@ -69,8 +69,6 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     min_non_merge_nodes_between_syntheses_override: int | None = None
     max_concurrent_direction_selections_override: int | None = None
     knowledge_curation_interval_override: int | None = None
-    watchdog_reflection_interval_override: int | None = None
-    exploration_policy_revision: int = 0
     requested_directions: list[str] = Field(default_factory=list)
     experimenter_env_ready: bool = False
     explorer_pool_agents: list[str] = Field(default_factory=list)

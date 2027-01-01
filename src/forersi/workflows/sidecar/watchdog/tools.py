@@ -269,7 +269,7 @@ class WatchdogDecision(BaseModel):
         default=None,
         ge=MIN_PATROL_INTERVAL_SECONDS,
         le=MAX_PATROL_INTERVAL_SECONDS,
-        description="Gentle patrol interval in seconds until the next scheduled check-in (60-1800s).",
+        description="Gentle patrol interval in seconds until the next scheduled check-in (60-3600s).",
     )
 
     @property

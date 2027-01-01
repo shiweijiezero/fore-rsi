@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import sqlite3
 import sys
 from collections.abc import Coroutine, Mapping, Sequence
@@ -34,9 +33,6 @@ from forersi.agent_runtimes.usage.store import (
 )
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.sessions.location import (
-    read_session_workflow_record,
-)
 from forersi.utils.paths import remove_directory_tree
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
@@ -482,103 +478,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
 
     def is_greenfield_task(self) -> bool:
-        """Return `True` when the task's working directory has no pre-existing baseline codebase.
-
-        Checks the real launch `working_directory` (never the isolated empty `agent_working_directory`),
-        excludes ForeRSI outputs/caches and `--task` file itself, and returns `False` when `--reference`
-        sessions, existing external repo env paths, or remote Git/SSH codebase URLs are declared.
-        """
-        if self.reference_sessions:
-            return False
-        record = read_session_workflow_record(self.session_directory) or {}
-        raw_wd = record.get("working_directory")
-        root_wd = (
-            Path(raw_wd.strip()).expanduser().resolve()
-            if isinstance(raw_wd, str) and raw_wd.strip()
-            else self.working_directory
-        )
-        if root_wd is None or not root_wd.is_dir():
-            return False
-
-        task_file_resolved: Path | None = None
-        if self.config.task is not None:
-            with suppress(OSError, ValueError):
-                task_file_resolved = Path(self.config.task).expanduser().resolve()
-
-        ignored = {
-            ".git",
-            ".gitignore",
-            ".ds_store",
-            "readme.md",
-            "readme.txt",
-            "license",
-            "license.md",
-            "license.txt",
-            "outputs",
-            "cache",
-            "tmp",
-        }
-        session_root = self.session_directory.resolve()
-        cache_root = self.shared_cache.root.resolve()
-        with suppress(OSError):
-            for entry in root_wd.iterdir():
-                if entry.name.lower() in ignored or entry.name.startswith("."):
-                    continue
-                resolved_entry = entry.resolve()
-                if task_file_resolved is not None and resolved_entry == task_file_resolved:
-                    continue
-                if session_root.is_relative_to(resolved_entry) or cache_root.is_relative_to(
-                    resolved_entry
-                ):
-                    continue
-                return False
-
-        # Guard against brownfield tasks whose codebase lives remotely (Git/SSH URL or external repo env path).
-        repo_env_key_tokens = (
-            "repo",
-            "codebase",
-            "project",
-            "source",
-            "src",
-            "workspace",
-            "work_dir",
-            "target_dir",
-        )
-        rev = self.task.current_task
-        if rev is not None:
-            for env_key, env_val in rev.task_submission.environment_variables.items():
-                if not (isinstance(env_val, str) and env_val.strip()):
-                    continue
-                with suppress(OSError, ValueError):
-                    env_path = Path(env_val.strip()).expanduser().resolve()
-                    if (
-                        not env_path.is_dir()
-                        or env_path.is_relative_to(session_root)
-                        or env_path.is_relative_to(cache_root)
-                    ):
-                        continue
-                    key_low = str(env_key).lower()
-                    if (env_path / ".git").exists() or any(
-                        tok in key_low for tok in repo_env_key_tokens
-                    ):
-                        return False
-        text_blobs: list[str] = []
-        if rev is not None:
-            text_blobs.append(rev.task_submission.goal)
-            text_blobs.extend(rev.task_submission.task_comments)
-        elif task_file_resolved is not None and task_file_resolved.is_file():
-            with suppress(OSError, UnicodeError):
-                text_blobs.append(task_file_resolved.read_text(encoding="utf-8", errors="ignore"))
-        combined_low = "\n".join(text_blobs).lower()
-        return not (
-            re.search(
-                r"(?:\bgit\s+clone\b|\bgit@[^\s]+|\bssh://[^\s]+|\S+\.git\b|"
-                r"\b(?:clone|checkout|fork|pull|optimize|modify|fix|debug|benchmark)\b"
-                r"[^.\n]{0,80}https?://(?:github|gitlab)\.com/)",
-                combined_low,
-            )
-            is not None
-        )
+        return False  # Removed at merge with Tier-1A
 
     async def finalize_run_outcome(self) -> Literal[WorkflowState.STOPPED] | None:
         """Settle terminal stop vs resumable pause vs natural completion on exit."""
@@ -773,7 +673,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "min_non_merge_nodes_between_syntheses",
                 "max_concurrent_direction_selections",
                 "knowledge_curation_interval",
-                "watchdog_reflection_interval",
             ),
             previous=previous,
             current=current,
@@ -787,15 +686,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         min_non_merge_nodes_between_syntheses: int | None = None,
         max_concurrent_direction_selections: int | None = None,
         knowledge_curation_interval: int | None = None,
-        watchdog_reflection_interval: int | None = None,
     ) -> dict[str, int]:
-        """Atomically persist Watchdog-tuned synthesis, direction concurrency, knowledge, and reflection cadence overrides."""
+        """Atomically persist Watchdog-tuned synthesis, direction concurrency, and knowledge cadence overrides."""
         applied = self._apply_watchdog_cadence_overrides(
             max_inflight_syntheses=max_inflight_syntheses,
             min_non_merge_nodes_between_syntheses=min_non_merge_nodes_between_syntheses,
             max_concurrent_direction_selections=max_concurrent_direction_selections,
             knowledge_curation_interval=knowledge_curation_interval,
-            watchdog_reflection_interval=watchdog_reflection_interval,
             persist_synthesis_fields=True,
         )
         if applied:
@@ -803,6 +700,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.explorers.wake_all()
             self.request_report_refresh()
         return applied
+
+    async def retire_active_node(
+        self,
+        exploration_id: str,
+        *,
+        reason: str,
+        sender: str,
+    ) -> bool:
+        """Single-owner retirement for an active exploration node (e.g. from Checker spot-check)."""
+        return await self.explorers.retire_active_node(
+            exploration_id,
+            reason=reason,
+            sender=sender,
+        )
 
     def on_coordinator_resumed(self) -> None:
         """Wake `Explorer` and `Experimenter` pools after `Coordinator.resume_workflow`."""
@@ -2187,7 +2098,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
             "max_concurrent_direction_selections": policy.max_concurrent_direction_selections,
             "knowledge_curation_interval": policy.knowledge_curation_interval,
-            "watchdog_reflection_interval": policy.watchdog_reflection_interval,
         }
 
     def render_role_prompt(
