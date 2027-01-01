@@ -15,7 +15,7 @@ import sys
 import sysconfig
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import suppress
 from functools import cache
 from importlib.metadata import PackageNotFoundError, distribution
@@ -467,6 +467,8 @@ def can_subscribe_terminal_events(session: str) -> bool:
 async def subscribe_terminal_events(
     session: str,
     subscriptions: Sequence[Mapping[str, object]],
+    *,
+    on_ready: Callable[[], None] | None = None,
 ) -> AsyncIterator[dict[str, object]]:
     """Stream real-time `SubscriptionEventEnvelope` dicts from `herdr.sock` `events.subscribe`."""
     if not can_subscribe_terminal_events(session):
@@ -498,6 +500,7 @@ async def subscribe_terminal_events(
             process.stdin.write(payload.encode("utf-8", errors="replace"))
             await process.stdin.drain()
             process.stdin.close()
+            ready_fired = False
             while True:
                 raw_line = await read_stream_line(
                     process.stdout, max_line_bytes=MAX_RPC_REQUEST_BYTES
@@ -505,7 +508,18 @@ async def subscribe_terminal_events(
                 if not raw_line:
                     break
                 parsed = json.loads(raw_line)
-                if isinstance(parsed, dict) and "event" in parsed:
+                if not isinstance(parsed, dict):
+                    continue
+                if not ready_fired and "result" in parsed:
+                    ready_fired = True
+                    if on_ready is not None:
+                        on_ready()
+                    continue
+                if "event" in parsed:
+                    if not ready_fired:
+                        ready_fired = True
+                        if on_ready is not None:
+                            on_ready()
                     yield parsed
         finally:
             if process.returncode is None:
@@ -527,6 +541,8 @@ async def subscribe_terminal_events(
             {"subscriptions": [dict(entry) for entry in subscriptions]},
             timeout=DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS,
         )
+        if on_ready is not None:
+            on_ready()
         while True:
             raw_line = await read_stream_line(reader, max_line_bytes=MAX_RPC_REQUEST_BYTES)
             if not raw_line:

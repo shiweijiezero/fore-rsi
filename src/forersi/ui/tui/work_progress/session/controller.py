@@ -71,6 +71,7 @@ class SessionControlPlane:
         self.ui_package_mtime_ns = 0
 
         self.stopping_mode: Literal["pause", "finish"] | None = None
+        self.stopping_mode_set_at = 0.0
         self.resuming_session = False
         self.published_sidebar_digest: str | None = None
         self.last_pause_toast_at = 0.0
@@ -147,23 +148,39 @@ class SessionControlPlane:
             return pause_diagnostic.toast
         return None
 
+    def set_optimistic_stopping_mode(self, mode: Literal["pause", "finish"] | None) -> None:
+        """Record an optimistic stopping state with timestamp for bounded 4.5s timeout fallback."""
+        self.stopping_mode = mode
+        self.stopping_mode_set_at = time.monotonic() if mode is not None else 0.0
+
     def reconcile_stopping_mode(
         self,
         *,
         root_workflow_state: WorkflowState | None,
         root_task_stop: TaskStop | None,
         root_stopping_mode: Literal["pause", "finish"] | None,
+        root_ssh_disconnect_error: str | None = None,
     ) -> bool:
         """Clear local `stopping_mode` once the root workflow reaches its target stopped state."""
-        if (self.stopping_mode == "pause" and root_workflow_state != WorkflowState.RUNNING) or (
-            self.stopping_mode == "finish"
-            and (
-                (root_task_stop is not None and not root_task_stop.is_budget_limit)
-                or root_workflow_state in (WorkflowState.COMPLETED, WorkflowState.FAILED)
-                or (root_workflow_state != WorkflowState.RUNNING and root_stopping_mode is None)
+        if self.stopping_mode is not None and (
+            (self.stopping_mode == "pause" and root_workflow_state != WorkflowState.RUNNING)
+            or (
+                self.stopping_mode == "finish"
+                and (
+                    (root_task_stop is not None and not root_task_stop.is_budget_limit)
+                    or root_workflow_state in (WorkflowState.COMPLETED, WorkflowState.FAILED)
+                    or (root_workflow_state != WorkflowState.RUNNING and root_stopping_mode is None)
+                )
+            )
+            or bool(root_ssh_disconnect_error)
+            or (
+                root_stopping_mode is None
+                and root_workflow_state == WorkflowState.RUNNING
+                and self.stopping_mode_set_at > 0.0
+                and (time.monotonic() - self.stopping_mode_set_at) >= 4.5
             )
         ):
-            self.stopping_mode = None
+            self.set_optimistic_stopping_mode(None)
             return True
         return False
 

@@ -30,6 +30,7 @@ from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import UiLanguage, read_ui_language, ui_language_path
 from forersi.reporting import ComparisonKey, MeasuredBaseline, Observation
 from forersi.sessions.controls import terminate_root_session
+from forersi.sessions.host import cancel_lazy_pane_hydration, mount_saved_member_panes
 from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.ui.tui.work_progress.budget.modal import BudgetHarnessModal, BudgetModalOutcome
 from forersi.ui.tui.work_progress.graphs.agent_team_graph import AgentTeamGraph
@@ -107,7 +108,11 @@ from forersi.ui.tui.work_progress.session.resource_status import (
     InnerExperimentPulse,
     ResourceTelemetrySnapshot,
 )
-from forersi.ui.tui.work_progress.session.subworkflows import InnerSessionSummary, NodeInnerSession
+from forersi.ui.tui.work_progress.session.subworkflows import (
+    InnerSessionSummary,
+    NodeInnerSession,
+    file_stat_signature,
+)
 from forersi.ui.tui.work_progress.session.team_snapshot import (
     AgentTeamSnapshot,
     NodeStatusProjection,
@@ -251,6 +256,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.last_root_workflow_sig: tuple[int, int] | None = None
         self._opening_budget_modal = False
         self.root_stopping_mode: Literal["pause", "finish"] | None = None
+        self.root_is_remote_mirror = False
+        self._offline_root_panes_active = False
+        self._offline_root_panes_sig: tuple[object, ...] | None = None
         self.ssh_disconnect_error: str | None = None
         self.root_ssh_disconnect_error: str | None = None
         self.root_pause_diag: PauseDiagnostic | None = None
@@ -634,6 +642,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.details = self.query_one(ProgressDetails)
         if inside_forersi_pane():
             await hide_charts_overlay(self.root_session_directory)
+            sub_ready = asyncio.Event()
+            self._spawn_background_task(self._listen_terminal_events(ready_event=sub_ready))
+            term_session = active_terminal_session_name(self.root_session_directory.name)
+            if can_subscribe_terminal_events(term_session):
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(sub_ready.wait(), timeout=1.5)
         await self._sync_language_async(apply=False)
         with suppress(NoMatches, WrongType):
             self.query_one("#toggle-details", Button).label = self._details_toggle_label()
@@ -644,8 +658,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if self.graph.display:
             self.graph.focus()
         self._refresh_timer = self.set_interval(1.0, self.refresh_items)
-        if inside_forersi_pane():
-            self._spawn_background_task(self._listen_terminal_events())
         self.call_after_refresh(lambda: setattr(self, "graph_tabs_ready", True))
         self.call_after_refresh(self.apply_split)
         self.call_after_refresh(self.graph.center_initial_viewport)
@@ -668,6 +680,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if t is not None:
                 t.stop()
         self._deferred_refresh_timer = self._refresh_timer = self._controls_timer = None
+        if self._offline_root_panes_active:
+            self._offline_root_panes_active = False
+            self._offline_root_panes_sig = None
+            await cancel_lazy_pane_hydration(
+                active_terminal_session_name(self.root_session_directory.name)
+            )
         await self.controller.aclose()
         async with self.refresh_lock:
             await self.read_model.close()
@@ -859,6 +877,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_workflow_state = snap.root_workflow_state
         self.root_stop_reason, self.root_task_stop = snap.root_stop_reason, snap.root_task_stop
         self.root_stopping_mode = snap.root_stopping_mode
+        self.root_is_remote_mirror = snap.root_is_remote_mirror
         self.ssh_disconnect_error = snap.ssh_disconnect_error
         self.root_ssh_disconnect_error = snap.root_ssh_disconnect_error
         self.reference_models = snap.reference_models
@@ -923,6 +942,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             root_workflow_state=self.root_workflow_state,
             root_task_stop=self.root_task_stop,
             root_stopping_mode=self.root_stopping_mode,
+            root_ssh_disconnect_error=self.root_ssh_disconnect_error,
         ):
             changed = True
 
@@ -979,6 +999,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.details.show_selection()
 
         await self.sync_terminal_client_presence()
+        await self._sync_offline_root_member_panes()
         await self.sync_inner_session_sidebar_panes()
         await self.sync_sidebar_resume_metadata()
         if self.details_visible and self.viewer_active:
@@ -1754,25 +1775,83 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             prior_digest=self.published_sidebar_digest,
         )
 
-    async def _listen_terminal_events(self) -> None:
+    def _set_optimistic_stopping_mode(self, mode: Literal["pause", "finish"] | None) -> None:
+        self.stopping_mode = mode
+        self._stopping_mode_set_at = time.monotonic() if mode is not None else 0.0
+
+    def _matches_root_session_dir(self, raw_session_dir: object) -> bool:
+        if not isinstance(raw_session_dir, str) or not raw_session_dir.strip():
+            return True
+        with suppress(OSError):
+            return (
+                Path(raw_session_dir.strip()).expanduser().resolve() == self.root_session_directory
+            )
+        return raw_session_dir.strip() == str(self.root_session_directory)
+
+    async def _sync_offline_root_member_panes(self) -> None:
+        """Own local root offline lazy member pane hydration, yielding immediately to a live host."""
+        term_session = active_terminal_session_name(self.root_session_directory.name)
+        if not inside_forersi_pane() or self.root_is_remote_mirror:
+            if self._offline_root_panes_active:
+                self._offline_root_panes_active = False
+                self._offline_root_panes_sig = None
+                await cancel_lazy_pane_hydration(term_session)
+            return
+        root_state = self.effective_root_workflow_state
+        if root_state is None or root_state == WorkflowState.RUNNING:
+            if self._offline_root_panes_active:
+                self._offline_root_panes_active = False
+                self._offline_root_panes_sig = None
+                await cancel_lazy_pane_hydration(term_session)
+            return
+        ws_id = os.environ.get("HERDR_WORKSPACE_ID")
+        if not ws_id:
+            return
+        states_sig = await asyncio.to_thread(
+            file_stat_signature,
+            self.root_session_directory / "runtime" / "agent_states.json",
+        )
+        sig: tuple[object, ...] = (root_state.value, self.last_root_workflow_sig, states_sig)
+        if not self._offline_root_panes_active or sig != self._offline_root_panes_sig:
+            with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
+                await mount_saved_member_panes(
+                    term_session,
+                    self.root_session_directory,
+                    ws_id,
+                    workflow_state=root_state.value,
+                )
+                self._offline_root_panes_active = True
+                self._offline_root_panes_sig = sig
+
+    async def _listen_terminal_events(
+        self,
+        *,
+        ready_event: asyncio.Event | None = None,
+    ) -> None:
         """Stream `forersi.command` and `client.changed` events directly over `herdr.sock`."""
         term_session = active_terminal_session_name(self.root_session_directory.name)
         backoff = 0.3
+        connected_once = False
         while not self.read_model.closed:
             if not can_subscribe_terminal_events(term_session):
                 await asyncio.sleep(backoff)
                 backoff = min(1.5, backoff * 1.5)
                 continue
             try:
-                await self.sync_terminal_client_presence(apply_theme=True, force=True)
+                if connected_once:
+                    await self.sync_terminal_client_presence(apply_theme=True, force=True)
                 backoff = 0.3
                 async for envelope in subscribe_terminal_events(
-                    term_session, FORERSI_UI_SUBSCRIPTIONS
+                    term_session,
+                    FORERSI_UI_SUBSCRIPTIONS,
+                    on_ready=ready_event.set if ready_event is not None else None,
                 ):
+                    connected_once = True
                     await self._handle_terminal_event(envelope)
             except asyncio.CancelledError:
                 raise
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                connected_once = True
                 await asyncio.sleep(backoff)
                 backoff = min(1.5, backoff * 1.5)
 
@@ -1792,6 +1871,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         command = str(data.get("command") or "").strip()
         target = str(data.get("target") or "").strip()
         if not command:
+            return
+        if command in ("resume", "pause", "finish") and not self._matches_root_session_dir(
+            data.get("session_dir")
+        ):
             return
         await self._handle_forersi_command(command, target)
 
@@ -1853,6 +1936,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 )
             return
         if command == "resume":
+            if self.root_is_remote_mirror:
+                # `RemoteSessionMirror` already consumes the same `herdr.sock` event and forwards it
+                # over SSH; never write back to `herdr.sock` from here or it self-loops.
+                if not self.resuming_session:
+                    self.notify(self.tr("Resuming workflow…"))
+                self._schedule_refresh(0.3)
+                return
             if (
                 self.can_resume_session
                 and self.effective_root_workflow_state != WorkflowState.RUNNING
@@ -1865,19 +1955,26 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.effective_root_workflow_state == WorkflowState.RUNNING
                 and self.stopping_mode is None
             ):
-                self.stopping_mode = "pause"
+                self._set_optimistic_stopping_mode("pause")
                 await self.sync_sidebar_resume_metadata()
                 self._schedule_refresh(0.2)
             return
         if command == "finish":
             if self.stopping_mode is not None or not self.can_finish_session:
                 return
+            if self.root_is_remote_mirror:
+                # `RemoteSessionMirror` already forwards `finish` over SSH; update local UI only.
+                self._set_optimistic_stopping_mode("finish")
+                await self.sync_sidebar_resume_metadata()
+                self.notify(self.tr("Terminating task…"))
+                self._schedule_refresh(0.3)
+                return
             if self.effective_root_workflow_state == WorkflowState.RUNNING:
-                self.stopping_mode = "finish"
+                self._set_optimistic_stopping_mode("finish")
                 await self.sync_sidebar_resume_metadata()
                 self._schedule_refresh(0.2)
                 return
-            self.stopping_mode = "finish"
+            self._set_optimistic_stopping_mode("finish")
             await self.sync_sidebar_resume_metadata()
             self.notify(self.tr("Terminating task…"))
             try:
@@ -1887,7 +1984,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 )
                 self._schedule_refresh(0.3)
             except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
-                self.stopping_mode = None
+                self._set_optimistic_stopping_mode(None)
                 await self.sync_sidebar_resume_metadata()
                 self.notify(str(exc), severity="error")
 
@@ -2117,6 +2214,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         ):
             return
         self.notify(self.tr("Resuming workflow…"))
+        if self._offline_root_panes_active and not self.root_is_remote_mirror:
+            self._offline_root_panes_active = False
+            self._offline_root_panes_sig = None
+            await cancel_lazy_pane_hydration(
+                active_terminal_session_name(self.root_session_directory.name)
+            )
         delay, err = await self.controller.execute_resume_root(
             can_resume=self.can_resume_session,
             effective_root_workflow_state=self.effective_root_workflow_state,

@@ -355,6 +355,7 @@ async def resume_existing_workflow(
                 session_dir,
                 workspace_id,
                 workflow_state=observed_state.value,
+                start_watcher=False,
             )
             return False
 
@@ -415,6 +416,7 @@ async def mount_saved_member_panes(
     *,
     workflow_state: str = WorkflowState.STOPPED.value,
     max_hydrated: int = MAX_HYDRATED_MEMBER_PANES,
+    start_watcher: bool = True,
 ) -> None:
     """Delegate offline saved-member mounting to the single lazy + LRU `saved_transcript` channel (#109)."""
     from forersi.agent_runtimes.usage.saved_transcript import (
@@ -448,6 +450,7 @@ async def mount_saved_member_panes(
         member_models=member_models,
         member_tool_calls=member_steps,
         max_hydrated=max_hydrated,
+        start_watcher=start_watcher,
     )
 
 

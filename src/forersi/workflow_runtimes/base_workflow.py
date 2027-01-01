@@ -891,7 +891,7 @@ class BaseWorkflow(ABC):
         self._subworkflow_usage_refresh_task = None
 
     def notify_host_cancellation(self) -> None:
-        """Wake workflow event loops immediately when the host receives `.stop-<pid>` or `SIGTERM`."""
+        """Wake workflow event loops immediately when the host receives `host_stop` or `SIGTERM`."""
 
     def _cancel_entry_handoff_tasks(self) -> None:
         """Cancel any in-flight background entry-pane Turn-1 handoff tasks."""

@@ -978,8 +978,8 @@ impl ClientShellState {
     /// Compute the client shell's current live capabilities (`kitty_active`, `ssh_session`,
     /// `light_theme`, `cell_size_px`) for reporting over the endpoint control channel.
     pub(crate) fn current_client_capabilities(&self) -> crate::api::types::ClientCapabilities {
-        let cell_size_px = (self.graphics_cell_size.width_px > 0
-            && self.graphics_cell_size.height_px > 0)
+        let cell_size_px = (self.graphics_cell_size.width_px >= 4
+            && self.graphics_cell_size.height_px >= 8)
             .then_some([
                 self.graphics_cell_size.width_px,
                 self.graphics_cell_size.height_px,

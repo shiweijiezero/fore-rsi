@@ -194,6 +194,7 @@ class SessionViewSnapshot:
     item_record_paths: Mapping[str, tuple[Path, Path]] = field(default_factory=dict)
     effective_budget: EffectiveSessionBudgetSnapshot | None = None
     view_state: ViewStateSnapshot | None = None
+    root_is_remote_mirror: bool = False
 
     def data_signature(self) -> tuple[object, ...]:
         u, sp, eb = (
@@ -877,6 +878,7 @@ class SessionReadModel:
             record_paths,
             eff_budget,
             view_state,
+            bool(root_workflow and root_workflow.get("remote_ssh_target")),
         )
 
     def _report_ts(self, paths: Sequence[Path]) -> dict[Path, str]:

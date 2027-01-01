@@ -684,6 +684,7 @@ async def _mount_post_run_transcript_panes(
             member_tool_calls=known_tool_calls or None,
             role_configs=workflow.saved_standby_role_configs(),
             inner_session_name=workflow.subworkflow_pane_prefix,
+            start_watcher=False,
         )
     except (OSError, ValueError, RuntimeError, CalledProcessError) as exc:
         logger.warning("Skipping post-run transcript pane mount for {}: {}", session_name, exc)

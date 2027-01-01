@@ -206,6 +206,7 @@ async def mount_saved_member_panes(
     skip_members: Collection[tuple[str, str]] = (),
     inner_session_name: str | None = None,
     max_hydrated: int = MAX_HYDRATED_MEMBER_PANES,
+    start_watcher: bool = True,
 ) -> None:
     """Mount 100% lazy zero-PTY metadata stubs for saved workflow members and hydrate on focus (#109).
 
@@ -314,6 +315,9 @@ async def mount_saved_member_panes(
             )
 
     await asyncio.gather(*(_mount_stub(k, spec) for k, spec in specs.items()))
+
+    if not start_watcher:
+        return
 
     # Stage 2: merge specs into the per-session registry and ensure one focus hydration watcher runs.
     registry = _LAZY_PANE_REGISTRY.setdefault(terminal_session_name, {})

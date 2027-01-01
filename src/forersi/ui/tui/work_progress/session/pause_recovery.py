@@ -142,7 +142,11 @@ def diagnose_session_pause(
     cat = (resolved_category or "").strip().lower()
     paused_at = _bp.read_saved_paused_at_epoch(session_directory) if session_directory else None
     if paused_at is None and workflow_signature is not None:
-        paused_at = workflow_signature[0] / 1_000_000_000.0
+        first, second = workflow_signature
+        if first >= 1_000_000_000_000_000_000:
+            paused_at = first / 1_000_000_000.0
+        elif second >= 1_000_000_000_000_000:
+            paused_at = second / 1_000_000.0
     compact = " ".join(
         ((task_stop.reason if task_stop else None) or stop_reason or "").split()
     ).strip()

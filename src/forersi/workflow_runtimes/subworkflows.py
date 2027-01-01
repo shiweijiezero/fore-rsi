@@ -557,7 +557,7 @@ async def stop_attached_subworkflow_task(
     startups. Separates external host termination (`_is_host_aborting(subworkflow)`) from internal
     parent wrapper-task teardown cancellation (`current.cancelling() > 0`) so companion sidecars
     settle gracefully as `COMPLETED` / `retired` (or controlled `STOPPED`) when their parent
-    concludes, while cancelling immediately on external `SIGTERM` / `.stop-<pid>` or
+    concludes, while cancelling immediately on external `SIGTERM` / `host_stop` or
     `timeout_seconds <= 0` and preserving Python 3.13 cancellation propagation on return.
     """
     if subworkflow is not None:

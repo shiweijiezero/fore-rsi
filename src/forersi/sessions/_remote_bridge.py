@@ -834,6 +834,9 @@ def _apply_workflow_preferences(
         msg.get("entry_model"),
     )
     with exclusive_file_lock(rec_file.with_name(".workflow.json.lock")):
+        prior_stat: os.stat_result | None = None
+        with suppress(OSError):
+            prior_stat = rec_file.stat()
         parsed = read_json_object(rec_file) or {}
         _, eff_state = _reconcile_record(parsed, session_directory=session_dir)
         changed = False
@@ -853,6 +856,22 @@ def _apply_workflow_preferences(
                 parsed["entry_model"] = raw_model
                 changed = True
             if changed:
+                if eff_state != "running":
+                    raw_paused_at = parsed.get("paused_at")
+                    has_valid_paused_at = (
+                        isinstance(raw_paused_at, int | float)
+                        and not isinstance(raw_paused_at, bool)
+                        and math.isfinite(float(raw_paused_at))
+                        and float(raw_paused_at) > 0.0
+                    )
+                    if not has_valid_paused_at and prior_stat is not None:
+                        parsed["paused_at"] = prior_stat.st_mtime_ns / 1_000_000_000.0
+                    raw_seq = parsed.get("pause_seq")
+                    has_valid_seq = (
+                        isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0
+                    )
+                    if not has_valid_seq:
+                        parsed["pause_seq"] = 1
                 write_private_bytes(
                     rec_file,
                     (json.dumps(parsed, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
@@ -1592,8 +1611,6 @@ def _should_sync_path(parts: Sequence[str]) -> bool:
         return False
     fname = parts[-1]
     if fname in _EXCLUDED_FILES or any(fname.endswith(suf) for suf in _EXCLUDED_SUFFIXES):
-        return False
-    if fname.startswith(".stop-"):
         return False
     if fname == "workflow.log" and len(parts) >= 2 and parts[-2] == "runtime":
         return True

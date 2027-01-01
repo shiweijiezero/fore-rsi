@@ -910,12 +910,10 @@ async def pause_inner_session(
     rec = WorkflowRunner.read_workflow_session(inner_dir)
     if not rec or str(rec.get("state") or "").strip().lower() != WorkflowState.RUNNING.value:
         return True
-    await send_forersi_command(
-        inner_dir.name,
-        "silent_pause" if silent else "pause",
-        session_dir=inner_dir,
-    )
+    cmd = "silent_pause" if silent else "pause"
+    await send_forersi_command(inner_dir.name, cmd, session_dir=inner_dir)
     deadline = monotonic() + timeout_seconds
+    next_resend_at = monotonic() + 1.5
     while monotonic() < deadline:
         cur = WorkflowRunner.read_workflow_session(inner_dir)
         if (
@@ -923,7 +921,11 @@ async def pause_inner_session(
             or str(cur.get("state") or "").strip().lower() != WorkflowState.RUNNING.value
         ):
             return True
-        await asyncio.sleep(1.0)
+        now = monotonic()
+        if not cur.get("stopping_mode") and now >= next_resend_at:
+            next_resend_at = now + 1.5
+            await send_forersi_command(inner_dir.name, cmd, session_dir=inner_dir)
+        await asyncio.sleep(0.5)
     final_rec = WorkflowRunner.read_workflow_session(inner_dir)
     return (
         final_rec is None

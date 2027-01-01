@@ -8,6 +8,7 @@ import json
 import math
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -285,7 +286,60 @@ class WorkflowRunner:
             lease_token=lease_token,
         )
         host_stop_event = asyncio.Event()
+        stop_command_listener = asyncio.Event()
+        active_workflow_tasks: list[asyncio.Task[WorkflowState]] = []
         orphan_cleanup_task: asyncio.Task[int] | None = None
+
+        def _matches_this_session(raw_session_dir: object) -> bool:
+            if not isinstance(raw_session_dir, str) or not raw_session_dir.strip():
+                return True
+            with suppress(OSError):
+                return Path(raw_session_dir.strip()).expanduser().resolve() == self.session_dir
+            return raw_session_dir.strip() == str(self.session_dir)
+
+        command_ready = asyncio.Event()
+
+        async def _listen_host_commands() -> None:
+            term_name = self.workflow.terminal_session_name
+            backoff = 0.25
+            while not stop_command_listener.is_set():
+                if not can_subscribe_terminal_events(term_name):
+                    await asyncio.sleep(backoff)
+                    backoff = min(1.5, backoff * 1.5)
+                    continue
+                try:
+                    backoff = 0.25
+                    async for envelope in subscribe_terminal_events(
+                        term_name,
+                        FORERSI_HOST_SUBSCRIPTIONS,
+                        on_ready=command_ready.set,
+                    ):
+                        if stop_command_listener.is_set():
+                            return
+                        if envelope.get("event") != "forersi_command":
+                            continue
+                        raw_data = envelope.get("data")
+                        if not isinstance(raw_data, dict):
+                            continue
+                        if not _matches_this_session(raw_data.get("session_dir")):
+                            continue
+                        cmd = str(raw_data.get("command") or "").strip()
+                        target = str(raw_data.get("target") or "").strip()
+                        if not cmd:
+                            continue
+                        if cmd == "host_stop":
+                            host_stop_event.set()
+                            self.workflow.mark_host_cancelled()
+                            for wf_task in active_workflow_tasks:
+                                if not wf_task.done():
+                                    wf_task.cancel()
+                            return
+                        await self.workflow.handle_forersi_command(cmd, target)
+                except asyncio.CancelledError:
+                    raise
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    await asyncio.sleep(backoff)
+                    backoff = min(1.5, backoff * 1.5)
 
         def _publish_started_record() -> None:
             self.write_session_record(
@@ -296,7 +350,17 @@ class WorkflowRunner:
             if on_started is not None:
                 on_started()
 
+        command_listener: asyncio.Task[None] | None = None
         try:
+            command_listener = (
+                asyncio.create_task(_listen_host_commands()) if self.owns_mcp_host else None
+            )
+            if command_listener is not None and can_subscribe_terminal_events(
+                self.workflow.terminal_session_name
+            ):
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(command_ready.wait(), timeout=2.0)
+
             # Stage: materialize isolated `session-cwds/<uuid>` only on actual launch (never in `__init__`).
             await asyncio.to_thread(self.workflow.ensure_agent_working_directory)
             orphan_cleanup_task = asyncio.create_task(
@@ -322,6 +386,7 @@ class WorkflowRunner:
                             lease_token=lease_token,
                             process_created_at=process_created_at,
                             on_ready=_publish_started_record,
+                            active_workflow_tasks=active_workflow_tasks,
                         )
                 else:
                     outcome = await self.run_supervised_workflow(
@@ -331,6 +396,7 @@ class WorkflowRunner:
                         lease_token=lease_token,
                         process_created_at=process_created_at,
                         on_ready=_publish_started_record,
+                        active_workflow_tasks=active_workflow_tasks,
                     )
             except BaseException as error:
                 final_state, swallow = self.workflow._run_settlement.resolve_exception_state(
@@ -385,6 +451,12 @@ class WorkflowRunner:
                         )
                 return final_state
         finally:
+            stop_command_listener.set()
+            if command_listener is not None:
+                if not command_listener.done():
+                    command_listener.cancel()
+                with suppress(BaseException):
+                    await command_listener
             clear_host_heartbeat(
                 self.session_dir,
                 pid=process.pid,
@@ -1525,6 +1597,7 @@ class WorkflowRunner:
                         f"Cannot stop workflow host process {pid} for session {session_name!r}."
                     ) from error
             deadline = monotonic() + WorkflowConfig.STOP_TIMEOUT_SECONDS
+            next_ipc_retry = monotonic() + 0.6
             killed = False
             poll_interval = 0.015
             while True:
@@ -1534,7 +1607,11 @@ class WorkflowRunner:
                     current = None
                 if current is None:
                     break
-                if not killed and monotonic() >= deadline:
+                now = monotonic()
+                if not killed and now >= next_ipc_retry:
+                    next_ipc_retry = now + 0.6
+                    await send_forersi_command(session_name, "host_stop", session_dir=session_dir)
+                if not killed and now >= deadline:
                     logger.warning(
                         "Workflow host {} for session {!r} did not exit within {:.0f}s; killing its process tree.",
                         pid,
@@ -1832,6 +1909,9 @@ class WorkflowRunner:
                 with exclusive_file_lock(resolved_path.with_name(".workflow.json.lock")):
                     if not resolved_path.is_file():
                         continue
+                    prior_stat: os.stat_result | None = None
+                    with suppress(OSError):
+                        prior_stat = resolved_path.stat()
                     payload = json.loads(resolved_path.read_text(encoding="utf-8"))
                     if not isinstance(payload, dict):
                         continue
@@ -1847,6 +1927,24 @@ class WorkflowRunner:
                         continue
                     if all(payload.get(key) == value for key, value in updates.items()):
                         continue
+                    if str(payload.get("state") or "") != WorkflowState.RUNNING.value:
+                        raw_paused_at = payload.get("paused_at")
+                        has_valid_paused_at = (
+                            isinstance(raw_paused_at, int | float)
+                            and not isinstance(raw_paused_at, bool)
+                            and math.isfinite(float(raw_paused_at))
+                            and float(raw_paused_at) > 0.0
+                        )
+                        if not has_valid_paused_at and prior_stat is not None:
+                            payload["paused_at"] = prior_stat.st_mtime_ns / 1_000_000_000.0
+                        raw_seq = payload.get("pause_seq")
+                        has_valid_seq = (
+                            isinstance(raw_seq, int)
+                            and not isinstance(raw_seq, bool)
+                            and raw_seq > 0
+                        )
+                        if not has_valid_seq:
+                            payload["pause_seq"] = 1
                     payload.update(updates)
                     write_private_text(
                         resolved_path,
@@ -1864,8 +1962,9 @@ class WorkflowRunner:
         lease_token: str | None = None,
         process_created_at: float | None = None,
         on_ready: Callable[[], None] | None = None,
+        active_workflow_tasks: list[asyncio.Task[WorkflowState]] | None = None,
     ) -> WorkflowState:
-        """Run `self.workflow.run` while monitoring `herdr.sock` commands, ownership, and terminal liveness."""
+        """Run `self.workflow.run` while monitoring host ownership and terminal liveness."""
         terminal_socket = terminal_socket_path(self.workflow.terminal_session_name)
         had_terminal_socket = bool(workspace_id) and terminal_socket.exists()
         self.workflow._expected_terminal_socket = terminal_socket if had_terminal_socket else None
@@ -1897,48 +1996,9 @@ class WorkflowRunner:
                 if workflow is not None and not workflow.done():
                     workflow.cancel()
 
-        def _matches_this_session(raw_session_dir: object) -> bool:
-            if not isinstance(raw_session_dir, str) or not raw_session_dir.strip():
-                return True
-            with suppress(OSError):
-                return Path(raw_session_dir.strip()).expanduser().resolve() == self.session_dir
-            return raw_session_dir.strip() == str(self.session_dir)
-
-        async def listen_host_commands() -> None:
-            term_name = self.workflow.terminal_session_name
-            backoff = 0.25
-            while not workflow.done():
-                if not can_subscribe_terminal_events(term_name):
-                    await asyncio.sleep(backoff)
-                    backoff = min(1.5, backoff * 1.5)
-                    continue
-                try:
-                    backoff = 0.25
-                    async for envelope in subscribe_terminal_events(
-                        term_name, FORERSI_HOST_SUBSCRIPTIONS
-                    ):
-                        if envelope.get("event") != "forersi_command":
-                            continue
-                        raw_data = envelope.get("data")
-                        if not isinstance(raw_data, dict):
-                            continue
-                        if not _matches_this_session(raw_data.get("session_dir")):
-                            continue
-                        cmd = str(raw_data.get("command") or "").strip()
-                        target = str(raw_data.get("target") or "").strip()
-                        if not cmd:
-                            continue
-                        if cmd == "host_stop":
-                            host_stop_event.set()
-                            self.workflow.mark_host_cancelled()
-                            cancel_workflow_once()
-                            return
-                        await self.workflow.handle_forersi_command(cmd, target)
-                except asyncio.CancelledError:
-                    raise
-                except (OSError, ValueError, RuntimeError):
-                    await asyncio.sleep(backoff)
-                    backoff = min(1.5, backoff * 1.5)
+        if host_stop_event.is_set() or self.workflow.is_operator_host_stopping():
+            self.workflow.mark_host_cancelled()
+            cancel_workflow_once()
 
         async def watch_host_lifecycle() -> None:
             ownership_deadline = monotonic() + 2.0
@@ -1995,9 +2055,8 @@ class WorkflowRunner:
 
         self.workflow._on_startup_ready = _handle_workflow_ready
         workflow = asyncio.create_task(self.workflow.run(workspace_id))
-        command_listener = (
-            asyncio.create_task(listen_host_commands()) if self.owns_mcp_host else None
-        )
+        if active_workflow_tasks is not None:
+            active_workflow_tasks.append(workflow)
         outer_cancelled = False
         try:
             await asyncio.wait((workflow,))
@@ -2022,12 +2081,10 @@ class WorkflowRunner:
             self.workflow._on_startup_ready = None
             if watcher is not None and not watcher.done():
                 watcher.cancel()
-            if command_listener is not None and not command_listener.done():
-                command_listener.cancel()
             # Invariant: drain `workflow` without re-cancelling it so `BaseWorkflow.run()`'s
             # `finally:` (`close_members` and `after_run_teardown` `report.md` publication) always
             # completes even when `SIGTERM` or `host_stop` lands mid-teardown.
-            bg_tasks = tuple(t for t in (workflow, watcher, command_listener) if t is not None)
+            bg_tasks = tuple(t for t in (workflow, watcher) if t is not None)
             while any(not task.done() for task in bg_tasks):
                 pending = tuple(task for task in bg_tasks if not task.done())
                 if not pending:
