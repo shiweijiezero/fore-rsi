@@ -2123,30 +2123,31 @@ class AgentRuntime(ABC):
     def set_extra_directories(self, directories: Sequence[Path]) -> None:
         """Update `extra_directories`, preserving warm-conversation freeze for in-session churn.
 
-        When a conversation is already frozen, ignores subdirectories already covered by the
-        frozen roots (avoiding mid-session restarts and KV-cache invalidation), but unfreezes
-        and accepts newly added external roots outside the frozen roots (such as a newly created
-        `.private_eval/<session>`, inner RSI session directory, or external `#0` workspace) and
-        schedules a safe next-turn config refresh if a live process lacks that external root.
+        Compares against `self._frozen_accessible_directories` (or `self.launched_directories`
+        when a live process already launched before freezing). Ignores subdirectories already
+        covered by the baseline roots (avoiding mid-session restarts and KV-cache invalidation),
+        but clears `_frozen_accessible_directories` and flags `config_restart_pending = True` on
+        live processes when a genuinely new external root outside the baseline appears on disk.
         """
         normalized = prune_covered_directories(directories)
         self.extra_directories = normalized
-        frozen = self._frozen_accessible_directories
-        if frozen is None:
+        baseline = self._frozen_accessible_directories or tuple(
+            getattr(self, "launched_directories", ())
+        )
+        if not baseline:
             return
         resolved_workflow = self.workflow_directory.resolve()
         for candidate in normalized:
             if not candidate.exists():
                 continue
             if candidate == resolved_workflow or any(
-                candidate.is_relative_to(root) for root in frozen
+                candidate.is_relative_to(root) for root in baseline
             ):
                 continue
-            # A genuinely new external root outside the frozen roots appeared on disk;
-            # unfreeze and schedule a safe next-turn restart when a live process already launched.
+            # A genuinely new external root outside the baseline roots appeared on disk;
+            # unfreeze and schedule a safe next-turn restart when a live process is active.
             self._frozen_accessible_directories = None
-            launched = getattr(self, "launched_directories", ())
-            if launched and (self.has_live_headless_process() or self.has_live_pane_process()):
+            if self.has_live_headless_process() or self.has_live_pane_process():
                 self.config_restart_pending = True
             return
 
@@ -2222,19 +2223,17 @@ class AgentRuntime(ABC):
         """Attach `@playwright/mcp` frozen per conversation lifecycle to preserve KV-cache stability.
 
         - Disallowed roles and harnesses with native web fetch always receive `None`.
-        - Once a conversation is already decided or resumed (`has_saved_conversation()`), never
-          flips `None -> url` mid-conversation (preventing tool-list prefix invalidation).
-        - On a brand-new Turn 1 for allowed roles, waits briefly (bounded) for the background
-          warmup task so Playwright mounts cleanly without stalling startup.
+        - Once decided for this runtime/conversation (`_playwright_mcp_decided`), never flips
+          `None -> url` mid-conversation (preventing tool-list prefix invalidation), while still
+          allowing `forersi resume` to re-attach on a fresh runtime instance.
+        - On the first check for allowed roles, waits briefly (bounded, without swallowing
+          `CancelledError`) for background warmup so Playwright mounts cleanly without stalling.
         """
         if self.has_native_web_fetch or not self.allow_playwright_mcp:
             self.playwright_mcp_url = None
             self._playwright_mcp_decided = True
             return None
         if self._playwright_mcp_decided:
-            return self.playwright_mcp_url
-        if self.has_saved_conversation():
-            self._playwright_mcp_decided = True
             return self.playwright_mcp_url
         from forersi.agent_runtimes.tools.playwright_mcp import resolve_playwright_mcp_server
 
@@ -2249,11 +2248,7 @@ class AgentRuntime(ABC):
         server.start_background()
         bg_task = getattr(server, "_bg_start_task", None)
         if bg_task is not None and not bg_task.done():
-            with suppress(TimeoutError, asyncio.CancelledError):
-                await asyncio.wait_for(
-                    asyncio.shield(bg_task),
-                    timeout=self.PLAYWRIGHT_FIRST_TURN_WAIT_SECONDS,
-                )
+            await asyncio.wait({bg_task}, timeout=self.PLAYWRIGHT_FIRST_TURN_WAIT_SECONDS)
         if server.url is not None:
             self.playwright_mcp_url = server.url
         self._playwright_mcp_decided = True

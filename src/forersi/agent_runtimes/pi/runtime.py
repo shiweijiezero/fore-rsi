@@ -159,7 +159,7 @@ class PiAgentRuntime(AgentRuntime):
         self._preempt_abort: bool = False
         self._in_flight_tool_ids: set[str] = set()
         self._tui_turn_active: bool = False
-        self._tui_turn_baseline_lines: int = 0
+        self._tui_turn_baseline_offset: int = 0
         self.preempt_restart_event: asyncio.Event | None = None
         self.abort_in_progress = False
         self.abort_done_event = asyncio.Event()
@@ -728,6 +728,7 @@ class PiAgentRuntime(AgentRuntime):
                         self._settled_seq += 1
                         self._settled_aborted = False
                         self._settled_error = None
+                        self.pending_settled_seq = after
                         self.remote_idle = True
                     else:
                         self.pending_settled_seq = after
@@ -855,20 +856,49 @@ class PiAgentRuntime(AgentRuntime):
                 f"{self.readiness_timeout_seconds}s."
             ) from error
 
-    def _read_tui_transcript_tail_state(self) -> tuple[int, str | None, str | None]:
-        """Return `(line_count, last_assistant_stop_reason, last_assistant_error)` for `self.record_file`."""
+    def _current_tui_transcript_offset(self) -> int:
+        """Return current byte size of `self.record_file`, or `0` if not yet materialized."""
+        record = self.record_file
+        with suppress(OSError):
+            if record.is_file():
+                return record.stat().st_size
+        return 0
+
+    def _read_tui_transcript_delta_state(
+        self,
+        offset: int,
+    ) -> tuple[int, bool, str | None, str | None]:
+        """Incrementally scan bytes appended to `self.record_file` after `offset` in O(delta).
+
+        Returns `(new_offset, saw_terminal_assistant, last_stop_reason, last_error_message)`
+        considering only complete JSONL lines appended after `offset` whose `role == "assistant"`.
+        Only terminal assistant records (`stopReason != "toolUse"`) set `saw_terminal_assistant`.
+        """
         record = self.record_file
         if not record.is_file():
-            return 0, None, None
-        line_count = 0
+            return offset, False, None, None
+        saw_terminal_assistant = False
         last_stop: str | None = None
         last_err: str | None = None
-        with suppress(OSError), record.open("r", encoding="utf-8", errors="replace") as handle:
-            for raw_line in handle:
+        new_offset = offset
+        with suppress(OSError):
+            size = record.stat().st_size
+            if size <= offset:
+                return offset, False, None, None
+            with record.open("rb") as handle:
+                handle.seek(offset)
+                chunk = handle.read(size - offset)
+            if not chunk:
+                return offset, False, None, None
+            last_nl = chunk.rfind(b"\n")
+            if last_nl < 0:
+                return offset, False, None, None
+            complete = chunk[: last_nl + 1]
+            new_offset = offset + len(complete)
+            for raw_line in complete.decode("utf-8", errors="replace").splitlines():
                 stripped = raw_line.strip()
                 if not stripped:
                     continue
-                line_count += 1
                 with suppress(json.JSONDecodeError):
                     parsed = json.loads(stripped)
                     if not isinstance(parsed, dict):
@@ -876,10 +906,13 @@ class PiAgentRuntime(AgentRuntime):
                     msg = parsed.get("message")
                     if isinstance(msg, dict) and msg.get("role") == "assistant":
                         raw_stop = msg.get("stopReason")
-                        last_stop = str(raw_stop) if isinstance(raw_stop, str) else None
+                        stop_str = str(raw_stop) if isinstance(raw_stop, str) else None
+                        last_stop = stop_str
                         raw_err = msg.get("errorMessage")
                         last_err = str(raw_err) if isinstance(raw_err, str) and raw_err else None
-        return line_count, last_stop, last_err
+                        if stop_str != "toolUse":
+                            saw_terminal_assistant = True
+        return new_offset, saw_terminal_assistant, last_stop, last_err
 
     async def _deliver_message(
         self,
@@ -945,7 +978,7 @@ class PiAgentRuntime(AgentRuntime):
                 raise RuntimeError("Pi member has no active workflow turn to steer.")
             target = str(agent["terminal_id"])
             if mode == "queue":
-                self._tui_turn_baseline_lines, _, _ = self._read_tui_transcript_tail_state()
+                self._tui_turn_baseline_offset = self._current_tui_transcript_offset()
             else:
                 # Clear any unsent composer draft before steering into a running TUI turn.
                 await send_terminal_agent_keys(
@@ -987,8 +1020,10 @@ class PiAgentRuntime(AgentRuntime):
                 raise RuntimeError("Submit a Pi message before waiting for settle.")
             try:
                 saw_working = False
-                saw_transcript_advance = False
-                baseline_lines = self._tui_turn_baseline_lines
+                saw_new_assistant = False
+                last_stop_reason: str | None = None
+                last_stop_error: str | None = None
+                read_offset = self._tui_turn_baseline_offset
                 start_mono = time.monotonic()
                 while not self.closed and self._tui_turn_active:
                     if self.abort_in_progress:
@@ -1001,15 +1036,23 @@ class PiAgentRuntime(AgentRuntime):
                     if state == "blocked":
                         detail = str(agent.get("message") or "Pi requires terminal input.")
                         raise RuntimeError(detail)
-                    cur_lines, stop_reason, stop_error = self._read_tui_transcript_tail_state()
-                    if cur_lines > baseline_lines:
-                        saw_transcript_advance = True
+                    (
+                        read_offset,
+                        delta_terminal_assistant,
+                        delta_stop_reason,
+                        delta_stop_error,
+                    ) = self._read_tui_transcript_delta_state(read_offset)
+                    if delta_stop_reason is not None:
+                        last_stop_reason = delta_stop_reason
+                        last_stop_error = delta_stop_error
+                    if delta_terminal_assistant:
+                        saw_new_assistant = True
                     if state == "working":
                         saw_working = True
-                    elif saw_working or saw_transcript_advance:
-                        if saw_transcript_advance and stop_reason == "error":
-                            raise RuntimeError(stop_error or "Pi assistant request failed.")
-                        if saw_transcript_advance and stop_reason == "aborted":
+                    elif saw_working or saw_new_assistant:
+                        if last_stop_reason == "error":
+                            raise RuntimeError(last_stop_error or "Pi assistant request failed.")
+                        if last_stop_reason == "aborted":
                             raise RuntimeError("Pi's workflow turn was aborted.")
                         return
                     elif (time.monotonic() - start_mono) >= self.readiness_timeout_seconds:
