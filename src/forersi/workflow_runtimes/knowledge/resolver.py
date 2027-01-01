@@ -43,7 +43,11 @@ from typing import Literal
 
 from forersi.config import WorkflowConfig, user_config_dir
 from forersi.sessions.location import resolve_enclosing_git_root
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
+    remove_directory_tree,
+    write_private_text,
+)
 from forersi.workflow_runtimes.knowledge.store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
@@ -1034,6 +1038,7 @@ def snapshot_session_knowledge(
     write_private_text(
         manifest_path,
         json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
+        dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
     )
     with suppress(OSError):
         manifest_path.chmod(0o644)

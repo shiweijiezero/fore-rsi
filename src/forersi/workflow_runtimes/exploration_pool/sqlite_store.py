@@ -672,9 +672,14 @@ def sync_record_file(
         )
 
     if after_text != before_text:
-        write_private_text(record_path, after_text)
+        write_private_text(record_path, after_text, dir_mode=AGENT_ACCESSIBLE_DIR_MODE)
         if file_existed:
-            undo.callback(write_private_text, record_path, before_text)
+            undo.callback(
+                write_private_text,
+                record_path,
+                before_text,
+                dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+            )
         else:
             undo.callback(record_path.unlink)
 

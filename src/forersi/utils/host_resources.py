@@ -57,6 +57,32 @@ class _DarwinVmStatistics64(ctypes.Structure):
     ]
 
 
+class _MemoryStatusEx(ctypes.Structure):
+    """Win32 `MEMORYSTATUSEX` layout for `kernel32.GlobalMemoryStatusEx`."""
+
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+_WIN_GLOBAL_MEMORY_STATUS_EX: Any = None
+if sys.platform == "win32":
+    with suppress(OSError, AttributeError, ValueError, TypeError):
+        _win_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _win_global_memory_status_ex = _win_kernel32.GlobalMemoryStatusEx
+        _win_global_memory_status_ex.argtypes = (ctypes.POINTER(_MemoryStatusEx),)
+        _win_global_memory_status_ex.restype = ctypes.c_int
+        _WIN_GLOBAL_MEMORY_STATUS_EX = _win_global_memory_status_ex
+
+
 if sys.platform == "darwin":
     with suppress(OSError, AttributeError, ValueError, TypeError):
         _darwin_cdll = ctypes.CDLL(None)
@@ -80,7 +106,14 @@ def sample_host_resources(target_path: Path) -> dict[str, object]:
     sys_name = platform.system()
     os_label = "macOS" if sys_name == "Darwin" else (sys_name or "Host")
     os_arch = f"{os_label} {platform.machine() or ''}".strip()
-    cpu_cores = max(1, os.cpu_count() or 1)
+    process_cpu_count_fn = getattr(os, "process_cpu_count", None)
+    detected_cpus = process_cpu_count_fn() if callable(process_cpu_count_fn) else None
+    cpu_cores = max(
+        1,
+        int(detected_cpus)
+        if isinstance(detected_cpus, int) and detected_cpus > 0
+        else (os.cpu_count() or 1),
+    )
 
     load_1m: float | None = None
     getloadavg_fn = getattr(os, "getloadavg", None)
@@ -92,7 +125,17 @@ def sample_host_resources(target_path: Path) -> dict[str, object]:
 
     ram_total_raw, ram_avail_raw = _detect_ram_gib()
     disk_free_gib = disk_total_gib = disk_used_pct = 0.0
-    probe = target_path if target_path.exists() else Path.cwd()
+    expanded_target = target_path.expanduser()
+    if not expanded_target.is_absolute():
+        expanded_target = Path.cwd() / expanded_target
+    probe = next(
+        (
+            candidate
+            for candidate in (expanded_target, *expanded_target.parents)
+            if candidate.exists()
+        ),
+        Path.cwd(),
+    )
     with suppress(OSError):
         usage = shutil.disk_usage(probe)
         gib = float(1024**3)
@@ -183,30 +226,11 @@ def _detect_ram_gib() -> tuple[float | None, float | None]:
                     if _DARWIN_TASK_SELF:
                         _DARWIN_LIBC.mach_port_deallocate(_DARWIN_TASK_SELF, host_port)
 
-    if sys.platform == "win32":
+    if sys.platform == "win32" and _WIN_GLOBAL_MEMORY_STATUS_EX is not None:
         with suppress(OSError, AttributeError, ValueError, TypeError):
-
-            class _MemoryStatusEx(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
             mem_stat = _MemoryStatusEx()
             mem_stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
-            windll = getattr(ctypes, "windll", None)
-            if (
-                windll is not None
-                and windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem_stat))
-                and mem_stat.ullTotalPhys > 0
-            ):
+            if _WIN_GLOBAL_MEMORY_STATUS_EX(ctypes.byref(mem_stat)) and mem_stat.ullTotalPhys > 0:
                 total_gib = float(mem_stat.ullTotalPhys) / gib
                 avail_gib = float(mem_stat.ullAvailPhys) / gib
     return (total_gib, avail_gib)
@@ -248,6 +272,15 @@ def _detect_host_gpus() -> str:
                         elif parts[0] == "marketing_name":
                             mkt_name = " ".join(parts[1].split())
                     if simd_count > 0:
+                        if not mkt_name:
+                            name_file = node_dir / "name"
+                            if name_file.is_file():
+                                with suppress(OSError):
+                                    mkt_name = " ".join(
+                                        name_file.read_text(
+                                            encoding="utf-8", errors="ignore"
+                                        ).split()
+                                    )
                         models.append(mkt_name or "AMD GPU")
     if not models:
         return ""

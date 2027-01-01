@@ -24,6 +24,7 @@ from uuid import uuid4
 from loguru import logger
 
 from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
     copy_tree_without_escaping_symlinks,
     exclusive_file_lock,
     remove_directory_tree,
@@ -582,12 +583,14 @@ def ensure_workspace_git_metadata(
                     resolved_git,
                     f"gitdir: {resolved_admin.as_posix()}\n",
                     newline="\n",
+                    dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
                 )
                 created_git_pointer = True
                 write_private_text(
                     resolved_admin / "gitdir",
                     f"{resolved_git.as_posix()}\n",
                     newline="\n",
+                    dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
                 )
         # Rebuild the worktree's private index OUTSIDE the shared `common_dir` lock.
         if not resolved_git.is_file():

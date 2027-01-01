@@ -48,6 +48,7 @@ __all__ = [
 
 _MAX_SNAPSHOT_TEMPLATE_BYTES = 2 * 1024 * 1024
 _MAX_SNAPSHOT_STORE_ENTRIES = 128
+_MAX_ENVIRONMENT_CACHE_ENTRIES = 64
 _FORERSI_PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 _SNAPSHOT_SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
     {"__pycache__", ".git", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
@@ -213,6 +214,7 @@ def register_prompt_filters(filters: Mapping[str, Callable[..., Any]]) -> None:
     """Register domain-layer Jinja2 filters applied to every created prompt `Environment`."""
     with _EXTENSION_LOCK:
         _REGISTERED_FILTERS.update(filters)
+    _TEMPLATE_SNAPSHOT_STORE.clear_environment_cache()
 
 
 def register_prompt_prefix_resolver(
@@ -237,6 +239,8 @@ def register_prompt_prefix_resolver(
             )
     if should_invalidate:
         _TEMPLATE_SNAPSHOT_STORE.invalidate()
+    else:
+        _TEMPLATE_SNAPSHOT_STORE.clear_environment_cache()
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,72 +266,137 @@ class _TemplateSnapshotStore:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._generation = 0
+        self._invalidation_generation = 0
         self._snapshots: OrderedDict[Path, _DirectoryTemplateSnapshot] = OrderedDict()
+        self._env_cache: OrderedDict[tuple[tuple[Path, ...], int], Environment] = OrderedDict()
+
+    def clear_environment_cache(self) -> None:
+        """Clear cached Jinja2 environments and bump invalidation generation."""
+        with self._lock:
+            self._invalidation_generation += 1
+            self._env_cache.clear()
+
+    def get_cached_environment(self, paths_key: tuple[Path, ...]) -> tuple[Environment | None, int]:
+        """Return `(cached_env, invalidation_generation)` atomically under the store lock."""
+        with self._lock:
+            gen = self._invalidation_generation
+            cache_key = (paths_key, gen)
+            cached = self._env_cache.get(cache_key)
+            if cached is not None:
+                self._env_cache.move_to_end(cache_key)
+            return (cached, gen)
+
+    def put_cached_environment(
+        self,
+        paths_key: tuple[Path, ...],
+        expected_gen: int,
+        environment: Environment,
+    ) -> None:
+        """Store `environment` when no invalidation/eviction occurred since `expected_gen`."""
+        with self._lock:
+            if self._invalidation_generation != expected_gen:
+                return
+            cache_key = (paths_key, expected_gen)
+            self._env_cache[cache_key] = environment
+            self._env_cache.move_to_end(cache_key)
+            while len(self._env_cache) > _MAX_ENVIRONMENT_CACHE_ENTRIES:
+                self._env_cache.popitem(last=False)
+
+    def _evict_oldest_non_package(self) -> bool:
+        """Evict the oldest non-builtin snapshot first so package roots stay drift-protected."""
+        for candidate in self._snapshots:
+            if not candidate.is_relative_to(_FORERSI_PACKAGE_ROOT):
+                self._snapshots.pop(candidate, None)
+                return True
+        if self._snapshots:
+            self._snapshots.popitem(last=False)
+            return True
+        return False
 
     def snapshot_directory(self, directory: Path) -> _DirectoryTemplateSnapshot:
         """Return the cached snapshot for `directory`, capturing it from disk on first access."""
         _ensure_prompt_extensions_loaded()
         resolved = safe_expanduser(directory).resolve()
-        with self._lock:
-            cached = self._snapshots.get(resolved)
-            if cached is not None:
-                self._snapshots.move_to_end(resolved)
-                return cached
+        for attempt in range(4):
+            with self._lock:
+                cached = self._snapshots.get(resolved)
+                if cached is not None:
+                    self._snapshots.move_to_end(resolved)
+                    return cached
+                start_inv_gen = self._invalidation_generation
 
-        templates: dict[str, str] = {}
-        if resolved.is_dir():
-            for walk_root, dirnames, filenames in os.walk(resolved, followlinks=False):
-                root_path = Path(walk_root)
-                dirnames[:] = sorted(
-                    d
-                    for d in dirnames
-                    if not d.startswith(".")
-                    and d not in _SNAPSHOT_SKIPPED_DIR_NAMES
-                    and not (root_path / d).is_symlink()
-                )
-                for filename in sorted(filenames):
-                    if filename.startswith("."):
-                        continue
-                    file_path = root_path / filename
-                    try:
-                        if file_path.is_symlink():
-                            target = file_path.resolve(strict=True)
-                            if not target.is_relative_to(resolved) or not target.is_file():
-                                continue
-                            read_target = target
-                        else:
-                            if not file_path.is_file():
-                                continue
-                            read_target = file_path
-                        if read_target.stat().st_size > _MAX_SNAPSHOT_TEMPLATE_BYTES:
+            templates: dict[str, str] = {}
+            if resolved.is_dir():
+                for walk_root, dirnames, filenames in os.walk(resolved, followlinks=False):
+                    root_path = Path(walk_root)
+                    dirnames[:] = sorted(
+                        d
+                        for d in dirnames
+                        if not d.startswith(".")
+                        and d not in _SNAPSHOT_SKIPPED_DIR_NAMES
+                        and not (root_path / d).is_symlink()
+                    )
+                    for filename in sorted(filenames):
+                        if filename.startswith("."):
                             continue
-                        source = read_target.read_text(encoding="utf-8-sig")
-                    except (OSError, RuntimeError, UnicodeDecodeError) as error:
-                        logger.debug("Skipping unreadable prompt asset {}: {}", file_path, error)
-                        continue
-                    rel_parts = file_path.relative_to(resolved).parts
-                    templates["/".join(rel_parts)] = source
-        with _EXTENSION_LOCK:
-            scan_fn = _SCAN_DECLARED_NAME_FN
-        declared_name = scan_fn(resolved) if scan_fn is not None else None
+                        file_path = root_path / filename
+                        try:
+                            if file_path.is_symlink():
+                                target = file_path.resolve(strict=True)
+                                if not target.is_relative_to(resolved) or not target.is_file():
+                                    continue
+                                read_target = target
+                            else:
+                                if not file_path.is_file():
+                                    continue
+                                read_target = file_path
+                            if read_target.stat().st_size > _MAX_SNAPSHOT_TEMPLATE_BYTES:
+                                continue
+                            source = read_target.read_text(encoding="utf-8-sig")
+                        except (OSError, RuntimeError, UnicodeDecodeError) as error:
+                            logger.debug(
+                                "Skipping unreadable prompt asset {}: {}", file_path, error
+                            )
+                            continue
+                        rel_parts = file_path.relative_to(resolved).parts
+                        templates["/".join(rel_parts)] = source
+            with _EXTENSION_LOCK:
+                scan_fn = _SCAN_DECLARED_NAME_FN
+            declared_name = scan_fn(resolved) if scan_fn is not None else None
 
-        with self._lock:
-            existing = self._snapshots.get(resolved)
-            if existing is not None:
+            with self._lock:
+                existing = self._snapshots.get(resolved)
+                if existing is not None:
+                    self._snapshots.move_to_end(resolved)
+                    return existing
+                if self._invalidation_generation != start_inv_gen:
+                    if attempt < 3:
+                        continue
+                    return _DirectoryTemplateSnapshot(
+                        root=resolved,
+                        generation=self._generation + 1,
+                        templates=templates,
+                        declared_workflow_name=declared_name,
+                    )
+                self._generation += 1
+                snapshot = _DirectoryTemplateSnapshot(
+                    root=resolved,
+                    generation=self._generation,
+                    templates=templates,
+                    declared_workflow_name=declared_name,
+                )
+                self._snapshots[resolved] = snapshot
                 self._snapshots.move_to_end(resolved)
-                return existing
-            self._generation += 1
-            snapshot = _DirectoryTemplateSnapshot(
-                root=resolved,
-                generation=self._generation,
-                templates=templates,
-                declared_workflow_name=declared_name,
-            )
-            self._snapshots[resolved] = snapshot
-            self._snapshots.move_to_end(resolved)
-            while len(self._snapshots) > _MAX_SNAPSHOT_STORE_ENTRIES:
-                self._snapshots.popitem(last=False)
-            return snapshot
+                evicted_any = False
+                while len(self._snapshots) > _MAX_SNAPSHOT_STORE_ENTRIES:
+                    if not self._evict_oldest_non_package():
+                        break
+                    evicted_any = True
+                if evicted_any:
+                    self._invalidation_generation += 1
+                    self._env_cache.clear()
+                return snapshot
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def has_snapshot(self, directory: Path) -> bool:
         """Return `True` when `directory` already has an active in-memory template snapshot."""
@@ -347,8 +416,10 @@ class _TemplateSnapshotStore:
             if paths is None:
                 evicted = len(self._snapshots)
                 self._snapshots.clear()
+                self._invalidation_generation += 1
                 if evicted > 0:
                     self._generation += 1
+                self._env_cache.clear()
                 return evicted
             targets = [safe_expanduser(p).resolve() for p in paths]
             if not targets:
@@ -363,8 +434,10 @@ class _TemplateSnapshotStore:
             ]
             for root in to_drop:
                 self._snapshots.pop(root, None)
+            self._invalidation_generation += 1
             if to_drop:
                 self._generation += 1
+            self._env_cache.clear()
             return len(to_drop)
 
 
@@ -562,16 +635,24 @@ def build_prompt_environment(
     *,
     extra_filters: Mapping[str, Callable[..., Any]] | None = None,
 ) -> Environment:
-    """Build a `StrictUndefined` Jinja2 `Environment` backed solely by in-memory template snapshots."""
+    """Build or reuse a `StrictUndefined` Jinja2 `Environment` backed by in-memory template snapshots."""
     _ensure_prompt_extensions_loaded()
-    paths = [
-        safe_expanduser(directory).resolve()
-        for directory in search_dirs
-        if safe_expanduser(directory).is_dir()
-        or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(safe_expanduser(directory))
-    ]
+    paths: list[Path] = []
+    for directory in search_dirs:
+        expanded = safe_expanduser(directory)
+        resolved = expanded.resolve()
+        if (resolved.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(resolved)) and (
+            resolved not in paths
+        ):
+            paths.append(resolved)
+    paths_key = tuple(paths)
+    store_gen: int | None = None
+    if extra_filters is None:
+        cached_env, store_gen = _TEMPLATE_SNAPSHOT_STORE.get_cached_environment(paths_key)
+        if cached_env is not None:
+            return cached_env
     prefixed: dict[str, BaseLoader] = {}
-    for path in paths:
+    for path in paths_key:
         snapshot = _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(path)
         loader = _SnapshotFileSystemLoader((path,))
         if path.parent.name:
@@ -580,12 +661,15 @@ def build_prompt_environment(
         if snapshot.declared_workflow_name:
             prefixed[snapshot.declared_workflow_name] = loader
 
-    return _build_environment_with_loaders(
+    environment = _build_environment_with_loaders(
         primary_loaders=(),
         prefixed=prefixed,
-        fallback_paths=list(paths),
+        fallback_paths=list(paths_key),
         extra_filters=extra_filters,
     )
+    if extra_filters is None and store_gen is not None:
+        _TEMPLATE_SNAPSHOT_STORE.put_cached_environment(paths_key, store_gen, environment)
+    return environment
 
 
 def merge_prompts(prompts: Iterable[str]) -> str:
