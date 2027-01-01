@@ -5,9 +5,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Workflows Knowledge Index
 
-- [Evaluation](evaluation/index.md) (1 card): Shape Evaluation Ladders and Affinity-Clustered Early-Stop Queues From Startup-to-Sweep Cost Ratios
-- [Lifecycle](lifecycle/index.md) (1 card): Match Inner Workflow Deployment to Baseline Integrity Across Step-Boundary Switch and Clean Relaunch
-- [Lineage and oversight](lineage-and-oversight/index.md) (1 card): Pair Stepping-Stone Lineage Banking and Bounded Synthesis Cadence With Primary-Evidence Watchdog Circuit Breakers
-- [Orchestration](orchestration/index.md) (1 card): Bound Off-Node Orchestration Overhead and Multi-Seat Contention With Single-Anchor Formations
-- [Sdk](sdk/index.md) (1 card): Package Immutable Workflow Directories for Standalone Launch and Clean Step-Boundary Switches
-- [Verification](verification/index.md) (1 card): Enforce Binding-Radius Routing, Resident State Flushes, and Conservation Gates for Clean Hot-Reload Evaluation
+- [Collaboration and hygiene](collaboration-and-hygiene/index.md) (1 card): Stigmergy Coordination, Knowledge Curation, and Long-Run Context Rotation
+- [Lineage and oversight](lineage-and-oversight/index.md) (1 card): Exploration Lineage, Blind Verification, and Watchdog Governance
+- [Sdk and evolution](sdk-and-evolution/index.md) (1 card): Workflow Directory Contracts and Safe Inner Workflow Switching

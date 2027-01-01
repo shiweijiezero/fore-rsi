@@ -34,7 +34,7 @@ uv tool install --python 3.13 --reinstall -e .
 | `src/forersi/sessions/` | 独立工作流宿主启动、待命与恢复流程（`host.py`）、会话锁、SQLite 绑定（`manager.py`）、统一会话控制写入（`controls.py`）与 `--ssh` 远程镜像。 |
 | `src/forersi/workflow_runtimes/` | 与具体工作流解耦的核心运行时：工作流发现（`loader.py`）、核心编排（`base_workflow.py`、`base_agent.py`、`task_pool_workflow.py`、`coordinator_agent.py`、`lead_checker_workflow.py`、`coordinator_loop.py`、`state_graph.py`）、共享 `prompts/`，以及 8 个领域子包（`exploration_pool/`、`workspaces/`、`knowledge/`、`handoffs/`、`evaluation/`、`monitoring/`、`standards/`、`workflow_check/`）。 |
 | `src/forersi/workflows/` | 内置任务层（`task/`）、工作流层（`rsi/`）、基础设施层（`maintain/`）与通用子工作流（`sidecar/`）包，各包同目录维护 `README.md` 与 `prompts/`。自定义工作流见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
-| `knowledge/`、`skills/` | 随包发行的只读领域知识包（`general`、`inference`、`quantum`、`workflows`，配套可运行 `verify_probe.py` 探针）与可选 Agent Skill，并与 Git 忽略的私有目录 `local/knowledge/` 和 `local/skills/` 对称配合。 |
+| `knowledge/`、`skills/` | 随包发行的只读领域知识包（`general`、`inference`、`quantum`、`workflows`，单文件与文件夹打包双形态纯 Markdown 结构）与可选 Agent Skill，并与 Git 忽略的私有目录 `local/knowledge/` 和 `local/skills/` 对称配合。 |
 | `src/forersi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi/`、`codex/`、`claude_code/`、`antigravity/` 及 `telemetry/`）、`account_profiles/`、`lifecycle/`（满 2 次压缩 55% 水位生命周期与上下文预算）、`usage/`（计费、账本、轨迹与跨棒记忆）与 `tools/`（回环 MCP 与 stdio 桥接）。 |
 | `src/forersi/reporting/` | 实时 `report.md` 与 `explorations/exploration_map.md` 生成、对比表与 Matplotlib 进展曲线。 |
 | `src/forersi/ui/tui/`、`src/forersi/ui/web/` | 终端工作区管理、只读的 Textual `Work progress` 进展查看界面（`work_progress/{graphs,panels,budget,session}/`）及同级只读 Web 前端包。 |

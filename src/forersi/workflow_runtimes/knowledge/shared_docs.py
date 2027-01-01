@@ -16,10 +16,13 @@ from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.workflow_runtimes.knowledge.research_corpus import (
     NATIVE_SEARCH_HARNESSES,
     NETWORK_REACHABILITY_ENV_VAR,
+    RESEARCH_MANIFEST_FILENAME,
     NetworkReachability,
+    append_research_manifest_entry,
     count_cached_corpus_entries,
     list_cached_corpus_entries,
     probe_network_reachability,
+    research_manifest_path,
 )
 from forersi.workflow_runtimes.knowledge.session_briefs import (
     OPERATOR_INTENT_FILENAME,
@@ -38,6 +41,7 @@ __all__ = [
     "NETWORK_REACHABILITY_ENV_VAR",
     "OPERATOR_INTENT_FILENAME",
     "REFERENCE_LANDMARKS_FILENAME",
+    "RESEARCH_MANIFEST_FILENAME",
     "TARGET_PROFILE_FILENAME",
     "UPSTREAM_ISSUES_FILENAME",
     "WORKGROUPS_SHARED_DIR_NAME",
@@ -45,11 +49,13 @@ __all__ = [
     "SharedDocEntry",
     "SharedDocs",
     "SharedVisibilityScope",
+    "append_research_manifest_entry",
     "count_cached_corpus_entries",
     "extract_operator_intent_headings",
     "list_cached_corpus_entries",
     "normalize_team_message_newlines",
     "probe_network_reachability",
+    "research_manifest_path",
     "resolve_session_brief_path",
     "split_operator_intent_document",
 ]

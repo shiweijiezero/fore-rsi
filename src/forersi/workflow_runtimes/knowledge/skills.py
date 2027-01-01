@@ -30,7 +30,7 @@ import secrets
 import shutil
 import sys
 import sysconfig
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, distribution
@@ -45,6 +45,12 @@ from forersi.agent_runtimes.isolation import (
 )
 from forersi.agent_runtimes.isolation import (
     collect_leaf_skill_dirs as _collect_leaf_skill_dirs,
+)
+from forersi.agent_runtimes.isolation import (
+    iter_skill_files as _iter_skill_files,
+)
+from forersi.agent_runtimes.isolation import (
+    link_or_copy_skill_directory as _link_or_copy_skill_directory,
 )
 from forersi.config import WorkflowConfig, user_config_dir
 from forersi.sessions.location import resolve_enclosing_git_root
@@ -428,6 +434,7 @@ def snapshot_session_skills(
     resolved_skills: Sequence[ResolvedSkill],
     *,
     additive: bool = False,
+    overwrite_existing: bool = True,
 ) -> tuple[SnapshottedSkill, ...]:
     """Materialize `resolved_skills` into `<session>/runtime/skills/` and write plugin metadata."""
     existing = load_snapshotted_session_skills(session_directory) if additive else ()
@@ -440,8 +447,10 @@ def snapshot_session_skills(
 
     merged_by_slug: dict[str, SnapshottedSkill] = {}
     slug_by_source: dict[str, str] = {}
+    existing_slugs: set[str] = set()
     for item in existing:
         merged_by_slug[item.slug] = item
+        existing_slugs.add(item.slug)
         slug_by_source[item.source_directory] = item.slug
 
     for skill in resolved_skills:
@@ -461,6 +470,13 @@ def snapshot_session_skills(
                 target_slug = _next_available_slug(skill.slug, set(merged_by_slug))
 
         target_dir = (skills_container / target_slug).resolve()
+        if (
+            additive
+            and not overwrite_existing
+            and target_slug in existing_slugs
+            and target_dir.is_dir()
+        ):
+            continue
         if skill.source_directory.resolve() != target_dir:
             _copy_skill_directory(skill.source_directory, target_dir)
 
@@ -537,9 +553,16 @@ def ensure_claude_skill_plugin_dir(
             if all_container_dirs == set(resolved_dirs):
                 return inferred_root
 
-    digest = hashlib.sha256(
-        "\n".join(str(d) for d in sorted(resolved_dirs)).encode("utf-8")
-    ).hexdigest()[:12]
+    digest_hasher = hashlib.sha256()
+    for d in sorted(resolved_dirs):
+        digest_hasher.update(f"dir:{d}\n".encode())
+        for src_file, rel_path in _iter_skill_files(d):
+            with suppress(OSError):
+                st = src_file.stat()
+                digest_hasher.update(
+                    f"{rel_path.as_posix()}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}\n".encode()
+                )
+    digest = digest_hasher.hexdigest()[:12]
     shard_parent = (
         inferred_root / "shards"
         if inferred_root is not None
@@ -917,34 +940,6 @@ def _next_available_slug(base_slug: str, occupied: set[str]) -> str:
     return f"{base_slug}-{counter}"
 
 
-def _iter_skill_files(source_dir: Path) -> Iterable[tuple[Path, Path]]:
-    """Yield `(source_file, relative_path)` pairs inside `source_dir`, skipping caches and outside links."""
-    resolved_root = source_dir.resolve()
-
-    def walk(current: Path) -> Iterable[tuple[Path, Path]]:
-        try:
-            entries = sorted(current.iterdir(), key=lambda p: p.name)
-        except OSError:
-            return
-        for entry in entries:
-            if entry.name in _SKIPPED_SKILL_WALK_DIRS or entry.name.endswith(
-                (".pyc", ".pyo", ".DS_Store")
-            ):
-                continue
-            if entry.is_symlink():
-                with suppress(OSError):
-                    target = entry.resolve()
-                    if target.is_file() and target.is_relative_to(resolved_root):
-                        yield target, entry.relative_to(resolved_root)
-                continue
-            if entry.is_dir():
-                yield from walk(entry)
-            elif entry.is_file():
-                yield entry, entry.relative_to(resolved_root)
-
-    yield from walk(resolved_root)
-
-
 def _copy_skill_directory(source_dir: Path, target_dir: Path) -> None:
     """Copy a leaf skill tree physically into `target_dir`."""
     if target_dir.exists():
@@ -954,18 +949,6 @@ def _copy_skill_directory(source_dir: Path, target_dir: Path) -> None:
         destination = target_dir / rel_path
         destination.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         shutil.copy2(source_file, destination)
-
-
-def _link_or_copy_skill_directory(source_dir: Path, target_dir: Path) -> None:
-    """Materialize `source_dir` into `target_dir` using file hardlinks (`shutil.copy2` fallback)."""
-    target_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
-    for source_file, rel_path in _iter_skill_files(source_dir):
-        destination = target_dir / rel_path
-        destination.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
-        try:
-            os.link(source_file, destination)
-        except OSError:
-            shutil.copy2(source_file, destination)
 
 
 def _write_claude_plugin_manifest(plugin_root: Path, *, plugin_name: str) -> None:

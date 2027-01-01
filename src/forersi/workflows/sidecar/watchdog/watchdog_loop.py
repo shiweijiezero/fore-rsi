@@ -965,6 +965,9 @@ async def _deliver_watchdog_message_on_workflow(
     kb_sidecar = getattr(parent, "knowledge_live_sidecar", None)
     kb_wf = getattr(kb_sidecar, "subworkflow", None) if kb_sidecar is not None else None
     if wg_prefix == "knowledge" or short.startswith("knowledge"):
+        is_enabled_fn = getattr(kb_sidecar, "is_enabled", None)
+        if kb_sidecar is not None and callable(is_enabled_fn) and not is_enabled_fn():
+            return False
         enqueue_fn = getattr(kb_sidecar, "enqueue_watchdog_note", None)
         if callable(enqueue_fn):
             return bool(await enqueue_fn(plain_text, urgent=urgent, sender=sender))

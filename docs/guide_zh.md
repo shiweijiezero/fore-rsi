@@ -194,15 +194,15 @@ forersi resume --session serving-opt --skill ./new-trace-skill --detach
 
 ## 挂载自定义与私有知识包
 
-启动时传入 `--knowledge`，ForeRSI 会将对应只读知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`。这与 `sidecar-knowledge-live` 运行期写入九小节卡片的 `<output-dir>/<session>/knowledge/` 清晰隔开，该子工作流自身状态存放在 `<session>/subworkflows/sidecar-knowledge-live/`。
+启动时传入 `--knowledge`，ForeRSI 会将对应只读知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`。这与 `sidecar-knowledge-live` 运行期写入纯 Markdown 卡片的 `<output-dir>/<session>/knowledge/` 清晰隔开，该子工作流自身状态存放在 `<session>/subworkflows/sidecar-knowledge-live/`。
 
 Coordinator 也会自动发现 `local/knowledge/` 与 `knowledge/` 下的可选知识包，`--reference` 接力会话则自动继承快照。
 
 内置工作流通过 `BaseWorkflow.knowledge` 预挂载对应包：`task-default` 挂 `general`，`task-inference` 挂 `general` 与 `inference`，`rsi-default` 挂 `workflows`，`sidecar-knowledge-*` 挂 `general/research-and-learning` 并继承宿主快照。
 
-各角色会从 `index.md` 深入打开九小节 `<category>/<slug>.md` 正文与同名 `<category>/<slug>/` 配套脚本。所有知识文章、探针、技能、论文、第三方库与前序记录都被视为可证伪假设：借鉴前先核对环境前提并在当前源码上用 15 秒内本地探针验证，前提变化时重新探验历史死路，推翻旧判断时记录反证交由 `knowledge-1` 原地修订或删除。
+各角色会从 `index.md` 深入打开 `<topic>/<slug>.md` 或 `<topic>/<slug>/<slug>.md` 正文与同目录附属文件。所有知识文章、技能、论文、第三方库与前序记录都被视为可证伪假设：借鉴前先核对环境前提并在当前源码上验证，前提变化时重新探验历史死路，推翻旧判断时记录反证交由 `knowledge-1` 审慎界定前提、原地修订或删除。
 
-ForeRSI 按以下五级顺序查找 `--knowledge` 目标（扁平零 Frontmatter 九小节 `index.md` 结构说明见[知识包目录](../knowledge/README_zh.md)）：
+ForeRSI 按以下五级顺序查找 `--knowledge` 目标（双形态零 Frontmatter 纯 Markdown `index.md` 结构说明见[知识包目录](../knowledge/README_zh.md)）：
 
 | 存放位置 | Git 跟踪策略 | 典型用途 |
 | --- | --- | --- |
@@ -437,12 +437,12 @@ forersi resume --session /data/runs/sglang-round1
 
 ### 异常巡检与知识子工作流
 
-已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，各自保存运行状态与轨迹，其中 `sidecar-knowledge-live` 将九小节知识卡片原子发布到 `<session>/knowledge/`：
+已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，各自保存运行状态与轨迹，其中 `sidecar-knowledge-live` 将纯 Markdown 知识卡片原子发布到 `<session>/knowledge/`：
 
 - Watchdog 增量熔断：运行平稳时零 Token 休眠。常规唤醒核对代码差异、退出码、待测队列积压、算力空置下的干磨以及预期对比测量轨迹，健康回合保持 `normal` 免打扰，偏航回合即时同步客观事实纠偏并修正无效池记录。
 - Watchdog 周期反思：每满 5 轮巡检自动对照头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比做全局反思。
-- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 结算后运行首轮整理，随后按新进展定时唤醒或响应队友消息。`knowledge-1` 直接维护 `<session>/knowledge/`，校验符号链接、相对链接与 25 KB 单卡上限，原子重建各级 `index.md` 并同步 FTS5 索引，由 `Watchdog` 异步对照原始证据抽查卡片。
-- 非阻塞盲区拓荒：`#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后在首轮整理触发一次有界拓荒，随后在收到队友 / `Watchdog` / `Coordinator` 直接请求或平稳周期汇总时再次拓荒（`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`，未全量评测先验在第 5、6 节注明）。
+- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 首次实测后运行首轮整理，随后仅在收到队友 / `Watchdog` / `Coordinator` 直达消息或累计每 `N=5` 个新正向（`mature`/`reference`）节点结算时按事件唤醒（零壁钟定时轮询）。`knowledge-1` 直接维护 `<session>/knowledge/`，校验符号链接、相对链接与 25 KB 单卡上限，原子重建各级 `index.md` 并同步 FTS5 索引，由 `Watchdog` 异步对照原始证据与卡片自身质量抽查卡片。
+- 非阻塞盲区拓荒：`#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后触发一次有界首轮拓荒，并在收到队友 / `Watchdog` / `Coordinator` 直接请求或累计正向结算里程碑时再次拓荒（与 `Explorer` 共享 `runtime/research/manifest.jsonl` 避免重复拉取；`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`）。
 - 外部独立运行：可用 `sidecar-watchdog --reference` 体检任意会话，用 `sidecar-knowledge-distill` 提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文。
 
 <details>

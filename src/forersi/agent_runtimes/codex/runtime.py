@@ -453,12 +453,12 @@ class CodexAgentRuntime(AgentRuntime):
         session_key_overrides = {
             k: v for k, v in self.member_session_key_overrides().items() if k != "CODEX_HOME"
         }
+        # Skills are materialized directly into `isolated_home/skills/` by `stage_merged_codex_home`.
         await server.start(
             await self.ensure_installed(),
             settings,
             codex_home=str(isolated_home),
             cwd=self.agent_working_directory,
-            skill_roots=self.skill_directories,
             env_overrides={**profile_env_overrides, **session_key_overrides},
         )
         return server

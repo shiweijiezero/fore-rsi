@@ -11,10 +11,8 @@ Usage:
     uv run --no-sync python scripts/verify_local.py --remote <ssh-host>  # sync worktree to remote server and run parallel verification
     uv run --no-sync python scripts/verify_local.py --local              # force serialized local verification with RAM/disk guards
     uv run --no-sync python scripts/verify_local.py --full-terminal      # force 3-OS terminal clippy and cargo test even when terminal/ is unchanged
-    uv run --no-sync python scripts/verify_local.py --all-probes         # force running all knowledge/**/verify_probe.py probes even when knowledge/ is unchanged
     uv run --no-sync python scripts/verify_local.py --skip-wheel-e2e     # pre-commit only (fast check)
     uv run --no-sync python scripts/verify_local.py --hygiene-only       # pre-commit repo hygiene hook
-    uv run --no-sync python scripts/verify_local.py --knowledge-probes-only  # run all pure-CPU knowledge/**/verify_probe.py probes
     uv run --no-sync python scripts/verify_local.py --pulse              # <2s base->current diff stat, touched line counts, and working register
 """
 
@@ -23,7 +21,6 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
-import concurrent.futures
 import hashlib
 import importlib.util
 import json
@@ -72,12 +69,6 @@ TERMINAL_TRIGGER_PREFIXES: tuple[str, ...] = (
     ".github/workflows/ci.yaml",
     ".github/workflows/release.yaml",
 )
-KNOWLEDGE_TRIGGER_PREFIXES: tuple[str, ...] = (
-    "knowledge/",
-    "scripts/verify_local.py",
-    ".github/workflows/ci.yaml",
-)
-KNOWLEDGE_PROBE_TIMEOUT_SECONDS = 15.0
 RSYNC_EXCLUDES: tuple[str, ...] = (
     "/.git",
     "/.venv",
@@ -144,16 +135,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--hygiene-only",
         action="store_true",
         help="Run only exact repo hygiene checks (used by pre-commit).",
-    )
-    parser.add_argument(
-        "--knowledge-probes-only",
-        action="store_true",
-        help="Run all pure-CPU knowledge/**/verify_probe.py probes and exit.",
-    )
-    parser.add_argument(
-        "--all-probes",
-        action="store_true",
-        help="Force running all knowledge/**/verify_probe.py probes even when knowledge/ is unchanged.",
     )
     parser.add_argument(
         "--skip-wheel-e2e",
@@ -227,21 +208,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write("Repo hygiene checks passed.\n")
         return 0
 
-    if parsed.knowledge_probes_only:
-        bootstrap_code = ensure_worktree_dependencies_installed(
-            resolved_root,
-            raw_arguments=raw_arguments,
-        )
-        if bootstrap_code is not None:
-            return bootstrap_code
-        return 0 if run_knowledge_verify_probes(resolved_root) else 1
-
     return run_full_local_verification(
         resolved_root,
         raw_arguments=raw_arguments,
         skip_wheel_e2e=parsed.skip_wheel_e2e,
         force_full_terminal=parsed.full_terminal,
-        force_all_probes=parsed.all_probes,
         remote_host=parsed.remote,
         remote_root=parsed.remote_root,
         force_local=parsed.local,
@@ -254,7 +225,6 @@ def run_full_local_verification(
     raw_arguments: Sequence[str] = (),
     skip_wheel_e2e: bool = False,
     force_full_terminal: bool = False,
-    force_all_probes: bool = False,
     remote_host: str | None = None,
     remote_root: str | None = None,
     force_local: bool = False,
@@ -262,22 +232,18 @@ def run_full_local_verification(
     """Offload verification to a configured remote server in parallel, or run serialized locally.
 
     Verification lifecycle:
-        resolve_remote_target + has_terminal_or_packaging_changes + has_knowledge_changes
+        resolve_remote_target + has_terminal_or_packaging_changes
           +-- remote configured & SSH reachable --> run_remote_verification (parallel /dev/shm + shared cache)
           +-- explicit --remote unreachable     --> fail immediately (exit code 1)
           +-> local or offline fallback         --> ensure_worktree_dependencies_installed
                                                     --> acquire_global_verify_lock (<repo>/tmp/forersi-verify-local-<hostname>.lock)
-                                                    --> pre-commit + conditional cargo test & knowledge probes + clean-room wheel + twine + pytest tests/
+                                                    --> pre-commit + conditional cargo test + clean-room wheel + twine + pytest tests/
                                                     --> cleanup_temporary_build_dirs + clean-tree check
     """
     resolved_root = repository_root.expanduser().resolve()
     include_terminal_hooks = has_terminal_or_packaging_changes(
         resolved_root,
         force_full_terminal=force_full_terminal,
-    )
-    include_knowledge_probes = has_knowledge_changes(
-        resolved_root,
-        force_all_probes=force_all_probes,
     )
     remote_target = resolve_remote_target(
         explicit_host=remote_host,
@@ -292,7 +258,6 @@ def run_full_local_verification(
                     remote_target,
                     skip_wheel_e2e=skip_wheel_e2e,
                     include_terminal_hooks=include_terminal_hooks,
-                    include_knowledge_probes=include_knowledge_probes,
                     control_path=control_path,
                 )
         if remote_target.explicit:
@@ -355,9 +320,6 @@ def run_full_local_verification(
                             env=verify_env,
                         )
                     ):
-                        return 1
-
-                    if include_knowledge_probes and not run_knowledge_verify_probes(resolved_root):
                         return 1
 
                     if not skip_wheel_e2e and not run_wheel_and_e2e_steps(
@@ -515,7 +477,7 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
 
 
 def check_packaged_knowledge_card_sizes(resolved_root: Path) -> list[str]:
-    """Enforce the 25 KiB UTF-8 byte cap on packaged `knowledge/` cards."""
+    """Enforce the 25 KiB UTF-8 byte cap on packaged `knowledge/` main cards (exempting companions)."""
     root = resolved_root.expanduser().resolve()
     _ensure_forersi_importable(root)
     from forersi.workflow_runtimes.knowledge.store import find_enclosing_companion_card
@@ -529,7 +491,7 @@ def check_packaged_knowledge_card_sizes(resolved_root: Path) -> list[str]:
     for md_path in sorted(kb_root.rglob("*.md")):
         if (
             not md_path.is_file()
-            or md_path.name in ("index.md", "code_refs.md", "README.md", "README_zh.md")
+            or md_path.name in ("index.md", "README.md", "README_zh.md")
             or has_excluded_directory(md_path, relative_to=root)
             or find_enclosing_companion_card(md_path.resolve(), kb_root) is not None
         ):
@@ -539,7 +501,7 @@ def check_packaged_knowledge_card_sizes(resolved_root: Path) -> list[str]:
             rel = md_path.relative_to(root).as_posix()
             violations.append(
                 f"Packaged knowledge card `{rel}` is {size} UTF-8 bytes (>{max_card_bytes} limit); "
-                "trim prose or move long snippets into companion `code_refs.md`."
+                "trim prose or move long snippets into companion files inside `<slug>/`."
             )
     return violations
 
@@ -1290,7 +1252,6 @@ def build_remote_verification_script(
     slug: str,
     skip_wheel_e2e: bool,
     include_terminal_hooks: bool,
-    include_knowledge_probes: bool,
     remote_cargo_jobs: str,
 ) -> str:
     """Build a compact remote bash runner executing `verify_local.py --local` under per-slug `flock`."""
@@ -1301,15 +1262,12 @@ def build_remote_verification_script(
         flags.append("--skip-wheel-e2e")
     if include_terminal_hooks:
         flags.append("--full-terminal")
-    if include_knowledge_probes:
-        flags.append("--all-probes")
     quoted_flags = " ".join(shlex.quote(flag) for flag in flags)
     return f"""set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
 export {VERIFY_REMOTE_ACTIVE_ENV_VAR}=1
 export FORERSI_VERIFY_LOCAL_ONLY=1
 export FORERSI_VERIFY_TERMINAL={"1" if include_terminal_hooks else "0"}
-export FORERSI_VERIFY_KNOWLEDGE_PROBES={"1" if include_knowledge_probes else "0"}
 export CARGO_BUILD_JOBS={shlex.quote(remote_cargo_jobs)}
 export CARGO_TARGET_DIR={shlex.quote(build_cache + "/cargo-target")}
 export ZIG_LOCAL_CACHE_DIR="/dev/shm/forersi-zig-local-cache-$(id -u)-{slug}"
@@ -1346,7 +1304,6 @@ def run_remote_verification(
     *,
     skip_wheel_e2e: bool,
     include_terminal_hooks: bool,
-    include_knowledge_probes: bool,
     control_path: Path | None = None,
 ) -> int:
     """Sync `resolved_root` to `target` over multiplexed SSH and execute parallel verification.
@@ -1454,7 +1411,6 @@ def run_remote_verification(
                 slug=slug,
                 skip_wheel_e2e=skip_wheel_e2e,
                 include_terminal_hooks=include_terminal_hooks,
-                include_knowledge_probes=include_knowledge_probes,
                 remote_cargo_jobs=remote_cargo_jobs,
             )
             encoded_payload = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")
@@ -1634,129 +1590,6 @@ def has_terminal_or_packaging_changes(
         force=force_full_terminal,
         env_override_var="FORERSI_VERIFY_TERMINAL",
     )
-
-
-def has_knowledge_changes(
-    repository_root: Path,
-    *,
-    force_all_probes: bool = False,
-) -> bool:
-    """Return `True` when `knowledge/` or probe runner configs changed relative to `origin/main`."""
-    return _has_changed_paths_matching(
-        repository_root,
-        KNOWLEDGE_TRIGGER_PREFIXES,
-        force=force_all_probes,
-        env_override_var="FORERSI_VERIFY_KNOWLEDGE_PROBES",
-    )
-
-
-def run_knowledge_verify_probes(
-    resolved_root: Path,
-    *,
-    timeout_seconds: float = KNOWLEDGE_PROBE_TIMEOUT_SECONDS,
-) -> bool:
-    """Execute all pure-CPU `knowledge/**/verify_probe.py` probes in parallel using `-E -s -B`."""
-    _ensure_forersi_importable(resolved_root)
-    from forersi.workflow_runtimes.workflow_check.hygiene import has_excluded_directory
-
-    knowledge_root = resolved_root / "knowledge"
-    if not knowledge_root.is_dir():
-        return True
-
-    probes = [
-        probe_path
-        for probe_path in sorted(knowledge_root.rglob("verify_probe.py"))
-        if probe_path.is_file()
-        and not has_excluded_directory(probe_path, relative_to=resolved_root)
-        and not probe_path.relative_to(knowledge_root).as_posix().startswith("local/")
-    ]
-    if not probes:
-        sys.stderr.write(
-            "FAILED [knowledge-probes] no verify_probe.py files found under knowledge/\n"
-        )
-        return False
-
-    sys.stdout.write(
-        f"\n==> [knowledge-probes] Running {len(probes)} pure-CPU knowledge verification probes...\n"
-    )
-    sys.stdout.flush()
-    started = time.monotonic()
-
-    def _run_probe(probe_path: Path) -> tuple[Path, int | None, float, str, str]:
-        probe_started = time.monotonic()
-        probe_env = {
-            **os.environ,
-            "OMP_NUM_THREADS": "1",
-            "OPENBLAS_NUM_THREADS": "1",
-            "MKL_NUM_THREADS": "1",
-            "VECLIB_MAXIMUM_THREADS": "1",
-            "NUMEXPR_NUM_THREADS": "1",
-        }
-        try:
-            completed = subprocess.run(
-                [sys.executable, "-E", "-s", "-B", probe_path.name],
-                cwd=str(probe_path.parent),
-                env=probe_env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
-                creationflags=subprocess_background_flags(),
-            )
-            return (
-                probe_path,
-                completed.returncode,
-                time.monotonic() - probe_started,
-                completed.stdout,
-                completed.stderr,
-            )
-        except subprocess.TimeoutExpired as exc:
-            out = (
-                exc.stdout.decode("utf-8", errors="replace")
-                if isinstance(exc.stdout, bytes)
-                else (exc.stdout or "")
-            )
-            err = (
-                exc.stderr.decode("utf-8", errors="replace")
-                if isinstance(exc.stderr, bytes)
-                else (exc.stderr or "")
-            )
-            return (
-                probe_path,
-                None,
-                time.monotonic() - probe_started,
-                out,
-                f"Timed out after {timeout_seconds:.1f}s\n{err}".strip(),
-            )
-
-    remote_or_ci = is_ci_environment() or os.environ.get(VERIFY_REMOTE_ACTIVE_ENV_VAR) == "1"
-    max_workers = min(8 if remote_or_ci else 2, os.cpu_count() or 2)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        results = list(executor.map(_run_probe, probes))
-
-    elapsed = time.monotonic() - started
-    failures = [item for item in results if item[1] != 0]
-    if failures:
-        sys.stderr.write(
-            f"FAILED [knowledge-probes] {len(probes) - len(failures)}/{len(probes)} passed "
-            f"in {elapsed:.2f}s ({len(failures)} failed):\n"
-        )
-        for probe_path, returncode, duration, stdout, stderr in failures:
-            rel_path = probe_path.relative_to(resolved_root).as_posix()
-            status = "TIMEOUT" if returncode is None else f"exit code {returncode}"
-            sys.stderr.write(f"  - {rel_path} ({status}, {duration:.2f}s)\n")
-            if stderr.strip():
-                sys.stderr.write(f"    stderr: {stderr.strip()}\n")
-            elif stdout.strip():
-                sys.stderr.write(f"    stdout: {stdout.strip()}\n")
-        return False
-
-    sys.stdout.write(
-        f"Knowledge verification probes passed: {len(probes)}/{len(probes)} in {elapsed:.2f}s.\n"
-    )
-    sys.stdout.flush()
-    return True
 
 
 def _resolve_linux_shm_zig_cache(kind: str) -> Path | None:

@@ -65,6 +65,8 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     write_discovered_landmarks,
 )
 from forersi.workflow_runtimes.knowledge.resolver import (
+    candidate_knowledge_roots,
+    resolve_builtin_knowledge_dir,
     resolve_knowledge_specs,
     snapshot_session_knowledge,
 )
@@ -116,6 +118,7 @@ __all__ = [
     "commit_supervision_turn",
     "is_disallowed_inner_workflow_class",
     "is_disallowed_inner_workflow_name",
+    "is_outer_workflows_knowledge_spec",
     "pause_inner_session",
     "read_inner_previous_workflow_dir",
     "read_inner_workflow_dir",
@@ -1194,6 +1197,40 @@ async def _validate_inner_submission(
     return sub, scrubbed
 
 
+def is_outer_workflows_knowledge_spec(
+    raw_spec: str,
+    *,
+    working_directory: Path | None = None,
+) -> bool:
+    """Return `True` when `raw_spec` targets the outer `workflows` knowledge package (by name or path)."""
+    cleaned = raw_spec.strip()
+    if not cleaned:
+        return False
+    norm_posix = cleaned.replace("\\", "/").strip("/")
+    low = norm_posix.lower()
+    if (
+        low == "workflows"
+        or low.startswith("workflows/")
+        or low.endswith("/knowledge/workflows")
+        or "/knowledge/workflows/" in low
+    ):
+        return True
+    base_cwd = (working_directory or Path.cwd()).expanduser().resolve()
+    cand_path = Path(cleaned).expanduser()
+    resolved_cand = (
+        cand_path.resolve() if cand_path.is_absolute() else (base_cwd / cand_path).resolve()
+    )
+    workflows_roots: list[Path] = [resolve_builtin_knowledge_dir("workflows").resolve()]
+    for _, root in candidate_knowledge_roots(base_cwd):
+        wf_root = (root / "workflows").resolve()
+        if wf_root not in workflows_roots:
+            workflows_roots.append(wf_root)
+    return any(
+        resolved_cand == wf_root or resolved_cand.is_relative_to(wf_root)
+        for wf_root in workflows_roots
+    )
+
+
 async def stage_managed_inner_session_files(
     workflow: RsiDefaultWorkflow,
     target_inner_session: str,
@@ -1302,12 +1339,29 @@ async def stage_managed_inner_session_files(
             spec.strip()
             for spec in sub.extra_knowledge
             if spec.strip()
-            and spec.strip().lower() != "workflows"
-            and not spec.strip().lower().startswith("workflows/")
+            and not is_outer_workflows_knowledge_spec(
+                spec, working_directory=workflow.working_directory
+            )
         ]
+        clean_scrubbed: dict[str, list[AgentAllocation]] = {}
+        for rname, allocs in scrubbed.items():
+            clean_scrubbed[rname] = [
+                alloc.model_copy(
+                    update={
+                        "knowledge": tuple(
+                            kb
+                            for kb in alloc.knowledge
+                            if not is_outer_workflows_knowledge_spec(
+                                kb, working_directory=workflow.working_directory
+                            )
+                        )
+                    }
+                )
+                for alloc in allocs
+            ]
         prepared = sub.model_copy(
             update={
-                "agent_team": sub.agent_team.model_copy(update={"roles": scrubbed}),
+                "agent_team": sub.agent_team.model_copy(update={"roles": clean_scrubbed}),
                 "extra_knowledge": filtered_extra_kb,
                 "constraints": sub.constraints.model_copy(
                     update={
@@ -1333,8 +1387,9 @@ async def stage_managed_inner_session_files(
         cleaned_kb = raw_cli_kb.strip()
         if (
             cleaned_kb
-            and cleaned_kb.lower() != "workflows"
-            and not cleaned_kb.lower().startswith("workflows/")
+            and not is_outer_workflows_knowledge_spec(
+                cleaned_kb, working_directory=workflow.working_directory
+            )
             and cleaned_kb not in inner_knowledge_specs
         ):
             inner_knowledge_specs.append(cleaned_kb)

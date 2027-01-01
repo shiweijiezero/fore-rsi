@@ -231,6 +231,7 @@ _PROVISIONAL_STEPS: dict[str, tuple[str, str, str]] = {
     "evolve_or_observe": ("Evolving workflow", "Evolving", "演进流程"),
     "supervise": ("Supervising inner run", "Supervising", "督导演进"),
     "author_knowledge": ("Authoring knowledge", "Authoring", "撰写知识"),
+    "batch_blind_review": ("Batch blind review", "Reviewing", "整批盲审"),
 }
 _AUTHOR_STEMS = {
     "explorer": "exp",

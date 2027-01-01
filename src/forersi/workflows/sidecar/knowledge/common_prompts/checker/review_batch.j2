@@ -1,0 +1,25 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Whole-batch blind knowledge review (round {{ review_round }}{% if is_final_review %} — FINAL REVIEW: any card listed in `rejected_cards` will be dropped cleanly with no further revision loop{% endif %}) for `{{ target_knowledge_dir }}` (task charter: `{{ operator_intent_path }}`).
+
+Batch changes to audit in one pass:
+{% if batch_added_cards %}- Newly added cards:
+{% for card in batch_added_cards %}  - `{{ card }}` (`{{ target_knowledge_dir }}/{{ card }}`)
+{% endfor %}{% endif %}{% if batch_modified_cards %}- Modified cards:
+{% for card in batch_modified_cards %}  - `{{ card }}` (`{{ target_knowledge_dir }}/{{ card }}`)
+{% endfor %}{% endif %}{% if batch_removed_cards %}- Removed cards:
+{% for card in batch_removed_cards %}  - `{{ card }}`
+{% endfor %}{% endif %}
+Primary evidence coordinates to verify claims against:
+- Session research scratch: repos `{{ repos_cache_dir }}`, literature `{{ literature_cache_dir }}`, manifest `{{ research_manifest_path }}`
+{% if reference_session_dirs is defined and reference_session_dirs %}- Reference session(s): {{ reference_session_dirs | human_list(code=true) }}
+{% endif %}{% if primary_node_lines is defined and primary_node_lines %}- Reference primary workspaces and raw `artifacts/`:
+{% for line in primary_node_lines %}  {{ line }}
+{% endfor %}{% endif %}
+1. Read `{{ operator_intent_path }}` and every card listed above in full, alongside any companion scripts or companion Markdown docs under `<slug>/`.
+2. Cross-check technical claims, formulas, quantitative limits, and code snippets directly against the primary evidence coordinates above.
+3. Check standalone readability, single-topic cohesion, absence of private/machine-local path leaks, and absence of padding.
+4. Explain your findings plainly in visible prose, then call `{{ tool }}` with `verdict` (`"approve"` or {% if is_final_review %}`"reject"`{% else %}`"revise"`{% endif %}), `summary`, concrete `issues` (if any), and exact relative `rejected_cards` paths (if any).

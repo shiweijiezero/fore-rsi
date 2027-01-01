@@ -171,7 +171,7 @@ async def run_agy_ephemeral_subagent(
         use_gemini_key = bool(
             environment.get("GEMINI_API_KEY") and not is_agy_adc_auth_enabled(environment)
         )
-        has_mounted_skills, skill_parent_dirs = materialize_agy_ephemeral_workspace(
+        has_mounted_skills, skill_access_dirs = materialize_agy_ephemeral_workspace(
             ephemeral_workspace=ephemeral_ws,
             settings_path=settings_path,
             tool_matcher=tool_matcher,
@@ -181,7 +181,7 @@ async def run_agy_ephemeral_subagent(
         )
         resolved_extra_dirs = tuple(
             Path(item).expanduser().resolve()
-            for item in (*raw_extra_dirs, *skill_parent_dirs)
+            for item in (*raw_extra_dirs, *skill_access_dirs)
             if Path(item).exists()
         )
 

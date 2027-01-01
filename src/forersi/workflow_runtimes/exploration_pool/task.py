@@ -215,6 +215,13 @@ class TaskConstraints(BaseModel):
     )
     knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] | None = Field(
         default=None,
+        description=(
+            "Number of newly settled positive exploration outcomes (`mature` / `reference`) between "
+            "event-driven `sidecar-knowledge-live` curation wakes (defaults to `5`; `#0` first real "
+            "measurement always wakes once for opening scouting, and direct messages always wake "
+            "immediately; no wall-clock timers). Set to `0` to disable count-based wakes and respond "
+            "only to messages."
+        ),
     )
     checker_spot_check_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
         default=DEFAULT_CHECKER_SPOT_CHECK_INTERVAL_SECONDS,

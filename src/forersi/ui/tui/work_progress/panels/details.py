@@ -879,6 +879,7 @@ class ProgressDetails(Vertical):
         *,
         allow_binary: bool = False,
         record_item: ExplorationItem | None = None,
+        resolve_root_parent_depth: int = 0,
     ) -> tuple[bool, str]:
         """Stat, read, and parse `path` off-thread when `(mtime_ns, size)` changes."""
         prev_sig = self.file_cache[path][:2] if path in self.file_cache else None
@@ -897,8 +898,15 @@ class ProgressDetails(Vertical):
                 return ("missing", None, "", None)
             if prev_sig is not None and sig == prev_sig:
                 return ("unchanged", sig, "", None)
+            eff = root
+            if (
+                eff is None
+                and resolve_root_parent_depth > 0
+                and len(path.parents) >= resolve_root_parent_depth
+            ):
+                eff = path.parents[resolve_root_parent_depth - 1].resolve()
             if allow_binary:
-                raw, is_bin = read_companion_preview(path, root)
+                raw, is_bin = read_companion_preview(path, eff)
                 if is_bin:
                     return (
                         "loaded",
@@ -907,7 +915,7 @@ class ProgressDetails(Vertical):
                         CleanMarkdown(f"*({st.st_size:,} bytes binary file)*"),
                     )
             else:
-                raw = read_document(path, root)
+                raw = read_document(path, eff)
             stripped = raw.strip()
             if not stripped:
                 return ("loaded", sig, raw, None)
@@ -980,7 +988,13 @@ class ProgressDetails(Vertical):
             for e in self.app.knowledge_entries:
                 if (ek := e.unique_key) not in self.expanded_knowledge_keys:
                     continue
-                updated = (await self.cache_markdown_file(e.path, None))[0] or updated
+                updated = (
+                    await self.cache_markdown_file(
+                        e.path,
+                        None,
+                        resolve_root_parent_depth=3 if e.is_bundle else 2,
+                    )
+                )[0] or updated
                 for a in e.companion_assets:
                     if _asset_key(ek, a.relative_path) in self.expanded_knowledge_asset_keys:
                         updated = (

@@ -326,25 +326,46 @@ class WatchdogAgent(BaseAgent):
     def extra_system_prompt_context(self) -> dict[str, object]:
         return {"standalone_readonly_mode": self.workflow.attached_parent is None}
 
-    def knowledge_search_roots(self) -> tuple[Path, ...]:
-        """Search target session `<session>/knowledge/` plus mounted/inherited knowledge packages."""
+    def knowledge_search_specs(self) -> tuple[tuple[Path, str, str], ...]:
+        """Return `(root, scope, package_label)` tuples for target session and inherited knowledge."""
         from forersi.workflow_runtimes.knowledge.store import (
             KNOWLEDGE_DIR_NAME,
             discover_effective_session_knowledge_roots,
         )
 
-        roots: list[Path] = []
+        specs: list[tuple[Path, str, str]] = []
+        seen: set[Path] = set()
         target_session = self.workflow.resolve_target_session_dir()
-        candidates: list[Path] = []
         if target_session is not None:
-            candidates.append(target_session / KNOWLEDGE_DIR_NAME)
-            candidates.extend(discover_effective_session_knowledge_roots(target_session))
-        candidates.extend(super().knowledge_search_roots())
-        for cand in candidates:
-            resolved = cand.expanduser().resolve()
-            if resolved.is_dir() and not resolved.is_symlink() and resolved not in roots:
-                roots.append(resolved)
-        return tuple(roots)
+            resolved_target = target_session.expanduser().resolve()
+            session_kb = (resolved_target / KNOWLEDGE_DIR_NAME).resolve()
+            if session_kb.is_dir() and not session_kb.is_symlink():
+                seen.add(session_kb)
+                specs.append((session_kb, "session", "session"))
+            snap_root = (
+                resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / KNOWLEDGE_DIR_NAME
+            ).resolve()
+            for cand in discover_effective_session_knowledge_roots(resolved_target):
+                resolved = cand.expanduser().resolve()
+                if not resolved.is_dir() or resolved.is_symlink() or resolved in seen:
+                    continue
+                seen.add(resolved)
+                if resolved == session_kb:
+                    specs.append((resolved, "session", "session"))
+                elif resolved.is_relative_to(snap_root) and resolved != snap_root:
+                    specs.append((resolved, "mounted", resolved.relative_to(snap_root).as_posix()))
+                else:
+                    specs.append((resolved, "mounted", resolved.name))
+        for root, scope, pkg in super().knowledge_search_specs():
+            resolved = root.expanduser().resolve()
+            if resolved.is_dir() and not resolved.is_symlink() and resolved not in seen:
+                seen.add(resolved)
+                specs.append((resolved, scope, pkg))
+        return tuple(specs)
+
+    def knowledge_search_roots(self) -> tuple[Path, ...]:
+        """Search target session `<session>/knowledge/` plus mounted/inherited knowledge packages."""
+        return tuple(root for root, _, _ in self.knowledge_search_specs())
 
     async def submit_watchdog_audit(
         self,
@@ -718,17 +739,22 @@ def _resolve_steerable_target_members(
                                 role=default_sub_role,
                             )
             elif sidecar is not None:
-                # Only advertise an unstarted sidecar seat when that role actually has non-zero
-                # quota on the parent revision (avoiding phantom delivery to disabled sidecars).
-                parent_rev = parent.task.current_task
-                role_allocs = (
-                    parent_rev.task_submission.agent_team.roles.get(default_sub_role, ())
-                    if parent_rev is not None
-                    else ()
-                )
-                role_enabled = bool(role_allocs) and any(
-                    getattr(alloc, "quota", None) != 0 for alloc in role_allocs
-                )
+                # Only advertise an unstarted sidecar seat when that role is actually enabled on
+                # the parent revision (avoiding phantom delivery to disabled sidecars while still
+                # allowing default-omitted `Knowledge` roles that fall back to a donor quota).
+                if sub_attr == "knowledge_live_sidecar":
+                    is_enabled_fn = getattr(sidecar, "is_enabled", None)
+                    role_enabled = bool(is_enabled_fn()) if callable(is_enabled_fn) else False
+                else:
+                    parent_rev = parent.task.current_task
+                    role_allocs = (
+                        parent_rev.task_submission.agent_team.roles.get(default_sub_role, ())
+                        if parent_rev is not None
+                        else ()
+                    )
+                    role_enabled = bool(role_allocs) and any(
+                        getattr(alloc, "quota", None) != 0 for alloc in role_allocs
+                    )
                 if role_enabled:
                     if sub_attr == "checker_sidecar":
                         register("outer", "checkers/checker-1", "checker-1", role="Checker")
@@ -777,6 +803,37 @@ def _resolve_steerable_target_members(
                     s.startswith("checkers/") for s in inner_seats
                 ):
                     register("inner", "checkers/checker-1", "checker-1", role="Checker")
+                if "Knowledge" in getattr(inner_cls, "companion_role_names", ()) and not any(
+                    s.startswith("knowledge/") for s in inner_seats
+                ):
+                    from forersi.workflow_runtimes.exploration_pool.task_state import (
+                        read_latest_task_revision,
+                    )
+
+                    inner_rev = read_latest_task_revision(inner_dir)
+                    inner_sub = (
+                        inner_rev.get("task_submission", inner_rev)
+                        if isinstance(inner_rev, dict)
+                        else {}
+                    )
+                    inner_team = (
+                        inner_sub.get("agent_team", {}) if isinstance(inner_sub, dict) else {}
+                    )
+                    inner_roles_map = (
+                        inner_team.get("roles", {}) if isinstance(inner_team, dict) else {}
+                    )
+                    raw_kb_allocs = (
+                        inner_roles_map.get("Knowledge")
+                        if isinstance(inner_roles_map, dict)
+                        else None
+                    )
+                    kb_explicitly_disabled = (
+                        isinstance(raw_kb_allocs, list)
+                        and bool(raw_kb_allocs)
+                        and all(isinstance(a, dict) and a.get("quota") == 0 for a in raw_kb_allocs)
+                    )
+                    if not kb_explicitly_disabled:
+                        register("inner", "knowledge/knowledge-1", "knowledge-1", role="Knowledge")
 
     outer_seats.sort()
     inner_seats.sort()

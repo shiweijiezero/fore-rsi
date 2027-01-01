@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 import subprocess
 import threading
@@ -177,6 +178,8 @@ class SessionSnapshot:
     checker_review_history_dir: Path | None
     session_knowledge_dir: Path | None
     watchdog_reports_count: int
+    knowledge_card_count: int = 0
+    recent_knowledge_changes: tuple[str, ...] = ()
     settled_node_p50_seconds: float = 0.0
     hardware_settled_items: int = 0
     active_workflow_status: str | None = None
@@ -480,6 +483,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         / "review_history"
     )
     kb_dir = resolved / "knowledge"
+    kb_card_count, kb_recent_changes = _collect_session_knowledge_observability(resolved, kb_dir)
     wd_count = len(WatchdogReports(resolved).published_names())
 
     med_dur, _ = summarize_full_evaluation_durations(items)
@@ -508,6 +512,8 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         checker_review_history_dir=checker_hist.resolve() if checker_hist.is_dir() else None,
         session_knowledge_dir=kb_dir.resolve() if kb_dir.is_dir() else None,
         watchdog_reports_count=wd_count,
+        knowledge_card_count=kb_card_count,
+        recent_knowledge_changes=kb_recent_changes,
         settled_node_p50_seconds=med_dur or 0.0,
         hardware_settled_items=hw_settled,
         active_workflow_status=active_wf_status,
@@ -516,6 +522,63 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         pool_read_error=pool_error,
         external_landmark_lines=landmark_lines,
     )
+
+
+def _collect_session_knowledge_observability(
+    session_dir: Path,
+    kb_dir: Path,
+) -> tuple[int, tuple[str, ...]]:
+    """Count session knowledge cards and summarize latest curation-turn changes for Watchdog."""
+    card_count = 0
+    if kb_dir.is_dir() and not kb_dir.is_symlink():
+        stack: list[tuple[Path, bool]] = [(kb_dir, True)]
+        while stack:
+            cur, is_root = stack.pop()
+            md_stems: set[str] = set()
+            subdirs: list[Path] = []
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name.startswith(".") or entry.is_symlink():
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            if not is_root and name.endswith(".md") and name != "index.md":
+                                card_count += 1
+                                md_stems.add(name[:-3])
+                        elif entry.is_dir(follow_symlinks=False):
+                            subdirs.append(Path(entry.path))
+            except OSError:
+                continue
+            for subdir in subdirs:
+                if subdir.name not in md_stems:
+                    stack.append((subdir, False))
+
+    recent_changes: list[str] = []
+    ckpt_path = (
+        session_dir
+        / "subworkflows"
+        / "sidecar-knowledge-live"
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "checkpoint.json"
+    )
+    if ckpt_path.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            raw = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for prefix, field_name in (
+                    ("+", "last_turn_added"),
+                    ("~", "last_turn_modified"),
+                    ("-", "last_turn_removed"),
+                ):
+                    raw_list = raw.get(field_name)
+                    if isinstance(raw_list, list):
+                        for rel in raw_list:
+                            clean_rel = str(rel or "").strip()
+                            if clean_rel:
+                                recent_changes.append(f"{prefix}`{clean_rel}`")
+    return card_count, tuple(recent_changes)
 
 
 def summarize_external_landmarks(
@@ -849,7 +912,17 @@ def format_session_snapshot(
     if spot_checks_dir.is_dir():
         lines.append(f"Checker spot-check history directory: `{spot_checks_dir}`")
     if snapshot.session_knowledge_dir is not None:
-        lines.append(f"Session knowledge dir: `{snapshot.session_knowledge_dir}`")
+        kb_line = f"Session knowledge dir: `{snapshot.session_knowledge_dir}` ({snapshot.knowledge_card_count} cards"
+        if snapshot.recent_knowledge_changes:
+            shown_changes = ", ".join(snapshot.recent_knowledge_changes[:6])
+            more_changes = (
+                f", +{len(snapshot.recent_knowledge_changes) - 6} more"
+                if len(snapshot.recent_knowledge_changes) > 6
+                else ""
+            )
+            kb_line += f"; latest turn changes: {shown_changes}{more_changes}"
+        kb_line += ")"
+        lines.append(kb_line)
 
     live_members = [m for m in snapshot.members if m.state not in ("retired", "failed")]
     if live_members:

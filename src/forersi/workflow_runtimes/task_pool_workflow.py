@@ -1225,6 +1225,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             "research_dir": self.research_directory,
             "research_repos_dir": self.research_repos_dir,
             "research_literature_dir": self.research_literature_dir,
+            "research_manifest_path": (self.research_directory / "manifest.jsonl").resolve(),
             "knowledge_store": self.knowledge_store,
             "operator_intent_path": intent_file,
             "operator_intent_exists": intent_file.is_file(),

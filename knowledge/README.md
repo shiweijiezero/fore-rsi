@@ -9,7 +9,7 @@ English | [简体中文](README_zh.md)
 
 ForeRSI stores reusable domain knowledge under `knowledge/` and Git-ignored `local/knowledge/`. Passing `--knowledge` snapshots mounted packages or topic slices into `<session>/runtime/knowledge/`, while `sidecar-knowledge-live` writes single-session findings to `<output-dir>/<session>/knowledge/`.
 
-Every article separates measured provenance (Section 5) from parameterized mechanisms (Sections 3 and 4) and applicability bounds (Sections 2 and 6). Agents treat cards as falsifiable hypotheses, check local parameters with fast probes, and report counter-evidence so `knowledge-1` fixes or removes disproved cards.
+Every card focuses on one topic and stands completely on its own outside the originating session. Agents treat mounted cards as conditioned hypotheses, check local premises against live code and measurements, and report counter-evidence so `knowledge-1` narrows, updates, or retires outdated cards.
 
 ## Public and private locations
 
@@ -23,64 +23,69 @@ ForeRSI checks five locations in priority order when resolving `--knowledge`, wo
 
 When authoring persistent packages with `sidecar-knowledge-distill` or `sidecar-knowledge-survey`, pass `submit_task(output_dir=...)` to write into any writable location above or into session `knowledge/`.
 
-## Recursive nine-section Markdown layout
+## Dual-form pure Markdown layout
 
-Knowledge packages and session trees use pure Markdown without YAML frontmatter or OS symlinks, which break across `--ssh` mirrors and workspace cleanup. Each tree organizes cards at any topic depth with compact per-directory `index.md` files and optional `<slug>/` companion folders:
+Knowledge packages and session trees use pure Markdown without YAML frontmatter or OS symlinks, which break across `--ssh` mirrors and workspace cleanup. Each tree organizes cards at any topic depth with compact per-directory `index.md` files and supports two native card forms side by side:
+
+- Text-only card: `<topic>/<slug>.md` (single Markdown file, no wrapper folder; put ordinary source and paper links directly in `## References`).
+- Folder card with companion files: `<topic>/<slug>/<slug>.md` plus real reusable companion assets (`.py`, `.cu`, `.sh`, `.j2`, `.yaml`, charts, or example subdirectories such as `examples/...`) in the same folder. Any directory containing a `<slug>.md` file matching its directory name is recognized automatically as a card folder and never receives `index.md`, leaving zero ambiguity with topic subdirectories.
+- Legacy compatibility: existing parallel `<topic>/<slug>.md` + `<topic>/<slug>/` cards and `local/knowledge/<pkg>/<topic>/<slug>/` private overlays remain fully supported.
 
 ```text
 knowledge/inference/
 ├── index.md
 └── kernel-design/
     ├── index.md
-    ├── wgmma-register-bounds.md
-    └── wgmma-register-bounds/
-        ├── code_refs.md
-        └── verify_probe.py
+    ├── kv-cache-alignment.md              # Text-only card
+    └── wgmma-register-bounds/             # Folder card with companions
+        ├── wgmma-register-bounds.md
+        ├── tile_layout.py
+        └── examples/
+            └── bench_hopper.sh
 
 local/knowledge/inference/
 └── kernel-design/
     └── wgmma-register-bounds/
-        ├── local_code_refs.md
-        └── cluster_probe.py
+        └── cluster_bench.sh
 ```
 
-Every article begins with `# Propositional Title` on line 1, followed by a one-to-two-sentence plain summary before the first `##` heading. `rebuild_knowledge_index()` extracts that summary to maintain per-directory `index.md` files automatically.
+Every article begins with `# Propositional Title` on line 1, followed by a one-to-two-sentence `TL;DR` summary before the first `##` heading (`rebuild_knowledge_index()` extracts either a `TL;DR:` line or a plain opening paragraph to maintain per-directory `index.md` files automatically).
 
-Below the summary, each article contains nine ordered level-2 sections in one uniform language (English or Simplified Chinese):
+Below the `TL;DR`, follow this recommended section order in one uniform language (English or Simplified Chinese) — include a section only when there is real content, and skip empty sections cleanly without padding:
 
-| Order | English heading | Chinese heading | Required content |
+| Order | English heading | Chinese heading | Guidance |
 | --- | --- | --- | --- |
-| 1 | `## Motivation` | `## 动机` | Concrete bottleneck or failure mode and why standard defaults fall short |
-| 2 | `## Applicability` | `## 适用场景` | Three-tier bounds: universal cross-vendor invariants, parameters requiring `< 15 s` probe recalibration on new hardware or scale, and driver- or version-specific limits |
-| 3 | `## Principles and Analysis` | `## 原理与分析` | Mental model first, followed by host-parameterized invariants, equations, or complexity bounds |
-| 4 | `## Method and Implementation` | `## 方法与实现` | Architectural boundaries, invariants, and a concise 60-to-80-line parameterized core skeleton linking `code_refs.md` and `< 15 s` probes in `./<slug>/` |
-| 5 | `## Experimental Setup` | `## 实验环境与任务设定` | Measured empirical provenance (task, load, scale, exact hardware and software versions, strong baseline) |
-| 6 | `## Results and Boundaries` | `## 效果与边界` | Measured net gains over strong baselines, recalibration rules, and explicit breakdown boundaries |
-| 7 | `## Pitfalls and Troubleshooting` | `## 常见坑与排查` | Silent failure modes, diagnostic signals, and concrete fixes |
-| 8 | `## Related Work` | `## 相关工作与知识关联` | External alternatives plus live relative links (`../<category>/<slug>.md`) across the package |
-| 9 | `## References` | `## 参考资料` | Hyphenated `- [1] ...` numbered list with provenance and clickable `https://...` links paired with `[1]` body citations |
+| 1 | `## Background and Motivation` | `## 背景与动机` | Required: problem, inputs, constraints; for optimization tasks, state metric unit and optimization direction |
+| 2 | `## Principles and Analysis` | `## 原理与分析` | Optional: mental model, symbolic invariants, equations, or bottleneck analysis |
+| 3 | `## Method and Implementation` | `## 方法与实现` | Optional: architecture boundaries, contracts, and design choices; put real reusable code, scripts, templates, configs, or example subdirectories beside `<slug>.md` in `<slug>/` |
+| 4 | `## Experimental Setup` | `## 实验环境与任务设定` | Optional: task objective, dataset/load, scale, hardware/software versions, and comparison baseline |
+| 5 | `## Results` | `## 效果` | Optional: objective quantitative comparisons and extra costs (no ceiling-closing claims or boilerplate) |
+| 6 | `## Applicability and Boundaries` | `## 适用场景与边界` | Optional: holding premises, parameters needing recalibration on transfer, decay/invalidation premises, and when re-testing is worthwhile |
+| 7 | `## Pitfalls and Troubleshooting` | `## 常见坑与排查` | Optional: subtle engineering failure modes, diagnostic signals, and verified fixes |
+| 8 | `## Related Work` | `## 相关工作与知识关联` | Optional: competing approaches and intra-package relative links |
+| 9 | `## References` | `## 参考资料` | Optional: hyphenated `- [1] ...` numbered list paired with `[1]` body citations |
 
-Keep `<slug>.md` focused on concepts rather than multi-hundred-line source dumps. Store source coordinates in `code_refs.md` and optional probes under 15 seconds (such as `verify_probe.py`, up to 2 MiB per file) inside `./<slug>/`.
+Inside a folder card `<topic>/<slug>/<slug>.md`, link same-bundle files via `./<file>` and sibling cards via `../<other>.md` or `../../<other-topic>/<other>.md`. Companion files are capped at 2 MiB per file and 16 MiB total per card.
 
-In the `Work progress` Knowledge tab, opening a card displays its nine-section article first while companion files stay collapsed to clickable single-line headers showing origin, line count, and byte size. Expanded companion files and the bottom of each card include a one-click collapse control that resets the viewport smoothly.
+In the `Work progress` Knowledge tab, opening either a single-file card or a folder card `<slug>/<slug>.md` displays the main article first while companion files stay collapsed to clickable single-line headers showing origin, line count, and byte size. Expanded companion files and the bottom of each card include a one-click collapse control that resets the viewport smoothly.
 
 ### Visibility and overlay layouts
 
-The same `<slug>.md` and `<slug>/` layout covers five visibility scenarios without duplicating public cards or leaking private paths:
+The same layout covers five visibility scenarios without duplicating public cards or leaking private paths:
 
 | Scenario | Card and companion locations | Provenance and validation rules |
 | --- | --- | --- |
-| Public card + public companions | `knowledge/<pkg>/<dir/...>/<slug>{.md,/}` | `code_refs.md` cites pinned upstream commits, relative paths, and symbols; public scripts carry Apache-2.0 headers; validator rejects machine-local paths |
-| Private card + private companions | `local/knowledge/<pkg>/<dir/...>/<slug>{.md,/}` | Protected by `.gitignore`; `code_refs.md` and Section 9 accept local or private repo paths, digests, and symbols without public URLs |
-| Private card + public references | `local/knowledge/<pkg>/<dir/...>/<slug>.md` | Cites pinned upstream `https://...` commits or records `knowledge/<public_pkg>/...` coordinates in `code_refs.md` without copying public code |
-| Public card + local private overlay | `knowledge/<pkg>/<dir/...>/<slug>.md` + `local/knowledge/<pkg>/<dir/...>/<slug>/` | Add `local_code_refs.md` or local probes without creating `index.md` or forking `<slug>.md`; merged into `runtime/knowledge/` while keeping Git clean |
-| In-session live knowledge | `<session>/knowledge/<dir/...>/<slug>{.md,/}` | `sidecar-knowledge-live` records workspace-relative coordinates, symbols, and digests in `code_refs.md`; `sidecar-knowledge-distill` aligns to the target scope |
+| Public card + public companions | `knowledge/<pkg>/<topic>/<slug>/<slug>.md` (or `<slug>.md`) | `## References` cites pinned upstream commits, relative paths, and symbols; public scripts carry Apache-2.0 headers; validator rejects machine-local paths |
+| Private card + private companions | `local/knowledge/<pkg>/<topic>/<slug>/<slug>.md` (or `<slug>.md`) | Protected by `.gitignore`; `## References` accepts local or private repo paths, digests, and symbols without public URLs |
+| Private card + public references | `local/knowledge/<pkg>/<topic>/<slug>.md` | Cites pinned upstream `https://...` commits or `knowledge/<public_pkg>/...` coordinates in `## References` without copying public code |
+| Public card + local private overlay | Public card + `local/knowledge/<pkg>/<topic>/<slug>/` | Add private scripts, configs, or examples without creating `index.md` or forking the public card; merged into `runtime/knowledge/` while keeping Git clean |
+| In-session live knowledge | `<session>/knowledge/<topic>/<slug>.md` or `<slug>/<slug>.md` | `sidecar-knowledge-live` marks verified-in-session vs external leads plainly; `sidecar-knowledge-distill` refines cards to the target scope |
 
 ### Validation and publishing
 
-`validate_knowledge_tree` and `validate_companion_overlay_tree` verify path safety, reject symlinks and unindexed files, check intra-package relative links, and confirm every companion or overlay folder matches an indexed card.
+`validate_knowledge_tree` and `validate_companion_overlay_tree` verify path safety, reject symlinks, layout collisions, and unindexed files, check intra-package relative links, and confirm every companion or overlay folder matches an indexed card.
 
-During live, distill, and survey turns, `knowledge-1` edits the target `knowledge/` directory directly and calls `submit_knowledge_turn` to clean bytecode, enforce symlink/link/25 KB bounds, rebuild affected recursive `index.md` files atomically, and sync SQLite FTS5. `Watchdog` spot-checks cards asynchronously against primary evidence.
+During live, distill, and survey turns, `knowledge-1` edits the target `knowledge/` directory directly and calls `submit_knowledge_turn` to clean bytecode, enforce symlink/link/25 KB bounds, rebuild affected recursive `index.md` files atomically, and sync SQLite FTS5. `Watchdog` spot-checks published cards asynchronously for both primary-evidence fidelity and card quality.
 
 ## Mount packages and subtopic slices
 
@@ -107,11 +112,11 @@ Active sessions snapshot mounted packages into `<session>/runtime/knowledge/` al
 
 ## Built-in domain knowledge packages
 
-ForeRSI ships 57 nine-section articles across four domain packages under `knowledge/`, each paired with a runnable `verify_probe.py` script that runs in under 15 seconds:
+ForeRSI ships curated domain knowledge packages under `knowledge/` using the single-file and folder-bundle Markdown layout:
 
-| Package | Articles / probes | Mounted by default on | Focus |
-| --- | --- | --- | --- |
-| `general` | 18 / 18 | `task-default`, `task-inference` (`general/research-and-learning` on `sidecar-knowledge-*`) | Research meta-knowledge, falsifiable priors and fast probes, single-owner deep modules, structured concurrency, leakage-free validation, plain technical prose, and explanatory media |
-| `inference` | 19 / 19 | `task-inference` | Binding-radius hot reload, CUDA Graph bucketing, absorbed and sparse MLA with slot-0 guards, chunked linear attention, MoE overlap, block quantization, KV prefetch, speculative decoding, PD disaggregation, and KL parity gates |
-| `quantum` | 14 / 14 | Mount on demand (`--knowledge quantum`) | ZX-calculus phase teleportation, Cartan KAK and Quantum Shannon synthesis, SABRE routing, e-graph `T`-count reduction, temporary-AND adders, catalytic phase gradients, SelectSwap QROAM, and coherent syndrome decoding |
-| `workflows` | 6 / 6 | `rsi-default` | Candidate workflow packaging, hook delegation and fast rollback, live overlay vs relaunch boundaries, seat formations, adaptive evaluation ladders, and stepping-stone banking with Watchdog circuit breakers |
+| Package | Mounted by default on | Focus |
+| --- | --- | --- |
+| `general` | `task-default`, `task-inference` (`general/research-and-learning` on `sidecar-knowledge-*`) | Research meta-knowledge, falsifiable priors, single-owner deep modules, structured concurrency, leakage-free validation, and plain technical prose |
+| `inference` | `task-inference` | Hot reload, CUDA Graph bucketing, absorbed and sparse MLA, chunked linear attention, MoE overlap, block quantization, KV prefetch, speculative decoding, PD disaggregation, and KL parity gates |
+| `quantum` | Mount on demand (`--knowledge quantum`) | ZX-calculus phase teleportation, Cartan KAK and Quantum Shannon synthesis, SABRE routing, e-graph `T`-count reduction, temporary-AND adders, catalytic phase gradients, SelectSwap QROAM, and coherent syndrome decoding |
+| `workflows` | `rsi-default` | Workflow packaging, step-boundary switching and rollback, seat formations, adaptive evaluation ladders, and stepping-stone banking with Watchdog oversight |

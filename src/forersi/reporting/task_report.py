@@ -60,7 +60,6 @@ from . import (
     CatalogMetricEntry,
     ComparisonKey,
     Observation,
-    collect_disproved_knowledge_cards,
     compact_report_cell,
     comparable_groups,
     comparison_baseline,
@@ -167,7 +166,6 @@ def _write_task_report_with_status(
         )
 
     reference_landmarks = read_reference_landmarks(directory)
-    disproved_kb_by_card = _collect_disproved_knowledge_cards(items)
     assets_dir = directory / REPORT_ASSETS_DIRECTORY
     stage_charts = bool(groups) and render_charts
     if stage_charts:
@@ -236,7 +234,6 @@ def _write_task_report_with_status(
             usage=usage,
             canonical_catalog=[e for e in catalog if e.is_canonical_series],
             operator_blocker=operator_blocker,
-            disproved_kb_by_card=disproved_kb_by_card,
             is_zh=is_zh,
         )
         contents = render_prompt(
@@ -260,8 +257,6 @@ def _write_task_report_with_status(
                 "knowledge_entries": _format_knowledge_entries(
                     directory,
                     list(kb.list_session()),
-                    disproved_kb_by_card=disproved_kb_by_card,
-                    is_zh=is_zh,
                 ),
                 "mounted_knowledge_summary": _format_mounted_kb_summary(
                     list(kb.list_packages()), is_zh
@@ -1166,15 +1161,9 @@ def _format_mounted_kb_summary(entries: Sequence[KnowledgeEntry], is_zh: bool) -
     )
 
 
-_collect_disproved_knowledge_cards = collect_disproved_knowledge_cards
-
-
 def _format_knowledge_entries(
     session_dir: Path,
     entries: list[KnowledgeEntry],
-    *,
-    disproved_kb_by_card: Mapping[str, Sequence[str]] = {},
-    is_zh: bool = False,
 ) -> list[dict[str, str]]:
     res_s = session_dir.resolve()
     rows: list[dict[str, str]] = []
@@ -1185,13 +1174,6 @@ def _format_knowledge_entries(
         except ValueError:
             rel = Path(os.path.relpath(res_e, res_s)).as_posix()
         summary_txt = compact_report_cell(e.summary, max_chars=220)
-        if disproved_by := disproved_kb_by_card.get(rel):
-            tag = (
-                f"[已被 {', '.join(f'#{eid}' for eid in disproved_by[:3])} 证伪] "
-                if is_zh
-                else f"[disproved by {', '.join(f'#{eid}' for eid in disproved_by[:3])}] "
-            )
-            summary_txt = f"{tag}{summary_txt}" if summary_txt else tag.strip()
         rows.append(
             {
                 "title": e.title,
@@ -1210,7 +1192,6 @@ def _build_review_snapshot(
     usage: SessionUsageSummary,
     canonical_catalog: Sequence[CatalogMetricEntry],
     operator_blocker: str | None,
-    disproved_kb_by_card: Mapping[str, Sequence[str]] = {},
     is_zh: bool,
 ) -> list[str]:
     """Build a 10-second objective review summary for `$50` pause checks (Option A, #139)."""
@@ -1380,21 +1361,6 @@ def _build_review_snapshot(
                 if is_zh
                 else "Stalls and failures: none recorded"
             )
-    if disproved_kb_by_card:
-        card_bits = [
-            (
-                f"`{card}`（由 {', '.join(f'#{eid}' for eid in eids[:4])} 证伪）"
-                if is_zh
-                else f"`{card}` (disproved by {', '.join(f'#{eid}' for eid in eids[:4])})"
-            )
-            for card, eids in list(disproved_kb_by_card.items())[:8]
-        ]
-        sep = "；" if is_zh else "; "
-        bullets.append(
-            f"已证伪知识卡片：{sep.join(card_bits)}"
-            if is_zh
-            else f"Disproved knowledge cards: {sep.join(card_bits)}"
-        )
     return bullets
 
 

@@ -108,7 +108,7 @@ _CHK_H2 = re.compile(
     re.I,
 )
 _REL_MD = re.compile(
-    r"(?:\[[^\[\]\n]+\]\(|`)((?:\.\./|\./)?[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)?\.md)(?:\)|`)"
+    r"(?:\[[^\[\]\n]+\]\(|`)((?:(?:\.\./)+|\./)?[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)*\.md)(?:\)|`)"
 )
 _NID_RE = re.compile(r"(?<![A-Za-z0-9_/.-])#(\d{1,4})(?![A-Za-z0-9_.-])")
 _SEAT_RE = re.compile(
@@ -119,10 +119,14 @@ _REL_H = frozenset({"Related Work", "相关工作与知识关联"})
 _EMP_H = frozenset(
     {
         "Experimental Setup",
+        "Results",
         "Results and Boundaries",
+        "Applicability and Boundaries",
         "Related Work",
         "实验环境与任务设定",
+        "效果",
         "效果与边界",
+        "适用场景与边界",
         "相关工作与知识关联",
     }
 )
@@ -1200,7 +1204,9 @@ class SidecarGraphPollCache:
         self, entry: KnowledgeEntry, known: set[str]
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         def _load() -> tuple[tuple[str, ...], tuple[str, ...]]:
-            depth = len(entry.category.split("/")) if entry.category else 1
+            depth = (len(entry.category.split("/")) if entry.category else 1) + (
+                1 if entry.is_bundle else 0
+            )
             rels, eids = [], []
             root = entry.path.parents[min(depth, len(entry.path.parents) - 1)].resolve()
             with suppress(OSError, UnicodeError, ValueError):

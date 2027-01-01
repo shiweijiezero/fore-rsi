@@ -10,12 +10,12 @@ Provides two zero-dependency tools for `Experimenter` harnesses on SGLang, vLLM,
      - Flushes prefix caches, runs deterministic `input_ids` greedy decoding (`temperature=0`)
        across short and long context prompts, and self-calibrates the unmodified baseline binary's
        single-vs-batched teacher-forced token-probability noise floor (`eps_mean_dp`, `eps_p95_dp`).
-     - Screens candidates in ~1-3s: accepts exact greedy token-ID matches immediately, enforces
-       strict zero-tolerance parity (`--mode exact`) on scheduler/routing/cache edits, supports
-       `--cache-mode prefill_hit` to isolate prefix/RadixCache/recurrent state restoration bugs
-       from arithmetic noise, and computes teacher-forced probability drift plus `k3` KL divergence
-       (`exp(logr) - 1 - logr`, mean and max tail) for low-precision kernels and speculative
-       decoding (`--mode kernel`).
+     - Screens candidates in ~1-3s: checks greedy token-ID parity (`--mode exact` fails fast on any
+       greedy mismatch for scheduler/routing/cache edits), supports `--cache-mode prefill_hit` to
+       isolate prefix/RadixCache/recurrent state restoration bugs from arithmetic noise, and ALWAYS
+       computes real teacher-forced probability drift plus `k3` KL divergence
+       (`exp(logr) - 1 - logr`, mean and max tail) — never fabricating `0.0` KL from greedy argmax
+       equality alone.
   2. `check-stream` (`BettingConfidenceSequence`):
      - Computes time-uniform `(1 - alpha)` confidence intervals over paired throughput/latency
        observations in `[0, 1]` using Ville's inequality betting martingales so continuous
@@ -316,18 +316,7 @@ def verify_candidate_fidelity(
         if cand_ids != case["golden_output_ids"]:
             mismatched_cases.append(int(case["case_id"]))
 
-    if not mismatched_cases:
-        return {
-            "ok": True,
-            "tier": "byte_exact",
-            "cache_mode": cache_mode,
-            "mean_dp": 0.0,
-            "p95_dp": 0.0,
-            "k3_kl_mean": 0.0,
-            "k3_kl_max": 0.0,
-        }
-
-    if mode == "exact":
+    if mode == "exact" and mismatched_cases:
         return {
             "ok": False,
             "tier": "byte_exact_required",
@@ -336,6 +325,9 @@ def verify_candidate_fidelity(
             "reason": "Host/scheduler/cache edits require strict byte-exact greedy token parity.",
         }
 
+    # Always run teacher-forced logprob scoring even when greedy argmax tokens match, because
+    # quantized or buggy kernels can preserve top-1 argmax while introducing large probability
+    # and k3 KL divergence drift under sampling.
     flush_engine_cache(engine, base_url, strict=strict_flush)
     all_dp: list[float] = []
     k3_kl_terms: list[float] = []
@@ -379,6 +371,7 @@ def verify_candidate_fidelity(
     k3_mean = round(sum(k3_kl_terms) / len(k3_kl_terms), 7)
     k3_max = round(max(k3_kl_terms), 7)
     mean_kl_proxy = round(sum(nll_terms) / len(nll_terms), 7)
+    greedy_exact = not mismatched_cases
     passed = (
         mean_dp <= eps_mean
         and p95_dp <= eps_p95
@@ -387,7 +380,8 @@ def verify_candidate_fidelity(
     )
     return {
         "ok": passed,
-        "tier": "teacher_forced",
+        "tier": "byte_exact_and_teacher_forced" if greedy_exact else "teacher_forced",
+        "greedy_exact": greedy_exact,
         "cache_mode": cache_mode,
         "mismatched_greedy_cases": mismatched_cases,
         "mean_dp": mean_dp,

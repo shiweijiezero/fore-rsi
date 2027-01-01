@@ -160,7 +160,6 @@ class CodexAppServer:
         *,
         codex_home: str | Path | None = None,
         cwd: Path | None = None,
-        skill_roots: Sequence[Path] = (),
         env_overrides: Mapping[str, str | None] | None = None,
         isolation_mode: Literal["default", "oauth", "quota_probe", "api_key"] | None = None,
     ) -> None:
@@ -276,24 +275,6 @@ class CodexAppServer:
                 )
                 self.codex_home = Path(initialized["codexHome"])
                 await self.connection.send(json.dumps({"method": "initialized", "params": {}}))
-                phase = "skill root registration"
-                resolved_skill_paths = [
-                    Path(root).expanduser().resolve()
-                    for root in dict.fromkeys(skill_roots)
-                    if Path(root).expanduser().is_dir()
-                ]
-                if resolved_skill_paths:
-                    try:
-                        await self.request(
-                            "skills/extraRoots/set",
-                            {"extraRoots": [str(p) for p in resolved_skill_paths]},
-                        )
-                    except CodexAppServerError as exc:
-                        logger.debug(
-                            "Codex app-server does not support skills/extraRoots/set ({}); "
-                            "relying on member-isolated CODEX_HOME/skills.",
-                            exc,
-                        )
         except BaseException as error:
             await self.close()
             if isinstance(error, TimeoutError):

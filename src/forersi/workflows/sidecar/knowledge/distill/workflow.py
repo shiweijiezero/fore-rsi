@@ -1,25 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `sidecar-knowledge-distill` workflow for one-shot `--reference` distillation."""
+"""Built-in `sidecar-knowledge-distill` workflow with whole-batch independent blind review."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import ClassVar, Literal
 
 from pydantic import Field
 
+from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.lead_checker_workflow import CHECKERS_WORKGROUP_NAME
 from forersi.workflow_runtimes.types import WorkflowState
 
 from ..agents import (
     KnowledgeAgent,
+    KnowledgeCheckerAgent,
     KnowledgeCheckpointBase,
+    KnowledgeCoordinatorAgent,
     KnowledgeWorkflowBase,
 )
 from ..common import (
     collect_reference_evidence_lines,
-    ensure_rotated_knowledge_lead,
     update_knowledge_checkpoint,
 )
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
@@ -36,12 +40,20 @@ class SidecarKnowledgeDistillCheckpoint(KnowledgeCheckpointBase):
 class SidecarKnowledgeDistillWorkflow(
     KnowledgeWorkflowBase[SidecarKnowledgeDistillCheckpoint, KnowledgeAgent]
 ):
-    """Distill `--reference` session primary evidence into a 5-tier knowledge package and exit."""
+    """Distill `--reference` session primary evidence into a 5-tier package with batch blind review."""
 
     workflow_name = "sidecar-knowledge-distill"
     requires_reference: ClassVar[bool] = True
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, COMMON_PROMPTS_DIR)
+    agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
+        KnowledgeCoordinatorAgent.role_name: KnowledgeCoordinatorAgent,
+        KnowledgeAgent.role_name: KnowledgeAgent,
+        KnowledgeCheckerAgent.role_name: KnowledgeCheckerAgent,
+    }
     checkpoint_cls = SidecarKnowledgeDistillCheckpoint
+    lead_role_cls = KnowledgeAgent
+    checker_role_cls = KnowledgeCheckerAgent
+    checker_workgroup_name = CHECKERS_WORKGROUP_NAME
     session_concluded_reason = "Reference knowledge distillation completed."
 
     def _validate_reference_sessions(self) -> tuple[Path, ...]:
@@ -64,15 +76,14 @@ class SidecarKnowledgeDistillWorkflow(
         return await super().run_workflow(workspace_id)
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Distill `--reference` sessions directly into `target_knowledge_dir` and exit."""
+        """Distill `--reference` sessions in one batch and verify via zero-context batch blind review."""
         ref_dirs = self._validate_reference_sessions()
         primary_lines, record_lines, ref_kb_dirs = await collect_reference_evidence_lines(
             ref_dirs,
             max_recent_per_session=20,
         )
-        agent = await ensure_rotated_knowledge_lead(self, workspace_id)
-        await self.execute_knowledge_turn(
-            agent,
+        await self.run_reviewed_batch_curation(
+            workspace_id,
             template_name="knowledge/distill_reference.j2",
             prompt_context={
                 "reference_session_dirs": list(ref_dirs),
@@ -80,6 +91,8 @@ class SidecarKnowledgeDistillWorkflow(
                 "primary_node_lines": primary_lines,
                 "record_claim_lines": record_lines,
             },
+            register_lines=(f"- Reference session(s): {', '.join(f'`{d}`' for d in ref_dirs)}",),
+            mode_label="Reference knowledge distillation",
         )
         await update_knowledge_checkpoint(
             self,

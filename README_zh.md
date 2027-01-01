@@ -109,7 +109,7 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 </details>
 
-ForeRSI 同时在 `knowledge/{general,inference,quantum,workflows}` 下随包提供 57 篇九小节纯 Markdown 领域知识文章（`general` 18 篇、`inference` 19 篇、`quantum` 14 篇、`workflows` 6 篇），每篇均附带独立 `verify_probe.py` 验证脚本并在 15 秒时限内验证通过（详见[知识包目录](knowledge/README_zh.md)）。
+ForeRSI 同时在 `knowledge/{general,inference,quantum,workflows}` 下随包提供纯 Markdown 领域知识包，原生支持单文件 `<topic>/<slug>.md` 与文件夹打包卡 `<topic>/<slug>/<slug>.md` 双形态结构（详见[知识包目录](knowledge/README_zh.md)）。
 
 ## 运行自有任务与控制会话
 
@@ -193,7 +193,7 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 | Checker | 独立审查 | 在全新上下文中独立核对基线、代码改动、评测一致性与任务结束条件 |
 | Experimenter | 实验池 | 主动演进评测基建、统筹全局需求调度以打满共享硬件槽位、按需调研高效评测与复用方案，并核实进程与设备清理干净 |
 | Watchdog | 全程巡检 | 在物理进度异常时唤醒，核对代码改动与退出码，向在跑槽位同步客观事实与偏航纠偏，并修正无效测量记录 |
-| Knowledge | 知识池 | 基于一手源码与实验轨迹提炼经核验的九小节知识文章，写时原地修订或删除已被推翻的旧结论，并异步主动拓荒未覆盖主瓶颈 |
+| Knowledge | 知识池 | 基于一手源码与实验轨迹提炼经核验、脱离会话可读的纯 Markdown 知识卡，写时持续园丁式维护并异步主动拓荒未覆盖主瓶颈 |
 
 ### 内置工作流与通用子工作流
 

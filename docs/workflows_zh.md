@@ -224,7 +224,7 @@ super().__init__(
 如果任务符合多路并行探索、实验评测与审查晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池，用少量代码叠加领域提示词、知识包与提交校验：
 
 - 5 步非线性 `Explorer` 状态图：覆盖 `STUDY`、`REFLECT`、`WORK`、`AWAIT_EXPERIMENT` 与 `BLIND_CHECK`，支持从 `WORK`、`STUDY` 或 `REFLECT`（已开节点时）进入 `BLIND_CHECK` 结算。各分支在只读 `STUDY`/`REFLECT` 调研后直接调用 `open_node` 从任意已结算父节点（`#0`、前沿成熟节点、历史节点、多父合流或空仓起点）开出独立工作区进入 `WORK`，退役导出 `workspace.patch` 后自动回收大体积目录。
-- 双源一手调研与错卡即时修订：结合会话隔离的 `runtime/research/{repos,literature}`（以及可选离线预置的 `SharedCache`）外部源码论文与已挂载 `knowledge/` 的九小节正文卡片和 `<category>/<slug>/` 探针。全角色将卡片、技能、论文、第三方库与前序结论都视为可证伪假设；一旦结算节点证伪已引用卡片，`sidecar-knowledge-live` 立即异步唤醒原地修订或删除。
+- 双源一手调研与错卡即时修订：结合会话隔离的 `runtime/research/{repos,literature}`（以及可选离线预置的 `SharedCache`）外部源码论文与已挂载 `knowledge/` 卡片及可选附属文件。全角色将卡片、技能、论文、第三方库与前序结论都视为带前提的可证伪假设；一旦结算节点证伪已引用卡片，`sidecar-knowledge-live` 立即异步唤醒审慎界定前提、原地修订或淘汰。
 - 第一性建模与干净重构并重：平等支持直面问题结构与错例的原创建模、从干净父节点或 `#0` 做大减法重建、跨分支合流互补收益与无锁 `STUDY` 调研。`WORK` 中低成本验证关键假设、通过 `submit_experiment` 提交待测问题、通读原始日志与 `artifacts/`，最终经独立 `Checker` 写下官方结论。
 - 单一 SQLite 谱系投影：`ExplorationPool` 基于 `lineage.sqlite3` 生成 8 KB 以内的 `record.md`，并将全树因果总览表投影到 `explorations/exploration_map.md`。
 
@@ -298,9 +298,9 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 你可以在任意 `BaseWorkflow` 子类声明默认技能与只读知识包，或在命令行传入 `--skill` 与 `--knowledge`。
 
-`knowledge/` 与 `local/knowledge/` 下的知识包由 `index.md` 和九小节文章 `<category>/<slug>.md` 组成。代码坐标（`code_refs.md`）、多文件实现、15 秒探针及本地叠加文件放在同名 `<category>/<slug>/` 目录（见[知识库说明](../knowledge/README_zh.md)）。
+`knowledge/` 与 `local/knowledge/` 下的知识包由递归 `index.md` 和双形态纯 Markdown 卡片组成：纯文字卡为 `<topic>/<slug>.md`（普通源码/文献链接写在 `## 参考资料`），真正附带可复用代码、脚本、模板、配置、图表或示例子目录（`.py`/`.sh`/`.j2`/`examples/...`）的卡为文件夹打包卡 `<topic>/<slug>/<slug>.md`，私有叠加文件放 `local/knowledge/<pkg>/<topic>/<slug>/`（见[知识库说明](../knowledge/README_zh.md)）。
 
-在运行期整理、跨场提纯与外部调研模式下，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片。它在第 5 节记录实验数据出处，同时把主机与规模常数参数化，在第 2 节与第 6 节分层标注跨平台适用边界。
+在运行期整理、提纯精编与外部调研模式下，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片。卡片以 `# 标题` 加 `TL;DR` 摘要开头（自动提取写入递归 `index.md`），必留 `背景与动机` 并按需书写 `效果`、`适用场景与边界` 等章节（没内容直接跳过），原生支持纯文字单文件卡与文件夹打包卡双形态结构。
 
 ForeRSI 将已挂载知识包及本地叠加文件快照到 `<session>/runtime/knowledge/`，与运行期由 `sidecar-knowledge-live` 维护的 `<session>/knowledge/` 分开存放：
 
