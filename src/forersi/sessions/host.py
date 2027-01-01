@@ -45,7 +45,12 @@ from forersi.sessions.manager import (
     unbind_session_storage,
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.utils.paths import resolve_project_path, safe_expanduser, write_private_text
+from forersi.utils.paths import (
+    remove_directory_tree,
+    resolve_project_path,
+    safe_expanduser,
+    write_private_text,
+)
 from forersi.utils.process import (
     BACKGROUND_PROCESS_FLAGS,
     process_create_time,
@@ -73,6 +78,7 @@ __all__ = [
     "spawn_detached_session_resume",
     "start_interactive_host",
     "strip_pause_after_cost_args",
+    "validate_saved_session_budget_limits",
 ]
 
 HOST_CONFIG_ENV_VAR = "FORERSI_HOST_CONFIG"
@@ -155,6 +161,11 @@ async def run_new_workflow(
 
         started = bound = False
         session_dir = WorkflowRunner.session_directory(config.output_dir, name)
+        session_dir_existed = session_dir.exists()
+        session_dir_was_empty = (
+            session_dir_existed and session_dir.is_dir() and not any(session_dir.iterdir())
+        )
+        runtime_dir_existed = WorkflowRunner.runtime_directory(session_dir).exists()
         try:
             if config.workflow.account_pools:
                 from forersi.agent_runtimes.account_profiles import (
@@ -197,6 +208,16 @@ async def run_new_workflow(
                     )
             else:
                 await _start_terminal_server_shielded(terminal)
+            if config.workflow.account_profiles:
+                from forersi.agent_runtimes.account_profiles import (
+                    apply_cli_session_account_profiles,
+                )
+
+                apply_cli_session_account_profiles(
+                    session_dir,
+                    config.workflow.account_profiles,
+                    default_harness=config.workflow.harness_or_default,
+                )
             bound = bind_session_storage(name, config.output_dir)
             workspace_id = await terminal.prepare()
             if config.pause_after_cost is not None:
@@ -221,7 +242,14 @@ async def run_new_workflow(
         finally:
             if not started:
                 await _rollback_failed_launch(
-                    name, config.output_dir, record=record, snapshot=snapshot, bound=bound
+                    name,
+                    config.output_dir,
+                    record=record,
+                    snapshot=snapshot,
+                    bound=bound,
+                    session_dir_existed=session_dir_existed,
+                    session_dir_was_empty=session_dir_was_empty,
+                    runtime_dir_existed=runtime_dir_existed,
                 )
 
 
@@ -366,7 +394,7 @@ async def resume_existing_workflow(
         else:
             # Validate budget/timeout limits before mutating disk or waking standby, and apply
             # account-profile + budget/pause mutations only after workflow/session checks pass.
-            _validate_saved_session_budget_limits(config, session_dir)
+            validate_saved_session_budget_limits(config, session_dir)
             if "--account-profile" in supplied_options and config.workflow.account_profiles:
                 from forersi.agent_runtimes.account_profiles import (
                     apply_cli_session_account_profiles,
@@ -1071,6 +1099,36 @@ async def _prompt_initial_harness_choice() -> CanonicalHarness:
     return options[selected][0]
 
 
+def _cleanup_failed_new_session_dir(
+    session_dir: Path,
+    *,
+    session_dir_existed: bool,
+    session_dir_was_empty: bool,
+    runtime_dir_existed: bool,
+) -> None:
+    """Remove freshly created harness/runtime startup residue when a new launch fails before `workflow.json`."""
+    if not session_dir.is_dir():
+        return
+    harnesses_dir = WorkflowRunner.harnesses_directory(session_dir)
+    if harnesses_dir.exists():
+        remove_directory_tree(harnesses_dir, ignore_errors=True)
+    runtime_dir = WorkflowRunner.runtime_directory(session_dir)
+    if not runtime_dir_existed and runtime_dir.exists():
+        remove_directory_tree(runtime_dir, ignore_errors=True)
+    if not session_dir_existed:
+        remove_directory_tree(session_dir, ignore_errors=True)
+    elif session_dir_was_empty:
+        with suppress(OSError):
+            for entry in list(session_dir.iterdir()):
+                if entry.is_dir() and not entry.is_symlink():
+                    remove_directory_tree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+    elif not runtime_dir_existed and runtime_dir.is_dir():
+        with suppress(OSError):
+            runtime_dir.rmdir()
+
+
 async def _rollback_failed_launch(
     name: str,
     output_dir: Path,
@@ -1078,6 +1136,9 @@ async def _rollback_failed_launch(
     record: Path,
     snapshot: Path,
     bound: bool,
+    session_dir_existed: bool = True,
+    session_dir_was_empty: bool = False,
+    runtime_dir_existed: bool = True,
 ) -> None:
     try:
         current = await find_terminal_session(name)
@@ -1094,11 +1155,17 @@ async def _rollback_failed_launch(
             cleanup_session_agent_working_directories(session_dir)
             if bound:
                 unbind_session_storage(name, output_dir)
+            _cleanup_failed_new_session_dir(
+                session_dir,
+                session_dir_existed=session_dir_existed,
+                session_dir_was_empty=session_dir_was_empty,
+                runtime_dir_existed=runtime_dir_existed,
+            )
     except (OSError, subprocess.CalledProcessError):
         logger.exception("Could not stop terminal after startup failed for {}", name)
 
 
-def _validate_saved_session_budget_limits(config: Config, session_dir: Path) -> None:
+def validate_saved_session_budget_limits(config: Config, session_dir: Path) -> None:
     """Validate `--budget` and `--timeout` bounds read-only before mutating any session files."""
     if config.budget is None and config.timeout is None:
         return
@@ -1128,7 +1195,7 @@ def _apply_saved_session_budget_and_pause_state(config: Config, session_dir: Pat
         clear_triggered_operator_pause_state,
     )
 
-    _validate_saved_session_budget_limits(config, session_dir)
+    validate_saved_session_budget_limits(config, session_dir)
     if config.budget is not None or config.timeout is not None:
         from forersi.workflow_runtimes.exploration_pool.task import Task
 

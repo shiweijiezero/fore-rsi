@@ -39,6 +39,7 @@ from forersi.sessions.location import (
     is_relocated_session_directory,
     live_foreign_host_heartbeat,
     read_only_sqlite_uri,
+    resolve_session_path,
 )
 from forersi.utils.host_resources import sample_host_resources
 from forersi.utils.paths import (
@@ -469,8 +470,13 @@ def resolve_workflow_record_python(record: Mapping[str, object], *, session_dire
     bin_sub = Path("Scripts") if os.name == "nt" else Path("bin")
     py_name, cli_name = ("python.exe", "forersi.exe") if os.name == "nt" else ("python", "forersi")
     raw_wd = record.get("working_directory")
+    resolved_wd = (
+        resolve_session_path(session_directory, raw_wd)
+        if isinstance(raw_wd, str) and raw_wd.strip()
+        else None
+    )
     for root in (
-        *([Path(raw_wd.strip())] if isinstance(raw_wd, str) and raw_wd.strip() else []),
+        *([resolved_wd] if resolved_wd is not None else []),
         session_directory.parent.parent,
     ):
         with suppress(OSError):

@@ -57,6 +57,7 @@ from forersi.sessions.location import (
     is_isolated_session_cwd,
     read_session_workflow_record,
     resolve_enclosing_git_root,
+    resolve_session_path,
 )
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
@@ -317,11 +318,14 @@ class BaseWorkflow(ABC):
         self.research_literature_dir = self.research_directory / "literature"
         saved_record = read_session_workflow_record(self.session_directory)
         raw_saved_wd = saved_record.get("working_directory") if saved_record is not None else None
+        resolved_saved_wd = (
+            resolve_session_path(self.session_directory, raw_saved_wd)
+            if isinstance(raw_saved_wd, str) and raw_saved_wd.strip()
+            else None
+        )
         self.working_directory: Path = (
-            Path(raw_saved_wd).expanduser().resolve()
-            if isinstance(raw_saved_wd, str)
-            and raw_saved_wd.strip()
-            and Path(raw_saved_wd).expanduser().is_dir()
+            resolved_saved_wd
+            if resolved_saved_wd is not None and resolved_saved_wd.is_dir()
             else Path.cwd().resolve()
         )
         (
@@ -332,6 +336,7 @@ class BaseWorkflow(ABC):
             binds_launch_repository_cwd=self.binds_launch_repository_cwd,
             launch_working_directory=self.working_directory,
             record=saved_record,
+            session_directory=self.session_directory,
         )
         self.cache_directory = (
             cache_directory.resolve()
@@ -438,6 +443,7 @@ class BaseWorkflow(ABC):
         launch_working_directory: Path,
         record: Mapping[str, object] | None = None,
         existing_uuid: str | None = None,
+        session_directory: Path | None = None,
     ) -> tuple[str, Path, Path]:
         """Compute `(session_uuid, agent_working_directory, context_scope_root)` in memory without disk writes."""
         safe_uuid_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -467,15 +473,26 @@ class BaseWorkflow(ABC):
         if record is not None:
             raw_saved = record.get("agent_working_directory")
             if isinstance(raw_saved, str) and raw_saved.strip():
-                saved_candidate = Path(raw_saved.strip()).expanduser()
-                if saved_candidate.is_dir():
+                saved_candidate = (
+                    resolve_session_path(session_directory, raw_saved)
+                    if session_directory is not None
+                    else Path(raw_saved.strip()).expanduser()
+                )
+                if saved_candidate is not None and saved_candidate.is_dir():
                     resolved_saved = saved_candidate.resolve()
                     raw_scope = record.get("context_scope_root")
+                    scope_candidate = (
+                        (
+                            resolve_session_path(session_directory, raw_scope)
+                            if session_directory is not None
+                            else Path(raw_scope.strip()).expanduser()
+                        )
+                        if isinstance(raw_scope, str) and raw_scope.strip()
+                        else None
+                    )
                     scope_root = (
-                        Path(raw_scope.strip()).expanduser().resolve()
-                        if isinstance(raw_scope, str)
-                        and raw_scope.strip()
-                        and Path(raw_scope.strip()).expanduser().is_dir()
+                        scope_candidate.resolve()
+                        if scope_candidate is not None and scope_candidate.is_dir()
                         else resolved_saved
                     )
                     return session_uuid, resolved_saved, scope_root

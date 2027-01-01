@@ -202,10 +202,12 @@ def is_relocated_session_directory(
     root_record: Mapping[str, object] = (
         record
         if (record is not None and not is_sub)
-        else (read_session_workflow_record(root_session) or {})
+        else (read_session_workflow_record(root_session, resolve_paths=False) or {})
     )
     eff_record: Mapping[str, object] = (
-        record if record is not None else (read_session_workflow_record(resolved) or {})
+        record
+        if record is not None
+        else (read_session_workflow_record(resolved, resolve_paths=False) or {})
     )
     if is_remote_ssh_mirror_directory(resolved, eff_record) or is_remote_ssh_mirror_directory(
         root_session, root_record
@@ -941,11 +943,60 @@ def split_workflow_spec_class_suffix(workflow_spec: str) -> tuple[str, str]:
     return cleaned, ""
 
 
-def read_session_workflow_record(session_root: Path) -> dict[str, object] | None:
+_WORKFLOW_RECORD_PATH_FIELDS = (
+    "working_directory",
+    "agent_working_directory",
+    "context_scope_root",
+    "task",
+)
+
+
+def _normalize_workflow_record_paths(
+    session_root: Path,
+    record: dict[str, object],
+) -> dict[str, object]:
+    """Resolve canonical session-relative or legacy internal path fields against `session_root`."""
+    resolved_root = safe_expanduser(session_root).resolve()
+    for field in _WORKFLOW_RECORD_PATH_FIELDS:
+        raw_val = record.get(field)
+        if isinstance(raw_val, str) and raw_val.strip():
+            resolved = resolve_session_path(resolved_root, raw_val)
+            if resolved is not None:
+                record[field] = str(resolved)
+    if isinstance(raw_spec := record.get("workflow_spec"), str) and raw_spec.strip():
+        spec_path, spec_suffix = split_workflow_spec_class_suffix(raw_spec)
+        if (
+            spec_path
+            and "/" in spec_path.replace("\\", "/")
+            and not spec_path.startswith(("/", "~"))
+        ):
+            resolved_spec = resolve_session_path(resolved_root, spec_path)
+            if resolved_spec is not None:
+                record["workflow_spec"] = f"{resolved_spec}{spec_suffix}"
+    if isinstance(raw_kb_dirs := record.get("knowledge_dirs"), list):
+        normalized_kb: list[object] = []
+        for entry in raw_kb_dirs:
+            if isinstance(entry, str) and entry.strip():
+                resolved_kb = resolve_session_path(resolved_root, entry)
+                normalized_kb.append(str(resolved_kb) if resolved_kb is not None else entry)
+            else:
+                normalized_kb.append(entry)
+        record["knowledge_dirs"] = normalized_kb
+    return record
+
+
+def read_session_workflow_record(
+    session_root: Path,
+    *,
+    resolve_paths: bool = True,
+) -> dict[str, object] | None:
     """Read `<session_root>/runtime/workflow.json` as a dictionary when present and valid."""
-    return read_json_object(
+    record = read_json_object(
         session_root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
     )
+    if record is None or not resolve_paths:
+        return record
+    return _normalize_workflow_record_paths(session_root, record)
 
 
 def resolve_remote_ssh_mirror(
@@ -956,10 +1007,16 @@ def resolve_remote_ssh_mirror(
     resolved = safe_expanduser(session_directory).resolve()
     if resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
         parent_root = resolved.parent.parent
-        parent_target = (read_session_workflow_record(parent_root) or {}).get("remote_ssh_target")
+        parent_target = (read_session_workflow_record(parent_root, resolve_paths=False) or {}).get(
+            "remote_ssh_target"
+        )
         if isinstance(parent_target, str) and parent_target.strip():
             return parent_target.strip(), parent_root
-    eff = record if record is not None else (read_session_workflow_record(resolved) or {})
+    eff = (
+        record
+        if record is not None
+        else (read_session_workflow_record(resolved, resolve_paths=False) or {})
+    )
     raw_target = eff.get("remote_ssh_target")
     return (
         (raw_target.strip(), resolved)
@@ -1076,16 +1133,17 @@ def resolve_session_agent_working_directory(
         and isinstance(raw := record.get("agent_working_directory"), str)
         and raw.strip()
     ):
-        cand = safe_expanduser(raw.strip())
-        if cand.is_dir():
+        cand = resolve_session_path(resolved_session, raw)
+        if cand is not None and cand.is_dir():
             resolved = cand.resolve()
             raw_scope = record.get("context_scope_root")
+            scope_cand = (
+                resolve_session_path(resolved_session, raw_scope)
+                if isinstance(raw_scope, str) and raw_scope.strip()
+                else None
+            )
             scope = (
-                safe_expanduser(raw_scope.strip()).resolve()
-                if isinstance(raw_scope, str)
-                and raw_scope.strip()
-                and safe_expanduser(raw_scope.strip()).is_dir()
-                else resolved
+                scope_cand.resolve() if scope_cand is not None and scope_cand.is_dir() else resolved
             )
             return session_uuid, resolved, scope
     repo_root = resolve_enclosing_git_root(launch_working_directory)
@@ -1098,35 +1156,38 @@ def ensure_saved_session_agent_working_directory(
     fallback_working_directory: Path | None = None,
 ) -> Path | None:
     """Idempotently materialize `agent_working_directory` from `runtime/workflow.json`."""
-    record_path = (
-        safe_expanduser(session_directory).resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.SESSION_RECORD_NAME
-    )
-    record = read_json_object(record_path)
-    if record is None:
+    resolved_session = safe_expanduser(session_directory).resolve()
+    raw_record = read_session_workflow_record(resolved_session, resolve_paths=False)
+    if raw_record is None:
         return None
-    raw_wd = record.get("working_directory")
+    raw_wd = raw_record.get("working_directory")
+    resolved_wd = (
+        resolve_session_path(resolved_session, raw_wd)
+        if isinstance(raw_wd, str) and raw_wd.strip()
+        else None
+    )
     launch_wd = (
-        safe_expanduser(raw_wd).resolve()
-        if isinstance(raw_wd, str) and raw_wd.strip() and safe_expanduser(raw_wd).is_dir()
+        resolved_wd
+        if resolved_wd is not None and resolved_wd.is_dir()
         else safe_expanduser(fallback_working_directory or Path.cwd()).resolve()
     )
     suuid, agent_cwd, scope_root = resolve_session_agent_working_directory(
-        session_directory,
-        binds_launch_repository_cwd=bool(record.get("binds_launch_repository_cwd")),
+        resolved_session,
+        binds_launch_repository_cwd=bool(raw_record.get("binds_launch_repository_cwd")),
         launch_working_directory=launch_wd,
-        record=record,
+        record=raw_record,
     )
-    updates = {
+    updates: dict[str, object] = {
         "session_uuid": suuid,
-        "agent_working_directory": str(agent_cwd),
-        "context_scope_root": str(scope_root),
+        "agent_working_directory": to_session_relative_path(resolved_session, agent_cwd)
+        or str(agent_cwd),
+        "context_scope_root": to_session_relative_path(resolved_session, scope_root)
+        or str(scope_root),
     }
-    if any(record.get(k) != v for k, v in updates.items()):
-        record.update(updates)
-        with suppress(OSError):
-            write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+    if any(raw_record.get(k) != v for k, v in updates.items()):
+        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+        WorkflowRunner.update_session_record_fields(resolved_session, updates)
     return agent_cwd
 
 
@@ -1225,9 +1286,9 @@ def cleanup_session_agent_working_directories(session_directory: Path) -> None:
             if (
                 isinstance(raw_cwd := record.get("agent_working_directory"), str)
                 and raw_cwd.strip()
+                and (resolved_cwd := resolve_session_path(resolved, raw_cwd)) is not None
             ):
-                with suppress(OSError):
-                    candidates.append(safe_expanduser(raw_cwd.strip()).resolve())
+                candidates.append(resolved_cwd)
             for target in dict.fromkeys(candidates):
                 if is_isolated_session_cwd(target) and target.exists():
                     owner_dir = _isolated_session_cwd_owner_dir(target.name)
@@ -1289,7 +1350,7 @@ def discover_managed_inner_session_dirs(session_directory: Path) -> list[Path]:
 
 def session_logical_name(session_directory: Path) -> str:
     """Return `remote_session_name` for `--ssh` mirror directories, else `session_directory.name`."""
-    record = read_session_workflow_record(session_directory)
+    record = read_session_workflow_record(session_directory, resolve_paths=False)
     if (
         record is not None
         and record.get("remote_ssh_target")
@@ -1314,7 +1375,7 @@ def resolve_sibling_or_subworkflow_session_dir(
     leaf = normalized.rsplit("/", 1)[-1]
     eff_out = (output_root if output_root is not None else session_root.parent).resolve()
 
-    raw_outer = read_session_workflow_record(session_root) or {}
+    raw_outer = read_session_workflow_record(session_root, resolve_paths=False) or {}
     ssh_target = str(raw_outer.get("remote_ssh_target") or "").strip()
     remote_name = str(raw_outer.get("remote_session_name") or "").strip()
     has_mirror_prefix = bool(remote_name) and session_root.name.endswith(f"-{remote_name}")
@@ -1358,7 +1419,7 @@ def resolve_sibling_or_subworkflow_session_dir(
 def _allowed_workspace_owner_names(session_directory: Path) -> set[str]:
     root = safe_expanduser(session_directory).resolve()
     allowed = {root.name}
-    if isinstance(rec := read_session_workflow_record(root), Mapping):
+    if isinstance(rec := read_session_workflow_record(root, resolve_paths=False), Mapping):
         for k in ("session_name", "remote_session_name"):
             if isinstance(v := rec.get(k), str) and v.strip():
                 allowed.add(v.strip())

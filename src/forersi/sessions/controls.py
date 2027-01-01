@@ -179,38 +179,40 @@ async def resume_root_session(
         output_dir=output_dir,
     )
 
-    def _prepare_resume_under_lock() -> tuple[str, Config]:
-        with session_startup(session_name):
-            rebase_relocated_session_directory(
-                root_session_directory,
-                output_dir=output_dir,
+    def _prepare_resume_io() -> tuple[str, Config]:
+        rebase_relocated_session_directory(
+            root_session_directory,
+            output_dir=output_dir,
+        )
+        current = WorkflowRunner.read_workflow_session(root_session_directory)
+        if current is not None and current.get("state") == WorkflowState.RUNNING.value:
+            return ("already_running", cfg)
+        if current is not None and (
+            current.get("standby_live") or current.get("remote_ssh_target")
+        ):
+            write_private_text(
+                WorkflowRunner.resume_request_path(root_session_directory),
+                "resume\n",
             )
-            current = WorkflowRunner.read_workflow_session(root_session_directory)
-            if current is not None and current.get("state") == WorkflowState.RUNNING.value:
-                return ("already_running", cfg)
-            if current is not None and (
-                current.get("standby_live") or current.get("remote_ssh_target")
-            ):
-                write_private_text(
-                    WorkflowRunner.resume_request_path(root_session_directory),
-                    "resume\n",
-                )
-                return ("signaled", cfg)
-            _, _, merged_workflow, resolved_cache = WorkflowRunner.resolve_saved_config(
-                record_path,
-                cfg.workflow,
-                frozenset(),
-            )
-            cfg.workflow = merged_workflow
-            cfg.cache_dir = resolved_cache
-            return ("spawn", cfg)
+            return ("signaled", cfg)
+        _, _, merged_workflow, resolved_cache = WorkflowRunner.resolve_saved_config(
+            record_path,
+            cfg.workflow,
+            frozenset(),
+        )
+        cfg.workflow = merged_workflow
+        cfg.cache_dir = resolved_cache
+        return ("spawn", cfg)
 
-    outcome, resolved_cfg = await asyncio.to_thread(_prepare_resume_under_lock)
-    if outcome == "already_running":
-        return 0.1
-    if outcome == "signaled":
-        return 0.3
-    await start_interactive_host(resolved_cfg, record_path, workspace_id, host_args, mode="resume")
+    with session_startup(session_name):
+        outcome, resolved_cfg = await asyncio.to_thread(_prepare_resume_io)
+        if outcome == "already_running":
+            return 0.1
+        if outcome == "signaled":
+            return 0.3
+        await start_interactive_host(
+            resolved_cfg, record_path, workspace_id, host_args, mode="resume"
+        )
     return 0.3
 
 
@@ -400,6 +402,7 @@ def persist_session_budget_revision(
             and fresh_task.recorded_stop.is_budget_limit
         )
     )
+    target_submission = updated_submission
     auth_stop_cleared = True
     if eff.is_coupled and authoritative_dir != resolved_session:
         auth_task = Task(authoritative_dir, auto_start_clock=False)
@@ -424,7 +427,19 @@ def persist_session_budget_revision(
             )
             auth_task.publish_task(auth_sub, allow_clear_stop=auth_clear_stop)
             auth_stop_cleared = auth_task.recorded_stop is None
-    revision = fresh_task.publish_task(updated_submission, allow_clear_stop=allow_clear_stop)
+            target_submission = updated_submission.model_copy(
+                update={
+                    "constraints": updated_submission.constraints.model_copy(
+                        update={
+                            "cost_budget": None,
+                            "token_budget": None,
+                            "time_budget": None,
+                            "harness_budgets": {},
+                        }
+                    )
+                }
+            )
+    revision = fresh_task.publish_task(target_submission, allow_clear_stop=allow_clear_stop)
     if auth_stop_cleared and fresh_task.recorded_stop is None:
         for inner_dir in eff.managed_inner_directories:
             if inner_dir != resolved_session and inner_dir.is_dir():

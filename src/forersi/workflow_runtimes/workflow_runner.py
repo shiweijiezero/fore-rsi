@@ -43,8 +43,8 @@ from forersi.sessions.location import (
     write_host_heartbeat,
 )
 from forersi.sessions.portability import (
+    inspect_cli_session_target,
     rebase_relocated_session_directory,
-    resolve_cli_session_target,
 )
 from forersi.sessions.snapshots import (
     snapshot_portable_session_assets,
@@ -220,6 +220,7 @@ class WorkflowRunner:
             launch_working_directory=self.working_directory,
             record=read_session_workflow_record(self.session_dir) if resume else None,
             existing_uuid=self.workflow.session_uuid,
+            session_directory=self.session_dir,
         )
         if shared_tool_mcp_host is not None:
             self.workflow.tool_mcp_host = shared_tool_mcp_host
@@ -1260,9 +1261,13 @@ class WorkflowRunner:
         cache_dir: Path | None = None,
         explicit_output_dir: bool = False,
     ) -> tuple[ReferenceSession, ...]:
-        """Resolve `--reference` session names or directories to verified `ReferenceSession`s."""
+        """Resolve `--reference` session names or directories read-only to verified `ReferenceSession`s."""
+        _ = cache_dir
         if not names:
             return ()
+
+        # Break import cycle with sessions.manager -> workflow_runner.
+        from forersi.sessions.manager import read_session_bindings
 
         resolved: list[ReferenceSession] = []
         seen_directories: set[Path] = set()
@@ -1273,12 +1278,13 @@ class WorkflowRunner:
             if resolved_output.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
             else None
         )
+        bindings = read_session_bindings()
         for name in names:
             try:
-                reference_label, reference_parent = resolve_cli_session_target(
+                inspected = inspect_cli_session_target(
                     name,
                     resolved_output,
-                    cache_dir=cache_dir,
+                    bindings=bindings,
                     explicit_output_dir=explicit_output_dir,
                     allow_new_directory=False,
                     bind_storage=False,
@@ -1288,38 +1294,22 @@ class WorkflowRunner:
                 raise ValueError(
                     f"Referenced session {name!r} does not exist ({error})."
                 ) from error
-            reference_dir = WorkflowRunner.session_directory(
-                reference_parent, reference_label
-            ).resolve()
-            reference_record = (
-                WorkflowRunner.runtime_directory(reference_dir) / WorkflowConfig.SESSION_RECORD_NAME
-            )
-            if not reference_record.is_file() and parent_output is not None:
-                try:
-                    fallback_label, fallback_parent = resolve_cli_session_target(
+            if not inspected.saved_record_exists and parent_output is not None:
+                with suppress(OSError, ValueError, RuntimeError):
+                    fallback = inspect_cli_session_target(
                         name,
                         parent_output,
-                        cache_dir=cache_dir,
+                        bindings=bindings,
                         allow_new_directory=False,
                         bind_storage=False,
                         allow_bound_fallback=True,
                     )
-                except (OSError, ValueError, RuntimeError):
-                    pass
-                else:
-                    fallback_dir = WorkflowRunner.session_directory(
-                        fallback_parent, fallback_label
-                    ).resolve()
-                    fallback_record = (
-                        WorkflowRunner.runtime_directory(fallback_dir)
-                        / WorkflowConfig.SESSION_RECORD_NAME
-                    )
-                    if fallback_record.is_file():
-                        reference_label = fallback_label
-                        reference_dir = fallback_dir
-                        reference_record = fallback_record
-            if not reference_record.is_file():
+                    if fallback.saved_record_exists:
+                        inspected = fallback
+            if not inspected.saved_record_exists:
                 raise ValueError(f"Referenced session {name!r} does not exist.")
+            reference_label = inspected.session_name
+            reference_dir = inspected.session_directory.resolve()
             if reference_dir in seen_directories:
                 continue
             seen_directories.add(reference_dir)
@@ -1334,11 +1324,6 @@ class WorkflowRunner:
                         suffix_index += 1
                     unique_label = f"{reference_label}-{suffix_index}"
             seen_names.add(unique_label)
-            rebase_relocated_session_directory(
-                reference_dir,
-                output_dir=reference_dir.parent,
-                cache_dir=cache_dir,
-            )
             try:
                 WorkflowRunner.validate_reference_session_directory(reference_dir)
             except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
@@ -1511,6 +1496,12 @@ class WorkflowRunner:
                 --> re-read runtime/workflow.json --> verify clean terminal state --> return final_state
         """
         session_dir = WorkflowRunner.session_directory(output_dir, session_name)
+        if (foreign := live_foreign_host_heartbeat(session_dir)) is not None:
+            raise RuntimeError(
+                f"Session {session_name!r} is actively running on host {foreign[0]!r} "
+                f"(pid={foreign[1]}); stop it on {foreign[0]!r} or via "
+                f"`forersi stop --ssh {foreign[0]} --session {session_name}`."
+            )
         record_path = WorkflowRunner.session_record_path(output_dir, session_name)
         try:
             record = json.loads(record_path.read_text(encoding="utf-8"))
@@ -1756,8 +1747,29 @@ class WorkflowRunner:
                 --> shutil.rmtree(<output_dir>/<session_name>)
                 --> prune stale git worktree entries in `<cache_dir>/repos/` (preserving shared caches)
         """
-        await WorkflowRunner.stop_workflow_session(session_name, output_dir, best_effort=True)
         session_dir = WorkflowRunner.session_directory(output_dir, session_name)
+        if (foreign := live_foreign_host_heartbeat(session_dir)) is not None:
+            raise RuntimeError(
+                f"Session {session_name!r} is actively running on host {foreign[0]!r} "
+                f"(pid={foreign[1]}); stop it on {foreign[0]!r} or via "
+                f"`forersi stop --ssh {foreign[0]} --session {session_name}` before deleting."
+            )
+        sub_root = session_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        if sub_root.is_dir():
+            with suppress(OSError):
+                for sub_entry in sorted(sub_root.iterdir()):
+                    if (
+                        sub_entry.is_dir()
+                        and not sub_entry.is_symlink()
+                        and (sub_foreign := live_foreign_host_heartbeat(sub_entry)) is not None
+                    ):
+                        raise RuntimeError(
+                            f"Subworkflow {sub_entry.name!r} in session {session_name!r} is "
+                            f"actively running on host {sub_foreign[0]!r} (pid={sub_foreign[1]}); "
+                            f"stop it on {sub_foreign[0]!r} or via "
+                            f"`forersi stop --ssh {sub_foreign[0]} --session {session_name}` before deleting."
+                        )
+        await WorkflowRunner.stop_workflow_session(session_name, output_dir, best_effort=True)
         record_path = WorkflowRunner.session_record_path(output_dir, session_name)
         # Break import cycle with agent_runtimes, exploration_pool, and workspaces.
         from forersi.agent_runtimes import (
