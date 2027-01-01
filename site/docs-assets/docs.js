@@ -115,6 +115,7 @@
       let currentId = headings[0] ? headings[0].id : "";
       const atBottom =
         headings.length > 0 &&
+        window.scrollY > 0 &&
         window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
       if (atBottom) {
         currentId = headings[headings.length - 1].id;

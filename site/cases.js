@@ -164,6 +164,7 @@ forersi --session my-task --harness claude
 `# Co-optimize BF16 output throughput and mean TPOT across c1 and c16
 forersi --session sglang-throughput \\
   --workflow task-inference \\
+  --harness codex \\
   --model gpt-5.4 \\
   --task tasks/inference/sglang-throughput.md`,
       },
@@ -350,6 +351,7 @@ forersi --session my-task --harness claude
 `# 协同优化并发 1 与并发 16 下的 BF16 输出吞吐与平均 TPOT
 forersi --session sglang-throughput \\
   --workflow task-inference \\
+  --harness codex \\
   --model gpt-5.4 \\
   --task tasks/inference/sglang-throughput_zh.md`,
       },
@@ -926,7 +928,7 @@ window.FORERSI_SCENARIOS = [
     },
     terminal: {
       en: {
-        cmd: "forersi --session quantum-v2 \\\n  --workflow task-default \\\n  --model gpt-5.4",
+        cmd: "forersi --session quantum-v2 \\\n  --workflow task-default \\\n  --harness codex \\\n  --model gpt-5.4",
         logs: [
           "✓ Session completed: 50+ branches explored under salted holdout verification",
           "✓ Checker blocked approximate gate drops (#14) to preserve algebraic exactness",
@@ -934,7 +936,7 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       zh: {
-        cmd: "forersi --session quantum-v2 \\\n  --workflow task-default \\\n  --model gpt-5.4",
+        cmd: "forersi --session quantum-v2 \\\n  --workflow task-default \\\n  --harness codex \\\n  --model gpt-5.4",
         logs: [
           "✓ 会话已完成：在严格加盐留出集校验下完成 50+ 分支探索",
           "✓ Checker 拦截破坏精确等价的近似删门提交（#14）",

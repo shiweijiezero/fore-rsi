@@ -28,6 +28,8 @@ Each built-in workflow documents its roles, directory conventions, and extension
 | Sidecar | `sidecar-knowledge-distill` | Distills transferable mechanisms and boundaries from `--reference` sessions into a knowledge package | [sidecar/knowledge/distill/README.md](../src/forersi/workflows/sidecar/knowledge/distill/README.md) |
 | Sidecar | `sidecar-knowledge-survey` | Cross-verifies upstream repositories, full papers, and issues into a domain knowledge package | [sidecar/knowledge/survey/README.md](../src/forersi/workflows/sidecar/knowledge/survey/README.md) |
 
+Infrastructure-layer repository maintenance runs through the `.agents/skills/forersi-maintain/SKILL.md` skill rather than a built-in Python workflow.
+
 ## How a workflow runs
 
 Every workflow coordinates native CLI agents through three building blocks:
@@ -204,29 +206,29 @@ Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in P
 
 Agent panes start in an isolated `self.agent_working_directory` inside the ForeRSI state directory so parent repositories' `AGENTS.md` or `CLAUDE.md` rules do not leak into task runs, while `self.working_directory` stays at the host launch directory.
 
-Set `binds_launch_repository_cwd = True` on a subclass only when custom agents work directly inside the launch repository and inherit its instructions.
+Set `binds_launch_repository_cwd = True` on a subclass only when agents work directly inside the launch repo and inherit its instructions, such as custom repository-maintenance workflows.
 
 Write large artifacts or evaluation logs to disk and pass their path between workgroups instead of pasting transcripts into chat. Loopback MCP tools, `delegate_subagent`, and Pi's native hook fold outputs over 16 KB inline and save full logs under `<session>/runtime/tool_outputs/` (retaining up to 128 files or 64 MB). Codex, Claude Code, and Antigravity pair loopback MCP folding with their native CLI shell caps.
 
 ### Context compaction and seat rotation
 
-At clean step boundaries, check `check_boundary_rotation_due(agent)` and retire onto a successor seat with `await retire_agent_onto_successor_seat(agent, reason=reason)` (imported from `forersi.workflow_runtimes.handoffs.briefing`). ForeRSI auto-compacts at 512,000 tokens and keeps conversations warm across uncompacted turns and after the first compaction, never cutting mid-window on TTL expiry.
+At clean step boundaries, check `check_boundary_rotation_due(agent)` and retire onto a successor seat with `await retire_agent_onto_successor_seat(agent, reason=reason)` (imported from `forersi.workflow_runtimes.handoffs.briefing`). ForeRSI auto-compacts at 512,000 tokens and keeps conversations warm across initial compactions, never cutting mid-window on TTL expiry.
 
-Rotation onto a `-2` or `-3` successor seat happens only after two auto-compactions fire and context usage rebounds to the 55% high-water mark. Rotation is decoupled from candidate non-adoption, keeping active nodes, worktrees, and in-flight experiments bound to the logical seat.
+`Explorer` rotates cleanly onto a `-2` or `-3` successor seat when entering `REFLECT` after 3 compactions. Other stateful roles (`Coordinator`, `Experimenter`, `Supervisor`, `Watchdog`, `Knowledge`) rotate at a clean boundary once 4 auto-compactions rebound to 55% context usage (forced at 5 compactions). Rotation is decoupled from candidate non-adoption, keeping active nodes, worktrees, and in-flight experiments bound to the logical seat.
 
-Anchor turns (Turn 1, boundary rotation, model-quota failover, and task updates) deliver a single deduplicated handoff block under 12 KB with stable prefix bytes. In-place credential switches and `preempt_steer` preserve the live session without re-injecting a Turn-1 handoff, and `Checker` reviews stay zero-context:
+Anchor turns (Turn 1, boundary rotation, model-quota failover, and task updates) deliver a single deduplicated handoff block under 12 KB with stable prefix bytes. In-place credential switches and `preempt_steer` preserve the live session without re-injecting a Turn-1 handoff, `Checker` reviews stay zero-context, and `kick_and_respawn` isolates drifted reasoning:
 
 | Lifecycle transition | Persisted files under `<session>/runtime/` | What carries forward |
 | --- | --- | --- |
-| Same-window auto-compaction (below rotation watermark) | Active raw transcript under `harnesses/` + `workflow/heritage/<workgroup>--<seat_base>_index.md` | System KV prefix stays untouched; a single plain-language tail note points to the filtered text transcript, full raw transcript, active `operator_intent.md`, and live workspace anchors so the agent re-reads firsthand context |
-| Clean boundary rotation or model-quota failover | Latest 3 shifts' raw transcripts under `harnesses/` + `workflow/heritage/<workgroup>--<seat_base>_index.md` | Direct full-read paths to the latest 3 shifts' filtered and lossless raw transcripts, a chronological index for earlier shifts on demand, and one deduplicated `< 12 KB` handoff block of live disk anchors |
+| Same-window auto-compaction (below rotation threshold) | Active raw transcript under `harnesses/` + `workflow/heritage/<workgroup>--<seat_base>_index.md` | System KV prefix stays untouched; a single plain-language tail note points to the filtered text transcript, full raw transcript, active `operator_intent.md`, and live workspace anchors so the agent re-reads firsthand context |
+| Boundary rotation (3-compaction `REFLECT` for `Explorer`, 4-compaction 55% / force-5 for other stateful roles) or model-quota failover | Latest 3 shifts' raw transcripts under `harnesses/` + `workflow/heritage/<workgroup>--<seat_base>_index.md` | Direct full-read paths to the latest 3 shifts' filtered and lossless raw transcripts, a chronological index for earlier shifts on demand, and one deduplicated `< 12 KB` handoff block of live disk anchors |
 
 ## Extend `TaskDefaultWorkflow`
 
 If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of building worker pools from scratch. Subclasses inherit the full exploration and evaluation runtime while letting you layer domain prompts, knowledge packages, and validation hooks:
 
 - Nonlinear 5-step `Explorer` StateGraph: Connects `STUDY`, `REFLECT`, `WORK`, `AWAIT_EXPERIMENT`, and `BLIND_CHECK`, allowing entry to `BLIND_CHECK` from `WORK`, `STUDY`, or `REFLECT` once a node is open. Branches open isolated checkouts directly from `STUDY`/`REFLECT` via `open_node` from any settled parent (`#0`, a frontier mature node, a historical node, a multi-parent merge, or a greenfield root) and reclaim checkouts after exporting `workspace.patch`.
-- Dual-engine primary research: Combines mounted `knowledge/` cards (and optional companion files) with newly fetched external repos and papers in session-scoped `runtime/research/{repos,literature}` (falling back to `SharedCache` when offline pre-staged copies exist). Every role treats cards, skills, papers, vendor libraries, and prior records as conditioned hypotheses; whenever a settled node disproves a cited card, `sidecar-knowledge-live` wakes immediately to narrow, revise, or retire it in place.
+- Dual-engine primary research: Combines mounted `knowledge/` cards (single-file `<topic>/<slug>.md` or folder bundles `<topic>/<slug>/<slug>.md` with companions) with newly fetched external repos and papers in session-scoped `runtime/research/{repos,literature}` (falling back to `SharedCache` when offline pre-staged copies exist). Every role treats cards, skills, papers, vendor libraries, and prior records as conditioned hypotheses; whenever a settled node disproves a cited card, `sidecar-knowledge-live` wakes immediately to narrow, revise, or retire it in place.
 - First-principles modeling and clean rebuilds: Combines problem-structure modeling, architectural simplification from a clean parent or `#0`, cross-branch synthesis, and lock-free `STUDY` research. Inside `WORK`, explorers probe risky assumptions cheaply, queue experiments via `submit_experiment`, read raw logs and `artifacts/`, and route all acceptances or retirements through independent `Checker`.
 - Single-source SQLite lineage: `ExplorationPool` renders a structured `record.md` under 8 KB directly from `lineage.sqlite3` and projects the whole-tree overview into `explorations/exploration_map.md`.
 
@@ -286,7 +288,7 @@ Built-in handoff blocks and hot indexes summarize frontier line-count deltas aga
 
 ### Evaluation orchestration and stepping stones
 
-Each `Explorer` slot researches read-only in `STUDY` (or `REFLECT`) and opens its real `#N` (`status="exploring"`) and numeric workspace `workspaces/<N>/` directly into `WORK` via `open_node` (legacy `<N>-<slug>/` checkouts remain compatible). Explorers copy or merge files directly from any settled parent directory under `workspaces/`, optionally update parent metadata anytime before settlement via `set_parents(parent_exploration_ids=[...])` (metadata-only, no auto-cloning), queue runs via `submit_experiment`, and settle via `submit_for_check` for blind `Checker` verification.
+Each eligible `Explorer` slot opens a real `#N` and isolated numeric workspace `workspaces/<N>/` via `open_node` from `STUDY` or `REFLECT` (legacy `<N>-<slug>/` checkouts remain compatible) and enters `WORK` directly. Explorers copy or merge files from any settled parent directory under `workspaces/`, update parent metadata anytime before settlement via `set_parents(parent_exploration_ids=[...])` (metadata-only, no auto-cloning), run profiling or benchmarks via `submit_experiment`, and submit completed work or disproofs via `submit_for_check` for blind `Checker` settlement.
 
 `Experimenter` seats own benchmark orchestration inside per-seat `runtime/eval/workers/<seat>/` workspaces (isolated writes, peer-readable, with direct peer messaging). Each seat reads the full queue with `list_experiment_queue()`, runs single jobs, concurrent batches, or tiered fast-then-full checks, schedules `schedule_checkin` self-checks during background runs, and sleeps at zero tokens when idle.
 
@@ -308,7 +310,7 @@ Declare optional skills and read-only knowledge packages on any `BaseWorkflow` s
 
 Knowledge packages under `knowledge/` and `local/knowledge/` pair recursive `index.md` files with pure-Markdown cards in either single-file (`<topic>/<slug>.md`, placing source/paper links directly in `## References`) or folder-bundle (`<topic>/<slug>/<slug>.md` plus real reusable code, scripts, templates, configs, charts, or `examples/...`) layout, alongside `local/knowledge/<pkg>/<topic>/<slug>/` overlays (see the [Knowledge Guide](../knowledge/README.md)).
 
-Across live curation, distillation, and external surveys, `sidecar-knowledge-*` mounts `general/research-and-learning` meta-knowledge by default. Cards open with `# Title` and a `TL;DR` summary indexed into recursive `index.md`, keep `Background and Motivation` required while including optional sections (`Results`, `Applicability and Boundaries`, etc.) only when real content exists, and use single-file `<topic>/<slug>.md` or folder-bundle `<topic>/<slug>/<slug>.md` layouts cleanly.
+Across live curation, distillation, and external surveys, `sidecar-knowledge-*` mounts `general/research-and-learning` meta-knowledge by default. `knowledge-1` edits target `knowledge/` directly (opening cards with `# Title` and a `TL;DR` summary while skipping empty sections) and calls `submit_knowledge_turn` to validate paths and relative links and rebuild recursive `index.md` files atomically.
 
 ForeRSI snapshots mounted packages and merged local overlays into `<session>/runtime/knowledge/`, keeping them separate from the live `<session>/knowledge/` folder curated by `sidecar-knowledge-live`:
 
