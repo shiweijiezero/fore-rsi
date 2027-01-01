@@ -65,22 +65,17 @@ Follow orthogonal cohesion rather than arbitrary line-count caps inside classes 
 
 ### Function docstrings
 
-Write an English docstring on every public function and every stage helper that owns a subprocess handshake, database transaction, lock transition, or non-obvious invariant. State four points concisely:
+Good code explains itself through clear domain names, strong types, and flat control flow. Do not force mechanical four-part docstrings or stale `Called by ...` caller lists onto small, self-explanatory functions.
 
-- Purpose: what decision, stage, or transformation the function performs.
-- Caller: which CLI command, workflow stage, or runtime invokes it.
-- Output and side effects: return value plus any in-memory or on-disk mutations.
-- Failure invariants: lock ordering, slot reservation, cancellation, and what stays clean on rollback.
+Write a concise English docstring on public APIs and on stage helpers whose syntax alone does not reveal the contract: cross-module input/output invariants, lock ordering, transaction release boundaries, cancellation and rollback guarantees, or non-obvious physical safeguards learned from prior failures.
 
 ### ASCII lifecycle diagrams
 
-Include a compact ASCII flow diagram (`-->`, `+--`, `+->`) in the docstring of multi-stage workflows, state-driver loops, turn-submission loops, cross-process handshakes, and session startup/stop/resume routines:
+Include a compact ASCII flow diagram (`-->`, `+--`, `+->`) in the docstring of multi-stage workflows, state-driver loops, turn-submission loops, cross-process handshakes, and session startup/stop/resume/rollback routines so readers can trace execution order and error recovery in seconds:
 
 ```python
 async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Sequence[str]) -> None:
     """Validate a new session, prepare CLI credentials, and start the detached workflow host.
-
-    Called by `forersi.main.main` when launching a brand-new workflow session.
 
     Startup flow:
         lock session name --> validate workflow & unused session/terminal records

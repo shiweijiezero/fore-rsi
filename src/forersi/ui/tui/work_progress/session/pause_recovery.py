@@ -39,6 +39,7 @@ from forersi.ui.tui.work_progress.session.team_snapshot import (
     OAuthPoolSummarySnapshot,
     QuotaNoticeSnapshot,
 )
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool.task import Task
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     TaskBudgets,
@@ -547,21 +548,25 @@ def render_overview_pause_card(
 async def _copy_os_clipboard(payload: str) -> None:
     if not payload or os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
         return
-    cands = (
-        (("pbcopy",),)
-        if sys.platform == "darwin"
-        else (
-            (("clip.exe",),)
-            if os.name == "nt"
-            else (
-                ("wl-copy",),
-                ("xclip", "-selection", "clipboard"),
-                ("xsel", "--clipboard", "--input"),
-            )
+    utf8_data = payload.encode("utf-8", errors="replace")
+    candidates: list[tuple[tuple[str, ...], bytes]] = []
+    if sys.platform == "darwin":
+        candidates.append((("pbcopy",), utf8_data))
+    elif os.name == "nt":
+        ps_cmd = (
+            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; "
+            "Set-Clipboard -Value ([Console]::In.ReadToEnd())"
         )
-    )
-    data = payload.encode("utf-8", errors="replace")
-    for argv in cands:
+        candidates.append((("pwsh", "-NoProfile", "-Command", ps_cmd), utf8_data))
+        candidates.append((("powershell.exe", "-NoProfile", "-Command", ps_cmd), utf8_data))
+        candidates.append((("clip.exe",), b"\xff\xfe" + payload.encode("utf-16-le")))
+    else:
+        if os.environ.get("WAYLAND_DISPLAY", "").strip():
+            candidates.append((("wl-copy",), utf8_data))
+        if os.environ.get("DISPLAY", "").strip():
+            candidates.append((("xclip", "-selection", "clipboard"), utf8_data))
+            candidates.append((("xsel", "--clipboard", "--input"), utf8_data))
+    for argv, data in candidates:
         if not shutil.which(argv[0]):
             continue
         proc: asyncio.subprocess.Process | None = None
@@ -571,6 +576,7 @@ async def _copy_os_clipboard(payload: str) -> None:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
             )
             await asyncio.wait_for(proc.communicate(data), timeout=1.5)
             if proc.returncode == 0:

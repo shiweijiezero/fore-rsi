@@ -78,6 +78,7 @@ from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import is_isolated_session_cwd
 from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
     append_unique_lines,
     write_private_text,
 )
@@ -312,7 +313,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         if is_isolated_session_cwd(self.agent_working_directory) or cwd_has_repo_local_skills(
             self.agent_working_directory
         ):
-            self.member_workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.member_workspace.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
             return self.member_workspace.resolve()
         return self.agent_working_directory
 

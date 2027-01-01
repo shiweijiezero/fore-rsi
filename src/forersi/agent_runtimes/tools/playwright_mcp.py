@@ -47,6 +47,7 @@ __all__ = [
     "SharedPlaywrightMcpServer",
     "bind_playwright_mcp_server",
     "resolve_playwright_mcp_server",
+    "unbind_playwright_mcp_server",
 ]
 
 PLAYWRIGHT_MCP_IDLE_TIMEOUT_MS = 1_800_000
@@ -121,6 +122,11 @@ class _LauncherSpec:
 def bind_playwright_mcp_server(host: ToolMcpHost, server: SharedPlaywrightMcpServer) -> None:
     """Associate `host` with its session-scoped `SharedPlaywrightMcpServer` without mutating `host`."""
     _HOST_SERVERS[host] = server
+
+
+def unbind_playwright_mcp_server(host: ToolMcpHost) -> None:
+    """Explicitly disassociate `host` from `_HOST_SERVERS` on teardown."""
+    _HOST_SERVERS.pop(host, None)
 
 
 def resolve_playwright_mcp_server(host: ToolMcpHost) -> SharedPlaywrightMcpServer | None:

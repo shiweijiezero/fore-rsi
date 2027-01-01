@@ -169,6 +169,7 @@ class BaseCoordinatorAgent(BaseAgent):
         self.operator_rotation_requested = False
         self.operator_rotation_requested_at = 0.0
         self.operator_rotation_in_flight = False
+        self._operator_rotation_task: asyncio.Task[None] | None = None
         self.active_coordinator_event_ids: tuple[str, ...] = ()
         self.active_closeout_candidate_id: str | None = None
         self.active_closeout_intent_revision: int | None = None
@@ -399,6 +400,16 @@ class BaseCoordinatorAgent(BaseAgent):
             self.workflow.save_checkpoint()
         return result
 
+    async def close(self, *, retire: bool = True) -> None:
+        """Cancel any pending operator rotation task before closing the Coordinator runtime."""
+        task = self._operator_rotation_task
+        self._operator_rotation_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        await super().close(retire=retire)
+
     def request_operator_confirmed_rotation(self, *, from_ui: bool = False) -> dict[str, object]:
         """Arm an operator-confirmed lossless Coordinator refresh for execution on turn settle."""
         self.operator_rotation_requested = True
@@ -408,8 +419,17 @@ class BaseCoordinatorAgent(BaseAgent):
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 loop = None
-            if loop is not None:
-                loop.create_task(self.await_and_execute_operator_rotation())
+            if loop is not None and (
+                self._operator_rotation_task is None or self._operator_rotation_task.done()
+            ):
+                task = loop.create_task(self.await_and_execute_operator_rotation())
+                self._operator_rotation_task = task
+
+                def _clear_task(done: asyncio.Task[None]) -> None:
+                    if self._operator_rotation_task is done:
+                        self._operator_rotation_task = None
+
+                task.add_done_callback(_clear_task)
         return {
             "scheduled": True,
             "instruction": (

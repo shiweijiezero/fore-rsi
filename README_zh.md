@@ -30,7 +30,7 @@ forersi --session house-prices --task house-prices-cpu_zh
 forersi --session my-task --harness claude
 ```
 
-若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录，随后打开成员窗格与 `Work progress` 界面。默认后端为 `pi`，通过 `--harness` 与 `--model` 可切换为 `claude`、`codex` 或 `agy`（`agy` 默认 `gemini-4-neon` 与 `high` 推理强度，其余后端默认 `medium`）。
+若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录，随后打开成员窗格与 `Work progress` 界面。省略 `--harness` 时，ForeRSI 按 `agy`、`claude`、`codex`、`pi` 的顺序自动选用首个已安装且已登录的 CLI（若均未就绪则回退到 `pi`）；通过 `--harness` 与 `--model` 可手动指定（`agy` 默认使用 `gemini-4-neon` 与 `high` 推理强度，`claude`、`codex` 与 `pi` 沿用各自 CLI 的原生默认模型与 `medium` 推理强度）。
 
 没有内置网页抓取能力的后端（`agy` 与 `pi`）在装有 Node.js 时会自动共享一个会话级无头 `@playwright/mcp` 浏览器。ForeRSI 首次使用时会自动将其安装到本地状态缓存，并复用系统 Chrome、Chromium、Edge、Brave 或 Playwright Chromium；离线或 HPC 环境可提前运行 `npm install -g @playwright/mcp` 实现秒级启动。
 
@@ -182,7 +182,7 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 
 1. 探索方案：并排对照 `#0` 基线、已有的合规开源实现与目标上限，通读外部完整源码与文献，优先复现或吸收更强的开源方案，再围绕主瓶颈提出单一核心改动。
 2. 实现改动：在独立工作区完成编码，用轻量能力探针检验真实改进上限与关键中间结果（不只做不报错的连通自检），并明确正式评测工况。
-3. 实验验证：在共享硬件槽位充分训练至预期目标水位并运行完整评测，拆解原始输出产物的行为分布与失分构成，经独立审查核实后决定晋级或淘汰。
+3. 实验验证：在共享硬件槽位充分训练至预期目标水位并运行完整评测，拆解原始输出产物的行为分布与失分构成，经独立审查核实后决定是否晋级。
 
 内置通用任务工作流由六类角色协同完成：
 

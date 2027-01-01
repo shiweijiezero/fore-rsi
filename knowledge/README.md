@@ -51,9 +51,9 @@ Below the summary, each article contains nine ordered level-2 sections in one un
 | Order | English heading | Chinese heading | Required content |
 | --- | --- | --- | --- |
 | 1 | `## Motivation` | `## 动机` | Concrete bottleneck or failure mode and why standard defaults fall short |
-| 2 | `## Applicability` | `## 适用场景` | Universal invariant core, parameters needing fast probe recalibration, and vendor-specific limits |
+| 2 | `## Applicability` | `## 适用场景` | Three-tier bounds: universal cross-vendor invariants, parameters requiring `< 15 s` probe recalibration on new hardware or scale, and driver- or version-specific limits |
 | 3 | `## Principles and Analysis` | `## 原理与分析` | Mental model first, followed by host-parameterized invariants, equations, or complexity bounds |
-| 4 | `## Method and Implementation` | `## 方法与实现` | Architectural boundaries, invariants, and a concise core skeleton linking `code_refs.md` and probes in `./<slug>/` |
+| 4 | `## Method and Implementation` | `## 方法与实现` | Architectural boundaries, invariants, and a concise 60-to-80-line parameterized core skeleton linking `code_refs.md` and `< 15 s` probes in `./<slug>/` |
 | 5 | `## Experimental Setup` | `## 实验环境与任务设定` | Measured empirical provenance (task, load, scale, exact hardware and software versions, strong baseline) |
 | 6 | `## Results and Boundaries` | `## 效果与边界` | Measured net gains over strong baselines, recalibration rules, and explicit breakdown boundaries |
 | 7 | `## Pitfalls and Troubleshooting` | `## 常见坑与排查` | Silent failure modes, diagnostic signals, and concrete fixes |
@@ -62,7 +62,7 @@ Below the summary, each article contains nine ordered level-2 sections in one un
 
 Keep `<slug>.md` focused on concepts rather than multi-hundred-line source dumps. Store source coordinates in `code_refs.md` and optional probes under 15 seconds (such as `verify_probe.py`, up to 2 MiB per file) inside `./<slug>/`.
 
-In the `Work progress` Knowledge tab, opening a card displays its nine-section article first while companion files stay collapsed to clickable single-line headers showing origin, line count, and byte size.
+In the `Work progress` Knowledge tab, opening a card displays its nine-section article first while companion files stay collapsed to clickable single-line headers showing origin, line count, and byte size. Expanded companion files and the bottom of each card include a one-click collapse control that resets the viewport smoothly.
 
 ### Visibility and overlay layouts
 
@@ -80,7 +80,7 @@ The same `<slug>.md` and `<slug>/` layout covers five visibility scenarios witho
 
 `validate_knowledge_tree` and `validate_companion_overlay_tree` verify path safety, reject symlinks and unindexed files, check intra-package relative links, and confirm every companion or overlay folder matches an indexed card.
 
-During live, distill, and survey turns, `submit_knowledge_turn` edits inside a private draft workspace, cleans bytecode, rebuilds affected recursive `index.md` files, verifies touched paths and links, and publishes atomically. `Watchdog` spot-checks published cards asynchronously against primary evidence.
+During live, distill, and survey turns, `submit_knowledge_turn` edits inside an isolated private draft workspace (`runtime/workflow/draft/`), cleans bytecode, rebuilds affected recursive `index.md` files, verifies touched paths and links, and publishes atomically. `Watchdog` spot-checks published cards asynchronously against primary evidence.
 
 ## Mount packages and subtopic slices
 

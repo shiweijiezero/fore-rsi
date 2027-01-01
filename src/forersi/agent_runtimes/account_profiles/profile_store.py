@@ -370,10 +370,20 @@ def default_harness_config_dir(
     return resolved_home.joinpath(*_HARNESS_SUBPATHS[normalized])
 
 
-def default_agy_installed_path(home: Path | None = None) -> Path:
+def default_agy_installed_path(
+    home: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
     host_home = resolve_host_home(home)
     if os.name == "nt":
-        return Path(os.environ.get("LOCALAPPDATA", host_home / "AppData/Local")) / "agy/bin/agy.exe"
+        local_app_data = (
+            env.get("LOCALAPPDATA", "").strip()
+            if env is not None
+            else (os.environ.get("LOCALAPPDATA", "").strip() if home is None else "")
+        )
+        base = Path(local_app_data) if local_app_data else (host_home / "AppData/Local")
+        return base / "agy/bin/agy.exe"
     return host_home / ".local/bin/agy"
 
 
@@ -411,25 +421,17 @@ def find_pi_cli(home: Path | None = None, *, env: Mapping[str, str] | None = Non
 def _is_harness_cli_installed(
     normalized: str, *, home: Path | None = None, env: Mapping[str, str] | None = None
 ) -> bool:
-    resolved_home = resolve_host_home(home)
     if normalized == "antigravity":
-        fallback = resolved_home / ".local/bin" / ("agy.cmd" if os.name == "nt" else "agy")
-        target = (
-            default_agy_installed_path(home=home) if (home is None and env is None) else fallback
-        )
+        target = default_agy_installed_path(home=home, env=env)
         return _find_cli_in_env("agy", target, env=env) is not None
     if normalized == "codex":
-        exe_name = "codex.exe" if os.name == "nt" else "codex"
-        fallback = resolved_home / ".local/bin" / exe_name
-        if env is not None:
-            install_dir = env.get("CODEX_INSTALL_DIR", "").strip()
-            codex_fallback = Path(install_dir).expanduser() / exe_name if install_dir else fallback
-            return _find_cli_in_env("codex", codex_fallback, env=env) is not None
-        if home is None or os.environ.get("CODEX_INSTALL_DIR"):
-            from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+        from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
 
+        if home is None and env is None:
             return CodexAgentRuntime.find_executable() is not None
-        return find_installed_cli("codex", fallback) is not None
+        exe_name = "codex.exe" if os.name == "nt" else "codex"
+        codex_fallback = CodexAgentRuntime.default_bin_directory(home=home, env=env) / exe_name
+        return _find_cli_in_env("codex", codex_fallback, env=env) is not None
     if normalized == "claude":
         return find_claude_cli(home, env=env) is not None
     return find_pi_cli(home, env=env) is not None
@@ -660,12 +662,42 @@ def inspect_profile_directory(
         auth = _read_cached_mapping(config_dir / "auth.json")
         raw_tokens = auth.get("tokens")
         tokens: Mapping[str, object] = raw_tokens if isinstance(raw_tokens, Mapping) else {}
-        has_oauth = str(auth.get("auth_mode") or "").lower() == "chatgpt" or any(
+        has_file_oauth = str(auth.get("auth_mode") or "").lower() == "chatgpt" or any(
             str(tokens.get(k) or "").strip() for k in ("access_token", "refresh_token", "id_token")
         )
         file_key = str(auth.get("OPENAI_API_KEY") or "").strip()
+        codex_cfg: Mapping[str, object] = {}
+        config_toml = config_dir / "config.toml"
+        if config_toml.is_file():
+            with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
+                loaded_toml = tomllib.loads(config_toml.read_text(encoding="utf-8"))
+                if isinstance(loaded_toml, Mapping):
+                    codex_cfg = loaded_toml
+        has_custom_provider = False
+        custom_provider_label = ""
+        provider_name = codex_cfg.get("model_provider")
+        if (
+            isinstance(provider_name, str)
+            and provider_name.strip()
+            and provider_name.strip() != "openai"
+        ):
+            providers = codex_cfg.get("model_providers")
+            provider_cfg = (
+                providers.get(provider_name.strip()) if isinstance(providers, Mapping) else None
+            )
+            if isinstance(provider_cfg, Mapping):
+                env_key = provider_cfg.get("env_key")
+                if isinstance(env_key, str) and env_key.strip():
+                    if ambient.get(env_key.strip(), "").strip():
+                        has_custom_provider = True
+                        custom_provider_label = provider_name.strip()
+                elif provider_cfg.get("requires_openai_auth") is False:
+                    has_custom_provider = True
+                    custom_provider_label = provider_name.strip()
+        has_oauth = has_file_oauth
         has_api_key = bool(
             file_key
+            or has_custom_provider
             or (
                 is_default
                 and (
@@ -674,7 +706,7 @@ def inspect_profile_directory(
                 )
             )
         )
-        email = _read_jwt_email(tokens.get("id_token")) if has_oauth else ""
+        email = _read_jwt_email(tokens.get("id_token")) if has_file_oauth else ""
         account_id = str(tokens.get("account_id") or "").strip()
         access_token = str(tokens.get("access_token") or "").strip()
         oauth_seed = (
@@ -682,7 +714,24 @@ def inspect_profile_directory(
             if (account_id or email)
             else f"codex-oauth:{json.dumps(dict(tokens), sort_keys=True)}"
         )
-        seed = oauth_seed if has_oauth else (f"codex-key:{file_key}" if file_key else "")
+        seed = (
+            oauth_seed
+            if has_file_oauth
+            else (
+                f"codex-key:{file_key}"
+                if file_key
+                else (f"codex-provider:{custom_provider_label}" if has_custom_provider else "")
+            )
+        )
+        identity = (
+            email
+            if has_file_oauth
+            else (
+                custom_provider_label
+                if has_custom_provider
+                else ("api-key" if file_key and not is_default else "")
+            )
+        )
         quota_seed = (
             json.dumps([account_id or None, email.lower() or None])
             if (has_oauth and (account_id or email))
@@ -692,7 +741,7 @@ def inspect_profile_directory(
             has_oauth or has_api_key,
             has_oauth,
             has_api_key,
-            email if has_oauth else ("api-key" if file_key and not is_default else ""),
+            identity,
             sha256(seed.encode()).hexdigest() if seed else "",
             quota_seed,
             account_id or (email.lower() if "@" in email else ""),
@@ -708,35 +757,65 @@ def inspect_profile_directory(
             str(oauth.get("emailAddress") or "").strip(),
             str(oauth.get("organizationUuid") or "").strip(),
         )
-        has_oauth = bool(
-            account_uuid
-            or email
+        claude_settings = _read_cached_mapping(config_dir / "settings.json")
+        raw_settings_env = claude_settings.get("env")
+        settings_env: Mapping[str, object] = (
+            raw_settings_env if isinstance(raw_settings_env, Mapping) else {}
+        )
+        has_settings_helper = any(
+            bool(str(claude_settings.get(key) or "").strip()) for key in _CLAUDE_SECRET_SETTINGS
+        )
+        settings_oauth_token = (
+            str(settings_env.get("ANTHROPIC_OAUTH_TOKEN") or "").strip()
+            or str(settings_env.get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip()
+        )
+        ambient_oauth_token = (
+            ambient.get("ANTHROPIC_OAUTH_TOKEN", "").strip()
+            or ambient.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+            if is_default
+            else ""
+        )
+        has_settings_api_key = bool(
+            has_settings_helper
+            or str(settings_env.get("ANTHROPIC_API_KEY") or "").strip()
+            or str(settings_env.get("ANTHROPIC_API_KEYS") or "").strip()
+            or str(settings_env.get("ANTHROPIC_AUTH_TOKEN") or "").strip()
+            or any(
+                str(settings_env.get(flag) or "").strip().lower()
+                not in ("", "0", "false", "no", "off")
+                for flag in _CLAUDE_CLOUD_FLAGS
+            )
+        )
+        has_account_oauth = bool(account_uuid or email)
+        has_oauth = bool(has_account_oauth or settings_oauth_token or ambient_oauth_token)
+        has_api_key = bool(
+            has_settings_api_key
             or (
                 is_default
                 and (
-                    ambient.get("ANTHROPIC_OAUTH_TOKEN", "").strip()
-                    or ambient.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+                    ambient.get("ANTHROPIC_API_KEY", "").strip()
+                    or ambient.get("ANTHROPIC_API_KEYS", "").strip()
+                    or ambient.get("ANTHROPIC_AUTH_TOKEN", "").strip()
+                    or any(
+                        str(ambient.get(flag) or "").strip().lower()
+                        not in ("", "0", "false", "no", "off")
+                        for flag in _CLAUDE_CLOUD_FLAGS
+                    )
                 )
             )
         )
-        has_api_key = bool(
-            is_default
-            and (
-                ambient.get("ANTHROPIC_API_KEY", "").strip()
-                or ambient.get("ANTHROPIC_API_KEYS", "").strip()
-                or ambient.get("ANTHROPIC_AUTH_TOKEN", "").strip()
-                or any(
-                    str(ambient.get(flag) or "").strip().lower()
-                    not in ("", "0", "false", "no", "off")
-                    for flag in _CLAUDE_CLOUD_FLAGS
-                )
-            )
-        )
-        seed = f"claude-oauth:{org_uuid}:{account_uuid or email.lower()}" if has_oauth else ""
+        if has_account_oauth:
+            seed = f"claude-oauth:{org_uuid}:{account_uuid or email.lower()}"
+        elif settings_oauth_token:
+            seed = f"claude-settings-oauth:{settings_oauth_token}"
+        elif ambient_oauth_token:
+            seed = f"claude-ambient-oauth:{ambient_oauth_token}"
+        else:
+            seed = ""
         quota_seed = (
             ""
             if (
-                not has_oauth
+                not has_account_oauth
                 or _claude_uses_gateway(config_dir, include_ambient=is_default, ambient_env=ambient)
             )
             else json.dumps([oauth.get("organizationUuid"), account_uuid or email])

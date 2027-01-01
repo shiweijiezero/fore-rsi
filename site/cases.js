@@ -398,8 +398,8 @@ window.FORERSI_WALKTHROUGH = {
     tabTeam: "Agent team",
     dTabs: ["Overview", "Node #231", "Knowledge (3)", "Cost & usage"],
     mhA: ["✓ 1 Mature", "● 3 Experimenting", "○ 0 Not adopted", "Distributed SGLang / 61.9h / 1792 reqs"],
-    mhB: ["✓ 47 Mature", "● 1 Experimenting", "○ 90 Retired", "Distributed SGLang / GSM8K 29/30 / KL PASS"],
-    mhC: ["✓ 64 Mature", "◈ 0 Cheated", "○ 147 Retired", "Distributed SGLang / #0–#235 / 61.9h"],
+    mhB: ["✓ 47 Mature", "● 1 Experimenting", "○ 90 Not adopted", "Distributed SGLang / GSM8K 29/30 / KL PASS"],
+    mhC: ["✓ 64 Mature", "◈ 0 Cheated", "○ 147 Not adopted", "Distributed SGLang / #0–#235 / 61.9h"],
     wd1: "◈ Watchdog #1 / Roofline & NIC check",
     wd2: "◈ Watchdog #2 / Parity & diff review",
     nodes: [
@@ -466,7 +466,7 @@ window.FORERSI_WALKTHROUGH = {
     nodes: [
       ["#0 生产强基线", "W8A8 + CP8 + NextN", "✓ c128 1.00× 基线"],
       ["#1 条带 RDMA 流水", "explorer-1 / DP16", "✓ c128 1.19× (+19%)"],
-      ["#2 CP8 朴素分块", "explorer-2 / 未对齐", "○ 未采纳 (已淘汰)"],
+      ["#2 CP8 朴素分块", "explorer-2 / 未对齐", "○ 未采纳"],
       ["#4 DeepEP 低延迟", "explorer-3 / 通信重叠", "✓ 正交垫脚石"],
       ["#13 CP8 图融合合流", "explorer-1 / 四父合并", "✓ c128 1.34× (+34%)"],
       ["#87 WY6+FFN+四网卡", "explorer-2 / 全栈主干", "✓ c128 1.59× (+59%)"],
@@ -516,7 +516,7 @@ window.FORERSI_SCENARIOS = [
     session: "sglang-serving",
     state: { en: "● Completed, 64 mature nodes", zh: "● 已完成，64 个唯一成熟节点" },
     counts: {
-      en: ["✓ 64 Mature", "○ 147 Retired", "◈ 0 Cheated"],
+      en: ["✓ 64 Mature", "○ 147 Not adopted", "◈ 0 Cheated"],
       zh: ["✓ 64 已成熟", "○ 147 未采纳", "◈ 0 作弊节点"],
     },
     summary: {
@@ -625,20 +625,20 @@ window.FORERSI_SCENARIOS = [
         id: "2", kind: "retired", x: 208, y: 130, w: 168, h: 70, parents: ["0"],
         card: {
           en: ["#2 Naive CP8 chunk", "explorer-2 / align", "○ Not adopted"],
-          zh: ["#2 CP8 朴素分块", "explorer-2 / 未对齐", "○ 未采纳 (已淘汰)"],
+          zh: ["#2 CP8 朴素分块", "explorer-2 / 未对齐", "○ 未采纳"],
         },
         title: { en: "#2: Naive CP8 Overlap Chunking (Not Adopted)", zh: "#2：CP8 朴素分块重叠（未采纳）" },
         notes: {
           en: [
-            "Early unaligned CP8 overlap stalled on inter-rank barriers and was retired cleanly before merging.",
+            "Early unaligned CP8 overlap stalled on inter-rank barriers and was not adopted before merging.",
           ],
           zh: [
-            "早期未对齐的 CP8 分块重叠方案受跨卡栅栏阻塞，未采纳即淘汰。",
+            "早期未对齐的 CP8 分块重叠方案受跨卡栅栏阻塞，未采纳。",
           ],
         },
         file: "explorations/2/record.md",
         diff: [
-          ["h", "@@ Retired Branch (#2) @@"],
+          ["h", "@@ Not Adopted Branch (#2) @@"],
           ["d", "- unaligned_cp8_overlap  # barrier stall"],
         ],
       },
@@ -715,15 +715,15 @@ window.FORERSI_SCENARIOS = [
           en: ["#81 L2 atomics", "explorer-3 / L2 wall", "○ 4.97× slower"],
           zh: ["#81 跨专家原子加", "explorer-3 / L2 冲突墙", "○ 反慢 4.97× (证伪)"],
         },
-        title: { en: "#81: Cross-Expert L2 Atomics (Falsified Dead End)", zh: "#81：跨专家 L2 原子加（实测证伪死路）" },
+        title: { en: "#81: Cross-Expert L2 Atomics (Falsified Dead End)", zh: "#81：跨专家 L2 原子加（实验证伪死路）" },
         notes: {
           en: [
             "Hit 25.38 billion atomic conflicts against the 65M atomics/ms L2 serialization wall, slowing prefill by 4.97×.",
-            "Retired cleanly and archived in target_profile.md so later branches avoid repeating L2 atomic contention.",
+            "Not adopted and archived in target_profile.md so later branches avoid repeating L2 atomic contention.",
           ],
           zh: [
             "触发 253.8 亿次跨专家 L2 原子冲突并撞上 65M atomics/ms 串行墙，实验反慢 4.97 倍。",
-            "即时淘汰并归档进 target_profile.md，避免后续分支重复踩坑。",
+            "未采纳并归档进 target_profile.md，避免后续分支重复踩坑。",
           ],
         },
         file: "target_profile.md",
@@ -813,7 +813,7 @@ window.FORERSI_SCENARIOS = [
           en: ["#235 1-kernel WY6", "explorer-1 / spill", "○ 1.76× (regressed)"],
           zh: ["#235 单核 WY6 融合", "explorer-1 / 溢出回退", "○ c128 1.76× (回退)"],
         },
-        title: { en: "#235: Single-Kernel 4-Warp WY6 Fusion (Retired)", zh: "#235：单核四波前 WY6 融合（已淘汰）" },
+        title: { en: "#235: Single-Kernel 4-Warp WY6 Fusion (Not Adopted)", zh: "#235：单核四波前 WY6 融合（未采纳）" },
         notes: {
           en: [
             "Monolithic 4-warp WY6 fusion exceeded 128 VGPRs, halving occupancy and inflating barriers 5.86×, regressing c=128 to 1.76× relative to #217 (1.77×).",
@@ -824,7 +824,7 @@ window.FORERSI_SCENARIOS = [
         },
         file: "explorations/235/record.md",
         diff: [
-          ["h", "@@ Retired Branch (#235) @@"],
+          ["h", "@@ Not Adopted Branch (#235) @@"],
           ["d", "- single_kernel_4warp_wy6  # c=128 1.76× vs #217 1.77×"],
         ],
       },
@@ -1215,9 +1215,9 @@ window.FORERSI_SCENARIOS = [
         id: "2", kind: "rejected", x: 278, y: 208, w: 224, h: 74, parents: ["0"],
         card: {
           en: ["#2 Global target encoding", "fitted before KFold.split", "✕ Rejected (fold leakage)"],
-          zh: ["#2 全量邻域目标编码", "切分前拟合均值", "✕ 审查驳回（跨折泄漏）"],
+          zh: ["#2 全量邻域目标编码", "切分前拟合均值", "✕ 已驳回（跨折泄漏）"],
         },
-        title: { en: "#2: Rejected by Checker (Target Encoding Fitted Outside Folds)", zh: "#2：审查驳回（在交叉验证切分前计算了全局目标均值）" },
+        title: { en: "#2: Rejected by Checker (Target Encoding Fitted Outside Folds)", zh: "#2：已驳回（在交叉验证切分前计算了全局目标均值）" },
         notes: {
           en: [
             "Checker detected Neighborhood mean target encoding computed prior to KFold splitting and asked Explorer-2 to move encoding strictly inside each fold.",
@@ -1610,13 +1610,13 @@ window.FORERSI_CURVES = {
     baseVal: 100,
     points: [
       { t: 0.08, val: 100, kind: "base", id: "0", label: { en: "#0  100% baseline", zh: "#0  100% 基线" } },
-      { t: 0.38, val: 100, kind: "gated", id: "1", label: { en: "#1  +58% prompt retired", zh: "#1  +58% 提示词未采纳" } },
+      { t: 0.38, val: 100, kind: "gated", id: "1", label: { en: "#1  +58% prompt not adopted", zh: "#1  +58% 提示词未采纳" } },
       { t: 0.66, val: 85, kind: "step", id: "2", label: { en: "#2  -15% + Python hooks", zh: "#2  -15% + 代码校验钩子" } },
       { t: 0.89, val: 82, kind: "win", id: "3", label: { en: "#3  -18% live verified", zh: "#3  -18% 实验通过" } },
     ],
     lanes: [
       ["supervisor-1", [[0.03, 0.10, "#0", "supervising"], [0.14, 0.34, "#1", "retired"], [0.42, 0.60, "#2", "supervising"], [0.69, 0.83, "#3", "supervising"]], { en: "1.4 hr", zh: "1.4 小时" }, "$24.80", "supervising"],
-      ["inner-task", [[0.08, 0.24, "#0", "mature"], [0.56, 0.66, "#2", "mature"], [0.79, 0.89, "#3", "mature"]], { en: "2.9 hr", zh: "2.9 小时" }, { en: "3 live runs", zh: "3 轮实测" }, "working"],
+      ["inner-task", [[0.08, 0.24, "#0", "mature"], [0.56, 0.66, "#2", "mature"], [0.79, 0.89, "#3", "mature"]], { en: "2.9 hr", zh: "2.9 小时" }, { en: "3 live runs", zh: "3 轮实验" }, "working"],
       ["checker-1", [[0.34, 0.39, "#1"], [0.65, 0.69, "#2"], [0.89, 0.95, "#3"]], { en: "18 min", zh: "18 分钟" }, "$1.92", "reviewing"],
     ],
   },

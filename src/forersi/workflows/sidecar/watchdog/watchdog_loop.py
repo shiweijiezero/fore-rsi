@@ -21,7 +21,7 @@ from pydantic import ValidationError
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import replace_path, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
@@ -1358,7 +1358,7 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
                         f"{processing_prefix}{os.getpid()}.{time.time_ns()}"
                     )
                     try:
-                        os.replace(entry, recovered)
+                        replace_path(entry, recovered)
                         candidate_files.append(recovered)
                     except OSError:
                         continue
@@ -1366,7 +1366,7 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
     if inbox_path.is_file():
         processing_path = inbox_path.with_name(f"{processing_prefix}{os.getpid()}.{time.time_ns()}")
         try:
-            os.replace(inbox_path, processing_path)
+            replace_path(inbox_path, processing_path)
             candidate_files.append(processing_path)
         except FileNotFoundError:
             pass

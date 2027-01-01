@@ -115,20 +115,32 @@ _IN_FLIGHT_AUTH_PROBES: dict[tuple[int, tuple[object, ...], float], _InFlightAut
 def detect_default_harness(
     base_env: Mapping[str, str] | None = None,
 ) -> CanonicalHarness | None:
-    """Return the first locally installed and authenticated harness when `--harness` is omitted.
+    """Return the preferred locally available harness when `--harness` is omitted.
 
-    Inspects `antigravity`, `claude`, `codex`, and `pi` in order using `<3ms` local binary and
-    credential checks without spawning subprocesses, honoring explicit `base_env` overrides when
-    supplied.
+    Runs two fast (`<3ms`) passes across `antigravity`, `claude`, `codex`, and `pi` without
+    spawning subprocesses:
+      1. First harness that is both installed and signed in locally.
+      2. First harness whose CLI is installed locally (so an installed-but-unsigned CLI runs
+         its own login flow instead of silently downloading another harness).
+    Returns `None` only when zero supported CLIs are installed.
     """
     env_home = _resolve_env_home(base_env)
-    for harness in DEFAULT_HARNESS_DETECTION_ORDER:
-        snapshot = inspect_local_harness_account(
+    snapshots = [
+        (
             harness,
-            home=env_home,
-            ambient_env=base_env,
+            inspect_local_harness_account(
+                harness,
+                home=env_home,
+                ambient_env=base_env,
+            ),
         )
+        for harness in DEFAULT_HARNESS_DETECTION_ORDER
+    ]
+    for harness, snapshot in snapshots:
         if snapshot.cli_installed and snapshot.signed_in:
+            return harness
+    for harness, snapshot in snapshots:
+        if snapshot.cli_installed:
             return harness
     return None
 

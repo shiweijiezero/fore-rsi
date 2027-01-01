@@ -119,7 +119,7 @@ class WorkflowConfig:
         int,
         arg(name="account-concurrency-cap", prefix_name=False),
     ] = DEFAULT_ACCOUNT_CONCURRENCY_CAP
-    # Agent CLI backend: pi, codex, claude, or agy (auto-detected when omitted).
+    # Agent CLI backend: pi, codex, claude, or agy.
     harness: Annotated[
         str | None,
         arg(prefix_name=False, help_behavior_hint="(auto-detected when omitted)"),
@@ -265,7 +265,7 @@ class Config:
         float | None,
         arg(name="timeout", metavar="SECONDS", prefix_name=False, help_behavior_hint=""),
     ] = None
-    # Maximum estimated model spend in USD (`run` / `resume` `cost_budget`, or Layer-2 walkthrough cap for `forersi check`).
+    # Maximum estimated model spend in USD (`run` / `resume` `cost_budget`, or Layer-2 walkthrough cap for `forersi check`, `pi` only).
     budget: Annotated[
         float | None,
         arg(name="budget", metavar="USD", prefix_name=False, help_behavior_hint=""),

@@ -25,6 +25,7 @@ from uuid import uuid4
 from loguru import logger
 
 from forersi.utils.paths import (
+    copy_tree_without_escaping_symlinks,
     exclusive_file_lock,
     remove_directory_tree,
     replace_path,
@@ -352,7 +353,8 @@ def run_git(
     """Run one non-interactive `git` subprocess without Windows text-mode CRLF `stdin` translation."""
     if input_text is not None and input_bytes is not None:
         raise ValueError("Pass at most one of `input_text` or `input_bytes` to `run_git`.")
-    cmd = ["git", *git_flags, *(["-C", str(cwd)] if cwd is not None else []), *args]
+    nt_flags: tuple[str, ...] = ("-c", "core.longpaths=true") if os.name == "nt" else ()
+    cmd = ["git", *nt_flags, *git_flags, *(["-C", str(cwd)] if cwd is not None else []), *args]
     stdin_bytes = input_text.encode("utf-8") if input_text is not None else input_bytes
     proc = subprocess.run(
         cmd,
@@ -409,6 +411,8 @@ def init_standalone_git_from_fetch(
         dest.mkdir(parents=True, exist_ok=True)
         run_git(dest, ["init", "--quiet"], timeout=30, check=True)
         run_git(dest, ["config", "core.autocrlf", "false"], timeout=15, check=True)
+        if os.name == "nt":
+            run_git(dest, ["config", "core.longpaths", "true"], timeout=15, check=True)
         run_git(
             dest,
             ["fetch", "--no-tags", "--quiet", str(source), refspec],
@@ -1197,11 +1201,9 @@ def materialize_workspace_checkout(
     if dest.exists():
         remove_directory_tree(dest, ignore_errors=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(
+    copy_tree_without_escaping_symlinks(
         src,
         dest,
-        symlinks=True,
-        ignore_dangling_symlinks=True,
         ignore=shutil.ignore_patterns(*IGNORED_OVERLAY_PARTS),
     )
     ensure_git_repo_initialized(dest)

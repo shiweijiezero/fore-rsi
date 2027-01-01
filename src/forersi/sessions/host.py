@@ -27,7 +27,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     cancel_lazy_pane_hydration,
 )
 from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS, supplied_option_names
-from forersi.config import Config, LoggingConfig, WorkflowConfig
+from forersi.config import CanonicalHarness, Config, LoggingConfig, WorkflowConfig
 from forersi.logging import setup_logging
 from forersi.sessions.location import (
     cleanup_session_agent_working_directories,
@@ -118,6 +118,14 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
 
         setup_logging(replace(config.logging, file=None))
         needs_runtime = workflow_requires_agent_runtime(config.workflow.workflow_name)
+        if (
+            needs_runtime
+            and config.workflow.harness is None
+            and not config.detach
+            and sys.stdin.isatty()
+            and (sys.stderr.isatty() or sys.stdout.isatty())
+        ):
+            config.workflow.harness = await _prompt_initial_harness_choice()
         runtime_class = get_agent_runtime_class(config.workflow.harness_or_default)
         executable = await runtime_class.ensure_installed() if needs_runtime else Path()
         if (task := config.workflow.task) is not None:
@@ -1010,6 +1018,24 @@ def _resolve_local_workflow_spec_for_host(workflow_spec: str) -> str:
     return (
         f"{(local_dir / 'workflow.py').resolve()}{class_suffix}" if class_suffix else str(local_dir)
     )
+
+
+async def _prompt_initial_harness_choice() -> CanonicalHarness:
+    """Prompt the operator on an interactive TTY to choose a harness when zero CLIs are installed."""
+    from forersi.agent_runtimes.authentication import prompt_login_choice
+
+    options: tuple[tuple[CanonicalHarness, str], ...] = (
+        ("antigravity", "agy — Antigravity CLI"),
+        ("claude", "claude — Claude Code CLI"),
+        ("codex", "codex — OpenAI Codex CLI"),
+        ("pi", "pi — Pi Coding Agent CLI"),
+    )
+    selected = await prompt_login_choice(
+        "No supported coding agent CLI was detected on PATH. Choose a harness to install:",
+        [label for _, label in options],
+        default_index=0,
+    )
+    return options[selected][0]
 
 
 async def _rollback_failed_launch(

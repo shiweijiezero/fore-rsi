@@ -37,7 +37,11 @@ from forersi.agent_runtimes.usage.summary import (
     read_saved_session_usage,
 )
 from forersi.config import AgentConfig, WorkflowConfig
-from forersi.utils.paths import exclusive_file_lock, write_private_text
+from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
+    exclusive_file_lock,
+    write_private_text,
+)
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
@@ -515,7 +519,7 @@ class Task:
         cadence_fields = frozenset(
             f for f in explicit_cadence_fields if f in CADENCE_CONSTRAINT_FIELDS
         )
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         with exclusive_file_lock(self.directory / ".task-revision.lock"):
             self.reload_external_revisions()
             current = self.current_task
@@ -569,7 +573,7 @@ class Task:
         clear_stop_if_extended: bool = True,
     ) -> TaskRevision | None:
         """Persist updated runtime preferences, cadence policy, hot budget/timeout extensions, or roles."""
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         with exclusive_file_lock(self.directory / ".task-revision.lock"):
             self.reload_external_revisions()
             current = self.current_task

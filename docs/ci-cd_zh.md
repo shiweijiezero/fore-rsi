@@ -25,7 +25,7 @@ uv run pytest tests/
 
 每项测试都在短路径临时系统沙盒（`tests/conftest.py`）中执行，独立隔离用户主目录与 XDG 状态目录，不会影响本机在跑会话或个人配置：
 
-1. CLI、存储与运行时契约：检查 `forersi --version` 与命令别名、非法参数退出码 `2`、内置工作流发现、本地回环 MCP 调用、运行中途带外抢占插话与挂钟超时中止归档、`InFlightPulseMonitor` 增量异常唤醒、`ExplorationPool` SQLite 与 Git 快照谱系、目录迁移自动重定位，以及 `--ssh` 增量同步。
+1. CLI、存储与运行时契约：检查 `forersi --version` 与命令别名、非法参数退出码 `2`、内置工作流发现、本地回环 MCP 调用、子进程树回收、运行中途带外抢占插话与挂钟超时中止归档、`InFlightPulseMonitor` 增量异常唤醒、`ExplorationPool` SQLite 与 Git 快照谱系、目录迁移自动重定位，以及 `--ssh` 增量同步。
 2. 工作流状态图、在线切流与报告渲染：验证声明式多分支小步 `StateGraph` 转移守卫、按形势动态扩缩槽位、零散文物理账单与全局态势快照、四段式 `Turn1Briefing` 交接书合成、`--reference` 前沿节点继承、实时 `runtime/active_workflow.json` 挂载与亚毫秒级故障自动回滚、`report.md` 与进展图表生成，以及 `WorkProgressApp` 离屏渲染。
 3. 内置终端进程生命周期：验证 `forersi-terminal` 服务端启动、套接字移除后的自动干净退出与子进程树回收。
 
@@ -38,8 +38,12 @@ pull_request / push (main)
   |
   --> pre-commit（YAML/JSON/TOML、actionlint、ruff、三平台 ty 检查、仓库卫生检查；
                   改动涉及 terminal/ 或 docs/assets/ 时加跑三平台 rustfmt 与 clippy）
+  --> [改动涉及 knowledge/、verify_local.py、ci.yaml 或触发 e2e 时运行]
+        scripts/verify_local.py --knowledge-probes-only
+  --> [改动涉及 terminal/ 或打包配置时运行]
+        cargo test --locked
   --> [仅修改 Markdown 文档、非随包 tasks/*.md 或 site/ 时自动跳过构建]
-        uv build --wheel --> twine check --strict
+        uv build --out-dir dist --> twine check --strict dist/*
           --> 隔离环境 `uv run --isolated --no-project --with dist/*.whl`
               运行 `pytest tests/`
 ```
@@ -54,7 +58,7 @@ pull_request / push (main)
 
 ## 持续交付（`release.yaml`）
 
-[setup.py](../setup.py) 将 `forersi-terminal` 编译为独立可执行文件，输出不绑定特定 Python 小版本 ABI 的平台包（`py3-none-<platform>`）。每次发版只需构建 5 个原生平台 wheel 和 1 个源码包（`sdist`）。
+[setup.py](../setup.py) 将 `forersi-terminal` 编译为独立可执行文件，输出不绑定特定 Python 小版本 ABI 的平台包（`py3-none-<platform>`）。每次发版构建 5 个原生平台 wheel 和 1 个源码包（`sdist`）。
 
 [.github/workflows/release.yaml](../.github/workflows/release.yaml) 支持手动触发 `workflow_dispatch` 演练与推送 `v*` 标签正式发版：
 

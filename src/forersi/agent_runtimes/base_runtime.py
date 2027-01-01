@@ -2109,9 +2109,15 @@ class AgentRuntime(ABC):
     def accessible_directories(self) -> tuple[Path, ...]:
         """Return minimal deduplicated resolved directories exposed to the CLI runtime via `--add-dir`."""
         resolved_workflow = self.workflow_directory.resolve()
+        # `extra_directories` supplied by `workflow_accessible_directories()` already owns session
+        # root exposure (including `exclude_private_eval=True` splitting). Fall back to
+        # `resolved_workflow` only when no `extra_directories` were provided.
+        base_roots: Sequence[Path] = (
+            self.extra_directories if self.extra_directories else (resolved_workflow,)
+        )
         candidates = [
             directory
-            for directory in (resolved_workflow, *self.extra_directories, *self.skill_directories)
+            for directory in (*base_roots, *self.skill_directories)
             if directory == resolved_workflow or directory.exists()
         ]
         return prune_covered_directories(candidates)

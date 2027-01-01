@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 
 _MAX_INLINE_TOOL_OUTPUT_BYTES = 16_384
 _MAX_SPILL_FILES = 128
@@ -85,8 +85,8 @@ def fold_oversized_text(
         digest = hashlib.sha256(encoded).hexdigest()[:10]
         candidate = log_directory.expanduser().resolve() / f"{stamp}-{safe_tool}-{digest}.log"
         try:
-            candidate.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_private_text(candidate, text)
+            candidate.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+            write_private_text(candidate, text, dir_mode=AGENT_ACCESSIBLE_DIR_MODE)
             _prune_spill_directory(candidate.parent, keep_path=candidate)
             spill_path = candidate
         except OSError:

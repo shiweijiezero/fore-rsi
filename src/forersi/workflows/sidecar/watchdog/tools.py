@@ -342,6 +342,7 @@ class WatchdogAgent(BaseAgent):
 
     role_name = "Watchdog"
     activity_kind = "oversight"
+    writable = False
     enables_knowledge_search = True
     system_template_dir = "watchdog"
     audit_tools = ExpectedToolCalls(
