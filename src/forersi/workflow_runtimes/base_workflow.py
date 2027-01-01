@@ -422,6 +422,7 @@ class BaseWorkflow(ABC):
         self._last_quota_reconcile_mono: float = 0.0
         self._last_oauth_state_sig: tuple[object, ...] | None = None
         self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
+        self.last_published_view_state_payload: str | None = None
         self.standby_started_at: float = time.monotonic()
         self.workflow_started_monotonic: float = self.standby_started_at
         self.standby_last_client_check: float = 0.0

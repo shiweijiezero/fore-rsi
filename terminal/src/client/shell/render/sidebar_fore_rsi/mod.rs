@@ -26,8 +26,7 @@ pub(in crate::client::shell) use controls::{
     toggle_ui_language, ui_language_is_chinese, workflow_workspace_id,
 };
 use controls::{
-    effective_viewed_inner_session, root_session_dir_for, root_session_dir_for_readonly,
-    sidebar_model, token, VIEW_TOKEN,
+    effective_viewed_inner_session, root_session_dir, sidebar_model, token, VIEW_TOKEN,
 };
 pub(in crate::client::shell) use graphics::{
     brand_logo_placement, charts_overlay_blocks_surface_patch, charts_overlay_changed_on_disk,
@@ -727,7 +726,7 @@ pub(super) fn render_progress_shortcuts(
 ) -> Rect {
     let pane = progress_pane(snapshot);
     let viewed_inner = effective_viewed_inner_session(state.fore_rsi_sidebar, snapshot);
-    let root_dir = root_session_dir_for(state.fore_rsi_sidebar, snapshot);
+    let root_dir = root_session_dir(snapshot);
     if config.fore_rsi && !state.sidebar_collapsed && area.width >= 16 && area.height >= 10 {
         render_sidebar_background(
             buffer,
@@ -745,7 +744,7 @@ pub(super) fn render_progress_shortcuts(
                     hits,
                     brand_rect,
                     progress,
-                    root_dir.as_deref(),
+                    root_dir,
                     state.endpoints.len() > 1,
                     state.active_endpoint_id,
                 );
@@ -1429,14 +1428,14 @@ fn render_row(
             }
             if let (Some(progress), Some(rdir)) = (
                 progress_pane(context.snapshot),
-                root_session_dir_for_readonly(context.fore_rsi_sidebar, context.snapshot),
+                root_session_dir(context.snapshot),
             ) {
                 let body_x = chev_end.min(rect.right());
                 if rect.right() > body_x {
                     hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
                         rect: Rect::new(body_x, rect.y, rect.right() - body_x, rect.height),
                         progress_pane_id: progress.pane_id.clone(),
-                        root_session_dir: rdir.into_owned(),
+                        root_session_dir: rdir.to_owned(),
                         inner_session: Some((*name).to_owned()),
                         default_open: *default_open,
                     });
@@ -1490,12 +1489,12 @@ fn render_row(
             }
             if let (Some(progress), Some(rdir)) = (
                 progress_pane(context.snapshot),
-                root_session_dir_for_readonly(context.fore_rsi_sidebar, context.snapshot),
+                root_session_dir(context.snapshot),
             ) {
                 hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
                     rect,
                     progress_pane_id: progress.pane_id.clone(),
-                    root_session_dir: rdir.into_owned(),
+                    root_session_dir: rdir.to_owned(),
                     inner_session: Some((*session_name).to_owned()),
                     default_open: *default_open,
                 });

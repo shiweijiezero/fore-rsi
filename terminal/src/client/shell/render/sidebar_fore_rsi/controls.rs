@@ -405,26 +405,15 @@ pub(in crate::client::shell) fn expire_optimistic_deadlines(
         | c.optimistic_viewed_inner.expire(now)
 }
 
-pub(super) fn root_session_dir_for<'a>(
-    state: &mut super::ForeRsiSidebarState,
-    snapshot: &'a ClientShellSnapshot,
-) -> Option<Cow<'a, str>> {
-    root_session_dir_for_readonly(state, snapshot)
-}
-
-pub(super) fn root_session_dir_for_readonly<'a>(
-    _state: &super::ForeRsiSidebarState,
-    snapshot: &'a ClientShellSnapshot,
-) -> Option<Cow<'a, str>> {
+pub(super) fn root_session_dir(snapshot: &ClientShellSnapshot) -> Option<&str> {
     let model = sidebar_model(snapshot)?;
-    let raw = if !model.root_session_dir.is_empty() {
-        model.root_session_dir.as_str()
+    if !model.root_session_dir.is_empty() {
+        Some(model.root_session_dir.as_str())
     } else if !model.session_dir.is_empty() {
-        model.session_dir.as_str()
+        Some(model.session_dir.as_str())
     } else {
-        return None;
-    };
-    Some(Cow::Borrowed(raw))
+        None
+    }
 }
 
 pub(super) fn effective_viewed_inner_session(
@@ -433,9 +422,9 @@ pub(super) fn effective_viewed_inner_session(
 ) -> Option<String> {
     let model = sidebar_model(snapshot)?;
     let reported = model.viewed_inner_session.as_str();
-    let root_dir = root_session_dir_for_readonly(state, snapshot).unwrap_or(Cow::Borrowed(""));
+    let root_dir = root_session_dir(snapshot).unwrap_or("");
     let optimistic = match state.controls.optimistic_viewed_inner.active().cloned() {
-        Some((dir, target)) if dir == root_dir.as_ref() => {
+        Some((dir, target)) if dir == root_dir => {
             if target == reported {
                 state.controls.optimistic_viewed_inner.clear();
                 None
@@ -454,12 +443,12 @@ pub(super) fn effective_viewed_inner_session(
 }
 
 pub(in crate::client::shell) fn budget_button_target<'a>(
-    state: &mut super::ForeRsiSidebarState,
+    _state: &mut super::ForeRsiSidebarState,
     snapshot: &'a ClientShellSnapshot,
 ) -> Option<(&'a str, Cow<'a, str>)> {
     let pane = progress_pane(snapshot)?;
-    let root_dir = root_session_dir_for(state, snapshot)?;
-    Some((pane.pane_id.as_str(), root_dir))
+    let root_dir = root_session_dir(snapshot)?;
+    Some((pane.pane_id.as_str(), Cow::Borrowed(root_dir)))
 }
 
 pub(in crate::client::shell) fn request_fore_rsi_open_budget(

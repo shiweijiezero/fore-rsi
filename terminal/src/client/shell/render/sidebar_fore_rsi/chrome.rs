@@ -9,7 +9,7 @@ use super::super::*;
 use super::controls::{
     active_alert_kind_token, budget_button_target, clear_resuming_alert, is_alert_resuming,
     is_confirming_finish, is_session_resuming, progress_pane, resumable_session_dir,
-    root_session_dir_for, session_controls, session_stopping_mode, sidebar_model,
+    root_session_dir, session_controls, session_stopping_mode, sidebar_model,
     ui_language_is_chinese, ForeRsiControlBar,
 };
 use crate::protocol::{
@@ -236,10 +236,10 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
         return Rect::default();
     };
     let is_zh = ui_language_is_chinese();
-    let root_dir = root_session_dir_for(fore_rsi_sidebar, snapshot).unwrap_or(Cow::Borrowed(""));
+    let root_dir = root_session_dir(snapshot).unwrap_or("");
     let resuming = !root_dir.is_empty()
-        && (is_alert_resuming(fore_rsi_sidebar, root_dir.as_ref(), explicit_kind)
-            || is_session_resuming(fore_rsi_sidebar, root_dir.as_ref()));
+        && (is_alert_resuming(fore_rsi_sidebar, root_dir, explicit_kind)
+            || is_session_resuming(fore_rsi_sidebar, root_dir));
 
     let (pill_bg, pill_fg, primary_bg) = alert_pill_colors(alert.tone, light_theme);
     let compact = pane_surface.width < 64;

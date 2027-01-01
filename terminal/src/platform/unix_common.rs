@@ -174,6 +174,7 @@ fn set_sigpipe_disposition(handler: libc::sighandler_t) {
 }
 
 static LAST_SERVER_HANGUP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INSTALL_SERVER_HANGUP_ONCE: std::sync::Once = std::sync::Once::new();
 
 fn monotonic_millis() -> u64 {
     let mut now: libc::timespec = unsafe { std::mem::zeroed() };
@@ -209,20 +210,31 @@ pub(crate) fn server_hangup_is_recent() -> bool {
 /// loop runs. A handler, unlike SIG_IGN, resets to the default on exec, so
 /// child processes keep normal hangup behavior.
 pub(crate) fn ignore_server_hangup() {
-    // Record before async pane-exit handling, even if Tokio has not polled SIGHUP yet.
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = handle_server_hangup as *const () as libc::sighandler_t;
-    action.sa_flags = libc::SA_RESTART;
-    let res = unsafe {
-        libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut())
-    };
-    if res != 0 {
-        tracing::warn!(
-            err = %std::io::Error::last_os_error(),
-            "failed to install SIGHUP handler"
-        );
-    }
+    INSTALL_SERVER_HANGUP_ONCE.call_once(|| {
+        // Only install our early SIGHUP handler when the current disposition is
+        // SIG_DFL or SIG_IGN so we never overwrite an already-installed Tokio
+        // signal-hook-registry global dispatcher.
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut previous) } == 0
+            && previous.sa_sigaction != libc::SIG_DFL
+            && previous.sa_sigaction != libc::SIG_IGN
+        {
+            return;
+        }
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = handle_server_hangup as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        let res = unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut())
+        };
+        if res != 0 {
+            tracing::warn!(
+                err = %std::io::Error::last_os_error(),
+                "failed to install SIGHUP handler"
+            );
+        }
+    });
 }
 
 /// Routes SIGINT and SIGTERM to `on_quit`, and logs SIGHUP without stopping.
@@ -253,6 +265,8 @@ pub(crate) fn spawn_server_signal_monitor(
         Ok(mut stream) => {
             tokio::spawn(async move {
                 while stream.recv().await.is_some() {
+                    LAST_SERVER_HANGUP_MS
+                        .store(monotonic_millis(), std::sync::atomic::Ordering::Relaxed);
                     info!("ignoring SIGHUP; server keeps running");
                 }
             });

@@ -119,13 +119,6 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
         label=Config.WORK_PROGRESS_LABEL,
         tokens={
             "forersi_view": "progress",
-            "forersi_session_dir": str(session_dir),
-            "forersi_root_session_dir": str(session_dir),
-            "forersi_workflow_status": workflow_status,
-            "forersi_budget_attention": budget_attention,
-            "forersi_can_resume": "1" if can_resume else "0",
-            "forersi_can_pause": "1" if can_pause else "0",
-            "forersi_can_finish": "1" if can_finish else "0",
         },
         command=[sys.executable, "-P", *entry, session_name],
         environment=pane_env,

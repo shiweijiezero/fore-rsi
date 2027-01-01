@@ -21,10 +21,9 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
 
 /// Select the owning product's directory for configuration and session data.
 ///
-/// Always resolves to `"forersi"` using the compile-time `CARGO_PKG_VERSION` fallback
-/// when `FORERSI_VERSION` is unset, never silently degrading to `"herdr-dev"`.
+/// Always resolves to `"forersi"` (using compile-time `CARGO_PKG_VERSION` when
+/// `FORERSI_VERSION` is unset) and never silently degrades to `"herdr-dev"`.
 pub fn app_dir_name() -> &'static str {
-    let _version = crate::build_info::effective_forersi_version();
     "forersi"
 }
 

@@ -50,13 +50,12 @@ from forersi.ui.tui.work_progress.panels.sidebar_model import (
 from forersi.ui.tui.work_progress.session.pause_recovery import (
     PauseAlertTarget,
     build_pause_bar_spec,
-    format_global_alert_metadata,
+    format_global_alert_bilingual,
 )
 from forersi.ui.tui.work_progress.session.read_model import load_off_view_budget_context
 from forersi.ui.tui.work_progress.session.subworkflows import (
     InnerSessionSummary,
     NodeInnerSession,
-    format_inner_session_catalog_token,
 )
 from forersi.ui.tui.work_progress.session.team_snapshot import (
     AgentMemberSnapshot,
@@ -67,7 +66,6 @@ from forersi.ui.tui.work_progress.session.team_snapshot import (
 from forersi.utils.terminal import (
     call_terminal_rpc,
     list_terminal_panes,
-    report_terminal_metadata,
     run_terminal,
     terminal_session_snapshot,
 )
@@ -89,7 +87,6 @@ from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
     "MastheadTabLabelsSig",
-    "SidebarControlTuple",
     "available_masthead_cost_columns",
     "build_budget_settings_modal",
     "build_coordinator_refresh_modal",
@@ -98,7 +95,7 @@ __all__ = [
     "focus_exploration_item_pane",
     "focus_team_member_pane",
     "format_sidebar_workflow_status",
-    "publish_sidebar_resume_metadata",
+    "query_terminal_client_presence",
     "query_terminal_viewer_active",
     "render_masthead_cost_badge",
     "render_masthead_session_status",
@@ -109,7 +106,6 @@ __all__ = [
     "sync_terminal_sidebar_model",
 ]
 
-type SidebarControlTuple = tuple[bool, bool, bool, str, str, str, str, str, str]
 type MastheadTabLabelsSig = tuple[UiLanguage, str, bool, bool, bool, bool]
 
 _WORKFLOW_TOKENS = {
@@ -347,7 +343,10 @@ async def focus_exploration_item_pane(
     )
 
 
-async def query_terminal_viewer_active(root_session_directory: Path) -> bool | None:
+async def query_terminal_client_presence(
+    root_session_directory: Path,
+) -> tuple[bool, bool] | None:
+    """Return `(viewer_pane_active, any_attached_client)` from `session.snapshot`, or `None`."""
     if not inside_forersi_pane():
         return None
     hs = active_terminal_session_name(root_session_directory.name)
@@ -357,17 +356,24 @@ async def query_terminal_viewer_active(root_session_directory: Path) -> bool | N
         res = await call_terminal_rpc(hs, "session.snapshot")
         if isinstance(res, dict) and isinstance(snap := res.get("snapshot"), dict):
             clients = snap.get("attached_clients")
-            attached = (
+            has_attached = (
                 int(clients) > 0
                 if (isinstance(clients, int) and not isinstance(clients, bool))
                 else False
             )
+            attached = has_attached
             focused = snap.get("focused_clients")
             if isinstance(focused, int) and not isinstance(focused, bool):
                 attached = attached and focused > 0
             viewed = snap.get("viewed_pane_ids")
-            return attached and (not isinstance(viewed, list) or hp in viewed)
+            viewer_active = attached and (not isinstance(viewed, list) or hp in viewed)
+            return (viewer_active, has_attached)
     return None
+
+
+async def query_terminal_viewer_active(root_session_directory: Path) -> bool | None:
+    presence = await query_terminal_client_presence(root_session_directory)
+    return presence[0] if presence is not None else None
 
 
 def consume_sidebar_request_file(request_path: Path) -> str:
@@ -380,61 +386,6 @@ def consume_sidebar_request_file(request_path: Path) -> str:
         return ""
     finally:
         request_path.unlink(missing_ok=True)
-
-
-async def publish_sidebar_resume_metadata(
-    root_session_directory: Path,
-    *,
-    can_resume: bool,
-    can_pause: bool,
-    can_finish: bool,
-    workflow_status: str,
-    budget_attention: str,
-    alert_target: PauseAlertTarget | None,
-    language: UiLanguage,
-    viewed_inner: str,
-    inner_sessions: Sequence[InnerSessionSummary],
-    prior_controls: SidebarControlTuple | None,
-) -> SidebarControlTuple | None:
-    ak, at = format_global_alert_metadata(alert_target, language=language)
-    cat = format_inner_session_catalog_token(inner_sessions)
-    ctrl: SidebarControlTuple = (
-        can_resume,
-        can_pause,
-        can_finish,
-        workflow_status,
-        budget_attention,
-        ak,
-        at,
-        viewed_inner,
-        cat,
-    )
-    if ctrl == prior_controls or not inside_forersi_pane():
-        return prior_controls
-    hs = active_terminal_session_name(root_session_directory.name)
-    if not (hp := await _progress_pane_id(hs)):
-        return prior_controls
-    r_root = str(root_session_directory)
-    payload = {
-        "forersi_view": "progress",
-        "forersi_session_dir": r_root,
-        "forersi_root_session_dir": r_root,
-        "forersi_viewed_inner_session": viewed_inner,
-        "forersi_inner_catalog": cat,
-        "forersi_workflow_status": workflow_status,
-        "forersi_budget_attention": budget_attention,
-        "forersi_alert_kind": ak,
-        "forersi_alert_text": at,
-        "forersi_can_resume": "1" if can_resume else "0",
-        "forersi_can_pause": "1" if can_pause else "0",
-        "forersi_can_finish": "1" if can_finish else "0",
-    }
-    try:
-        await report_terminal_metadata(hs, "pane", hp, payload)
-        return ctrl
-    except (OSError, subprocess.CalledProcessError) as exc:
-        logger.debug("Skipping sidebar resume metadata sync: {}", exc)
-        return prior_controls
 
 
 async def sync_terminal_sidebar_model(
@@ -465,6 +416,11 @@ async def sync_terminal_sidebar_model(
     root_vs = view_state
     if root_vs is None or Path(root_vs.session_dir).resolve() != root_session_directory.resolve():
         root_vs = await asyncio.to_thread(read_view_state_snapshot, root_session_directory)
+    bilingual_alert = (
+        await asyncio.to_thread(format_global_alert_bilingual, alert_target)
+        if alert_target is not None
+        else ("", "", "")
+    )
     model = build_sidebar_view_model(
         root_session_directory=root_session_directory,
         progress_pane_id=hp,
@@ -475,6 +431,7 @@ async def sync_terminal_sidebar_model(
         can_pause=can_pause,
         can_finish=can_finish,
         alert_target=alert_target,
+        bilingual_alert=bilingual_alert,
         viewed_inner=viewed_inner,
         inner_sessions=inner_sessions,
         view_state=root_vs,

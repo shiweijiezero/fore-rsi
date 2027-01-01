@@ -81,9 +81,9 @@ _SIDEBAR_TONE_MAP: dict[str, SidebarTone] = {
     "ready": "ready",
     "subtext": "subtext",
 }
-_LAST_PUBLISHED_VIEW_STATE: dict[Path, str] = {}
-
-_ACTIVE_MEMBER_STATES = frozenset({"queued", "running", "waiting", "sleeping", "pausing"})
+_ACTIVE_MEMBER_STATES = frozenset(
+    {"queued", "running", "waiting", "sleeping", "pausing", "spot_checking"}
+)
 _COMPLETED_WORKFLOW_STATES = frozenset({"completed", "stopped_condition"})
 _PAUSED_WORKFLOW_STATES = frozenset(
     {
@@ -348,8 +348,6 @@ def reconcile_member_display_state(
 ) -> str:
     """Reconcile a member's published state against its owning session lifecycle state."""
     state = raw_state.strip() or "ready"
-    if spot_checking and state == "running":
-        return "spot_checking"
     is_global = workgroup == "global"
     is_completed = workflow_state in _COMPLETED_WORKFLOW_STATES
     is_paused = workflow_state in _PAUSED_WORKFLOW_STATES
@@ -367,6 +365,8 @@ def reconcile_member_display_state(
         if state in ("quota_exhausted", "auth_required"):
             return state
         return "paused"
+    if spot_checking and state == "running":
+        return "spot_checking"
     return state
 
 
@@ -425,7 +425,6 @@ def consolidate_member_entries(
             best_seat = ""
             best_prio = (-1, -1, -1)
             best_state = "ready"
-            best_spot = False
             all_agents: list[str] = []
             for entry, seat_label, gen in candidates:
                 ag = str(entry.get("agent") or "").strip()
@@ -446,7 +445,6 @@ def consolidate_member_entries(
                     best_entry = entry
                     best_seat = seat_label
                     best_state = eff_state
-                    best_spot = spot
             if best_entry is None:
                 continue
             incumbent = str(best_entry.get("agent") or "").strip()
@@ -457,9 +455,9 @@ def consolidate_member_entries(
                 if isinstance(raw_ids, list)
                 else ()
             )
-            spot_ids = item_ids if best_spot else ()
+            spot_ids = item_ids if best_state == "spot_checking" else ()
             wt = waits.get((wg, incumbent)) or waits.get((wg, best_seat)) or ""
-            if best_spot and not wt and spot_ids:
+            if best_state == "spot_checking" and not wt and spot_ids:
                 wt = f"spot_check:#{spot_ids[0]}"
             en_full, en_compact, zh_3, icon, tone, muted_name = canonical_member_display(best_state)
             consolidated.append(
@@ -615,6 +613,24 @@ def build_view_state_from_disk(
     )
 
 
+def _resolve_published_workflow_state(
+    workflow: BaseWorkflow,
+    *,
+    paused_all: bool,
+    completed_all: bool,
+) -> str:
+    """Preserve real `runtime/workflow.json` state token when consistent with runtime lifecycle."""
+    wf_rec = read_json_object(workflow.runtime_directory / WorkflowConfig.SESSION_RECORD_NAME) or {}
+    disk_state = str(wf_rec.get("state") or "").strip()
+    if completed_all:
+        return disk_state if disk_state in _COMPLETED_WORKFLOW_STATES else "completed"
+    if paused_all or workflow.standby or workflow.workers_paused_awaiting_resume:
+        return disk_state if disk_state in _PAUSED_WORKFLOW_STATES else "paused"
+    if disk_state in ("running", "pausing", "stopping"):
+        return disk_state
+    return "running"
+
+
 def publish_workflow_view_state(
     workflow: BaseWorkflow,
     *,
@@ -625,12 +641,11 @@ def publish_workflow_view_state(
     """Atomically write `<session>/runtime/view_state.json` from the single runtime owner."""
     if workflow.storage_abandoned:
         return None
-    if completed_all:
-        wf_state = "completed"
-    elif paused_all or workflow.standby or workflow.workers_paused_awaiting_resume:
-        wf_state = "paused"
-    else:
-        wf_state = "running"
+    wf_state = _resolve_published_workflow_state(
+        workflow,
+        paused_all=paused_all,
+        completed_all=completed_all,
+    )
 
     wait_targets: dict[tuple[str, str], str] = {}
     for group in tuple(workflow.workgroups.values()):
@@ -648,11 +663,11 @@ def publish_workflow_view_state(
     )
     view_file = workflow.runtime_directory / VIEW_STATE_FILENAME
     payload = json.dumps(snapshot.to_dict(), ensure_ascii=False, separators=(",", ":")) + "\n"
-    if _LAST_PUBLISHED_VIEW_STATE.get(view_file) == payload and view_file.is_file():
+    if workflow.last_published_view_state_payload == payload and view_file.is_file():
         return snapshot
     try:
         write_private_text(view_file, payload)
-        _LAST_PUBLISHED_VIEW_STATE[view_file] = payload
+        workflow.last_published_view_state_payload = payload
     except OSError as error:
         logger.debug("Skipping view_state.json write {}: {}", view_file, error)
     return snapshot

@@ -644,10 +644,10 @@ fn main() -> io::Result<()> {
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
         platform::begin_cli_output();
-        match crate::build_info::FORERSI_VERSION {
-            Some(version) => println!("ForeRSI terminal {version}"),
-            None => println!("herdr {}", crate::build_info::version()),
-        }
+        println!(
+            "ForeRSI terminal {}",
+            crate::build_info::effective_forersi_version()
+        );
         return Ok(());
     }
 

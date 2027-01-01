@@ -4,9 +4,7 @@
 //! ForeRSI brand header graphics, subpixel fallback, and Kitty chart PNG overlay placements.
 
 use super::super::*;
-use super::controls::{
-    progress_pane, root_session_dir_for, root_session_dir_for_readonly, write_runtime_request,
-};
+use super::controls::{progress_pane, root_session_dir, write_runtime_request};
 
 pub(super) const BRAND_HEADER_ROWS: u16 = 3;
 const FORERSI_LOGO_DARK_PNG: &[u8] = include_bytes!(concat!(
@@ -132,10 +130,10 @@ pub(in crate::client::shell) fn charts_overlay_changed_on_disk(
     if !progress_pane(snap).is_some_and(|pane| pane.focused) {
         return false;
     }
-    let Some(root_dir) = root_session_dir_for_readonly(state, snap) else {
+    let Some(root_dir) = root_session_dir(snap) else {
         return false;
     };
-    let overlay_path = charts_overlay_path(root_dir.as_ref());
+    let overlay_path = charts_overlay_path(root_dir);
     let (exists, mtime, len) = match std::fs::metadata(&overlay_path) {
         Ok(meta) => (true, meta.modified().ok(), meta.len()),
         Err(_) => (false, None, 0),
@@ -189,7 +187,7 @@ pub(in crate::client::shell) fn sync_and_collect_chart_placements(
     let Some(snap) = snapshot else {
         return Vec::new();
     };
-    let Some(root_dir) = root_session_dir_for(state, snap).map(std::borrow::Cow::into_owned) else {
+    let Some(root_dir) = root_session_dir(snap).map(str::to_owned) else {
         return Vec::new();
     };
     let ssh_active = crate::client::host::terminal_setup::is_ssh_session();

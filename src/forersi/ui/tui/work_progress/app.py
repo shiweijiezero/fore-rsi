@@ -71,7 +71,6 @@ from forersi.ui.tui.work_progress.panels.details import (
 from forersi.ui.tui.work_progress.panels.scrollbar import install_thin_scrollbar
 from forersi.ui.tui.work_progress.panels.sidebar_controls import (
     MastheadTabLabelsSig,
-    SidebarControlTuple,
     available_masthead_cost_columns,
     build_budget_settings_modal,
     build_coordinator_refresh_modal,
@@ -80,8 +79,7 @@ from forersi.ui.tui.work_progress.panels.sidebar_controls import (
     focus_exploration_item_pane,
     focus_team_member_pane,
     format_sidebar_workflow_status,
-    publish_sidebar_resume_metadata,
-    query_terminal_viewer_active,
+    query_terminal_client_presence,
     render_masthead_cost_badge,
     render_masthead_session_status,
     render_pause_action_bar,
@@ -290,6 +288,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             False,
             0,
         )
+        self.terminal_client_attached = True
         self._app_blurred = False
         self._blurred_control_tick = 0
 
@@ -701,7 +700,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.viewed_stopping_mode: Literal["pause", "finish"] | None = None
         self.ssh_disconnect_error = None
         self.last_workflow_sig: tuple[int, int] | None = None
-        self.published_controls: SidebarControlTuple | None = None
         self.published_sidebar_digest: str | None = None
         self.view_state: ViewStateSnapshot | None = None
         self.usage_summary = SessionUsageSummary()
@@ -814,10 +812,17 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.exit(None)
             return
         if self.initial_redraw_done and not self.viewer_active:
-            self._hidden_poll_skip += 1
-            if self._hidden_poll_skip < 5:
-                return
-            self._hidden_poll_skip = 0
+            await self.sync_terminal_client_presence()
+            if not self.viewer_active:
+                self._hidden_poll_skip += 1
+                if self._hidden_poll_skip < 5:
+                    # Keep Rust sidebar model & cross-page global alert fresh at 1s
+                    # whenever a terminal client is attached on another pane, while still
+                    # throttling heavy Textual DOM/SQLite redraws.
+                    if self.terminal_client_attached:
+                        await self._sync_lightweight_sidebar_while_hidden()
+                    return
+                self._hidden_poll_skip = 0
         else:
             self._hidden_poll_skip = 0
         if self.initial_redraw_done and self.pointer_button_down:
@@ -1662,10 +1667,117 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         await self.watch_sidebar_stop_request()
 
     async def sync_terminal_client_presence(self) -> None:
-        if (active := await query_terminal_viewer_active(self.root_session_directory)) is not None:
+        if (
+            presence := await query_terminal_client_presence(self.root_session_directory)
+        ) is not None:
+            active, attached = presence
+            self.terminal_client_attached = attached
             if active and self._app_blurred:
                 return
             self.set_viewer_active(active)
+
+    async def _sync_lightweight_sidebar_while_hidden(self) -> None:
+        """Refresh root workflow/alert state and push `sidebar.model.set` without Textual DOM work."""
+        from forersi.ui.tui.work_progress.session.pause_recovery import (
+            diagnose_session_pause,
+            resolve_pause_alert_targets,
+        )
+        from forersi.ui.tui.work_progress.session.subworkflows import file_stat_signature
+        from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
+        from forersi.workflow_runtimes.handoffs.quota_recovery import (
+            effective_quota_auto_resume_enabled,
+        )
+        from forersi.workflow_runtimes.monitoring.budget_pacing import read_operator_pause_state
+        from forersi.workflow_runtimes.monitoring.view_state import read_view_state_snapshot
+
+        root_dir = self.root_session_directory
+        lang = self.language
+        inners = self.root_inner_sessions
+
+        def _load_root_lightweight() -> tuple[
+            WorkflowState | None,
+            TaskStop | None,
+            Literal["pause", "finish"] | None,
+            PauseDiagnostic | None,
+            PauseAlertResolution,
+            ViewStateSnapshot | None,
+        ]:
+            wf = WorkflowRunner.read_workflow_session(root_dir)
+            raw_state = str(wf.get("state")) if wf is not None else ""
+            wf_state = (
+                WorkflowState(raw_state) if raw_state in {s.value for s in WorkflowState} else None
+            )
+            stop_reason = str(wf.get("stop_reason")) if wf and wf.get("stop_reason") else None
+            raw_stopping = wf.get("stopping_mode") if wf else None
+            root_stopping: Literal["pause", "finish"] | None = (
+                "pause"
+                if (wf_state == WorkflowState.RUNNING and raw_stopping == "pause")
+                else (
+                    "finish"
+                    if (wf_state == WorkflowState.RUNNING and raw_stopping == "finish")
+                    else None
+                )
+            )
+            stop = read_task_stop(root_dir)
+            wf_sig = file_stat_signature(
+                WorkflowRunner.runtime_directory(root_dir) / WorkflowConfig.SESSION_RECORD_NAME
+            )
+            root_auto = effective_quota_auto_resume_enabled(root_dir)
+            diag = diagnose_session_pause(
+                root_dir,
+                state_value=wf_state.value if wf_state else None,
+                stop_reason=stop_reason,
+                task_stop=stop,
+                workflow_signature=wf_sig,
+                language=lang,
+                auto_resume_enabled=root_auto,
+                ssh_disconnect_error=self.root_ssh_disconnect_error,
+                operator_pause_state=read_operator_pause_state(root_dir),
+            )
+            root_live = (
+                wf_state in (None, WorkflowState.RUNNING)
+                and stop is None
+                and self.root_ssh_disconnect_error is None
+                and root_stopping is None
+            )
+            alerts = resolve_pause_alert_targets(
+                viewed_directory=root_dir,
+                root_directory=root_dir,
+                is_root_view=True,
+                viewed_live=root_live,
+                root_live=root_live,
+                viewed_diagnostic=diag,
+                root_diagnostic=diag,
+                inner_sessions=inners,
+                language=lang,
+                viewed_auto_resume=root_auto,
+                root_auto_resume=root_auto,
+            )
+            return (
+                wf_state,
+                stop,
+                root_stopping,
+                diag,
+                alerts,
+                read_view_state_snapshot(root_dir),
+            )
+
+        (
+            root_state,
+            root_stop,
+            root_stopping,
+            root_diag,
+            alerts,
+            root_vs,
+        ) = await asyncio.to_thread(_load_root_lightweight)
+        self.root_workflow_state = root_state
+        self.root_task_stop = root_stop
+        self.root_stopping_mode = root_stopping
+        self.root_pause_diag = root_diag
+        self.pause_alerts = alerts
+        if self.is_root_view:
+            self.view_state = root_vs
+        await self.sync_sidebar_resume_metadata()
 
     async def watch_sidebar_view_request(self) -> None:
         req = self.root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / ".view-request"
@@ -1928,19 +2040,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         can_resume = self.can_resume_session and not self.resuming_session and stopping is None
         can_pause = self.can_pause_session and stopping is None
         can_finish = self.can_finish_session and not self.resuming_session and stopping is None
-        self.published_controls = await publish_sidebar_resume_metadata(
-            self.root_session_directory,
-            can_resume=can_resume,
-            can_pause=can_pause,
-            can_finish=can_finish,
-            workflow_status=ws,
-            budget_attention=attn,
-            alert_target=res.global_alert_target,
-            language=self.language,
-            viewed_inner=viewed_inner,
-            inner_sessions=self.root_inner_sessions,
-            prior_controls=self.published_controls,
-        )
         self.published_sidebar_digest = await sync_terminal_sidebar_model(
             self.root_session_directory,
             can_resume=can_resume,

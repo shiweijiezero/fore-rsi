@@ -22,7 +22,7 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.ui.tui.work_progress.session.pause_recovery import (
     PauseAlertTarget,
-    format_global_alert_metadata,
+    format_global_alert_bilingual,
 )
 from forersi.ui.tui.work_progress.session.subworkflows import InnerSessionSummary
 from forersi.utils.terminal import set_terminal_sidebar_model
@@ -278,10 +278,12 @@ def _build_global_alert_spec(
     *,
     alert_target: PauseAlertTarget | None,
     workflow_status: str,
+    bilingual_alert: tuple[str, str, str] | None = None,
 ) -> dict[str, Any] | None:
-    ak_en, at_en = format_global_alert_metadata(alert_target, language="en")
-    ak_zh, at_zh = format_global_alert_metadata(alert_target, language="zh")
-    explicit_kind = ak_en or ak_zh
+    if bilingual_alert is not None:
+        explicit_kind, at_en, at_zh = bilingual_alert
+    else:
+        explicit_kind, at_en, at_zh = format_global_alert_bilingual(alert_target)
     if explicit_kind:
         kind = explicit_kind
         uses_view_request = True
@@ -392,7 +394,6 @@ def _overlay_view_state_entries(
             if hit.role and not row.get("role"):
                 row["role"] = hit.role
             if hit.state == "spot_checking" and str(row.get("state") or "") == "running":
-                row["state"] = "spot_checking"
                 row["step"] = "spot_check"
             if hit.spot_checking_node_ids:
                 row["item_ids"] = list(hit.spot_checking_node_ids)
@@ -411,6 +412,7 @@ def build_sidebar_view_model(
     can_pause: bool,
     can_finish: bool,
     alert_target: PauseAlertTarget | None = None,
+    bilingual_alert: tuple[str, str, str] | None = None,
     viewed_inner: str = "",
     inner_sessions: Sequence[InnerSessionSummary] = (),
     view_state: ViewStateSnapshot | None = None,
@@ -544,6 +546,7 @@ def build_sidebar_view_model(
         "global_alert": _build_global_alert_spec(
             alert_target=alert_target,
             workflow_status=workflow_status,
+            bilingual_alert=bilingual_alert,
         ),
     }
 

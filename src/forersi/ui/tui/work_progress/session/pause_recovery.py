@@ -69,6 +69,7 @@ __all__ = [
     "build_pause_detail_modal",
     "copy_to_clipboard_nonblocking",
     "diagnose_session_pause",
+    "format_global_alert_bilingual",
     "format_global_alert_metadata",
     "render_overview_pause_card",
     "resolve_pause_alert_targets",
@@ -327,6 +328,41 @@ def format_global_alert_metadata(
     kind = "quota_ready" if (d.kind == "quota" and d.quota_reset_due) else d.kind
     head = _headline(target, language)
     return (kind, head if len(head) <= 72 else f"{head[:69]}...")
+
+
+def format_global_alert_bilingual(
+    target: PauseAlertTarget | None,
+) -> tuple[str, str, str]:
+    """Return `(kind, headline_en, headline_zh)` with genuine per-language headlines for 0ms toggle."""
+    if target is None or target.diagnostic.kind == "spend_pause":
+        return ("", "", "")
+    d = target.diagnostic
+    kind = "quota_ready" if (d.kind == "quota" and d.quota_reset_due) else d.kind
+    sdir = target.session_directory
+    wf = WorkflowRunner.read_workflow_session(sdir) or {}
+    stop = read_task_stop(sdir)
+    sig = file_stat_signature(
+        WorkflowRunner.runtime_directory(sdir) / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    state_val = str(wf.get("state") or "") or None
+    stop_reason = cast("str | None", wf.get("stop_reason"))
+    heads: dict[UiLanguage, str] = {}
+    for lang in ("en", "zh"):
+        lang_diag = diagnose_session_pause(
+            sdir,
+            state_value=state_val,
+            stop_reason=stop_reason,
+            task_stop=stop,
+            workflow_signature=sig,
+            language=lang,
+            auto_resume_enabled=target.auto_resume_enabled,
+        )
+        localized_target = (
+            replace(target, diagnostic=lang_diag) if lang_diag is not None else target
+        )
+        head = _headline(localized_target, lang)
+        heads[lang] = head if len(head) <= 72 else f"{head[:69]}..."
+    return (kind, heads["en"], heads["zh"])
 
 
 def _child_pause(
