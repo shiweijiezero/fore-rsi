@@ -184,7 +184,6 @@ class TaskConstraints(BaseModel):
     """Task constraints, resource budgets, whole-task stop conditions, and time/token/cost budgets."""
 
     model_config = ConfigDict(json_schema_extra=_prune_low_level_constraint_schema)
-
     common_constraints: dict[str, object] = Field(default_factory=dict)
     resources: Resource = Field(default_factory=Resource)
     stop_conditions: list[RequiredText] = Field(
@@ -201,7 +200,11 @@ class TaskConstraints(BaseModel):
     )
     cost_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(
         default=None,
-        description="Cumulative session USD cap across all roles (default 80.0 on priced models; null for none).",
+        description=(
+            "Maximum cumulative estimated LLM cost in USD across all roles for the entire session "
+            "(defaults to null for no hard USD cap; set a positive figure only when the user "
+            "explicitly specified a USD budget or passed `--budget`). Revisions do not reset prior spend."
+        ),
     )
     harness_budgets: dict[RequiredText, HarnessBudget] = Field(
         default_factory=dict,
@@ -461,7 +464,7 @@ class Task:
         add_cost_budget_usd: float | None = None,
         clear_stop_if_extended: bool = True,
     ) -> TaskRevision | None:
-        """Persist updated runtime preferences, cadence policy, hot budget/timeout extensions, or roles."""
+        """Persist updated cadence policy, hot budget/timeout extensions, or team role quotas."""
         self.directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         with exclusive_file_lock(self.directory / ".task-revision.lock"):
             self.reload_external_revisions()
@@ -1200,26 +1203,6 @@ async def check_team_backends_ready(
         for allocation in allocations
         if allocation.quota != 0
     }
-    unique_harnesses = list(dict.fromkeys(h for h, _ in distinct_targets))
-    install_results = await asyncio.gather(
-        *(get_agent_runtime_class(h).ensure_installed() for h in unique_harnesses),
-        return_exceptions=True,
-    )
-    for target_harness, install_res in zip(unique_harnesses, install_results, strict=True):
-        if isinstance(install_res, BaseException):
-            if isinstance(install_res, (OSError, CalledProcessError, RuntimeError)):
-                return f"could not install or locate {target_harness!r} CLI: {install_res}"
-            raise install_res
-
-    standby_results = await asyncio.gather(
-        *(
-            get_agent_runtime_class(target_harness).can_open_standby(
-                model=model,
-                session_dir=workflow.session_directory,
-            )
-            for target_harness, model in distinct_targets
-        )
-    )
 
     is_top_level_workflow = getattr(workflow, "attached_parent", None) is None
     entry_harness = canonical_harness_name(
@@ -1227,18 +1210,38 @@ async def check_team_backends_ready(
     )
     entry_model = workflow.config.entry_model
 
-    for (target_harness, model), ready in zip(distinct_targets, standby_results, strict=True):
-        runtime_class = get_agent_runtime_class(target_harness)
-        if not ready:
-            workflow.set_harness_auth_required(runtime_class.harness_name, True)
-            return (
-                f"{target_harness!r} credentials (or workspace trust) are missing for model {model!r}. "
-                f"Authenticate {target_harness!r} in a shell or select an authenticated backend/model."
-            )
-        workflow.set_harness_auth_required(runtime_class.harness_name, False)
+    distinct_harnesses = list(dict.fromkeys(h for h, _ in distinct_targets))
 
+    async def _install_harness(target_harness: str) -> str | None:
+        runtime_class = get_agent_runtime_class(target_harness)
+        try:
+            await runtime_class.ensure_installed()
+        except (OSError, CalledProcessError, RuntimeError) as error:
+            return f"could not install or locate {target_harness!r} CLI: {error}"
+        return None
+
+    if distinct_harnesses:
+        install_results = await asyncio.gather(*(_install_harness(h) for h in distinct_harnesses))
+        for install_error in install_results:
+            if install_error is not None:
+                return install_error
+
+    async def _probe_target(target_harness: str, model: str | None) -> tuple[str, bool, str | None]:
+        runtime_class = get_agent_runtime_class(target_harness)
+        if not await runtime_class.can_open_standby(
+            model=model,
+            session_dir=workflow.session_directory,
+        ):
+            return (
+                runtime_class.harness_name,
+                True,
+                (
+                    f"{target_harness!r} credentials (or workspace trust) are missing for model {model!r}. "
+                    f"Authenticate {target_harness!r} in a shell or select an authenticated backend/model."
+                ),
+            )
         if not is_top_level_workflow or (target_harness, model) not in active_targets:
-            continue
+            return (runtime_class.harness_name, False, None)
 
         from forersi.agent_runtimes.account_profiles import (
             ISOLATED_PROFILE_HARNESSES,
@@ -1248,43 +1251,62 @@ async def check_team_backends_ready(
             summarize_session_oauth_pool_health,
         )
 
-        target_family = classify_harness_model_quota_family(target_harness, model)
-        auth_snap = describe_session_auth(
-            target_harness,
-            workflow.session_directory,
-            default_model=model,
-        )
-        if (
-            target_harness == "antigravity"
-            and auth_snap.mode == "api_key"
-            and target_family == "Claude"
-        ):
-            return (
-                f"Antigravity is running in GEMINI_API_KEY mode, which does not serve third-party "
-                f"Claude model {model!r}. Assign a healthy Gemini model instead."
+        def _check_auth_and_pool() -> str | None:
+            target_family = classify_harness_model_quota_family(target_harness, model)
+            auth_snap = describe_session_auth(
+                target_harness,
+                workflow.session_directory,
+                default_model=model,
             )
-        if target_harness in ISOLATED_PROFILE_HARNESSES and not is_non_oauth_session_auth(
-            target_harness, workflow.session_directory, default_model=model
-        ):
-            entry_family = classify_harness_model_quota_family(entry_harness, entry_model)
-            if target_harness != entry_harness or target_family != entry_family:
-                pool_health = summarize_session_oauth_pool_health(
-                    target_harness,
-                    workflow.session_directory,
-                    model=model,
+            if (
+                target_harness == "antigravity"
+                and auth_snap.mode == "api_key"
+                and target_family == "Claude"
+            ):
+                return (
+                    f"Antigravity is running in GEMINI_API_KEY mode, which does not serve third-party "
+                    f"Claude model {model!r}. Assign a healthy Gemini model instead."
                 )
-                if pool_health.enabled_count > 0 and pool_health.healthy_count == 0:
-                    eta_clause = (
-                        f", resets in {pool_health.earliest_reset_eta}"
-                        if pool_health.earliest_reset_eta
-                        else ""
+            if target_harness in ISOLATED_PROFILE_HARNESSES and not is_non_oauth_session_auth(
+                target_harness, workflow.session_directory, default_model=model
+            ):
+                entry_family = classify_harness_model_quota_family(entry_harness, entry_model)
+                if target_harness != entry_harness or target_family != entry_family:
+                    pool_health = summarize_session_oauth_pool_health(
+                        target_harness,
+                        workflow.session_directory,
+                        model=model,
                     )
-                    return (
-                        f"{target_harness!r} {target_family} quota family is exhausted across all "
-                        f"{pool_health.enabled_count} enabled account(s){eta_clause}, so {model!r} "
-                        f"cannot be assigned to active roles. Stay on a healthy model family "
-                        f"(such as {entry_harness!r} {entry_family}) or another healthy signed-in harness."
-                    )
+                    if pool_health.enabled_count > 0 and pool_health.healthy_count == 0:
+                        eta_clause = (
+                            f", resets in {pool_health.earliest_reset_eta}"
+                            if pool_health.earliest_reset_eta
+                            else ""
+                        )
+                        return (
+                            f"{target_harness!r} {target_family} quota family is exhausted across all "
+                            f"{pool_health.enabled_count} enabled account(s){eta_clause}, so {model!r} "
+                            f"cannot be assigned to active roles. Stay on a healthy model family "
+                            f"(such as {entry_harness!r} {entry_family}) or another healthy signed-in harness."
+                        )
+            return None
+
+        return (runtime_class.harness_name, False, await asyncio.to_thread(_check_auth_and_pool))
+
+    if distinct_targets:
+        probe_results = await asyncio.gather(*(_probe_target(h, m) for h, m in distinct_targets))
+        auth_required_by_harness: dict[str, bool] = {}
+        first_blocker: str | None = None
+        for harness_name, needs_auth, blocker in probe_results:
+            auth_required_by_harness[harness_name] = (
+                auth_required_by_harness.get(harness_name, False) or needs_auth
+            )
+            if first_blocker is None and blocker is not None:
+                first_blocker = blocker
+        for harness_name, needs_auth in auth_required_by_harness.items():
+            workflow.set_harness_auth_required(harness_name, needs_auth)
+        if first_blocker is not None:
+            return first_blocker
     return None
 
 
@@ -1329,12 +1351,20 @@ def load_persisted_task_submission(path: Path) -> TaskSubmission:
     if isinstance(raw, dict):
         mutated = False
         updated_raw = dict(raw)
-        if isinstance(team := updated_raw.get("agent_team"), dict) and (
-            "context_window_tokens" in team or "auto_compact_percent" in team
+        if isinstance(team := updated_raw.get("agent_team"), dict) and any(
+            k in team
+            for k in (
+                "context_window_tokens",
+                "auto_compact_percent",
+                "elastic_slots",
+                "team_comments",
+            )
         ):
             updated_team = dict(team)
             legacy_window = updated_team.pop("context_window_tokens", None)
             legacy_pct = updated_team.pop("auto_compact_percent", None)
+            updated_team.pop("elastic_slots", None)
+            updated_team.pop("team_comments", None)
             if "auto_compact_tokens" not in updated_team and (
                 isinstance(legacy_window, int) and not isinstance(legacy_window, bool)
             ):
@@ -1348,11 +1378,12 @@ def load_persisted_task_submission(path: Path) -> TaskSubmission:
                 updated_team["auto_compact_tokens"] = max(100_000, legacy_window * pct // 100)
             updated_raw["agent_team"] = updated_team
             mutated = True
-        if isinstance(constraints := updated_raw.get("constraints"), dict) and (
-            "impasse_restudy_streak" in constraints
+        if isinstance(constraints := updated_raw.get("constraints"), dict) and any(
+            k in constraints for k in ("impasse_restudy_streak", "auto_resume_on_quota_reset")
         ):
             updated_constraints = dict(constraints)
             updated_constraints.pop("impasse_restudy_streak", None)
+            updated_constraints.pop("auto_resume_on_quota_reset", None)
             updated_raw["constraints"] = updated_constraints
             mutated = True
         if mutated:

@@ -44,7 +44,6 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
 from forersi.workflow_runtimes.coordinator_agent import record_operator_intent
-from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
 from forersi.workflow_runtimes.evaluation.report import (
     private_eval_directory_for_session,
 )
@@ -223,16 +222,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         needs_reparse = bool(self.subworkflow_reparse_task)
         if self.is_resident_coordinator_enabled():
             receive_task_worker = (
-                self.subflow_tasks.create_task(coordinator.receive_task())
+                self.spawn_coordinator_background_task(coordinator.receive_task())
                 if needs_reparse
                 else None
             )
             if not needs_reparse:
-                self.subflow_tasks.create_task(run_resident_coordinator_loop(self, coordinator))
+                self.start_resident_coordinator_loop(coordinator)
         else:
-            receive_task_worker = self.subflow_tasks.create_task(coordinator.receive_task())
+            receive_task_worker = self.spawn_coordinator_background_task(coordinator.receive_task())
         if needs_operator_update:
-            self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
+            self.spawn_coordinator_background_task(self.prompt_coordinator_for_resume_decision())
 
         if not needs_operator_update and (
             (self.task.current_task is not None and not needs_reparse)
@@ -269,7 +268,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     raise err
                 self.subworkflow_reparse_task = False
                 if self.is_resident_coordinator_enabled():
-                    self.subflow_tasks.create_task(run_resident_coordinator_loop(self, coordinator))
+                    self.start_resident_coordinator_loop(coordinator)
 
         revision = self.task.current_task or await self.task.wait_for_revision()
         if revision is None or self.shutting_down or self.stop_requested.is_set():
@@ -1191,6 +1190,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
                 "retired_records": retired_records,
                 "coordinator_settled_event_ids": list(self.coordinator_settled_event_ids),
+                "coordinator_decision_log": list(self.coordinator_decision_log),
             }
         )
         return self.checkpoint
@@ -1213,6 +1213,21 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         snapshot = self.snapshot_checkpoint_for_save()
         if snapshot is not None:
             await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+
+    def clear_pending_closeout_request(self) -> bool:
+        """Clear persisted closeout flags when a task revision supersedes closeout."""
+        had_pending = (
+            self.checkpoint.pending_closeout_candidate_id is not None
+            or self.checkpoint.pending_stop_condition is not None
+            or self.checkpoint.pending_stop_evidence is not None
+        )
+        if not had_pending:
+            return False
+        self.checkpoint.pending_closeout_candidate_id = None
+        self.checkpoint.pending_stop_condition = None
+        self.checkpoint.pending_stop_evidence = None
+        self.save_checkpoint()
+        return True
 
     def has_pending_closeout_request(self) -> bool:
         """Return `True` when a promoted candidate is awaiting `VERIFY_CLOSEOUT` sign-off."""
@@ -1316,7 +1331,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.checkpoint.pending_stop_evidence = None
         cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()] or [summary]
         self.enqueue_coordinator_followup_directions(cleaned_dirs, source_summary=summary)
-        record_operator_intent(
+        await asyncio.to_thread(
+            record_operator_intent,
             self.session_directory,
             source="Coordinator closeout follow-up",
             note=(

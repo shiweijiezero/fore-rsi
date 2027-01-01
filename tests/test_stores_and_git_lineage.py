@@ -69,7 +69,6 @@ def build_sample_submission(goal: str) -> TaskSubmission:
                     AgentAllocation(harness="pi", model="claude-sonnet-4-6", effort="high", quota=1)
                 ],
             },
-            team_comments=[],
         ),
         environment_variables={},
         task_comments=[],

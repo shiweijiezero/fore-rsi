@@ -3589,6 +3589,7 @@ class BaseAgent:
         allow_operator_chat_reset: bool = False,
         preserve_heritage: bool = True,
         clear_pending_briefing: bool | None = None,
+        rebind_entry_pane: bool = True,
     ) -> bool:
         """Archive and reset this member's native conversation."""
         self.pending_tool_refresh = False
@@ -3599,7 +3600,27 @@ class BaseAgent:
         ):
             return False
         await self.cancel_active_ephemeral_subagents()
-        reset = await self.agent_runtime.reset_conversation()
+        pre_reset_files = self.agent_runtime.conversation_files()
+        reset = await self.agent_runtime.reset_conversation(rebind_entry_pane=rebind_entry_pane)
+        if (
+            (reset or pre_reset_files)
+            and preserve_heritage
+            and self.pending_kick is None
+            and self.role_name != "Checker"
+            and not self.base_workflow.storage_abandoned
+        ):
+            try:
+                await asyncio.to_thread(
+                    persist_rotation_seat_heritage,
+                    self,
+                    extra_transcript_files=pre_reset_files,
+                )
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                logger.debug(
+                    "Failed to persist pre-reset seat heritage for {}: {}",
+                    self.get_full_name(),
+                    exc,
+                )
         self.collect_undelivered_messages()
         should_clear_briefing = (
             (not preserve_heritage) if clear_pending_briefing is None else clear_pending_briefing

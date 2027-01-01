@@ -221,12 +221,17 @@ def _coordinator_register_path(session_directory: Path) -> Path:
     )
 
 
-def _read_pending_coordinator_events(session_directory: Path) -> list[CoordinatorEvent]:
-    """Read pending `CoordinatorEvent` rows from `coordinator_events.jsonl` in FIFO order."""
+def _read_pending_coordinator_events_with_health(
+    session_directory: Path,
+    *,
+    log_malformed: bool = True,
+) -> tuple[list[CoordinatorEvent], bool]:
+    """Read pending `CoordinatorEvent` rows in FIFO order and report whether malformed rows were seen."""
     queue_file = coordinator_events_path(session_directory)
     if not queue_file.is_file():
-        return []
+        return [], False
     events: list[CoordinatorEvent] = []
+    saw_malformed = False
     with suppress(OSError):
         raw_text = queue_file.read_text(encoding="utf-8")
         for line_no, raw_line in enumerate(raw_text.splitlines(), 1):
@@ -239,13 +244,30 @@ def _read_pending_coordinator_events(session_directory: Path) -> list[Coordinato
                     raise ValueError("Missing durable `event_id`")
                 events.append(event)
             except ValueError as exc:
-                logger.warning(
-                    "Skipping malformed coordinator event at {}:{}: {}",
-                    queue_file,
-                    line_no,
-                    exc,
-                )
+                saw_malformed = True
+                if log_malformed:
+                    logger.warning(
+                        "Pruning malformed coordinator event at {}:{}: {}",
+                        queue_file,
+                        line_no,
+                        exc,
+                    )
+    return events, saw_malformed
+
+
+def _read_pending_coordinator_events(session_directory: Path) -> list[CoordinatorEvent]:
+    """Read pending `CoordinatorEvent` rows from `coordinator_events.jsonl` in FIFO order."""
+    events, _ = _read_pending_coordinator_events_with_health(session_directory)
     return events
+
+
+def _prune_malformed_coordinator_events(session_directory: Path) -> list[CoordinatorEvent]:
+    """Atomically rewrite `coordinator_events.jsonl` without malformed rows under the queue lock."""
+    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
+        events, saw_malformed = _read_pending_coordinator_events_with_health(session_directory)
+        if saw_malformed:
+            _write_coordinator_events_atomic(session_directory, events)
+        return events
 
 
 def _write_coordinator_events_atomic(
@@ -565,6 +587,11 @@ def write_coordinator_register(
         f"- Lineage store: `{lineage_db_file}` ({'present' if lineage_db_file.is_file() else 'pending'})",
     ]
 
+    recent_decisions = tuple(workflow.coordinator_decision_log[-6:])
+    if recent_decisions:
+        lines.extend(["", "## Recent Coordinator Decisions"])
+        for entry in recent_decisions:
+            lines.append(f"- {entry}")
     write_private_text(register_file, "\n".join(lines).rstrip() + "\n")
     return register_file
 
@@ -646,7 +673,7 @@ async def run_resident_coordinator_loop(
     workflow: TaskPoolWorkflow,
     coordinator: BaseCoordinatorAgent,
 ) -> None:
-    """Drive the 5-state resident `Coordinator` loop from `PARSE_TASK` through `VERIFY_CLOSEOUT`."""
+    """Drive the 4-state resident `Coordinator` loop from `PARSE_TASK` through `VERIFY_CLOSEOUT`."""
     graph = build_coordinator_state_graph(workflow.workflow_name)
     state = CoordinatorStep.PARSE_TASK
     needs_parse = workflow.config.task is not None and (
@@ -864,13 +891,19 @@ async def run_resident_coordinator_loop(
                     )
                     should_exit_loop = True
                 else:
+                    _preserve_degraded_escalation(
+                        workflow,
+                        coordinator,
+                        batch,
+                        reason=f"quota exhausted ({quota_err})",
+                    )
                     await asyncio.to_thread(
                         ack_coordinator_events,
                         workflow.session_directory,
                         batch_ids,
                     )
                     logger.warning(
-                        "Resident Coordinator quota exhausted during non-blocking `{}`; returning to RESIDENT_WATCH: {}",
+                        "Resident Coordinator quota exhausted during `{}`; preserved escalation in inbox and returning to RESIDENT_WATCH: {}",
                         target_state.value,
                         quota_err,
                     )
@@ -922,13 +955,19 @@ async def run_resident_coordinator_loop(
                         )
                         await asyncio.sleep(min(30.0, 5.0 * non_closeout_failures))
                     else:
+                        _preserve_degraded_escalation(
+                            workflow,
+                            coordinator,
+                            batch,
+                            reason=f"failed after {non_closeout_failures} attempts ({turn_err})",
+                        )
                         await asyncio.to_thread(
                             ack_coordinator_events,
                             workflow.session_directory,
                             batch_ids,
                         )
                         logger.warning(
-                            "Resident Coordinator background turn `{}` failed after {} attempts; returning to RESIDENT_WATCH: {}",
+                            "Resident Coordinator background turn `{}` failed after {} attempts; preserved escalation in inbox and returning to RESIDENT_WATCH: {}",
                             target_state.value,
                             non_closeout_failures,
                             turn_err,
@@ -975,6 +1014,30 @@ async def run_resident_coordinator_loop(
             await asyncio.gather(*pending, return_exceptions=True)
 
 
+def _preserve_degraded_escalation(
+    workflow: TaskPoolWorkflow,
+    coordinator: BaseCoordinatorAgent,
+    events: Sequence[CoordinatorEvent],
+    *,
+    reason: str,
+) -> None:
+    """Retain an unarbitrated `escalation_request` in Coordinator's durable inbox and log instead of dropping it."""
+    for ev in events:
+        coordinator.deliver_inbox_message(
+            f"Unresolved escalation from `{ev.source}` (deferred because resident arbitration {reason}):\n{ev.summary}",
+            sender=ev.source,
+            coalesce_key=ev.coalesce_key or f"degraded_escalation:{ev.event_id}",
+        )
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+        workflow.coordinator_decision_log.append(
+            f"[{stamp}] ARBITRATE_ESCALATION (deferred to inbox — {reason}): {ev.summary[:200]}"
+        )
+        if len(workflow.coordinator_decision_log) > 64:
+            del workflow.coordinator_decision_log[:-64]
+    workflow.record_settled_coordinator_events([ev.event_id for ev in events])
+    workflow.save_checkpoint()
+
+
 async def _dispatch_coordinator_event_turn(
     workflow: TaskPoolWorkflow,
     coordinator: BaseCoordinatorAgent,
@@ -982,7 +1045,7 @@ async def _dispatch_coordinator_event_turn(
     step: CoordinatorStep,
     events: Sequence[CoordinatorEvent],
 ) -> None:
-    """Render and execute one resident `Coordinator` state-graph step (`ARBITRATE`, `CLOSEOUT`)."""
+    """Render and execute one resident `Coordinator` state-graph step (`ARBITRATE_ESCALATION`, `VERIFY_CLOSEOUT`)."""
     template_map: dict[CoordinatorStep, tuple[str, ExpectedToolCalls, str]] = {
         CoordinatorStep.ARBITRATE_ESCALATION: (
             "coordinator/arbitrate_escalation.j2",
@@ -1014,7 +1077,8 @@ async def _dispatch_coordinator_event_turn(
             workflow.session_directory, OPERATOR_INTENT_FILENAME
         ),
         "coordinator_register_path": _coordinator_register_path(workflow.session_directory),
-        "situation_snapshot": build_session_overview(workflow),
+        "recent_decisions": tuple(workflow.coordinator_decision_log[-6:]),
+        "situation_snapshot": await asyncio.to_thread(build_session_overview, workflow),
         "events": [ev.model_dump() for ev in events],
         "primary_summary": primary_summary,
         "candidate_id": candidate_id,
@@ -1031,10 +1095,12 @@ async def _dispatch_coordinator_event_turn(
     prev_event_ids = coordinator.active_coordinator_event_ids
     prev_closeout_cid = coordinator.active_closeout_candidate_id
     prev_closeout_intent_rev = getattr(coordinator, "active_closeout_intent_revision", None)
+    prev_closeout_in_flight = getattr(coordinator, "verify_closeout_in_flight", False)
     coordinator.active_coordinator_event_ids = tuple(ev.event_id for ev in events)
     if step == CoordinatorStep.VERIFY_CLOSEOUT:
-        from forersi.workflow_runtimes.coordinator_agent import read_operator_intent_revision
+        from forersi.workflow_runtimes.knowledge.shared_docs import read_operator_intent_revision
 
+        coordinator.verify_closeout_in_flight = True
         coordinator.active_closeout_candidate_id = candidate_id
         coordinator.active_closeout_intent_revision = await asyncio.to_thread(
             read_operator_intent_revision,
@@ -1058,6 +1124,7 @@ async def _dispatch_coordinator_event_turn(
     finally:
         coordinator.active_coordinator_event_ids = prev_event_ids
         if step == CoordinatorStep.VERIFY_CLOSEOUT:
+            coordinator.verify_closeout_in_flight = prev_closeout_in_flight
             coordinator.active_closeout_candidate_id = prev_closeout_cid
             coordinator.active_closeout_intent_revision = prev_closeout_intent_rev
     if not submitted:
@@ -1075,7 +1142,11 @@ async def _maybe_auto_rotate_idle_coordinator(
     idle_since_monotonic: float = 0.0,
 ) -> None:
     """Losslessly rotate `Coordinator` at the post-4-compaction 55% watermark (force 5) during 60s operator idle."""
-    if _is_coordinator_dispatch_blocked(coordinator) or coordinator.agent_runtime.turn_active:
+    if (
+        _is_coordinator_dispatch_blocked(coordinator)
+        or coordinator.agent_runtime.turn_active
+        or time.monotonic() < float(getattr(coordinator, "_rotation_backoff_until", 0.0) or 0.0)
+    ):
         return
     recent_activity_at = max(
         float(idle_since_monotonic),

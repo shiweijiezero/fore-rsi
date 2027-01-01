@@ -41,7 +41,7 @@ from forersi.agent_runtimes.usage.store import (
     resolve_canonical_member_target,
 )
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes._run_settlement import (
     drain_tasks_uncancelled,
@@ -63,7 +63,7 @@ from forersi.workflow_runtimes.coordinator_agent import (
     record_operator_intent,
     resolve_coordinator_task_submission,
 )
-from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
+from forersi.workflow_runtimes.coordinator_loop import peek_coordinator_events
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -139,6 +139,7 @@ class LeadCheckerCheckpoint(BaseModel):
     pending_closeout_evidence: str | None = None
     pending_closeout_due: bool = False
     coordinator_settled_event_ids: list[str] = Field(default_factory=list)
+    coordinator_decision_log: list[str] = Field(default_factory=list)
     prenode_settled_at_elapsed: float = 0.0
 
 
@@ -257,6 +258,7 @@ class LeadCheckerPoolWorkflow[
         """Run optional workflow-specific state sync after `restore_saved_checkpoint` completes."""
         self.coordinator_settled_event_ids = []
         self.record_settled_coordinator_events(self.checkpoint.coordinator_settled_event_ids)
+        self.coordinator_decision_log = list(self.checkpoint.coordinator_decision_log)
 
     def mark_prenode_cycle_settled(self) -> None:
         """Advance the deterministic watermark marking completion of an unbound pre-node cycle."""
@@ -272,6 +274,28 @@ class LeadCheckerPoolWorkflow[
     def pending_closeout_candidate_id(self) -> str | None:
         """Return the exploration item ID currently awaiting `VERIFY_CLOSEOUT`, if any."""
         return self.checkpoint.pending_closeout_candidate_id
+
+    def clear_pending_closeout_request(self) -> bool:
+        """Clear persisted closeout flags and unblock any waiter when a task revision supersedes closeout."""
+        had_pending = bool(
+            self.checkpoint.pending_closeout_due
+            or self.checkpoint.pending_closeout_candidate_id is not None
+            or self.checkpoint.pending_closeout_stop_condition is not None
+            or self.checkpoint.pending_closeout_evidence is not None
+        )
+        if not had_pending:
+            return False
+        self.checkpoint.pending_closeout_due = False
+        self.checkpoint.pending_closeout_candidate_id = None
+        self.checkpoint.pending_closeout_stop_condition = None
+        self.checkpoint.pending_closeout_evidence = None
+        self._last_closeout_verdict = (
+            False,
+            "Task specification updated; stale closeout request cleared.",
+        )
+        self.closeout_verdict_event.set()
+        self.save_checkpoint()
+        return True
 
     def describe_pending_closeout_request(self) -> str:
         """Return the persisted closeout evidence summary for `VERIFY_CLOSEOUT` after resume."""
@@ -328,6 +352,7 @@ class LeadCheckerPoolWorkflow[
             self.checkpoint.pending_closeout_evidence = None
         self._record_active_coordinator_event_ids()
         self.checkpoint.coordinator_settled_event_ids = list(self.coordinator_settled_event_ids)
+        self.checkpoint.coordinator_decision_log = list(self.coordinator_decision_log)
 
         if approved:
             if self.task.recorded_stop is None:
@@ -389,22 +414,47 @@ class LeadCheckerPoolWorkflow[
                 )
             return True, evidence
 
-        self.closeout_verdict_event.clear()
-        self._last_closeout_verdict = None
-        if not self.checkpoint.pending_closeout_due:
+        if self.checkpoint.pending_closeout_due:
+            if self.closeout_verdict_event.is_set() and self._last_closeout_verdict is not None:
+                verdict = self._last_closeout_verdict
+                self._last_closeout_verdict = None
+                self.closeout_verdict_event.clear()
+                return verdict
+            already_in_flight = bool(getattr(self.coordinator, "verify_closeout_in_flight", False))
+            already_queued = bool(
+                await asyncio.to_thread(
+                    peek_coordinator_events,
+                    self.session_directory,
+                    kind="closeout_request",
+                )
+            )
+            self.publish_agent_states()
+            if not already_in_flight and not already_queued:
+                self.emit_coordinator_event(
+                    kind="closeout_request",
+                    source=self.workflow_name,
+                    candidate_id=self.checkpoint.pending_closeout_candidate_id,
+                    coalesce_key="active_closeout",
+                    summary=summary,
+                )
+            else:
+                self.coordinator_wake_event.set()
+        else:
+            self.closeout_verdict_event.clear()
+            self._last_closeout_verdict = None
             self.checkpoint.pending_closeout_candidate_id = candidate_id
             self.checkpoint.pending_closeout_stop_condition = stop_condition
             self.checkpoint.pending_closeout_evidence = evidence
             self.checkpoint.pending_closeout_due = True
             self.save_checkpoint()
-        self.publish_agent_states()
-        self.emit_coordinator_event(
-            kind="closeout_request",
-            source=self.workflow_name,
-            candidate_id=self.checkpoint.pending_closeout_candidate_id,
-            coalesce_key="active_closeout",
-            summary=summary,
-        )
+            self.publish_agent_states()
+            self.emit_coordinator_event(
+                kind="closeout_request",
+                source=self.workflow_name,
+                candidate_id=self.checkpoint.pending_closeout_candidate_id,
+                coalesce_key="active_closeout",
+                summary=summary,
+            )
 
         verdict_wait = asyncio.create_task(self.closeout_verdict_event.wait())
         stop_req_wait = asyncio.create_task(self.stop_requested.wait())
@@ -423,7 +473,10 @@ class LeadCheckerPoolWorkflow[
             )
 
         if self._last_closeout_verdict is not None:
-            return self._last_closeout_verdict
+            verdict = self._last_closeout_verdict
+            self._last_closeout_verdict = None
+            self.closeout_verdict_event.clear()
+            return verdict
         if self.task.recorded_stop is not None:
             return True, self.task.recorded_stop.reason
         return False, "Closeout verification interrupted before verdict."
@@ -718,20 +771,20 @@ class LeadCheckerPoolWorkflow[
         needs_reparse = bool(self.subworkflow_reparse_task)
         if coordinator is not None and self.is_resident_coordinator_enabled():
             receive_task_worker = (
-                self.subflow_tasks.create_task(coordinator.receive_task())
+                self.spawn_coordinator_background_task(coordinator.receive_task())
                 if needs_reparse
                 else None
             )
             if not needs_reparse:
-                self.subflow_tasks.create_task(run_resident_coordinator_loop(self, coordinator))
+                self.start_resident_coordinator_loop(coordinator)
         else:
             receive_task_worker = (
-                self.subflow_tasks.create_task(coordinator.receive_task())
+                self.spawn_coordinator_background_task(coordinator.receive_task())
                 if coordinator is not None
                 else None
             )
         if needs_operator_update:
-            self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
+            self.spawn_coordinator_background_task(self.prompt_coordinator_for_resume_decision())
 
         self.mark_startup_ready()
         await self.wait_until_active()
@@ -760,9 +813,7 @@ class LeadCheckerPoolWorkflow[
                     if not self.shutting_down and not self.stop_requested.is_set():
                         self.subworkflow_reparse_task = False
                         if coordinator is not None and self.is_resident_coordinator_enabled():
-                            self.subflow_tasks.create_task(
-                                run_resident_coordinator_loop(self, coordinator)
-                            )
+                            self.start_resident_coordinator_loop(coordinator)
             finally:
                 stop_waiter.cancel()
                 with suppress(asyncio.CancelledError):
@@ -2785,6 +2836,7 @@ class LeadCheckerPoolWorkflow[
             "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
             "retired_records": retired_records,
             "coordinator_settled_event_ids": list(self.coordinator_settled_event_ids),
+            "coordinator_decision_log": list(self.coordinator_decision_log),
         }
         if self.has_distinct_checker_role:
             checkpoint_updates["checker_name"] = next_checker_name
@@ -2842,13 +2894,14 @@ def load_pool_checkpoint[CheckpointT: LeadCheckerCheckpoint](
 
 
 def save_pool_checkpoint(session_directory: Path, checkpoint: BaseModel) -> None:
-    """Atomically write `checkpoint` to `<session>/runtime/workflow/checkpoint.json`."""
+    """Atomically write `checkpoint` to `<session>/runtime/workflow/checkpoint.json` under a file lock."""
     path = pool_checkpoint_path(session_directory)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(
-        path,
-        json.dumps(checkpoint.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
-    )
+    with exclusive_file_lock(path.with_suffix(".lock")):
+        write_private_text(
+            path,
+            json.dumps(checkpoint.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
+        )
 
 
 async def submit_lead_checker_task(

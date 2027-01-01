@@ -3542,7 +3542,18 @@ class BaseWorkflow(ABC):
                             )
                             rotate_token = None
                         ui_requested = False
-                    await execute_rot()
+                    from forersi.workflow_runtimes.handoffs.turn_errors import (
+                        TURN_RUNTIME_EXCEPTIONS,
+                    )
+
+                    try:
+                        await execute_rot()
+                    except TURN_RUNTIME_EXCEPTIONS as exc:
+                        logger.warning(
+                            "Operator-confirmed rotation failed for {}: {}",
+                            member_key,
+                            exc,
+                        )
         if rotate_token is not None:
             # No Coordinator agent consumed the rotation command yet; return it to PENDING.
             await asyncio.to_thread(

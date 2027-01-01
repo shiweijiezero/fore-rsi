@@ -21,7 +21,7 @@ from forersi.agent_runtimes.usage.store import (
     parse_member_seat_and_generation,
 )
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 
 __all__ = [
@@ -82,6 +82,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     pending_stop_condition: str | None = None
     pending_stop_evidence: str | None = None
     coordinator_settled_event_ids: list[str] = Field(default_factory=list)
+    coordinator_decision_log: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _sync_pending_closeout_due(self) -> TaskDefaultWorkflowCheckpoint:
@@ -164,11 +165,14 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
 
 
 def save_checkpoint(session_directory: Path, checkpoint: TaskDefaultWorkflowCheckpoint) -> None:
-    """Atomically write `<session>/runtime/workflow/checkpoint.json`."""
-    write_private_text(
-        checkpoint_file_path(session_directory),
-        checkpoint.model_dump_json(indent=2, exclude_none=True) + "\n",
-    )
+    """Atomically write `<session>/runtime/workflow/checkpoint.json` under a file lock."""
+    path = checkpoint_file_path(session_directory)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with exclusive_file_lock(path.with_suffix(".lock")):
+        write_private_text(
+            path,
+            checkpoint.model_dump_json(indent=2, exclude_none=True) + "\n",
+        )
 
 
 def _scan_harness_members(harness_directory: Path) -> set[tuple[str, str]]:
