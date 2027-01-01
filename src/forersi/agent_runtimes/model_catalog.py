@@ -1527,20 +1527,17 @@ _SPEC_BY_SLUG: dict[str, ModelSpec] = {spec.slug: spec for spec in MODEL_CATALOG
 _SPECS_BY_SLUG_LENGTH_DESC: tuple[ModelSpec, ...] = tuple(
     sorted(MODEL_CATALOG, key=lambda spec: len(spec.slug), reverse=True)
 )
-_CONTEXT_SPECS_BY_LENGTH_DESC: tuple[tuple[str, int], ...] = tuple(
-    sorted(
-        (
-            (spec.slug, spec.context_window)
-            for spec in MODEL_CATALOG
-            if spec.context_window is not None
-        ),
-        key=lambda item: len(item[0]),
-        reverse=True,
-    )
-)
-_CONTEXT_FALLBACKS_BY_LENGTH_DESC: tuple[tuple[str, int], ...] = tuple(
-    sorted(_CONTEXT_FAMILY_FALLBACKS, key=lambda item: len(item[0]), reverse=True)
-)
+
+
+def _build_context_prefixes() -> tuple[tuple[str, int], ...]:
+    merged: dict[str, int] = dict(_CONTEXT_FAMILY_FALLBACKS)
+    for spec in MODEL_CATALOG:
+        if spec.context_window is not None:
+            merged[spec.slug] = spec.context_window
+    return tuple(sorted(merged.items(), key=lambda item: len(item[0]), reverse=True))
+
+
+_CONTEXT_PREFIXES_BY_LENGTH_DESC: tuple[tuple[str, int], ...] = _build_context_prefixes()
 
 MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = tuple(
     (spec.slug, spec.pricing) for spec in MODEL_CATALOG if spec.pricing is not None
@@ -1648,10 +1645,7 @@ def infer_model_context_capacity(model: str | None) -> int | None:
         return None
     if (exact := _SPEC_BY_SLUG.get(slug)) is not None and exact.context_window is not None:
         return exact.context_window
-    for prefix, capacity in _CONTEXT_SPECS_BY_LENGTH_DESC:
-        if slug.startswith((f"{prefix}-", f"{prefix}.")):
-            return capacity
-    for prefix, capacity in _CONTEXT_FALLBACKS_BY_LENGTH_DESC:
+    for prefix, capacity in _CONTEXT_PREFIXES_BY_LENGTH_DESC:
         if slug == prefix or slug.startswith((f"{prefix}-", f"{prefix}.")):
             return capacity
     return None

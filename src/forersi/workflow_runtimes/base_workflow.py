@@ -119,7 +119,7 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 if TYPE_CHECKING:
     from forersi.agent_runtimes.tools.playwright_mcp import SharedPlaywrightMcpServer
     from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
-    from forersi.agent_runtimes.usage.store import PromptTokenTrace
+    from forersi.agent_runtimes.usage.store import MemberUsage, PromptTokenTrace
     from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, AgentScheduler
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
@@ -1649,6 +1649,7 @@ class BaseWorkflow(ABC):
         *,
         active_seconds: float | None = None,
         items: Sequence[ExplorationItem] | None = None,
+        commit_native_members: bool = False,
     ) -> SessionUsageSummary:
         """Collect deduplicated LLM token usage, USD cost, and runtime metrics via `self.usage_ledger`."""
         self.ensure_node_usage_loaded()
@@ -1668,6 +1669,7 @@ class BaseWorkflow(ABC):
             active_seconds=resolved_active,
             experiment_seconds=exp_secs,
             experiment_unit_seconds=exp_unit_secs,
+            commit_native_members=commit_native_members,
         )
 
     def ensure_node_usage_loaded(self) -> None:
@@ -1850,20 +1852,26 @@ class BaseWorkflow(ABC):
         self,
         agent: BaseAgent,
         *,
+        live_member: MemberUsage | None = None,
         node_ids: Sequence[str] = (),
     ) -> None:
-        """Seal an unsettled member's flushed Turn-1 spend and reset its live watermark after purge."""
+        """Flush quiescent Turn-1 delta, seal the discarded epoch, and reset its live watermark."""
         if self.storage_abandoned:
             return
         with suppress(OSError, ValueError):
             self.ensure_node_usage_loaded()
             short_harness = normalize_short_harness(agent.agent_runtime.harness_name)
+            resolved_live = (
+                replace(live_member, role=agent.role_name)
+                if live_member is not None and live_member.role != agent.role_name
+                else live_member
+            )
             _, updated = self.usage_ledger.seal_discarded_member(
                 workgroup=agent.workgroup.workgroup_name,
                 agent=agent.agent_name,
                 harness=short_harness,
                 role=agent.role_name,
-                live_member=None,
+                live_member=resolved_live,
                 node_ids=node_ids,
                 active_seconds=self.resolved_live_active_seconds(),
             )
@@ -2944,7 +2952,11 @@ class BaseWorkflow(ABC):
             and (time.monotonic() - self.last_usage_written_at) < 1.5
         ):
             return self.cached_usage_summary
-        summary = self.collect_usage(active_seconds=active_seconds, items=items)
+        summary = self.collect_usage(
+            active_seconds=active_seconds,
+            items=items,
+            commit_native_members=force_flush,
+        )
         if not summary.is_empty:
             save_session_usage(self.session_directory, summary)
             self.last_usage_written_at = time.monotonic()
@@ -2994,7 +3006,10 @@ class BaseWorkflow(ABC):
             return None
         with suppress(OSError, ValueError):
             self.ensure_node_usage_loaded()
-            return self.collect_usage(active_seconds=active_seconds)
+            return self.collect_usage(
+                active_seconds=active_seconds,
+                commit_native_members=self.shutting_down,
+            )
         return None
 
     def _on_deferred_subworkflow_usage_timer(self) -> None:
@@ -3582,7 +3597,7 @@ class BaseWorkflow(ABC):
             subworkflow_directory=sub_dir,
             node_id=clean_node_id,
             summary=summary,
-            usage=runner.workflow.collect_usage(),
+            usage=runner.workflow.collect_usage(commit_native_members=True),
         )
 
 

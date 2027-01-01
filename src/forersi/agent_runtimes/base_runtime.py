@@ -69,6 +69,7 @@ from forersi.agent_runtimes.tools.tool_mcp import (
     create_tool_mcp,
 )
 from forersi.agent_runtimes.usage.pricing import resolve_model_pricing
+from forersi.agent_runtimes.usage.store import MemberUsage
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.sessions.location import (
     CONTEXT_SCOPE_ROOT_ENV,
@@ -338,6 +339,7 @@ class AgentRuntime(ABC):
         self.on_entry_pane_activated: Callable[[], None] | None = None
         self.on_compaction_completed: Callable[[], None] | None = None
         self.on_prompt_usage_observed: Callable[[int], None] | None = None
+        self.on_seal_discarded_usage: Callable[[MemberUsage | None], None] | None = None
         self.ephemeral_subagent_count: Callable[[], int] | None = None
         self.tool_mcp_host = tool_mcp_host
         self.playwright_mcp_url: str | None = None
@@ -863,20 +865,7 @@ class AgentRuntime(ABC):
                 and not await asyncio.to_thread(self.has_substantive_conversation_work)
             ):
                 async with self.message_lock:
-                    await self.prepare_for_conversation_reset()
-                    from forersi.agent_runtimes.usage.summary import (
-                        seal_unsettled_member_usage_on_disk,
-                    )
-
-                    with suppress(OSError, ValueError):
-                        await asyncio.to_thread(
-                            seal_unsettled_member_usage_on_disk,
-                            self.workflow_directory,
-                            workgroup=self.workgroup_name,
-                            agent=self.agent_name,
-                            harness=self.harness_name,
-                        )
-                    await self.purge_unsettled_conversation_files()
+                    await self._purge_and_seal_unsettled_locked()
                     self.last_prompt_accepted = False
                     self._pushed_dormant_signature = None
             await self.attach_live_pane_runtime()
@@ -1006,8 +995,29 @@ class AgentRuntime(ABC):
         """Delete an unsettled zero-progress Turn-1 session binding without recording history."""
         return False
 
+    async def _purge_and_seal_unsettled_locked(self) -> bool:
+        """Stop CLI, read quiescent Turn-1 usage, purge files, and seal via callback iff purged."""
+        await self.prepare_for_conversation_reset()
+        quiescent_member: MemberUsage | None = None
+        if self.on_seal_discarded_usage is not None:
+            from forersi.agent_runtimes.usage.summary import collect_single_member_usage
+
+            with suppress(OSError, ValueError):
+                quiescent_member = await asyncio.to_thread(
+                    collect_single_member_usage,
+                    self.workflow_directory,
+                    workgroup=self.workgroup_name,
+                    agent=self.agent_name,
+                    harness=self.harness_name,
+                )
+        purged = await self.purge_unsettled_conversation_files()
+        if purged and self.on_seal_discarded_usage is not None:
+            with suppress(OSError, ValueError):
+                await asyncio.to_thread(self.on_seal_discarded_usage, quiescent_member)
+        return purged
+
     async def discard_unsettled_conversation(self, *, rebind_entry_pane: bool = True) -> bool:
-        """Stop active CLI processes and purge a zero-progress Turn-1 stub without archiving.
+        """Stop active CLI processes, purge a zero-progress Turn-1 stub, and seal its spend iff purged.
 
         When `rebind_entry_pane=True` (the default) and this runtime was an active interactive
         entry pane (`was_live_entry`), reattaches the live entry pane on the current target
@@ -1025,8 +1035,7 @@ class AgentRuntime(ABC):
                 and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
             )
             async with self.message_lock:
-                await self.prepare_for_conversation_reset()
-                purged = await self.purge_unsettled_conversation_files()
+                purged = await self._purge_and_seal_unsettled_locked()
                 self.last_prompt_accepted = False
                 self.pending_missing_session_briefing_reason = None
                 self._pushed_dormant_signature = None

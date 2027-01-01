@@ -1239,43 +1239,68 @@ async def delegate_subagent(
             effective_effort = caller_cfg.effort
     short_harness = runtime_class.harness_name
 
-    # Enforce session, coupled outer+inner, and per-harness budgets before launching a subagent.
+    # Enforce session, coupled outer+inner, and per-harness budgets anchored on the root workflow
+    # (so attached sidecars never bypass parent budgets or silent pause gates).
     # Strictly keep `--pause-after-cost` invisible: never surface operator pause USD thresholds.
     workflow = caller.base_workflow
-    if workflow.shutting_down or bool(getattr(workflow, "_silent_operator_pause", False)):
+    budget_workflow = workflow.team_root_workflow()
+    if (
+        workflow.shutting_down
+        or budget_workflow.shutting_down
+        or bool(getattr(workflow, "_silent_operator_pause", False))
+        or bool(getattr(budget_workflow, "_silent_operator_pause", False))
+    ):
         raise ToolError("Session is stopping or pausing; cannot launch `delegate_subagent`.")
-    task_store = getattr(workflow, "task", None)
-    if task_store is not None and task_store.should_stop:
+    budget_task = getattr(budget_workflow, "task", None)
+    local_task = getattr(workflow, "task", None)
+    if (budget_task is not None and budget_task.should_stop) or (
+        local_task is not None and local_task.should_stop
+    ):
         raise ToolError(
             "Session budget or stop condition reached; cannot launch `delegate_subagent`."
         )
-    if canonical in workflow.agent_scheduler.exhausted_harnesses:
+    if (
+        canonical in workflow.agent_scheduler.exhausted_harnesses
+        or canonical in budget_workflow.agent_scheduler.exhausted_harnesses
+    ):
         raise ToolError(
             f"Per-harness budget or quota reached on {canonical!r}; cannot launch `delegate_subagent`."
         )
 
     from forersi.workflow_runtimes.monitoring.budget_pacing import (
         compute_exhausted_harness_budgets,
+        read_operator_pause_state,
         resolve_effective_session_budget_and_usage,
     )
 
-    active_secs = float(task_store.elapsed_seconds) if task_store is not None else None
+    budget_session_root = budget_workflow.session_directory.resolve()
+    active_secs = (
+        float(budget_task.elapsed_seconds)
+        if budget_task is not None
+        else (float(local_task.elapsed_seconds) if local_task is not None else None)
+    )
     eff = await asyncio.to_thread(
         resolve_effective_session_budget_and_usage,
-        session_root,
-        own_usage=workflow.usage_ledger.cached_summary,
+        budget_session_root,
+        own_usage=budget_workflow.usage_ledger.cached_summary,
         active_seconds=active_secs,
     )
     budgets = eff.budgets
     combined = eff.combined_usage
+    pause_state = read_operator_pause_state(budget_session_root)
+    if pause_state is not None and (
+        pause_state.triggered or combined.total.cost_usd >= pause_state.target_cost_usd
+    ):
+        budget_workflow.notify_usage_listeners(eff.own_usage)
+        raise ToolError("Session is stopping or pausing; cannot launch `delegate_subagent`.")
     if budgets.cost_budget is not None and combined.total.cost_usd >= budgets.cost_budget:
-        workflow.notify_usage_listeners(eff.own_usage)
+        budget_workflow.notify_usage_listeners(eff.own_usage)
         raise ToolError("Session cost budget reached; cannot launch `delegate_subagent`.")
     if budgets.token_budget is not None and combined.total.total_tokens >= budgets.token_budget:
-        workflow.notify_usage_listeners(eff.own_usage)
+        budget_workflow.notify_usage_listeners(eff.own_usage)
         raise ToolError("Session token budget reached; cannot launch `delegate_subagent`.")
     if budgets.time_budget is not None and eff.effective_elapsed_seconds >= budgets.time_budget:
-        workflow.notify_usage_listeners(eff.own_usage)
+        budget_workflow.notify_usage_listeners(eff.own_usage)
         raise ToolError("Session time budget reached; cannot launch `delegate_subagent`.")
     exhausted_caps = compute_exhausted_harness_budgets(
         budgets,
@@ -1283,9 +1308,9 @@ async def delegate_subagent(
         combined=eff.is_coupled,
     )
     if canonical in exhausted_caps:
-        handle_exhausted = getattr(workflow, "handle_harness_budget_exhausted", None)
+        handle_exhausted = getattr(budget_workflow, "handle_harness_budget_exhausted", None)
         if callable(handle_exhausted):
-            workflow.notify_usage_listeners(eff.own_usage)
+            budget_workflow.notify_usage_listeners(eff.own_usage)
         raise ToolError(
             f"Per-harness budget reached on {canonical!r}; cannot launch `delegate_subagent`."
         )

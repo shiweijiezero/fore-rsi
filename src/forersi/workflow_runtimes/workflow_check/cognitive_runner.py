@@ -131,9 +131,14 @@ async def run_workflow_cognitive_check(
 
     resolved_harness = ephemeral_result.harness or harness
     resolved_model = ephemeral_result.model or model
-    if ephemeral_result.accumulated_cost_usd is not None:
-        cost_usd = ephemeral_result.accumulated_cost_usd
-        is_priced = ephemeral_result.is_priced
+    has_provider_cost = (
+        ephemeral_result.provider_cost_usd is not None and ephemeral_result.provider_cost_usd > 0.0
+    )
+    if has_provider_cost:
+        assert ephemeral_result.provider_cost_usd is not None
+        cost_usd, is_priced = float(ephemeral_result.provider_cost_usd), True
+    elif ephemeral_result.accumulated_cost_usd is not None and ephemeral_result.is_priced:
+        cost_usd, is_priced = float(ephemeral_result.accumulated_cost_usd), True
     else:
         cost_usd, is_priced = estimate_call_cost(
             resolved_model,

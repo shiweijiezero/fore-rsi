@@ -92,7 +92,6 @@ __all__ = [
     "read_saved_session_usage",
     "resolve_model_pricing",
     "save_session_usage",
-    "seal_unsettled_member_usage_on_disk",
     "session_overhead_usage",
     "sort_usage_map",
     "usage_record_path",
@@ -471,14 +470,41 @@ def collect_session_usage(
             if binding.node_id and (
                 sub_summary.total.total_tokens > 0 or sub_summary.total.cost_usd > 0.0
             ):
-                wm_key = f"subworkflow/{binding.name}"
-                prior_wm = resolved_watermarks.get(wm_key, TokenUsage())
-                delta = sub_summary.total.subtract(prior_wm)
-                if delta.total_tokens > 0 or delta.cost_usd > 0.0:
-                    resolved_by_node[binding.node_id] = resolved_by_node.get(
-                        binding.node_id, TokenUsage()
-                    ).add(delta)
-                    resolved_watermarks[wm_key] = sub_summary.total
+                legacy_wm_key = f"subworkflow/{binding.name}"
+                if sub_summary.members:
+                    legacy_prior = resolved_watermarks.pop(legacy_wm_key, None)
+                    covered_member_wms = TokenUsage()
+                    per_member_delta = TokenUsage()
+                    for sub_member in sub_summary.members:
+                        prefixed_wg = f"{binding.name}/{sub_member.workgroup}"
+                        norm_h = (
+                            sub_member.harness
+                            if sub_member.harness.startswith("ephemeral:")
+                            else normalize_short_harness(sub_member.harness)
+                        )
+                        member_wm_key = f"{prefixed_wg}/{sub_member.agent}/{norm_h}"
+                        prior_member_wm = resolved_watermarks.get(member_wm_key, TokenUsage())
+                        covered_member_wms = covered_member_wms.add(prior_member_wm)
+                        member_delta = sub_member.usage.subtract(prior_member_wm)
+                        if member_delta.total_tokens > 0 or member_delta.cost_usd > 0.0:
+                            per_member_delta = per_member_delta.add(member_delta)
+                            resolved_watermarks[member_wm_key] = prior_member_wm.add(member_delta)
+                    if legacy_prior is not None:
+                        remaining_legacy = legacy_prior.subtract(covered_member_wms)
+                        if remaining_legacy.total_tokens > 0 or remaining_legacy.cost_usd > 0.0:
+                            per_member_delta = per_member_delta.subtract(remaining_legacy)
+                    if per_member_delta.total_tokens > 0 or per_member_delta.cost_usd > 0.0:
+                        resolved_by_node[binding.node_id] = resolved_by_node.get(
+                            binding.node_id, TokenUsage()
+                        ).add(per_member_delta)
+                else:
+                    prior_wm = resolved_watermarks.get(legacy_wm_key, TokenUsage())
+                    delta = sub_summary.total.subtract(prior_wm)
+                    if delta.total_tokens > 0 or delta.cost_usd > 0.0:
+                        resolved_by_node[binding.node_id] = resolved_by_node.get(
+                            binding.node_id, TokenUsage()
+                        ).add(delta)
+                        resolved_watermarks[legacy_wm_key] = prior_wm.add(delta)
     if saved is not None and not has_subworkflows:
         exp_seconds = max(exp_seconds, saved.experiment_seconds)
         exp_unit_seconds = max(exp_unit_seconds, saved.experiment_unit_seconds)
@@ -630,62 +656,6 @@ def build_session_usage_summary(
         experiment_seconds=experiment_seconds,
         experiment_unit_seconds=experiment_unit_seconds,
     )
-
-
-def seal_unsettled_member_usage_on_disk(
-    session_directory: Path,
-    *,
-    workgroup: str,
-    agent: str,
-    harness: str,
-) -> bool:
-    """Seal an unsettled member's live transcript usage into `runtime/usage.json` before file purge."""
-    short_h = normalize_short_harness(harness)
-    live = collect_single_member_usage(
-        session_directory,
-        workgroup=workgroup,
-        agent=agent,
-        harness=short_h,
-    )
-    if live is None or (live.usage.total_tokens <= 0 and live.usage.cost_usd <= 0.0):
-        return False
-    saved = read_saved_session_usage(session_directory)
-    mkey = (workgroup, agent, short_h)
-    sealed_map = (
-        {(m.workgroup, m.agent, m.harness): m for m in saved.sealed_members}
-        if saved is not None
-        else {}
-    )
-    prior_sealed = sealed_map.get(mkey)
-    sealed_map[mkey] = live if prior_sealed is None else add_member_usage(prior_sealed, live)
-
-    members_map = (
-        {(m.workgroup, m.agent, m.harness): m for m in saved.members} if saved is not None else {}
-    )
-    prior_member = members_map.get(mkey)
-    updated_member = sealed_map[mkey]
-    if prior_member is not None and (
-        prior_member.usage.total_tokens,
-        prior_member.usage.cost_usd,
-    ) > (updated_member.usage.total_tokens, updated_member.usage.cost_usd):
-        updated_member = prior_member
-    members_map[mkey] = updated_member
-
-    watermarks = dict(saved.member_watermarks) if saved is not None else {}
-    watermarks.pop(f"{workgroup}/{agent}/{short_h}", None)
-    summary = build_session_usage_summary(
-        tuple(members_map.values()),
-        by_node=saved.by_node if saved is not None else None,
-        member_watermarks=watermarks,
-        sealed_members=tuple(
-            sorted(sealed_map.values(), key=lambda m: (m.workgroup, m.agent, m.harness))
-        ),
-        active_seconds=saved.active_seconds if saved is not None else None,
-        experiment_seconds=saved.experiment_seconds if saved is not None else 0,
-        experiment_unit_seconds=saved.experiment_unit_seconds if saved is not None else 0,
-    )
-    save_session_usage(session_directory, summary)
-    return True
 
 
 def session_overhead_usage(summary: SessionUsageSummary) -> TokenUsage:

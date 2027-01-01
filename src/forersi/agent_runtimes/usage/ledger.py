@@ -5,20 +5,21 @@
 
 Every token/USD increment in a live workflow session flows through one `UsageLedger`:
   - Native member turns diff against that member's current-epoch live transcript watermark and
-    append an immutable `UsageLedgerEntry` delta (never overwriting sibling members on the same node).
-  - Unsettled Turn-1 purges (`discard_unsettled_conversation`) flush the Turn-1 delta, seal that
-    epoch into `sealed_members`, and reset the member's live watermark to zero so Turn-2+ deltas
+    add that delta monotonically (never overwriting sibling members on the same node).
+  - Live report/subworkflow refreshes (`commit_native_members=False`) project in-flight native
+    transcript excess read-only without advancing native watermarks, preserving full `by_node`
+    attribution when each member turn settles.
+  - Unsettled Turn-1 purges (`discard_unsettled_conversation`) flush quiescent Turn-1 usage,
+    seal that epoch into `sealed_members`, and reset the live watermark to zero so Turn-2+ deltas
     add monotonically on top of Turn-1 spend instead of overwriting it via `max(live, prior)`.
   - Ephemeral `delegate_subagent` calls and nested subworkflows append independent deltas directly.
-  - `by_node`, `members`, `by_role`, `by_model`, `by_harness`, and `total` are pure additive
-    projections of the ledger with zero `merge_max` clobbering across concurrent Explorer/Checker turns.
 """
 
 from __future__ import annotations
 
 import threading
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 
@@ -39,26 +40,9 @@ from forersi.agent_runtimes.usage.summary import (
 
 __all__ = [
     "UsageLedger",
-    "UsageLedgerEntry",
 ]
 
 LedgerEntryKind = Literal["baseline", "turn", "discarded", "ephemeral", "subworkflow"]
-
-
-@dataclass(frozen=True, slots=True)
-class UsageLedgerEntry:
-    """One immutable append-only delta of observed LLM usage."""
-
-    seq: int
-    source_key: str
-    workgroup: str
-    agent: str
-    role: str
-    harness: str
-    by_model: dict[str, TokenUsage]
-    usage: TokenUsage
-    node_ids: tuple[str, ...] = ()
-    kind: LedgerEntryKind = "turn"
 
 
 def _member_wm_key(workgroup: str, agent: str, harness: str) -> str:
@@ -121,8 +105,6 @@ class UsageLedger:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._loaded: bool = False
-        self._seq: int = 0
-        self._entries: list[UsageLedgerEntry] = []
         self._member_totals: dict[tuple[str, str, str], MemberUsage] = {}
         self._sealed_members: dict[tuple[str, str, str], MemberUsage] = {}
         self._live_watermarks: dict[str, TokenUsage] = {}
@@ -138,21 +120,10 @@ class UsageLedger:
     # ------------------------------------------------------------------
 
     @property
-    def is_loaded(self) -> bool:
-        """Return whether initial persisted state has been hydrated from `runtime/usage.json`."""
-        with self._lock:
-            return self._loaded
-
-    @property
     def cached_summary(self) -> SessionUsageSummary | None:
         """Return the latest projected `SessionUsageSummary`, or `None` before any usage exists."""
         with self._lock:
             return self._cached_summary
-
-    def entries(self) -> tuple[UsageLedgerEntry, ...]:
-        """Return a read-only snapshot of all appended ledger delta entries."""
-        with self._lock:
-            return tuple(self._entries)
 
     def member_usage(self, workgroup: str, agent: str, harness: str) -> MemberUsage | None:
         """Return accumulated `MemberUsage` for `(workgroup, agent, harness)`, or `None`."""
@@ -165,11 +136,6 @@ class UsageLedger:
         with self._lock:
             return tuple(self._member_totals.values())
 
-    def by_node_usage(self) -> dict[str, TokenUsage]:
-        """Return a copy of the additive per-node usage projection."""
-        with self._lock:
-            return dict(self._by_node)
-
     def summary(
         self,
         *,
@@ -177,7 +143,7 @@ class UsageLedger:
         experiment_seconds: int | None = None,
         experiment_unit_seconds: int | None = None,
     ) -> SessionUsageSummary:
-        """Project the current append-only ledger into an immutable `SessionUsageSummary`."""
+        """Project the current committed ledger into an immutable `SessionUsageSummary`."""
         with self._lock:
             return self._project_locked(
                 active_seconds=active_seconds,
@@ -214,6 +180,7 @@ class UsageLedger:
                 subworkflows=subworkflows,
                 experiment_seconds=exp_secs,
                 experiment_unit_seconds=exp_unit_secs,
+                commit_native_members=True,
                 kind="baseline",
             )
 
@@ -302,8 +269,7 @@ class UsageLedger:
         clean_nodes = tuple(dict.fromkeys(nid for nid in node_ids if nid))
         with self._lock:
             if call_usage.total_tokens > 0 or call_usage.cost_usd > 0.0:
-                self._append_entry_locked(
-                    source_key=f"ephemeral:{workgroup}/{agent}/{eph_harness}",
+                self._append_delta_locked(
                     workgroup=workgroup,
                     agent=agent,
                     role=role,
@@ -311,7 +277,6 @@ class UsageLedger:
                     by_model={model_label: call_usage},
                     usage=call_usage,
                     node_ids=clean_nodes,
-                    kind="ephemeral",
                     prompt_source=None,
                 )
             return self._project_locked(active_seconds=active_seconds)
@@ -325,41 +290,115 @@ class UsageLedger:
         active_seconds: float | None = None,
         experiment_seconds: int | None = None,
         experiment_unit_seconds: int | None = None,
+        commit_native_members: bool = False,
         kind: LedgerEntryKind = "turn",
     ) -> SessionUsageSummary:
-        """Fold off-loop collected native members and subworkflows additively (zero `merge_max` loss)."""
+        """Fold collected subworkflows and (optionally) native members without clobbering `by_node`.
+
+        When `commit_native_members=False` (live report / subworkflow refreshes), in-flight native
+        member excess above current watermarks is projected read-only into the returned summary
+        without advancing native watermarks so `record_member_turn_usage` still attributes the full
+        turn delta to the member's bound `node_ids`.
+        """
         with self._lock:
-            for member in live_members:
-                resolved = member
-                if (
-                    role_lookup
-                    and "/" not in member.workgroup
-                    and (resolved_role := infer_role_name(member.agent, role_lookup)) != member.role
-                ):
-                    resolved = replace(member, role=resolved_role)
-                self._fold_live_member_locked(resolved, node_ids=(), kind=kind)
+            projected_members: dict[tuple[str, str, str], MemberUsage] | None = None
+            if commit_native_members:
+                for member in live_members:
+                    resolved = self._resolve_member_role(member, role_lookup)
+                    self._fold_live_member_locked(resolved, node_ids=(), kind=kind)
+            else:
+                projected_members = dict(self._member_totals)
+                for member in live_members:
+                    resolved = self._resolve_member_role(member, role_lookup)
+                    norm_h = _norm_harness(resolved.harness)
+                    normalized = (
+                        resolved
+                        if norm_h == resolved.harness
+                        else replace(resolved, harness=norm_h)
+                    )
+                    mkey = (normalized.workgroup, normalized.agent, norm_h)
+                    wm_key = _member_wm_key(normalized.workgroup, normalized.agent, norm_h)
+                    prior_total = self._live_watermarks.get(wm_key, TokenUsage())
+                    prior_by_model = self._live_watermarks_by_model.get(wm_key, {})
+                    delta_total, delta_by_model, _, _ = _compute_by_model_delta(
+                        normalized,
+                        prior_total,
+                        prior_by_model,
+                    )
+                    if delta_total.total_tokens > 0 or delta_total.cost_usd > 0.0:
+                        chunk = MemberUsage(
+                            workgroup=normalized.workgroup,
+                            agent=normalized.agent,
+                            role=normalized.role,
+                            harness=norm_h,
+                            models=tuple(delta_by_model.keys()),
+                            usage=delta_total,
+                            by_model=dict(delta_by_model),
+                            active_prompt_trace=normalized.active_prompt_trace,
+                            root_prompt_traces=normalized.root_prompt_traces,
+                        )
+                        prior_member = projected_members.get(mkey)
+                        projected_members[mkey] = (
+                            chunk if prior_member is None else add_member_usage(prior_member, chunk)
+                        )
 
             for sub in subworkflows:
                 sub_nodes = (sub.node_id,) if sub.node_id else ()
+                legacy_wm_key = f"subworkflow/{sub.name}"
                 if sub.summary.members:
+                    legacy_prior = self._live_watermarks.pop(legacy_wm_key, None)
+                    covered_by_member_wms = TokenUsage()
+                    if legacy_prior is not None:
+                        for sub_member in sub.summary.members:
+                            prefixed_wg = f"{sub.name}/{sub_member.workgroup}"
+                            norm_h = _norm_harness(sub_member.harness)
+                            covered_by_member_wms = covered_by_member_wms.add(
+                                self._live_watermarks.get(
+                                    _member_wm_key(prefixed_wg, sub_member.agent, norm_h),
+                                    TokenUsage(),
+                                )
+                            )
+                    remaining_legacy = (
+                        legacy_prior.subtract(covered_by_member_wms)
+                        if legacy_prior is not None
+                        else TokenUsage()
+                    )
+                    has_remaining_legacy = (
+                        remaining_legacy.total_tokens > 0 or remaining_legacy.cost_usd > 0.0
+                    )
+                    sub_delta_total = TokenUsage()
                     for sub_member in sub.summary.members:
                         prefixed_member = replace(
                             sub_member,
                             workgroup=f"{sub.name}/{sub_member.workgroup}",
                         )
-                        self._fold_live_member_locked(
+                        delta = self._fold_live_member_locked(
                             prefixed_member,
-                            node_ids=sub_nodes,
+                            node_ids=() if has_remaining_legacy else sub_nodes,
                             kind="subworkflow",
                         )
+                        if projected_members is not None:
+                            norm_h = _norm_harness(prefixed_member.harness)
+                            sub_mkey = (prefixed_member.workgroup, prefixed_member.agent, norm_h)
+                            if (committed_sub := self._member_totals.get(sub_mkey)) is not None:
+                                projected_members[sub_mkey] = committed_sub
+                        if has_remaining_legacy and (
+                            delta.total_tokens > 0 or delta.cost_usd > 0.0
+                        ):
+                            sub_delta_total = sub_delta_total.add(delta)
+                    if has_remaining_legacy and sub.node_id:
+                        net_delta = sub_delta_total.subtract(remaining_legacy)
+                        if net_delta.total_tokens > 0 or net_delta.cost_usd > 0.0:
+                            self._by_node[sub.node_id] = self._by_node.get(
+                                sub.node_id, TokenUsage()
+                            ).add(net_delta)
                 elif sub.node_id and (
                     sub.summary.total.total_tokens > 0 or sub.summary.total.cost_usd > 0.0
                 ):
-                    wm_key = f"subworkflow/{sub.name}"
-                    prior_wm = self._live_watermarks.get(wm_key, TokenUsage())
+                    prior_wm = self._live_watermarks.get(legacy_wm_key, TokenUsage())
                     delta = sub.summary.total.subtract(prior_wm)
                     if delta.total_tokens > 0 or delta.cost_usd > 0.0:
-                        self._live_watermarks[wm_key] = prior_wm.add(delta)
+                        self._live_watermarks[legacy_wm_key] = prior_wm.add(delta)
                         self._by_node[sub.node_id] = self._by_node.get(
                             sub.node_id, TokenUsage()
                         ).add(delta)
@@ -368,11 +407,27 @@ class UsageLedger:
                 active_seconds=active_seconds,
                 experiment_seconds=experiment_seconds,
                 experiment_unit_seconds=experiment_unit_seconds,
+                members_override=(
+                    tuple(projected_members.values()) if projected_members is not None else None
+                ),
             )
 
     # ------------------------------------------------------------------
     # Internal state-transition helpers (caller holds `self._lock`)
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _resolve_member_role(
+        member: MemberUsage,
+        role_lookup: Mapping[str, str] | None,
+    ) -> MemberUsage:
+        if (
+            role_lookup
+            and "/" not in member.workgroup
+            and (resolved_role := infer_role_name(member.agent, role_lookup)) != member.role
+        ):
+            return replace(member, role=resolved_role)
+        return member
 
     def _hydrate_from_saved_locked(self, saved: SessionUsageSummary) -> None:
         self._by_node = dict(saved.by_node)
@@ -394,7 +449,9 @@ class UsageLedger:
             norm_member = member if norm_h == member.harness else replace(member, harness=norm_h)
             mkey = (norm_member.workgroup, norm_member.agent, norm_h)
             self._member_totals[mkey] = norm_member
-            if norm_h.startswith("ephemeral:"):
+            # Only top-level append-only ephemeral calls lack a re-scanned transcript; nested
+            # subworkflow ephemeral members (`"<sub_name>/<wg>"`) ARE re-scanned and need watermarks.
+            if norm_h.startswith("ephemeral:") and "/" not in norm_member.workgroup:
                 continue
             wm_key = _member_wm_key(norm_member.workgroup, norm_member.agent, norm_h)
             sealed = self._sealed_members.get(mkey)
@@ -429,6 +486,7 @@ class UsageLedger:
         node_ids: Sequence[str],
         kind: LedgerEntryKind,
     ) -> TokenUsage:
+        _ = kind
         norm_h = _norm_harness(live_member.harness)
         normalized = (
             live_member if norm_h == live_member.harness else replace(live_member, harness=norm_h)
@@ -466,8 +524,7 @@ class UsageLedger:
             return TokenUsage()
 
         clean_nodes = tuple(dict.fromkeys(nid for nid in node_ids if nid))
-        self._append_entry_locked(
-            source_key=f"member:{wm_key}",
+        self._append_delta_locked(
             workgroup=normalized.workgroup,
             agent=normalized.agent,
             role=normalized.role,
@@ -475,15 +532,13 @@ class UsageLedger:
             by_model=delta_by_model,
             usage=delta_total,
             node_ids=clean_nodes,
-            kind=kind,
             prompt_source=normalized,
         )
         return delta_total
 
-    def _append_entry_locked(
+    def _append_delta_locked(
         self,
         *,
-        source_key: str,
         workgroup: str,
         agent: str,
         role: str,
@@ -491,24 +546,8 @@ class UsageLedger:
         by_model: Mapping[str, TokenUsage],
         usage: TokenUsage,
         node_ids: tuple[str, ...],
-        kind: LedgerEntryKind,
         prompt_source: MemberUsage | None,
     ) -> None:
-        self._seq += 1
-        entry = UsageLedgerEntry(
-            seq=self._seq,
-            source_key=source_key,
-            workgroup=workgroup,
-            agent=agent,
-            role=role,
-            harness=harness,
-            by_model=dict(by_model),
-            usage=usage,
-            node_ids=node_ids,
-            kind=kind,
-        )
-        self._entries.append(entry)
-
         mkey = (workgroup, agent, harness)
         chunk = MemberUsage(
             workgroup=workgroup,
@@ -535,6 +574,7 @@ class UsageLedger:
         active_seconds: float | None = None,
         experiment_seconds: int | None = None,
         experiment_unit_seconds: int | None = None,
+        members_override: Sequence[MemberUsage] | None = None,
     ) -> SessionUsageSummary:
         if active_seconds is not None:
             cand_active = float(active_seconds)
@@ -547,7 +587,9 @@ class UsageLedger:
                 self._experiment_unit_seconds, int(experiment_unit_seconds)
             )
         projected = build_session_usage_summary(
-            tuple(self._member_totals.values()),
+            tuple(members_override)
+            if members_override is not None
+            else tuple(self._member_totals.values()),
             by_node=dict(self._by_node),
             member_watermarks=dict(self._live_watermarks),
             sealed_members=tuple(

@@ -61,6 +61,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     has_substantive_saved_member_work,
     list_saved_member_transcript_files,
 )
+from forersi.agent_runtimes.usage.store import MemberUsage
 from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.agent_runtimes.usage.turn_attribution import (
     init_turn_senders_ledger,
@@ -358,6 +359,7 @@ class BaseAgent:
         self.agent_runtime.on_entry_pane_activated = self.promote_paused_entry_state
         self.agent_runtime.on_compaction_completed = self._on_runtime_compaction_completed
         self.agent_runtime.on_prompt_usage_observed = self._on_runtime_prompt_usage_observed
+        self.agent_runtime.on_seal_discarded_usage = self._seal_discarded_usage_snapshot
         self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
         if not workflow.storage_abandoned:
             init_turn_senders_ledger(
@@ -3313,20 +3315,22 @@ class BaseAgent:
                 self.base_workflow.publish_agent_states()
         return reset
 
+    def _seal_discarded_usage_snapshot(self, live_member: MemberUsage | None) -> None:
+        """Seal quiescent Turn-1 spend into `UsageLedger` strictly after unsettled files are purged."""
+        bound_nodes = self.active_usage_node_ids() or self.temporary_bound_node_ids
+        self.base_workflow.seal_discarded_member_usage(
+            self,
+            live_member=live_member,
+            node_ids=bound_nodes,
+        )
+
     async def discard_unsettled_conversation(
         self,
         *,
         rebind_entry_pane: bool = True,
         suppress_errors: bool = True,
     ) -> bool:
-        """Flush Turn-1 usage, purge the unsettled transcript, and seal the discarded epoch."""
-        bound_nodes = self.active_usage_node_ids() or self.temporary_bound_node_ids
-        with suppress(OSError, ValueError, sqlite3.Error):
-            await asyncio.to_thread(
-                self.base_workflow.record_member_turn_usage,
-                self,
-                node_ids=bound_nodes,
-            )
+        """Stop CLI, read quiescent Turn-1 usage, purge unsettled files, and seal iff purged."""
         discarded = False
         try:
             discarded = await self.agent_runtime.discard_unsettled_conversation(
@@ -3341,13 +3345,6 @@ class BaseAgent:
                 exc,
             )
         finally:
-            if discarded or not self.agent_runtime.has_saved_conversation():
-                with suppress(OSError, ValueError, sqlite3.Error):
-                    await asyncio.to_thread(
-                        self.base_workflow.seal_discarded_member_usage,
-                        self,
-                        node_ids=bound_nodes,
-                    )
             self.clear_prompt_observation_state()
             self.agent_runtime.live_model_selection = None
         return discarded

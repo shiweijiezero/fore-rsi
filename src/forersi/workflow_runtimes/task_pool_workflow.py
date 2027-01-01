@@ -2407,6 +2407,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                         items=items,
                     )
                 )
+                commit_native = effective_outcome is not None or self.shutting_down
                 usage = self.usage_ledger.reconcile_collected_components(
                     live_members,
                     subworkflows=subworkflows,
@@ -2414,6 +2415,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     active_seconds=active_secs,
                     experiment_seconds=exp_secs,
                     experiment_unit_seconds=exp_unit_secs,
+                    commit_native_members=commit_native,
                 )
                 settled_sig = _settled_chart_signature(items)
                 settlement_changed = (
@@ -2445,10 +2447,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 logger.exception("Could not refresh {}", self.overview_report_path)
                 return False
             else:
-                latest_usage = self.usage_ledger.summary(active_seconds=self.task.elapsed_seconds)
-                self.persist_and_notify_usage(
-                    latest_usage if not latest_usage.is_empty else usage_snapshot
-                )
+                self.persist_and_notify_usage(self.usage_ledger.cached_summary or usage_snapshot)
                 if rendered_charts:
                     self._last_chart_settlement_sig = settled_sig
                 if effective_outcome is None and not self.shutting_down:
