@@ -155,6 +155,7 @@ class AntigravityAgentRuntime(AgentRuntime):
     START_ACK_TIMEOUT_SECONDS = 60.0
     DISPATCH_READY_TIMEOUT_SECONDS = 150.0
     MCP_WARMUP_RETRY_INTERVAL_SECONDS = 20.0
+    TUI_LIVENESS_POLL_INTERVAL_SECONDS = 20.0
 
     def __init__(
         self,
@@ -221,7 +222,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job: WindowsProcessJob | None = None
         self.headless_in_flight_steps: set[str] = set()
-        self.headless_stop_received = False
+        self._seen_headless_checkpoint_keys: set[str] = set()
         self.headless_stop_error: str | None = None
         self.headless_steer_preempted = False
         self.abort_in_progress = False
@@ -722,6 +723,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.conversation_id = None
         self.transcript_published = False
         self.expected_launch_id = None
+        self._seen_headless_checkpoint_keys.clear()
         self.subagents.reset_watermark(watermark_files)
 
     def archive_active_id_file(self, current_id: str | None = None) -> bool:
@@ -958,13 +960,30 @@ class AntigravityAgentRuntime(AgentRuntime):
             `failure` or `closed`                      --> raise `RuntimeError`
             `headless_active` & queues/turns empty     --> return
             `awaiting_background_tasks` & `step_completed` --> clear wait & `workflow_turn_active`
-            `awaiting_background_tasks` >= 1800s       --> clear readiness & raise timeout `RuntimeError`
+            TUI process exited (`get_agent() is None`) --> clear active flags & raise `RuntimeError`
             queues empty & `!workflow_turn_active` & `!active_turn` & `idle` --> return
         """
+        last_tui_liveness_check = time.monotonic()
         try:
             while True:
                 if not self.headless_active:
                     sync_agy_status_from_disk(self)
+                    now_mono = time.monotonic()
+                    if (
+                        now_mono - last_tui_liveness_check
+                    ) >= self.TUI_LIVENESS_POLL_INTERVAL_SECONDS:
+                        last_tui_liveness_check = now_mono
+                        if not self.abort_in_progress and await self.get_agent() is None:
+                            async with self.changed:
+                                self.active_turn = False
+                                self.workflow_turn_active = False
+                                self.awaiting_turn_start = False
+                                self.awaiting_start_deadline = None
+                                self.awaiting_background_tasks = False
+                                self.changed.notify_all()
+                            raise RuntimeError(
+                                "Antigravity TUI process exited before settling the workflow turn."
+                            )
                 async with self.changed:
                     if self.abort_in_progress:
                         await self.changed.wait()

@@ -241,6 +241,7 @@ class BaseAgent:
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     POST_EXIT_SETTLE_GRACE_SECONDS: ClassVar[float] = 90.0
+    POST_EXIT_INTERRUPT_SETTLE_SECONDS: ClassVar[float] = 10.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     CONTEXT_OVERFLOW_RECOVERY_LIMIT: ClassVar[int] = 2
     MIN_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 1.0
@@ -277,7 +278,9 @@ class BaseAgent:
         self.peak_prompt_tokens: int = 0
         self.observed_compaction_events: int = 0
         self.last_reanchored_compaction_events: int = 0
-        self.last_inflight_reanchored_compaction_events: int = 0
+        self._turn_compaction_baseline: int = 0
+        self._stream_compactions_in_turn: int = 0
+        self._in_workflow_turn_wait: bool = False
         self.observed_call_count: int = 0
         self.dispatched_step_turns: int = 0
         self.observed_conversation_key: str = ""
@@ -1795,6 +1798,9 @@ class BaseAgent:
             effective_timeout = self.turn_timeout_seconds
         soft_wrapup_sent = False
         ephemeral_workflow_steers: set[str] = set()
+        self._turn_compaction_baseline = self.observed_compaction_events
+        self._stream_compactions_in_turn = 0
+        self._in_workflow_turn_wait = True
 
         async def log_pending_turn() -> None:
             while True:
@@ -1890,6 +1896,11 @@ class BaseAgent:
             )
         settled_cleanly = False
         timed_out = False
+        timeout_step_label = (
+            self.active_step_calls.expected.step
+            if self.active_step_calls is not None
+            else (self.active_step_name or "unscoped")
+        )
         try:
             if effective_timeout is not None and effective_timeout > 0:
                 try:
@@ -1914,21 +1925,35 @@ class BaseAgent:
                                 await disarm_task
                 except TimeoutError as exc:
                     if turn_deadline.expired():
-                        timed_out = True
                         if self.agent_runtime.step_completed:
                             logger.warning(
-                                "{} CLI process failed to settle within {:.0f}s post-exit grace "
-                                "after step submission; aborting hung process tree and releasing permits.",
+                                "{} CLI process did not settle within {:.0f}s post-exit grace "
+                                "after step submission; issuing one non-destructive turn interrupt.",
                                 self.get_full_name(),
                                 self.POST_EXIT_SETTLE_GRACE_SECONDS,
                             )
+                            with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                                await self.agent_runtime.interrupt_completed_turn(force=True)
+                            try:
+                                async with asyncio.timeout(self.POST_EXIT_INTERRUPT_SETTLE_SECONDS):
+                                    await self.agent_runtime.wait_for_settle()
+                            except TimeoutError:
+                                timed_out = True
+                                logger.warning(
+                                    "{} CLI process remained hung {:.0f}s after non-destructive "
+                                    "post-exit interrupt; aborting hung process tree and releasing permits.",
+                                    self.get_full_name(),
+                                    self.POST_EXIT_INTERRUPT_SETTLE_SECONDS,
+                                )
                         else:
+                            timed_out = True
                             calls = self.active_step_calls
                             step_label = (
                                 calls.expected.step
                                 if calls is not None
                                 else (self.active_step_name or "unscoped")
                             )
+                            timeout_step_label = step_label
                             elapsed_on_timeout = time.monotonic() - started
                             try:
                                 diagnostic_path = await asyncio.to_thread(
@@ -1969,8 +1994,9 @@ class BaseAgent:
                         raise
             else:
                 await self.agent_runtime.wait_for_settle()
-            settled_cleanly = True
+            settled_cleanly = not timed_out
         finally:
+            self._in_workflow_turn_wait = False
             helpers: list[asyncio.Task[Any]] = [watcher, stray_tool_watcher]
             if soft_wrapup_task is not None:
                 helpers.append(soft_wrapup_task)
@@ -2016,24 +2042,38 @@ class BaseAgent:
                     )
                 try:
                     if timed_out:
-                        await self._abort_timed_out_turn(timeout_seconds=effective_timeout or 0.0)
+                        await self._abort_timed_out_turn(
+                            timeout_seconds=effective_timeout or 0.0,
+                            step_label=timeout_step_label,
+                        )
                 finally:
                     self.collect_undelivered_messages(turn_settled=settled_cleanly)
         if self.state == AgentState.RUNNING:
             await self.set_state(self.idle_state)
 
-    async def _abort_timed_out_turn(self, *, timeout_seconds: float) -> None:
-        """Terminate a hung runtime process tree out-of-band, archive usage, and restore idle state."""
+    async def _abort_timed_out_turn(
+        self,
+        *,
+        timeout_seconds: float,
+        step_label: str = "unscoped",
+    ) -> None:
+        """Terminate a hung runtime process tree out-of-band, preserve heritage, and rebind entry pane."""
         logger.warning(
             "{} exceeded unattended turn timeout ({:.0f}s); killing runtime process tree and archiving transcript",
             self.get_full_name(),
             timeout_seconds,
         )
-        if not self.agent_runtime.closed:
+        rt = self.agent_runtime
+        if not rt.closed:
+            was_live_entry = bool(
+                (rt.is_entry_pane or rt.operator_chat_owned) and rt.workspace_id and not rt.closed
+            )
+            pre_abort_files = rt.conversation_files()
+            archived = False
             async with self.preempt_lock:
                 try:
                     with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                        await self.agent_runtime.abort_and_archive_turn()
+                        archived = await rt.abort_and_archive_turn()
                 finally:
                     with suppress(OSError, ValueError, sqlite3.Error):
                         await asyncio.to_thread(
@@ -2041,8 +2081,41 @@ class BaseAgent:
                             self,
                             node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                         )
-                self.agent_runtime.failure = None
+                if (
+                    (archived or pre_abort_files)
+                    and self.role_name != "Checker"
+                    and not self.base_workflow.storage_abandoned
+                ):
+                    with suppress(OSError, sqlite3.Error, ValueError):
+                        await asyncio.to_thread(
+                            persist_rotation_seat_heritage,
+                            self,
+                            extra_transcript_files=pre_abort_files,
+                        )
+                    handoff_briefing: Turn1Briefing | None = None
+                    build_briefing = getattr(self, "build_coordinator_handoff_briefing", None)
+                    if rt.operator_chat_owned and callable(build_briefing):
+                        with suppress(OSError, sqlite3.Error, ValueError):
+                            built = build_briefing()
+                            if isinstance(built, Turn1Briefing):
+                                handoff_briefing = built
+                    with suppress(OSError, sqlite3.Error, ValueError):
+                        await asyncio.to_thread(
+                            write_pending_turn1_briefing,
+                            self.base_workflow.workflow_runtime_directory,
+                            self.get_full_name(),
+                            kind="boundary",
+                            reason=f"turn_timeout_abort:{step_label}",
+                            role=self.role_name,
+                            planned=False,
+                            briefing=handoff_briefing,
+                        )
+                rt.failure = None
                 self.clear_prompt_observation_state()
+            if was_live_entry and rt.is_entry_pane and rt.workspace_id and not rt.closed:
+                with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                    async with rt.lifecycle:
+                        await rt.rebind_live_entry_pane(focus=False)
         if self.state == AgentState.RUNNING:
             with suppress(*TURN_RUNTIME_EXCEPTIONS):
                 await self.set_state(self.idle_state)
@@ -3098,21 +3171,25 @@ class BaseAgent:
         conversation_key: str | None = None,
     ) -> bool:
         """Detect harness-agnostic context compaction across single calls and multi-tool steps."""
-        return observe_agent_prompt_tokens(
+        detected = observe_agent_prompt_tokens(
             self,
             current_prompt_tokens,
             compaction_events=compaction_events,
             call_count=call_count,
             conversation_key=conversation_key,
         )
+        if compaction_events is not None and not self._in_workflow_turn_wait:
+            self._turn_compaction_baseline = self.observed_compaction_events
+            self._stream_compactions_in_turn = 0
+        return detected
 
     def _on_runtime_compaction_completed(self) -> None:
-        """Record an event-driven native compaction completion directly from the runtime stream."""
-        self.observe_turn_prompt_tokens(
-            0,
-            compaction_events=self.observed_compaction_events + 1,
-            conversation_key=self.observed_conversation_key or None,
-        )
+        """Record an event-driven native compaction without double-counting or clobbering tokens."""
+        self._stream_compactions_in_turn += 1
+        self.compaction_detected_since_last_step = True
+        target_events = self._turn_compaction_baseline + self._stream_compactions_in_turn
+        if target_events > self.observed_compaction_events:
+            self.observed_compaction_events = target_events
 
     def _on_runtime_prompt_usage_observed(self, prompt_tokens: int) -> None:
         """Record an event-driven prompt-token watermark directly from a native stream frame."""
@@ -3155,6 +3232,8 @@ class BaseAgent:
         self.peak_prompt_tokens = max(self.last_observed_prompt_tokens, peak_prompt_tokens)
         self.observed_compaction_events = max(0, compaction_events)
         self.last_reanchored_compaction_events = 0
+        self._turn_compaction_baseline = self.observed_compaction_events
+        self._stream_compactions_in_turn = 0
         if self.observed_compaction_events > 0:
             self.compaction_detected_since_last_step = True
         self.observed_call_count = max(0, call_count)
@@ -3406,7 +3485,8 @@ class BaseAgent:
         self.peak_prompt_tokens = 0
         self.observed_compaction_events = 0
         self.last_reanchored_compaction_events = 0
-        self.last_inflight_reanchored_compaction_events = 0
+        self._turn_compaction_baseline = 0
+        self._stream_compactions_in_turn = 0
         self.observed_call_count = 0
         self.dispatched_step_turns = 0
         self.observed_conversation_key = ""

@@ -110,7 +110,6 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 )
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False
-                runtime.headless_stop_received = False
                 runtime.headless_stop_error = None
                 runtime.headless_in_flight_steps.clear()
                 runtime.changed.notify_all()
@@ -558,7 +557,6 @@ async def _handle_headless_turn_result_stdin(
                 runtime.awaiting_start_deadline = (
                     time.monotonic() + runtime.START_ACK_TIMEOUT_SECONDS
                 )
-                runtime.headless_stop_received = False
                 runtime.headless_stop_error = None
                 runtime.headless_in_flight_steps.clear()
                 runtime.changed.notify_all()
@@ -635,7 +633,6 @@ async def _handle_headless_turn_result_stdin(
                 )
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False
-                runtime.headless_stop_received = False
                 runtime.headless_stop_error = None
                 runtime.headless_in_flight_steps.clear()
                 runtime.active_process_started_wall = time.time()
@@ -804,7 +801,6 @@ async def apply_agy_headless_stream_line(
     kind = event.get("event")
     if kind == "init":
         async with runtime.changed:
-            runtime.headless_stop_received = False
             runtime.headless_stop_error = None
             runtime.acknowledge_turn_start()
             runtime.changed.notify_all()
@@ -843,8 +839,15 @@ async def apply_agy_headless_stream_line(
                 runtime.headless_in_flight_steps.discard(step_key)
             runtime.record_stream_activity(assistant_output=False)
         else:
-            if step_type.lower() == "checkpoint" and state != "ACTIVE":
-                runtime.notify_compaction_completed()
+            if step_type.lower() == "checkpoint" and state in {"DONE", "COMPLETED", "SUCCESS"}:
+                checkpoint_key = str(
+                    step["step_index"]
+                    if "step_index" in step
+                    else (step.get("id") or step.get("created_at") or "checkpoint")
+                )
+                if checkpoint_key not in runtime._seen_headless_checkpoint_keys:
+                    runtime._seen_headless_checkpoint_keys.add(checkpoint_key)
+                    runtime.notify_compaction_completed()
             runtime.record_stream_activity(assistant_output=(step_type == "agent_response"))
         return None
 
@@ -858,15 +861,6 @@ async def apply_agy_headless_stream_line(
                 if runtime.pending_delivery is not None or runtime.awaiting_turn_start:
                     runtime.acknowledge_turn_start()
                     runtime.changed.notify_all()
-        usage = res.get("usage")
-        if isinstance(usage, dict):
-            prompt_tokens = (
-                int(usage.get("input_tokens") or 0)
-                + int(usage.get("cache_read_tokens") or 0)
-                + int(usage.get("cache_write_tokens") or 0)
-            )
-            if prompt_tokens > 0:
-                runtime.notify_prompt_usage(prompt_tokens)
         runtime.headless_in_flight_steps.clear()
         runtime.record_stream_activity(assistant_output=True)
         status = str(res.get("status") or "").strip().upper()

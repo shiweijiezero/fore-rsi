@@ -25,10 +25,7 @@ from statistics import median
 from time import monotonic
 from typing import TYPE_CHECKING, NamedTuple
 
-from forersi.agent_runtimes.usage.saved_transcript import (
-    count_member_tool_breakdown,
-    count_member_tool_calls,
-)
+from forersi.agent_runtimes.usage.saved_transcript import count_member_tool_calls
 from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     collect_session_usage,
@@ -88,7 +85,6 @@ __all__ = [
     "collect_session_telemetry_metrics",
     "collect_target_accessible_directories",
     "compute_touched_file_line_deltas",
-    "count_member_tool_breakdown",
     "count_member_tool_calls",
     "extract_dead_end_triples",
     "filter_non_report_primary_paths",

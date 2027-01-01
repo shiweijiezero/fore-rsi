@@ -1060,9 +1060,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 )
                 or (subtype in ("hook_started", "hook_response") and "PostCompact" in hook_event)
             ):
-                was_compacting = self.headless_compacting
                 self.headless_compacting = False
-                if was_compacting or subtype == "compact_boundary":
+                if subtype == "compact_boundary" and is_root_event:
                     self.notify_compaction_completed()
             if is_root_event and isinstance(model := event.get("model"), str) and model:
                 self.record_model_selection(model, self.agent_config.effort)
@@ -1862,6 +1861,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.complete_step_requested = False
                     if event["reason"] not in {"answer", "steered", "completed_step"}:
                         self.failure = f"Claude Code turn ended: {event['reason']}"
+            elif kind == "tool_start":
+                self.record_stream_activity(assistant_output=False)
+                if self.step_completed:
+                    self.notify_post_completion_tool_call()
+            elif kind == "compacted":
+                self.notify_compaction_completed()
             elif kind == "failed":
                 self.failure = event["error"]
                 self.pending_delivery = None
