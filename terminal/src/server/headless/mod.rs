@@ -316,6 +316,9 @@ impl HeadlessServer {
         server_stop: ServerStop,
     ) -> io::Result<Self> {
         let should_quit = server_stop.flag().clone();
+        if app.policy.persist_session {
+            std::fs::create_dir_all(crate::session::data_dir())?;
+        }
         let client_path = client_socket_path();
         prepare_socket_path(&client_path)?;
 
@@ -764,7 +767,7 @@ impl HeadlessServer {
         }
 
         // Save session on exit.
-        if self.app.policy.persist_session {
+        if self.app.policy.persist_session && self.owns_public_sockets() {
             self.app.save_session_on_shutdown();
         }
 
@@ -3702,7 +3705,13 @@ impl HeadlessServer {
             .session_save_deadline
             .is_some_and(|deadline| now >= deadline)
         {
-            self.app.start_background_session_save();
+            if !self.handoff_in_progress && !self.owns_public_sockets() {
+                self.app.policy.persist_session = false;
+                self.app.session_save_deadline = None;
+                self.server_stop.request(ShutdownReason::SocketRemoved);
+            } else {
+                self.app.start_background_session_save();
+            }
         }
 
         if let Some(deadline) = self

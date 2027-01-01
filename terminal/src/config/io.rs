@@ -43,24 +43,77 @@ pub fn user_home_dir() -> Option<PathBuf> {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn normalize_unix_path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw = path.as_os_str().as_bytes();
+    let is_abs = raw.first() == Some(&b'/');
+    let mut normalized = Vec::with_capacity(raw.len());
+    for segment in raw.split(|&byte| byte == b'/') {
+        if segment.is_empty() || segment == b"." {
+            continue;
+        }
+        if is_abs || !normalized.is_empty() {
+            normalized.push(b'/');
+        }
+        normalized.extend_from_slice(segment);
+    }
+    if normalized.is_empty() {
+        if is_abs {
+            normalized.push(b'/');
+        } else if !raw.is_empty() {
+            normalized.push(b'.');
+        }
+    }
+    normalized
+}
+
+#[cfg(unix)]
+pub(crate) fn normalize_lexical_unix_path(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+
+    PathBuf::from(std::ffi::OsString::from_vec(normalize_unix_path_bytes(
+        &path,
+    )))
+}
+
 pub fn config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var("XDG_CONFIG_HOME")
+    let path = if let Some(dir) = std::env::var("XDG_CONFIG_HOME")
         .ok()
         .filter(|v| !v.is_empty())
     {
-        return PathBuf::from(dir).join(app_dir_name());
+        PathBuf::from(dir).join(app_dir_name())
+    } else {
+        platform_config_dir()
+    };
+    #[cfg(unix)]
+    {
+        normalize_lexical_unix_path(path)
     }
-    platform_config_dir()
+    #[cfg(not(unix))]
+    {
+        path
+    }
 }
 
 pub fn state_dir() -> PathBuf {
-    if let Some(dir) = std::env::var("XDG_STATE_HOME")
+    let path = if let Some(dir) = std::env::var("XDG_STATE_HOME")
         .ok()
         .filter(|v| !v.is_empty())
     {
-        return PathBuf::from(dir).join(app_dir_name());
+        PathBuf::from(dir).join(app_dir_name())
+    } else {
+        platform_state_dir()
+    };
+    #[cfg(unix)]
+    {
+        normalize_lexical_unix_path(path)
     }
-    platform_state_dir()
+    #[cfg(not(unix))]
+    {
+        path
+    }
 }
 
 #[cfg(windows)]

@@ -204,7 +204,7 @@ fn copy_recovery(source: &mut impl io::Read, backup: &Path) -> io::Result<()> {
         io::copy(source, &mut output)?;
         output.sync_all()?;
         drop(output);
-        std::fs::rename(&pending, backup)?;
+        crate::platform::replace_file(&pending, backup)?;
         published = true;
         crate::platform::sync_parent_directory(directory)?;
         crate::platform::sync_parent_directory(directory.parent().unwrap_or_else(|| Path::new(".")))

@@ -120,16 +120,6 @@ def inside_forersi_pane() -> bool:
 def active_terminal_session_name(fallback_session_name: str) -> str:
     if explicit := (os.environ.get("HERDR_SESSION") or "").strip():
         return explicit
-    if sock_raw := (os.environ.get("HERDR_SOCKET_PATH") or "").strip():
-        sock, root = Path(sock_raw), user_state_dir() / "sessions"
-        if sock.parent.parent == root and sock.parent.name:
-            return sock.parent.name
-        try:
-            rsock = sock.resolve()
-            if rsock.parent.parent == root.resolve() and rsock.parent.name:
-                return rsock.parent.name
-        except OSError:
-            pass
     return fallback_session_name
 
 

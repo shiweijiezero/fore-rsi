@@ -106,6 +106,10 @@ pub fn active_name() -> Option<String> {
         .filter(|name| validate_name(name).is_ok())
 }
 
+pub fn effective_name() -> String {
+    active_name().unwrap_or_else(|| DEFAULT_SESSION_NAME.to_string())
+}
+
 pub fn local_attach_command() -> String {
     match active_name() {
         Some(name) => format!("herdr session attach {name}"),
@@ -196,17 +200,8 @@ pub fn data_dir_for(name: Option<&str>) -> PathBuf {
 fn unix_socket_tag(natural_dir: &Path) -> String {
     use sha2::{Digest, Sha256};
 
-    let raw = natural_dir.as_os_str().as_encoded_bytes();
-    let trimmed = if raw.len() > 1 {
-        let mut end = raw.len();
-        while end > 1 && raw[end - 1] == b'/' {
-            end -= 1;
-        }
-        &raw[..end]
-    } else {
-        raw
-    };
-    let digest = Sha256::digest(trimmed);
+    let normalized = crate::config::normalize_unix_path_bytes(natural_dir);
+    let digest = Sha256::digest(&normalized);
     let mut hex = String::with_capacity(16);
     for byte in &digest[..8] {
         use std::fmt::Write as _;
@@ -221,14 +216,16 @@ fn short_unix_socket_root(sample_filename_len: usize) -> PathBuf {
 
     let euid = unsafe { libc::geteuid() };
     if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
-        let trimmed = xdg_runtime.trim().trim_end_matches('/');
+        let trimmed = xdg_runtime.trim();
         if trimmed.starts_with('/') {
-            let base = Path::new(trimmed);
-            if let Ok(meta) = std::fs::metadata(base) {
+            let base = crate::config::normalize_lexical_unix_path(PathBuf::from(trimmed));
+            if let Ok(meta) = std::fs::metadata(&base) {
                 if meta.is_dir() && meta.uid() == euid {
                     let candidate_root = base.join("frsi");
                     // "<root>/<filename>" must fit comfortably within MAX_UNIX_SOCKET_PATH_BYTES.
-                    if candidate_root.as_os_str().as_encoded_bytes().len() + 1 + sample_filename_len
+                    if crate::config::normalize_unix_path_bytes(&candidate_root).len()
+                        + 1
+                        + sample_filename_len
                         <= MAX_UNIX_SOCKET_PATH_BYTES
                     {
                         return candidate_root;

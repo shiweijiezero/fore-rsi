@@ -40,6 +40,8 @@ pub use self::{
 
 #[cfg(test)]
 pub(crate) use self::io::upsert_top_level_bool;
+#[cfg(unix)]
+pub(crate) use self::io::{normalize_lexical_unix_path, normalize_unix_path_bytes};
 pub(crate) use self::keybinds::parse_key_combo;
 pub(crate) use self::write::{write_edit, ConfigEdit};
 pub(crate) use self::{

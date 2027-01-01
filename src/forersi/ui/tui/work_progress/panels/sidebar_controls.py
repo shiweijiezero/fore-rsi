@@ -353,8 +353,8 @@ async def query_terminal_client_presence(
     if not (hp := await _progress_pane_id(hs)):
         return None
     with suppress(OSError, subprocess.SubprocessError, ValueError):
-        res = await call_terminal_rpc(hs, "session.snapshot")
-        if isinstance(res, dict) and isinstance(snap := res.get("snapshot"), dict):
+        snap = await terminal_session_snapshot(hs)
+        if isinstance(snap, dict):
             clients = snap.get("attached_clients")
             has_attached = (
                 int(clients) > 0

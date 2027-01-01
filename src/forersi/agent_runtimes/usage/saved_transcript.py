@@ -564,7 +564,7 @@ async def sync_dormant_member_pane(
     existing_dormant_ready: bool = False,
     keep_existing_text: bool = False,
 ) -> PaneLocation:
-    """Sync a dormant sidebar pane via metadata-only update, `<0.1ms` placeholder, or full transcript."""
+    """Sync a dormant sidebar pane via metadata-only update (`stub`/`full`), placeholder, or full transcript."""
     if not hydrate_full and existing_dormant_ready and existing_pane_id and existing_terminal_id:
         await report_terminal_metadata(terminal_session_name, "pane", existing_pane_id, tokens)
         return {

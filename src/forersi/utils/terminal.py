@@ -95,6 +95,7 @@ class PaneLocation(TypedDict):
     workspace_id: str
     terminal_id: str
     created: NotRequired[bool]
+    dormant_buffer_state: NotRequired[Literal["stub", "full"] | None]
 
 
 class OuterPaneView(NamedTuple):
@@ -817,20 +818,30 @@ def terminal_executable() -> Path:
     )
 
 
+def _normalize_unix_path_bytes(path: Path) -> bytes:
+    """Lexically normalize POSIX path bytes (collapse repeated `/` and `.`) matching Rust."""
+    raw = os.fsencode(path)
+    is_abs = raw.startswith(b"/")
+    segments = [segment for segment in raw.split(b"/") if segment and segment != b"."]
+    if not segments:
+        if is_abs:
+            return b"/"
+        return b"." if raw else b""
+    joined = b"/".join(segments)
+    return b"/" + joined if is_abs else joined
+
+
 def _unix_socket_tag(natural_dir: Path) -> str:
     """Return the deterministic 16-hex SHA-256 tag matching `terminal/src/session.rs`."""
-    raw = os.fsencode(natural_dir)
-    if len(raw) > 1:
-        raw = raw.rstrip(b"/") or b"/"
-    return hashlib.sha256(raw).hexdigest()[:16]
+    return hashlib.sha256(_normalize_unix_path_bytes(natural_dir)).hexdigest()[:16]
 
 
 def _short_unix_socket_root(sample_filename_len: int = _SHORT_CLIENT_SOCKET_FILENAME_LEN) -> Path:
     """Return the per-user short Unix socket root matching `terminal/src/session.rs`."""
     euid = os.geteuid() if hasattr(os, "geteuid") else 0
-    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip().rstrip("/")
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if xdg_runtime.startswith("/"):
-        base = Path(xdg_runtime)
+        base = Path(os.fsdecode(_normalize_unix_path_bytes(Path(xdg_runtime))))
         try:
             st = base.stat()
         except OSError:
@@ -838,7 +849,7 @@ def _short_unix_socket_root(sample_filename_len: int = _SHORT_CLIENT_SOCKET_FILE
         if st is not None and base.is_dir() and st.st_uid == euid:
             candidate_root = base / "frsi"
             if (
-                len(os.fsencode(candidate_root)) + 1 + sample_filename_len
+                len(_normalize_unix_path_bytes(candidate_root)) + 1 + sample_filename_len
                 <= _MAX_UNIX_SOCKET_PATH_BYTES
             ):
                 return candidate_root
