@@ -59,7 +59,7 @@ fn test_headless_server() -> HeadlessServer {
 
 fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServer {
     let config = crate::config::Config::default();
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
     let mut app = crate::app::App::new(
         &config,
         crate::app::AppPolicy::TEST,

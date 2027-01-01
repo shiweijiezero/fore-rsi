@@ -74,11 +74,13 @@ mod windows {
         Shutdown,
     }
 
+    const WINDOWS_WRITE_QUEUE_CAPACITY: usize = 1024;
+
     #[derive(Clone)]
     pub(crate) struct PtyIoActorHandle {
         data_tx: mpsc::Sender<PtyIoDataCommand>,
         control_tx: std_mpsc::Sender<PtyIoControlCommand>,
-        write_tx: std_mpsc::Sender<PtyIoWriteCommand>,
+        write_tx: mpsc::Sender<PtyIoWriteCommand>,
         response_order: Arc<Mutex<()>>,
         accepting: Arc<Mutex<InputAcceptance>>,
     }
@@ -158,7 +160,11 @@ mod windows {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(bytes) = response().filter(|bytes| !bytes.is_empty()) {
-                let _ = self.write_tx.send(PtyIoWriteCommand::Write(bytes));
+                if let Err(mpsc::error::TrySendError::Full(_)) =
+                    self.write_tx.try_send(PtyIoWriteCommand::Write(bytes))
+                {
+                    warn!("dropping windows terminal response: PTY write queue is full");
+                }
             }
         }
 
@@ -184,17 +190,19 @@ mod windows {
         }
 
         pub(crate) fn shutdown(&self) {
-            let mut accepting = self
-                .accepting
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let completion = {
+                let mut accepting = self
+                    .accepting
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                accepting.accepting = false;
+                accepting.enter_completion.take()
+            };
             // Give a queued Enter the same grace as process termination. A blocked
             // pipe writer must not prevent teardown from terminating the child.
-            if let Some(completion) = accepting.enter_completion.take() {
+            if let Some(completion) = completion {
                 let _ = completion.recv_timeout(Duration::from_millis(250));
             }
-            accepting.accepting = false;
-            drop(accepting);
             let _ = self.control_tx.send(PtyIoControlCommand::Shutdown);
         }
     }
@@ -219,7 +227,8 @@ mod windows {
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
             let (data_tx, mut data_rx) = mpsc::channel::<PtyIoDataCommand>(1024);
             let (control_tx, control_rx) = std_mpsc::channel::<PtyIoControlCommand>();
-            let (write_tx, write_rx) = std_mpsc::channel::<PtyIoWriteCommand>();
+            let (write_tx, write_rx) =
+                mpsc::channel::<PtyIoWriteCommand>(WINDOWS_WRITE_QUEUE_CAPACITY);
             let response_order = Arc::new(Mutex::new(()));
             let accepting = Arc::new(Mutex::new(InputAcceptance {
                 accepting: !initially_quiesced,
@@ -253,9 +262,23 @@ mod windows {
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                                 let result = on_read(&buf[..n]);
-                                if result.terminal_responses.into_iter().any(|response| {
-                                    write_tx.send(PtyIoWriteCommand::Write(response)).is_err()
-                                }) {
+                                let mut writer_closed = false;
+                                for response in result.terminal_responses {
+                                    match write_tx.try_send(PtyIoWriteCommand::Write(response)) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            warn!(
+                                                pane_id,
+                                                "dropping windows terminal response: PTY write queue is full"
+                                            );
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            writer_closed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if writer_closed {
                                     break;
                                 }
                             }
@@ -287,9 +310,23 @@ mod windows {
                                 }) {
                                     warn!(pane_id, err = %err, "windows pty resize failed");
                                 }
-                                if request.terminal_responses.into_iter().any(|response| {
-                                    write_tx.send(PtyIoWriteCommand::Write(response)).is_err()
-                                }) {
+                                let mut writer_closed = false;
+                                for response in request.terminal_responses {
+                                    match write_tx.try_send(PtyIoWriteCommand::Write(response)) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            warn!(
+                                                pane_id,
+                                                "dropping windows resize response: PTY write queue is full"
+                                            );
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            writer_closed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if writer_closed {
                                     break;
                                 }
                             }
@@ -310,8 +347,8 @@ mod windows {
         }
     }
 
-    fn run_writer(writer: &mut impl Write, write_rx: std_mpsc::Receiver<PtyIoWriteCommand>) {
-        for command in write_rx {
+    fn run_writer(writer: &mut impl Write, mut write_rx: mpsc::Receiver<PtyIoWriteCommand>) {
+        while let Some(command) = write_rx.blocking_recv() {
             let result = match command {
                 PtyIoWriteCommand::Write(bytes) => write_and_flush(writer, &bytes),
                 PtyIoWriteCommand::SubmissionPart {
@@ -346,13 +383,17 @@ mod windows {
 
     async fn run_input_forwarder(
         data_rx: &mut mpsc::Receiver<PtyIoDataCommand>,
-        write_tx: std_mpsc::Sender<PtyIoWriteCommand>,
+        write_tx: mpsc::Sender<PtyIoWriteCommand>,
         accepting: Arc<Mutex<InputAcceptance>>,
     ) {
         while let Some(command) = data_rx.recv().await {
             match command {
                 PtyIoDataCommand::WriteUserInput(bytes) => {
-                    if write_tx.send(PtyIoWriteCommand::Write(bytes)).is_err() {
+                    if write_tx
+                        .send(PtyIoWriteCommand::Write(bytes))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -394,11 +435,12 @@ mod windows {
     }
 
     async fn write_submission_part(
-        write_tx: &std_mpsc::Sender<PtyIoWriteCommand>,
+        write_tx: &mpsc::Sender<PtyIoWriteCommand>,
         bytes: Bytes,
         deadline: Option<Instant>,
         accepting: Option<&Arc<Mutex<InputAcceptance>>>,
     ) -> std::io::Result<()> {
+        let permit = write_tx.reserve().await.map_err(|_| pty_actor_closed())?;
         let completion = {
             let (reply, completion) = oneshot::channel();
             let mut accepting = accepting.map(|accepting| {
@@ -416,14 +458,12 @@ mod windows {
             } else {
                 None
             };
-            write_tx
-                .send(PtyIoWriteCommand::SubmissionPart {
-                    bytes,
-                    deadline,
-                    reply,
-                    enter_completion,
-                })
-                .map_err(|_| pty_actor_closed())?;
+            permit.send(PtyIoWriteCommand::SubmissionPart {
+                bytes,
+                deadline,
+                reply,
+                enter_completion,
+            });
             completion
         };
         completion.await.unwrap_or_else(|_| Err(pty_actor_closed()))
@@ -465,13 +505,13 @@ mod windows {
         }
 
         async fn next_write_command(
-            receiver: &std_mpsc::Receiver<PtyIoWriteCommand>,
+            receiver: &mut mpsc::Receiver<PtyIoWriteCommand>,
         ) -> PtyIoWriteCommand {
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     match receiver.try_recv() {
                         Ok(command) => return command,
-                        Err(std_mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                        Err(mpsc::error::TryRecvError::Empty) => tokio::task::yield_now().await,
                         Err(err) => panic!("writer disconnected: {err}"),
                     }
                 }
@@ -510,10 +550,7 @@ mod windows {
             fail_after: Option<usize>,
             delay: Duration,
             deadline: Option<Instant>,
-            during_delay: impl FnOnce(
-                &std_mpsc::Sender<PtyIoWriteCommand>,
-                &Arc<Mutex<InputAcceptance>>,
-            ),
+            during_delay: impl FnOnce(&mpsc::Sender<PtyIoWriteCommand>, &Arc<Mutex<InputAcceptance>>),
         ) -> (RecordingWriter, std::io::Result<()>) {
             let (flushed_tx, flushed_rx) = std_mpsc::channel();
             let mut writer = RecordingWriter {
@@ -523,7 +560,7 @@ mod windows {
                 flushed: flushed_tx,
             };
             let (data_tx, mut data_rx) = mpsc::channel(2);
-            let (write_tx, write_rx) = std_mpsc::channel();
+            let (write_tx, write_rx) = mpsc::channel(WINDOWS_WRITE_QUEUE_CAPACITY);
             let (reply_tx, reply_rx) = std_mpsc::channel();
             let accepting = input_acceptance(true);
             data_tx
@@ -564,7 +601,7 @@ mod windows {
             let delay = Duration::from_millis(30);
             let (writer, result) = run_recorded_submission(None, delay, None, |write_tx, _| {
                 write_tx
-                    .send(PtyIoWriteCommand::Write(Bytes::from_static(b"response")))
+                    .try_send(PtyIoWriteCommand::Write(Bytes::from_static(b"response")))
                     .unwrap();
             });
             result.expect("submission succeeds");
@@ -613,7 +650,7 @@ mod windows {
                 flushed: flushed_tx,
             };
             let (data_tx, mut data_rx) = mpsc::channel(2);
-            let (write_tx, write_rx) = std_mpsc::channel();
+            let (write_tx, write_rx) = mpsc::channel(WINDOWS_WRITE_QUEUE_CAPACITY);
             let (first_reply_tx, first_reply_rx) = std_mpsc::channel();
             let (expired_reply_tx, expired_reply_rx) = std_mpsc::channel();
             let accepting = input_acceptance(true);
@@ -666,7 +703,7 @@ mod windows {
         #[tokio::test]
         async fn abandoned_committed_submission_finishes_without_blocking_executor() {
             let (data_tx, mut data_rx) = mpsc::channel(2);
-            let (write_tx, write_rx) = std_mpsc::channel();
+            let (write_tx, mut write_rx) = mpsc::channel(WINDOWS_WRITE_QUEUE_CAPACITY);
             let (reply_tx, reply_rx) = std_mpsc::channel();
             let deadline = Instant::now() + Duration::from_millis(50);
             data_tx
@@ -689,7 +726,7 @@ mod windows {
             });
 
             let PtyIoWriteCommand::SubmissionPart { bytes, reply, .. } =
-                next_write_command(&write_rx).await
+                next_write_command(&mut write_rx).await
             else {
                 panic!("text must be first");
             };
@@ -705,7 +742,7 @@ mod windows {
                 deadline,
                 reply,
                 enter_completion,
-            } = next_write_command(&write_rx).await
+            } = next_write_command(&mut write_rx).await
             else {
                 panic!("queued user input cannot overtake Enter");
             };
@@ -731,7 +768,7 @@ mod windows {
                 let accepting = input_acceptance(true);
                 let (data_tx, _data_rx) = mpsc::channel(1);
                 let (control_tx, control_rx) = std_mpsc::channel();
-                let (write_tx, write_rx) = std_mpsc::channel();
+                let (write_tx, mut write_rx) = mpsc::channel(WINDOWS_WRITE_QUEUE_CAPACITY);
                 let handle = PtyIoActorHandle {
                     data_tx,
                     control_tx,
@@ -749,7 +786,7 @@ mod windows {
                     )
                     .await
                 });
-                let command = write_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let command = runtime.block_on(next_write_command(&mut write_rx));
                 let (shutdown_done_tx, shutdown_done_rx) = std_mpsc::channel();
                 let shutdown = std::thread::spawn(move || {
                     handle.shutdown();
@@ -771,8 +808,8 @@ mod windows {
                     continue;
                 }
                 let deadline = Instant::now() + Duration::from_secs(2);
-                while accepting.try_lock().is_ok() {
-                    assert!(Instant::now() < deadline, "shutdown takes acceptance lock");
+                while accepting.lock().unwrap().accepting {
+                    assert!(Instant::now() < deadline, "shutdown clears acceptance flag");
                     std::thread::yield_now();
                 }
                 assert!(
@@ -796,8 +833,8 @@ mod windows {
                 if outcome == "disconnected" {
                     drop(command);
                 } else {
-                    let (writer_tx, writer_rx) = std_mpsc::channel();
-                    writer_tx.send(command).unwrap();
+                    let (writer_tx, writer_rx) = mpsc::channel(1);
+                    writer_tx.try_send(command).unwrap();
                     drop(writer_tx);
                     run_writer(&mut writer, writer_rx);
                 }
@@ -814,7 +851,7 @@ mod windows {
 
         #[tokio::test]
         async fn enter_rejects_quiesced_actor_and_failed_enqueue_releases_shutdown_wait() {
-            let (write_tx, write_rx) = std_mpsc::channel();
+            let (write_tx, mut write_rx) = mpsc::channel(WINDOWS_WRITE_QUEUE_CAPACITY);
             let accepting = input_acceptance(false);
             let error =
                 write_submission_part(&write_tx, Bytes::from_static(b"\r"), None, Some(&accepting))
@@ -829,11 +866,7 @@ mod windows {
                     .await
                     .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-            let completion = accepting.lock().unwrap().enter_completion.take().unwrap();
-            assert!(matches!(
-                completion.try_recv(),
-                Err(std_mpsc::TryRecvError::Disconnected)
-            ));
+            assert!(accepting.lock().unwrap().enter_completion.is_none());
         }
     }
 }

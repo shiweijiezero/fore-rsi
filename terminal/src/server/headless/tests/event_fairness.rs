@@ -1,12 +1,12 @@
 use super::*;
 
 fn queue_requests(server: &mut HeadlessServer, count: usize) -> std::sync::mpsc::Receiver<String> {
-    let (sender, receiver) = mpsc::unbounded_channel();
+    let (sender, receiver) = mpsc::channel(count.max(1));
     server.app.api_rx = receiver;
     let (respond_to, responses) = std::sync::mpsc::channel();
     for index in 0..count {
         sender
-            .send(api::ApiRequestMessage {
+            .try_send(api::ApiRequestMessage {
                 request: api::types::Request {
                     id: index.to_string(),
                     method: api::types::Method::WorkspaceList(api::types::EmptyParams::default()),
@@ -98,10 +98,10 @@ fn scheduled_work_runs_between_external_api_batches() {
 #[tokio::test]
 async fn server_loop_drains_api_backlog_and_runs_scheduled_work() {
     let mut server = test_headless_server();
-    let (sender, receiver) = mpsc::unbounded_channel();
+    let count = EXTERNAL_EVENT_DRAIN_LIMIT * 2 + 1;
+    let (sender, receiver) = mpsc::channel(count + 1);
     server.app.api_rx = receiver;
     let (respond_to, responses) = std::sync::mpsc::channel();
-    let count = EXTERNAL_EVENT_DRAIN_LIMIT * 2 + 1;
     for index in 0..=count {
         // A queued stop terminates the real loop without a concurrent producer
         // or a timing assertion. Earlier requests must all receive responses.
@@ -111,7 +111,7 @@ async fn server_loop_drains_api_backlog_and_runs_scheduled_work() {
             api::types::Method::WorkspaceList(api::types::EmptyParams::default())
         };
         sender
-            .send(api::ApiRequestMessage {
+            .try_send(api::ApiRequestMessage {
                 request: api::types::Request {
                     id: index.to_string(),
                     method,

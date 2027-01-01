@@ -84,7 +84,7 @@ mod tests {
     use crate::{config::Config, workspace::Workspace};
 
     fn app_with_two_tabs() -> crate::app::App {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = crate::app::App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,

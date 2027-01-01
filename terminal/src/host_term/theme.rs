@@ -144,6 +144,9 @@ fn parse_rgb_color(value: &str) -> Option<RgbColor> {
     }
 
     if let Some(hex) = value.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         let digits = hex.len() / 3;
         if !matches!(digits, 1..=4) || hex.len() != digits * 3 {
             return None;

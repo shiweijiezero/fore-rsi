@@ -634,7 +634,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn snapshot_metadata_skips_scroll_reads_and_preserves_public_session_data() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = crate::app::App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,

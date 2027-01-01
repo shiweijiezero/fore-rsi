@@ -13,11 +13,10 @@ pub(crate) fn resolve_new_terminal_cwd(
 ) -> PathBuf {
     match policy {
         NewTerminalCwdConfig::Follow => follow_cwd
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(crate::config::user_home_dir)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/")),
-        NewTerminalCwdConfig::Home => std::env::var_os("HOME")
-            .map(PathBuf::from)
+        NewTerminalCwdConfig::Home => crate::config::user_home_dir()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/")),
         NewTerminalCwdConfig::Current => {
@@ -30,16 +29,14 @@ pub(crate) fn resolve_new_terminal_cwd(
 fn expand_tilde_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed == "~" {
-        return std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(trimmed));
+        return crate::config::user_home_dir().unwrap_or_else(|| PathBuf::from(trimmed));
     }
     if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix("~\\"))
     {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
+        if let Some(home) = crate::config::user_home_dir() {
+            return home.join(rest);
         }
     }
     PathBuf::from(trimmed)

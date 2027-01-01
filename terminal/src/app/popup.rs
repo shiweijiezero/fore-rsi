@@ -166,7 +166,7 @@ mod tests {
     use super::*;
 
     fn app_with_popup() -> App {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,

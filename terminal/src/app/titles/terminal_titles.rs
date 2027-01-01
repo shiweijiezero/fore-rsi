@@ -87,7 +87,7 @@ mod tests {
     #[tokio::test]
     async fn sync_keeps_latest_raw_title_and_emits_only_for_stripped_changes() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,
@@ -166,7 +166,7 @@ mod tests {
     #[tokio::test]
     async fn syncing_pending_titles_preserves_sidebar_render_impact() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,
@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn sidebar_redraws_only_for_the_configured_title_form() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,

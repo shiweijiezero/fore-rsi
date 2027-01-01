@@ -30,6 +30,22 @@ pub fn app_dir_name() -> &'static str {
     }
 }
 
+pub fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
 pub fn config_dir() -> PathBuf {
     if let Some(dir) = std::env::var("XDG_CONFIG_HOME")
         .ok()

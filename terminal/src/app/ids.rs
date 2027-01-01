@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn numeric_workspace_ids_beyond_the_last_workspace_are_not_found() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,

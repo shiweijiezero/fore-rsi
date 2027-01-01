@@ -17,7 +17,7 @@ use crate::{
 };
 
 fn app_with_test_workspace() -> (App, String) {
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
     let mut app = App::new(
         &Config::default(),
         crate::app::AppPolicy::TEST,
@@ -770,7 +770,7 @@ async fn api_pane_send_input_rejects_prefix_bindings_before_writing_text_or_keys
 }
 
 fn app_with_linked_worktree() -> App {
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
     let mut app = App::new(
         &Config::default(),
         crate::app::AppPolicy::TEST,

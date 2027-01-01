@@ -241,23 +241,7 @@ fn short_unix_socket_root(sample_filename_len: usize) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn unix_session_uses_short_socket_root(natural_dir: &Path) -> bool {
-    natural_dir
-        .join("herdr-client.sock")
-        .as_os_str()
-        .as_encoded_bytes()
-        .len()
-        > MAX_UNIX_SOCKET_PATH_BYTES
-}
-
-#[cfg(unix)]
-fn resolve_unix_socket_path(natural_dir: &Path, natural_name: &str, short_suffix: &str) -> PathBuf {
-    let natural = natural_dir.join(natural_name);
-    if !unix_session_uses_short_socket_root(natural_dir)
-        && natural.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES
-    {
-        return natural;
-    }
+fn resolve_unix_socket_path(natural_dir: &Path, short_suffix: &str) -> PathBuf {
     let tag = unix_socket_tag(natural_dir);
     let filename = format!("{tag}{short_suffix}");
     short_unix_socket_root(filename.len().max(SHORT_CLIENT_SOCKET_FILENAME_LEN)).join(filename)
@@ -267,7 +251,7 @@ pub fn api_socket_path_for(name: Option<&str>) -> PathBuf {
     let dir = data_dir_for(name);
     #[cfg(unix)]
     {
-        resolve_unix_socket_path(&dir, "herdr.sock", ".sock")
+        resolve_unix_socket_path(&dir, ".sock")
     }
     #[cfg(not(unix))]
     {
@@ -289,7 +273,7 @@ pub fn client_socket_path_for(name: Option<&str>) -> PathBuf {
     let dir = data_dir_for(name);
     #[cfg(unix)]
     {
-        resolve_unix_socket_path(&dir, "herdr-client.sock", "-client.sock")
+        resolve_unix_socket_path(&dir, "-client.sock")
     }
     #[cfg(not(unix))]
     {
@@ -862,6 +846,7 @@ mod tests {
         assert!(err.contains("did not stop"), "{err}");
         keep_running.store(false, Ordering::Relaxed);
         handle.join().unwrap();
+        let _ = std::fs::remove_file(&socket_path);
         let _ = std::fs::remove_dir_all(&config_home);
         std::env::remove_var("XDG_CONFIG_HOME");
     }
@@ -1020,12 +1005,9 @@ mod tests {
         assert_eq!(cleaned, vec!["herdr", "workspace", "list"]);
         assert!(std::env::var(SESSION_ENV_VAR).is_err());
         assert!(explicit_session_requested());
-        assert_eq!(
-            active_api_socket_path(),
-            config_home
-                .join(crate::config::app_dir_name())
-                .join("herdr.sock")
-        );
+        assert_eq!(active_api_socket_path(), api_socket_path_for(None));
+        #[cfg(unix)]
+        assert!(!active_api_socket_path().starts_with(&config_home));
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var(SESSION_ENV_VAR);
         clear_explicit_session_for_test();
@@ -1074,12 +1056,9 @@ mod tests {
         assert_eq!(cleaned, vec!["herdr", "workspace", "list"]);
         assert!(std::env::var(SESSION_ENV_VAR).is_err());
         assert!(!explicit_session_requested());
-        assert_eq!(
-            active_api_socket_path(),
-            config_home
-                .join(crate::config::app_dir_name())
-                .join("herdr.sock")
-        );
+        assert_eq!(active_api_socket_path(), api_socket_path_for(None));
+        #[cfg(unix)]
+        assert!(!active_api_socket_path().starts_with(&config_home));
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var(SESSION_ENV_VAR);
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
@@ -1165,14 +1144,10 @@ mod tests {
 
         let path = active_api_socket_path();
 
-        assert_eq!(
-            path,
-            config_home
-                .join(crate::config::app_dir_name())
-                .join("sessions")
-                .join("work")
-                .join("herdr.sock")
-        );
+        assert_eq!(path, api_socket_path_for(Some("work")));
+        assert_ne!(path, PathBuf::from("/tmp/inherited.sock"));
+        #[cfg(unix)]
+        assert!(!path.starts_with(&config_home));
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var(SESSION_ENV_VAR);
         clear_explicit_session_for_test();
@@ -1268,6 +1243,7 @@ mod tests {
         );
         keep_running.store(false, Ordering::Relaxed);
         handle.join().unwrap();
+        let _ = std::fs::remove_file(&socket_path);
         let _ = std::fs::remove_dir_all(&config_home);
         std::env::remove_var("XDG_CONFIG_HOME");
     }

@@ -103,7 +103,7 @@ mod tests {
     }
 
     #[test]
-    fn client_socket_path_defaults_to_config_dir() {
+    fn client_socket_path_uses_host_local_unix_socket_root() {
         let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let old_config_home = std::env::var_os("XDG_CONFIG_HOME");
         let short_config_home = PathBuf::from(format!("/tmp/hs-cfg-{}", std::process::id()));
@@ -111,12 +111,13 @@ mod tests {
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
         crate::session::clear_explicit_session_for_test();
         let path = client_socket_path_from_overrides(None, None);
-        let expected = crate::config::config_dir().join("herdr-client.sock");
+        let expected = crate::session::client_socket_path_for(None);
         match old_config_home {
             Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
             None => std::env::remove_var("XDG_CONFIG_HOME"),
         }
         assert_eq!(path, expected);
+        assert!(!path.starts_with(&short_config_home));
     }
 
     #[test]

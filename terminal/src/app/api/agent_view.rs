@@ -69,7 +69,7 @@ mod tests {
     };
 
     fn test_app() -> App {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,

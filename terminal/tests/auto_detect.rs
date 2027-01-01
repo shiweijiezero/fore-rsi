@@ -563,8 +563,9 @@ fn auto_detect_server_persists_and_reattaches() {
     cleanup_test_base(&base);
 }
 
-/// Verify that the default API and client
-/// sockets live in the app config directory when no env override is set.
+/// Verify that the default API and client sockets live under the host-local
+/// Unix socket root (`$XDG_RUNTIME_DIR/frsi` or `/tmp/frsi-<euid>`) rather than
+/// inside the potentially NFS-shared app config directory when no env override is set.
 #[test]
 fn auto_detect_default_socket_path_from_config_dir() {
     let _lock = test_lock();
@@ -572,25 +573,49 @@ fn auto_detect_default_socket_path_from_config_dir() {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
 
-    // Don't set HERDR_SOCKET_PATH or HERDR_CLIENT_SOCKET_PATH.
-    // The default paths should come from the app config directory, not XDG_RUNTIME_DIR.
     let app_dir_name = if cfg!(debug_assertions) {
         "herdr-dev"
     } else {
         "herdr"
     };
-    let api_socket = config_home.join(app_dir_name).join("herdr.sock");
-    let client_socket = config_home.join(app_dir_name).join("herdr-client.sock");
-
-    // Spawn server with XDG_RUNTIME_DIR set to a different directory to prove it is ignored.
-    fs::create_dir_all(config_home.join(app_dir_name)).unwrap();
+    let natural_dir = config_home.join(app_dir_name);
+    fs::create_dir_all(&natural_dir).unwrap();
     fs::create_dir_all(&runtime_dir).unwrap();
     register_runtime_dir(&runtime_dir);
-    fs::write(
-        config_home.join(app_dir_name).join("config.toml"),
-        "onboarding = false\n",
-    )
-    .unwrap();
+    fs::write(natural_dir.join("config.toml"), "onboarding = false\n").unwrap();
+
+    // Ask the CLI for the resolved default socket path under this XDG environment.
+    let list_output = std::process::Command::new(env!("CARGO_BIN_EXE_forersi-terminal"))
+        .args(["session", "list", "--json"])
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env_remove("HERDR_ENV")
+        .env_remove("HERDR_SESSION")
+        .env_remove("HERDR_SOCKET_PATH")
+        .env_remove("HERDR_CLIENT_SOCKET_PATH")
+        .output()
+        .unwrap();
+    assert!(list_output.status.success());
+    let listed: serde_json::Value = serde_json::from_slice(&list_output.stdout).unwrap();
+    let api_socket = PathBuf::from(
+        listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|session| session["default"] == true)
+            .unwrap()["socket_path"]
+            .as_str()
+            .unwrap(),
+    );
+    let client_socket = api_socket.with_file_name(format!(
+        "{}-client.sock",
+        api_socket.file_stem().unwrap().to_str().unwrap()
+    ));
+    assert!(
+        !api_socket.starts_with(&config_home),
+        "Unix socket must not live under config_home: {}",
+        api_socket.display()
+    );
 
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -620,15 +645,18 @@ fn auto_detect_default_socket_path_from_config_dir() {
         child,
     };
 
-    // Wait for sockets to appear at the default config-dir paths.
+    // Wait for sockets to appear at the host-local paths.
     wait_for_socket(&api_socket, Duration::from_secs(10));
     wait_for_socket(&client_socket, Duration::from_secs(10));
 
     // Verify both sockets exist.
-    assert!(api_socket.exists(), "API socket should exist in config dir");
+    assert!(
+        api_socket.exists(),
+        "API socket should exist at host-local path"
+    );
     assert!(
         client_socket.exists(),
-        "client socket should exist in config dir"
+        "client socket should exist at host-local path"
     );
 
     // Verify API responds.
