@@ -110,7 +110,6 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 )
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False
-                runtime.headless_awaiting_background = False
                 runtime.headless_stop_received = False
                 runtime.headless_stop_error = None
                 runtime.headless_in_flight_steps.clear()
@@ -247,7 +246,6 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                         cleanup_cancelled = True
                 runtime.headless_process = None
                 runtime.headless_job = None
-                runtime.headless_awaiting_background = False
                 runtime.headless_in_flight_steps.clear()
                 runtime.subagents.pending_step_spawns = 0
                 if not cleanup_cancelled:
@@ -336,7 +334,6 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             runtime.workflow_turn_active = False
             runtime.completed_step_cancelled = False
             runtime.headless_steer_preempted = False
-            runtime.headless_awaiting_background = False
             runtime.headless_stop_error = None
             runtime.changed.notify_all()
         if runtime.on_model_selection_changed is not None:
@@ -371,7 +368,6 @@ async def stop_agy_headless_turn(runtime: AntigravityAgentRuntime) -> None:
     await asyncio.to_thread(runtime.sync_owned_conversations)
     async with runtime.changed:
         runtime.headless_in_flight_steps.clear()
-        runtime.headless_awaiting_background = False
         runtime.headless_steer_preempted = False
         runtime.headless_stop_error = None
         runtime.subagents.pending_step_spawns = 0
@@ -479,10 +475,8 @@ def build_agy_headless_command(
     return command, env, format_agy_stream_user_input(safe_prompt)
 
 
-HEADLESS_IDLE_STALL_TIMEOUT_SECONDS = 360.0
-HEADLESS_TOOL_STALL_TIMEOUT_SECONDS = 1_800.0
-HEADLESS_BACKGROUND_STALL_TIMEOUT_SECONDS = 3_600.0
 HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS = 15.0
+HEADLESS_STREAM_POLL_INTERVAL_SECONDS = 30.0
 HEADLESS_AUTH_TIMEOUT_SECONDS = 120.0
 HEADLESS_LEADER_EXIT_TIMEOUT_SECONDS = 3.0
 HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS = 2.0
@@ -566,7 +560,6 @@ async def _handle_headless_turn_result_stdin(
                 )
                 runtime.headless_stop_received = False
                 runtime.headless_stop_error = None
-                runtime.headless_awaiting_background = False
                 runtime.headless_in_flight_steps.clear()
                 runtime.changed.notify_all()
             else:
@@ -602,7 +595,6 @@ async def _handle_headless_turn_result_stdin(
         runtime.pending_delivery = None
         runtime.awaiting_turn_start = False
         runtime.awaiting_start_deadline = None
-        runtime.headless_awaiting_background = False
         runtime.headless_in_flight_steps.clear()
         runtime.subagents.pending_step_spawns = 0
         if not runtime.queue and not runtime.has_ready_steers:
@@ -643,7 +635,6 @@ async def _handle_headless_turn_result_stdin(
                 )
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False
-                runtime.headless_awaiting_background = False
                 runtime.headless_stop_received = False
                 runtime.headless_stop_error = None
                 runtime.headless_in_flight_steps.clear()
@@ -737,37 +728,20 @@ async def consume_agy_headless_stdout(
     active_prompt = initial_prompt
     active_mode = initial_mode
     buffer = bytearray()
-    last_activity_mono = time.monotonic()
-    last_stdout_mono = last_activity_mono
     while True:
         try:
-            chunk = await asyncio.wait_for(stdout.read(16384), timeout=30.0)
+            chunk = await asyncio.wait_for(
+                stdout.read(16384),
+                timeout=HEADLESS_STREAM_POLL_INTERVAL_SECONDS,
+            )
         except TimeoutError:
-            now = time.monotonic()
-            latest_activity = max(last_stdout_mono, runtime.last_stream_activity_at)
-            if runtime.headless_awaiting_background:
-                bg_silent = now - latest_activity
-                if bg_silent >= HEADLESS_BACKGROUND_STALL_TIMEOUT_SECONDS:
-                    raise TimeoutError(
-                        f"Antigravity headless turn stalled waiting on background task/timer "
-                        f"for {bg_silent:.0f}s."
-                    ) from None
-                last_activity_mono = now
-                continue
-            if runtime.headless_in_flight_steps or runtime.native_active_subagents() > 0:
-                tool_silent = now - latest_activity
-                if tool_silent >= HEADLESS_TOOL_STALL_TIMEOUT_SECONDS:
-                    raise TimeoutError(
-                        f"Antigravity headless turn stalled with silent in-flight tool/subagent "
-                        f"for {tool_silent:.0f}s."
-                    ) from None
-                last_activity_mono = now
-                continue
-            idle_elapsed = now - max(last_activity_mono, runtime.last_stream_activity_at)
-            if idle_elapsed >= HEADLESS_IDLE_STALL_TIMEOUT_SECONDS:
-                raise TimeoutError(
-                    f"Antigravity headless turn stalled with no stream or tool activity for {idle_elapsed:.0f}s."
-                ) from None
+            if process.returncode is not None:
+                return _HeadlessStreamOutcome(
+                    result_error=result_error,
+                    exited_from_park=False,
+                    active_prompt=active_prompt,
+                    active_mode=active_mode,
+                )
             continue
         if not chunk:
             if buffer:
@@ -781,9 +755,6 @@ async def consume_agy_headless_stdout(
                 active_prompt=active_prompt,
                 active_mode=active_mode,
             )
-        now = time.monotonic()
-        last_activity_mono = now
-        last_stdout_mono = now
         buffer.extend(chunk)
         while (nl := buffer.find(b"\n")) != -1:
             raw_line = bytes(buffer[:nl]).decode("utf-8", errors="replace")
@@ -800,9 +771,6 @@ async def consume_agy_headless_stdout(
                     result_error=result_error,
                 )
                 if wake.continued:
-                    woke_mono = time.monotonic()
-                    last_activity_mono = woke_mono
-                    last_stdout_mono = woke_mono
                     runtime.record_stream_activity(assistant_output=False)
                     if wake.dispatched_prompt is not None:
                         active_prompt = wake.dispatched_prompt
@@ -867,11 +835,16 @@ async def apply_agy_headless_stream_line(
                 else (step.get("tool_name") or step_type or "tool")
             )
             if state == "ACTIVE":
+                is_new_step = step_key not in runtime.headless_in_flight_steps
                 runtime.headless_in_flight_steps.add(step_key)
+                if is_new_step and runtime.step_completed:
+                    runtime.notify_post_completion_tool_call()
             else:
                 runtime.headless_in_flight_steps.discard(step_key)
             runtime.record_stream_activity(assistant_output=False)
         else:
+            if step_type.lower() == "checkpoint" and state != "ACTIVE":
+                runtime.notify_compaction_completed()
             runtime.record_stream_activity(assistant_output=(step_type == "agent_response"))
         return None
 
@@ -885,6 +858,15 @@ async def apply_agy_headless_stream_line(
                 if runtime.pending_delivery is not None or runtime.awaiting_turn_start:
                     runtime.acknowledge_turn_start()
                     runtime.changed.notify_all()
+        usage = res.get("usage")
+        if isinstance(usage, dict):
+            prompt_tokens = (
+                int(usage.get("input_tokens") or 0)
+                + int(usage.get("cache_read_tokens") or 0)
+                + int(usage.get("cache_write_tokens") or 0)
+            )
+            if prompt_tokens > 0:
+                runtime.notify_prompt_usage(prompt_tokens)
         runtime.headless_in_flight_steps.clear()
         runtime.record_stream_activity(assistant_output=True)
         status = str(res.get("status") or "").strip().upper()

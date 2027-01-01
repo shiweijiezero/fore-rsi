@@ -381,6 +381,9 @@ class CodexAgentRuntime(AgentRuntime):
             on_model_selection=self.record_model_selection,
             on_subagent_changed=self.notify_subagent_activity,
             on_subagent_thread=self.record_subagent_thread,
+            on_tool_call_started=self.notify_post_completion_tool_call,
+            on_compaction_completed=self.notify_compaction_completed,
+            on_prompt_usage=self.notify_prompt_usage,
             writable_roots=writable_roots,
         )
         key_entry = self.resolve_member_api_key_entry()
@@ -808,16 +811,6 @@ class CodexAgentRuntime(AgentRuntime):
                 server.connection is None or server.mcp_startup_error is not None
             ):
                 await self.recover_idle_server(server)
-
-    def has_active_foreground_work(self) -> bool:
-        """Return whether `CodexAppServer` currently has an in-flight tool, command, or compaction."""
-        return self.app_server is not None and (
-            bool(self.app_server.in_flight_items) or self.app_server.compacting
-        )
-
-    def is_compacting(self) -> bool:
-        """Return whether `CodexAppServer` is currently compacting context."""
-        return self.app_server is not None and self.app_server.compacting
 
     def is_operator_turn_busy(self) -> bool:
         """Return whether Codex is executing a workflow turn or an interactive manual operator turn."""

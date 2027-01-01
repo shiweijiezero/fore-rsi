@@ -410,6 +410,26 @@ class BaseCoordinatorAgent(BaseAgent):
                 await task
         await super().close(retire=retire)
 
+    def coordinator_rotation_notice(self) -> str | None:
+        """Return a natural rotation heads-up when Coordinator reaches its compaction watermark."""
+        if self.operator_rotation_requested or self.operator_rotation_in_flight:
+            return None
+        rotation_reason = self.evaluate_window_lifecycle_decision().reason
+        if rotation_reason is None:
+            return None
+        threshold_phrase = (
+            "passed the 5-compaction ceiling"
+            if rotation_reason.startswith("post_compaction_ceiling_exceeded")
+            else "reached the post-4-compaction 55% context watermark"
+        )
+        return (
+            f"Heads-up: your Coordinator conversation has {threshold_phrase}. "
+            "After finishing your current turn, ask naturally in one plain sentence whether the "
+            "user would like to refresh the Coordinator conversation now (preserving all verbatim "
+            "user prompts, recent visible dialogue, and live ledgers), and call "
+            "`rotate_coordinator_session` once they agree."
+        )
+
     def request_operator_confirmed_rotation(self, *, from_ui: bool = False) -> dict[str, object]:
         """Arm an operator-confirmed lossless Coordinator refresh for execution on turn settle."""
         self.operator_rotation_requested = True

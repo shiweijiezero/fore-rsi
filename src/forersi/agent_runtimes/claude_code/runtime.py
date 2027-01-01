@@ -383,8 +383,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS: ClassVar[float] = 15.0
     HEADLESS_INTERRUPT_TIMEOUT_SECONDS: ClassVar[float] = 2.5
     HEADLESS_STREAM_POLL_INTERVAL_SECONDS: ClassVar[float] = 30.0
-    HEADLESS_IDLE_STALL_TIMEOUT_SECONDS: ClassVar[float] = 900.0
-    HEADLESS_TOOL_STALL_TIMEOUT_SECONDS: ClassVar[float] = 1_800.0
     HEADLESS_LEADER_EXIT_TIMEOUT_SECONDS: ClassVar[float] = 3.0
     HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS: ClassVar[float] = 2.0
     HEADLESS_PROCESS_WAIT_TIMEOUT_SECONDS: ClassVar[float] = 2.0
@@ -842,8 +840,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         active_mode: MessageDeliveryMode = initial_mode
         result_error: str | None = None
         buffer = bytearray()
-        last_activity_mono = time.monotonic()
-        last_stdout_mono = last_activity_mono
 
         while True:
             try:
@@ -852,22 +848,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     timeout=self.HEADLESS_STREAM_POLL_INTERVAL_SECONDS,
                 )
             except TimeoutError:
-                now = time.monotonic()
-                if self.headless_in_flight_tool_ids or self.headless_subagent_tool_ids:
-                    tool_silent = now - last_stdout_mono
-                    if tool_silent >= self.HEADLESS_TOOL_STALL_TIMEOUT_SECONDS:
-                        raise TimeoutError(
-                            f"Claude Code headless turn stalled with silent in-flight "
-                            f"tool/subagent for {tool_silent:.0f}s."
-                        ) from None
-                    last_activity_mono = now
-                    continue
-                idle_elapsed = now - last_activity_mono
-                if idle_elapsed >= self.HEADLESS_IDLE_STALL_TIMEOUT_SECONDS:
-                    raise TimeoutError(
-                        f"Claude Code headless turn stalled with no stream or tool "
-                        f"activity for {idle_elapsed:.0f}s."
-                    ) from None
+                if process.returncode is not None:
+                    return True, active_prompt, active_mode, result_error
                 continue
             if not chunk:
                 if buffer:
@@ -884,9 +866,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         )
                         return False, active_prompt, active_mode, None
                 return True, active_prompt, active_mode, result_error
-            now = time.monotonic()
-            last_activity_mono = now
-            last_stdout_mono = now
             buffer.extend(chunk)
             while (nl := buffer.find(b"\n")) != -1:
                 raw_line = bytes(buffer[:nl]).decode("utf-8", errors="replace")
@@ -906,9 +885,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     if next_turn is None:
                         return False, active_prompt, active_mode, None
                     active_prompt, active_mode = next_turn
-                    woke_mono = time.monotonic()
-                    last_activity_mono = woke_mono
-                    last_stdout_mono = woke_mono
 
     async def _settle_headless_daemon_result(
         self,
@@ -1084,7 +1060,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 )
                 or (subtype in ("hook_started", "hook_response") and "PostCompact" in hook_event)
             ):
+                was_compacting = self.headless_compacting
                 self.headless_compacting = False
+                if was_compacting or subtype == "compact_boundary":
+                    self.notify_compaction_completed()
             if is_root_event and isinstance(model := event.get("model"), str) and model:
                 self.record_model_selection(model, self.agent_config.effort)
             self.record_stream_activity(assistant_output=False)
@@ -1103,6 +1082,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         else model
                     )
                     self.record_model_selection(effective_model, self.agent_config.effort)
+                if is_root_event and isinstance(usage := msg.get("usage"), dict):
+                    prompt_tokens = (
+                        int(usage.get("input_tokens") or 0)
+                        + int(usage.get("cache_creation_input_tokens") or 0)
+                        + int(usage.get("cache_read_input_tokens") or 0)
+                    )
+                    if prompt_tokens > 0:
+                        self.notify_prompt_usage(prompt_tokens)
                 content = msg.get("content")
                 saw_tool = False
                 sub_before = len(self.headless_subagent_tool_ids)
@@ -1117,6 +1104,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             self.headless_in_flight_tool_ids.add(tool_id)
                             if block.get("name") in ("Task", "Agent"):
                                 self.headless_subagent_tool_ids.add(tool_id)
+                            if self.step_completed:
+                                self.notify_post_completion_tool_call()
                 if (
                     self.on_model_selection_changed is not None
                     and len(self.headless_subagent_tool_ids) != sub_before
@@ -1592,16 +1581,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         async with self.changed:
             while not self.closed and self.workflow_turn is None and self.active_turn is not None:
                 await self.changed.wait()
-
-    def has_active_foreground_work(self) -> bool:
-        """Return whether a foreground tool or context compaction is active inside headless Claude Code."""
-        return self.headless_active and (
-            bool(self.headless_in_flight_tool_ids) or self.headless_compacting
-        )
-
-    def is_compacting(self) -> bool:
-        """Return whether headless Claude Code is currently compacting context."""
-        return self.headless_active and self.headless_compacting
 
     async def interrupt_completed_turn(self, *, force: bool = False) -> None:
         """Interrupt the idle (or forced post-exit) workflow turn in place once step deliverables commit."""

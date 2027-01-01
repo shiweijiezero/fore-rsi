@@ -40,6 +40,8 @@ export default function serveIpc(pi: ExtensionAPI): void {
   let settledSequence = 0;
   let aborted = false;
   let compacting = false;
+  let compactionCount = 0;
+  let stepCompleted = false;
   let completedStepAbort = false;
   let preemptSteerAbort = false;
   let lastEditorText = "";
@@ -77,7 +79,12 @@ export default function serveIpc(pi: ExtensionAPI): void {
     response.end(
       JSON.stringify(
         problem === undefined
-          ? { settled_seq: settledSequence, aborted, ...(settledError ? { error: settledError } : {}) }
+          ? {
+              settled_seq: settledSequence,
+              aborted,
+              compaction_events: compactionCount,
+              ...(settledError ? { error: settledError } : {}),
+            }
           : { input_required: problem },
       ),
     );
@@ -91,13 +98,22 @@ export default function serveIpc(pi: ExtensionAPI): void {
     }
   }
 
+  let activeContext: { abort: () => void; isIdle: () => boolean } | undefined;
+
   pi.on("agent_start", () => {
     lastRunError = undefined;
+    stepCompleted = false;
     completedStepAbort = false;
     inFlightTools.clear();
     for (const response of settledWaiters.keys()) acknowledgeStart(response);
   });
-  pi.on("tool_execution_start", ({ toolCallId }) => { inFlightTools.add(toolCallId); });
+  pi.on("tool_execution_start", ({ toolCallId }) => {
+    inFlightTools.add(toolCallId);
+    if (stepCompleted && !compacting && !completedStepAbort && activeContext && !activeContext.isIdle()) {
+      completedStepAbort = true;
+      activeContext.abort();
+    }
+  });
   pi.on("tool_execution_end", ({ toolCallId }) => { inFlightTools.delete(toolCallId); });
   pi.on("message_end", ({ message }) => {
     if (message.role === "assistant") {
@@ -111,6 +127,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
   });
   pi.on("session_compact", () => {
     compacting = false;
+    compactionCount++;
   });
   pi.on("session_compact_failed", () => {
     compacting = false;
@@ -119,6 +136,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
     compacting = false;
     const wasCompletedStep = completedStepAbort;
     const wasPreemptSteer = preemptSteerAbort;
+    stepCompleted = false;
     completedStepAbort = false;
     preemptSteerAbort = false;
     inFlightTools.clear();
@@ -142,6 +160,8 @@ export default function serveIpc(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (_event, context) => {
     compacting = false;
+    stepCompleted = false;
+    activeContext = context;
     if (context.mode !== "tui" && context.mode !== "rpc") return;
     const configuredSocket = pi.getFlag(socketFlag);
     const configuredPort = pi.getFlag(portFlag);
@@ -197,6 +217,7 @@ export default function serveIpc(pi: ExtensionAPI): void {
             : null,
           idle: context.isIdle(),
           compacting,
+          compaction_events: compactionCount,
           active_tools: inFlightTools.size,
           last_editor_change_unix_ms: lastEditorChangeUnixMs,
         });
@@ -227,12 +248,21 @@ export default function serveIpc(pi: ExtensionAPI): void {
       }
       if (request.method === "POST" && request.url === "/complete-step") {
         let force = false;
+        let onStrayTool = false;
         try {
-          force = await readCompleteStepForce(request);
+          ({ force, onStrayTool } = await readCompleteStepRequest(request));
         } catch {
           force = false;
+          onStrayTool = false;
         }
-        if (compacting) {
+        if (onStrayTool) {
+          if (!context.isIdle()) stepCompleted = true;
+          sendJson(response, 200, {
+            armed: !context.isIdle(),
+            aborted_in_place: false,
+            compacting,
+          });
+        } else if (compacting) {
           sendJson(response, 200, { aborted_in_place: false, compacting: true });
         } else if (!context.isIdle() && (force || inFlightTools.size === 0)) {
           completedStepAbort = true;
@@ -331,15 +361,17 @@ async function readMessageRequest(request: IncomingMessage): Promise<MessageRequ
   return { message: value.message, mode: value.mode };
 }
 
-async function readCompleteStepForce(request: IncomingMessage): Promise<boolean> {
+async function readCompleteStepRequest(
+  request: IncomingMessage,
+): Promise<{ force: boolean; onStrayTool: boolean }> {
   const chunks: Buffer[] = [];
   for await (const chunk of request) {
     chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
-  if (!raw) return false;
-  const parsed = JSON.parse(raw) as { force?: unknown };
-  return parsed.force === true;
+  if (!raw) return { force: false, onStrayTool: false };
+  const parsed = JSON.parse(raw) as { force?: unknown; on_stray_tool?: unknown };
+  return { force: parsed.force === true, onStrayTool: parsed.on_stray_tool === true };
 }
 
 async function readPreemptRequest(request: IncomingMessage): Promise<PreemptRequest> {

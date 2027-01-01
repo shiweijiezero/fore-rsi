@@ -985,6 +985,14 @@ async def _dispatch_coordinator_event_turn(
             workflow.session_directory,
         )
     try:
+        with suppress(OSError, ValueError, sqlite3.Error):
+            await asyncio.to_thread(workflow.record_member_turn_usage, coordinator)
+        if rotation_notice := coordinator.coordinator_rotation_notice():
+            coordinator.deliver_inbox_message(
+                rotation_notice,
+                sender="workflow",
+                coalesce_key="coordinator_rotation_notice",
+            )
         submitted = await coordinator.request_submission(
             merge_prompts([user_hdr, step_body]),
             expected_tools,
@@ -1022,6 +1030,8 @@ async def _maybe_auto_rotate_idle_coordinator(
         and (time.monotonic() - recent_activity_at) < _AUTO_ROTATE_IDLE_SECONDS
     ):
         return
+    with suppress(OSError, ValueError, sqlite3.Error):
+        await asyncio.to_thread(workflow.record_member_turn_usage, coordinator)
     trigger = coordinator.evaluate_window_lifecycle_decision().reason
     if trigger is None:
         return

@@ -126,14 +126,10 @@ def resolve_delivery_mode(
 AGENT_STATE_METADATA_KEY = "forersi_state"
 AGENT_WAIT_TARGET_METADATA_KEY = "forersi_wait_target"
 LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
+DEFAULT_TURN_SAFETY_TIMEOUT_SECONDS = 7_200.0
 _HEADLESS_DAEMON_KEEPALIVE_SECONDS = 900.0
 _MAX_EPHEMERAL_FAILOVER_ATTEMPTS = 12
 _MIN_EPHEMERAL_BURST_BACKOFF_SECONDS = 1.0
-_LINGERING_TURN_POLL_SECONDS = 0.5
-_LINGERING_POST_REPLY_QUIESCENT_SECONDS = 1.5
-_LINGERING_NO_REPLY_WEDGED_SECONDS = 15.0
-_LINGERING_POST_INTERRUPT_SLEEP_SECONDS = 0.8
-_MAX_LINGERING_INTERRUPT_ATTEMPTS = 5
 PREEMPT_PROCESS_RECOVERY_NOTICE = (
     "Note: Your prior CLI process tree was terminated to deliver this urgent update. "
     "Any local background commands, watchers, or timers from that process were terminated "
@@ -200,6 +196,7 @@ def resolve_inactive_member_state(
 __all__ = [
     "AGENT_STATE_METADATA_KEY",
     "COMPLETED_WORKFLOW_TOKENS",
+    "DEFAULT_TURN_SAFETY_TIMEOUT_SECONDS",
     "LOOPBACK_MCP_TIMEOUT_SECONDS",
     "PAUSED_PANE_STATES",
     "PREEMPT_PROCESS_RECOVERY_NOTICE",
@@ -338,6 +335,8 @@ class AgentRuntime(ABC):
         self.on_model_selection_changed: Callable[[], None] | None = None
         self.on_auth_required_changed: Callable[[bool], None] | None = None
         self.on_entry_pane_activated: Callable[[], None] | None = None
+        self.on_compaction_completed: Callable[[], None] | None = None
+        self.on_prompt_usage_observed: Callable[[int], None] | None = None
         self.ephemeral_subagent_count: Callable[[], int] | None = None
         self.tool_mcp_host = tool_mcp_host
         self.playwright_mcp_url: str | None = None
@@ -368,10 +367,9 @@ class AgentRuntime(ABC):
         self.current_pane_wait_target = ""
         self.desired_pane_tool_calls = 0
         self.step_completed = False
-        self.step_completed_at: float | None = None
         self.last_stream_activity_at = 0.0
-        self.last_assistant_activity_at = 0.0
         self.step_completed_event = asyncio.Event()
+        self.post_completion_tool_event = asyncio.Event()
         self.last_headless_preview_at = 0.0
         self.headless_preview_dirty = False
         self.headless_preview_task: asyncio.Task[None] | None = None
@@ -1276,17 +1274,14 @@ class AgentRuntime(ABC):
     def reset_step_completion(self) -> None:
         """Clear post-submission turn-completion tracking at the start of a new workflow prompt."""
         self.step_completed = False
-        self.step_completed_at = None
         self.last_stream_activity_at = 0.0
-        self.last_assistant_activity_at = 0.0
         self.step_completed_event.clear()
+        self.post_completion_tool_event.clear()
 
     def record_stream_activity(self, *, assistant_output: bool = False) -> None:
         """Record arrival of a live output or tool-progress event from the native CLI runtime."""
-        now = time.monotonic()
-        self.last_stream_activity_at = now
-        if assistant_output:
-            self.last_assistant_activity_at = now
+        _ = assistant_output
+        self.last_stream_activity_at = time.monotonic()
         if (
             self.headless_active
             and self.turn_in_progress
@@ -1330,119 +1325,47 @@ class AgentRuntime(ABC):
         """Mark that all required workflow MCP submissions for the active step have been committed."""
         if not self.step_completed:
             self.step_completed = True
-            self.step_completed_at = time.monotonic()
             self.step_completed_event.set()
 
-    def has_active_foreground_work(self) -> bool:
-        """Return whether a foreground tool call is still executing inside the native CLI."""
-        return False
+    def notify_post_completion_tool_call(self) -> None:
+        """Signal that the native CLI emitted a new tool call after a single-exit step committed."""
+        if self.step_completed and not self.closed:
+            self.post_completion_tool_event.set()
 
-    def is_compacting(self) -> bool:
-        """Return whether the native CLI is actively executing context compaction."""
-        return False
+    def notify_compaction_completed(self) -> None:
+        """Notify listeners that the native CLI completed a context compaction event."""
+        if self.on_compaction_completed is not None and not self.closed:
+            self.on_compaction_completed()
 
-    async def refresh_foreground_work_state(self) -> None:
-        """Refresh cached foreground tool or compaction flags when polling a completed step."""
-
-    def latest_stream_activity(
-        self, *, started_wall: float, started_mono: float
-    ) -> tuple[float, float]:
-        """Return `(latest_any_activity, latest_transcript_or_assistant_activity)` monotonic timestamps."""
-        latest_any = self.last_stream_activity_at
-        latest_output = self.last_assistant_activity_at
-        if latest_any > 0.0:
-            return latest_any, latest_output
-        with suppress(OSError, RuntimeError, ValueError):
-            for path in self.conversation_files():
-                mtime = path.stat().st_mtime
-                if mtime >= started_wall - 1.0:
-                    mapped = started_mono + max(0.0, mtime - started_wall)
-                    latest_any = max(latest_any, mapped)
-                    if tail_has_closing_assistant_reply(path):
-                        latest_output = max(latest_output, mapped)
-        return latest_any, latest_output
+    def notify_prompt_usage(self, prompt_tokens: int) -> None:
+        """Notify listeners of an observed prompt-token watermark from a native stream frame."""
+        if prompt_tokens > 0 and self.on_prompt_usage_observed is not None and not self.closed:
+            self.on_prompt_usage_observed(prompt_tokens)
 
     async def interrupt_completed_turn(self, *, force: bool = False) -> None:
-        """Settle a lingering native turn in place once its single-exit workflow step committed.
+        """Interrupt a stray post-completion tool call in place without poisoning step completion.
 
-        When `force=False`, settles only once foreground tools have cleared; when `force=True`,
-        aborts post-exit runaway foreground tools while keeping non-error `completed_step` semantics
-        (never interrupting active context compaction).
+        Never interrupts active context compaction; implementations preserve non-error
+        `completed_step` semantics so the already-committed step settles cleanly.
         """
 
-    async def settle_lingering_completed_turn(self) -> None:
-        """Interrupt an orphaned native turn in place once a single-exit step commits.
+    async def watch_post_completion_tool_calls(self) -> None:
+        """Issue at most one clean interrupt if a new tool call starts after single-exit commit.
 
-        Normal turns finish naturally on their own (`wait_for_settle` wins first and cancels this
-        task). Only single-exit steps (`allow_multiple=False`) set `step_completed_event`. Once
-        committed, respects active context compaction, settles politely (`force=False`) when idle
-        after the closing reply or quiescent pause, and escalates to `force=True` if post-exit
-        foreground work lingers or polite interruption does not settle the turn.
+        By default sends zero interrupts so the native CLI finishes its closing text and settles
+        naturally. Only if the native runtime stream observes a stray new tool call emitted after
+        `self.step_completed` becomes `True` does this fire one non-destructive
+        `interrupt_completed_turn(force=True)` to stop runaway post-handoff work.
         """
-        started_wall = time.time()
-        started_mono = time.monotonic()
-        await self.step_completed_event.wait()
-        interrupt_attempts = 0
-        tracked_completed_at: float | None = None
-        while not self.closed:
-            await asyncio.sleep(_LINGERING_TURN_POLL_SECONDS)
-            completed_at = self.step_completed_at
-            if not self.step_completed or completed_at is None:
-                interrupt_attempts = 0
-                tracked_completed_at = None
-                await self.step_completed_event.wait()
-                continue
-            if tracked_completed_at != completed_at:
-                tracked_completed_at = completed_at
-                interrupt_attempts = 0
-            await self.refresh_foreground_work_state()
-            if self.is_compacting():
-                continue
-            now = time.monotonic()
-            has_foreground = self.has_active_foreground_work()
-            if has_foreground:
-                if (now - completed_at) < _LINGERING_NO_REPLY_WEDGED_SECONDS:
-                    continue
-                should_force = True
-            else:
-                if self.last_stream_activity_at > 0.0:
-                    latest_any = self.last_stream_activity_at
-                    latest_output = self.last_assistant_activity_at
-                else:
-                    latest_any, latest_output = await asyncio.to_thread(
-                        self.latest_stream_activity,
-                        started_wall=started_wall,
-                        started_mono=started_mono,
-                    )
-                post_reply_quiescent = (
-                    latest_output > completed_at + 0.1
-                    and (now - latest_any) >= _LINGERING_POST_REPLY_QUIESCENT_SECONDS
-                )
-                no_reply_wedged = (
-                    now - max(completed_at, latest_any)
-                ) >= _LINGERING_NO_REPLY_WEDGED_SECONDS
-                if not (post_reply_quiescent or no_reply_wedged):
-                    continue
-                should_force = interrupt_attempts >= 1
-            if interrupt_attempts >= _MAX_LINGERING_INTERRUPT_ATTEMPTS:
-                logger.warning(
-                    "{} lingering native turn did not settle after {} interrupt attempts; "
-                    "stopping in-place interrupt retries",
-                    self.session_display_name,
-                    interrupt_attempts,
-                )
-                return
-            interrupt_attempts += 1
-            logger.info(
-                "{} settling lingering native turn in place after completed step (attempt {}/{}, force={})",
-                self.session_display_name,
-                interrupt_attempts,
-                _MAX_LINGERING_INTERRUPT_ATTEMPTS,
-                should_force,
-            )
-            with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
-                await self.interrupt_completed_turn(force=should_force)
-            await asyncio.sleep(_LINGERING_POST_INTERRUPT_SLEEP_SECONDS)
+        await self.post_completion_tool_event.wait()
+        if self.closed or not self.step_completed:
+            return
+        logger.info(
+            "{} observed a new tool call after completed step; issuing one clean turn interrupt",
+            self.session_display_name,
+        )
+        with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
+            await self.interrupt_completed_turn(force=True)
 
     async def close(
         self,
@@ -3203,48 +3126,3 @@ def resolve_ephemeral_subagent_auth(
         auth_mode=auth_mode,
     )
     return key_entry, session_dir, effective_profile, key_overrides
-
-
-def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> bool:
-    """Return True when the latest message in JSONL transcript `path` is a tool-free assistant reply."""
-    with path.open("rb") as handle:
-        size = handle.seek(0, 2)
-        offset = max(0, size - max_bytes)
-        handle.seek(offset)
-        chunk = handle.read().decode("utf-8", errors="ignore")
-    lines = chunk.splitlines()
-    if offset > 0 and lines:
-        lines = lines[1:]
-    for raw in reversed(lines):
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            entry = json.loads(raw)
-        except ValueError:
-            continue
-        if not isinstance(entry, dict):
-            continue
-        msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
-        role = msg.get("role") or entry.get("type")
-        if role in ("user", "toolResult"):
-            return False
-        if role not in ("assistant", "agent"):
-            continue
-        content = msg.get("content")
-        if isinstance(content, str):
-            return bool(content.strip())
-        if isinstance(content, list):
-            if any(
-                isinstance(block, dict)
-                and block.get("type") in ("tool_use", "toolCall", "server_tool_use")
-                for block in content
-            ):
-                return False
-            return any(
-                (isinstance(block, str) and block.strip())
-                or (isinstance(block, dict) and str(block.get("text") or "").strip())
-                for block in content
-            )
-        return False
-    return False

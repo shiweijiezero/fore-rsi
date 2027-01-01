@@ -155,7 +155,6 @@ class AntigravityAgentRuntime(AgentRuntime):
     START_ACK_TIMEOUT_SECONDS = 60.0
     DISPATCH_READY_TIMEOUT_SECONDS = 150.0
     MCP_WARMUP_RETRY_INTERVAL_SECONDS = 20.0
-    BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS = 1800.0
 
     def __init__(
         self,
@@ -210,9 +209,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.workflow_turn_active = False
         self.awaiting_turn_start = False
         self.awaiting_start_deadline: float | None = None
-        self.background_wait_deadline: float | None = None
-        self.background_wait_started_wall = 0.0
-        self.background_wait_started_mono = 0.0
         self.subagents = AgySubagentCursor()
         self.completed_step_cancelled = False
         self.last_recorded_cost_usd: float | None = None
@@ -227,7 +223,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_in_flight_steps: set[str] = set()
         self.headless_stop_received = False
         self.headless_stop_error: str | None = None
-        self.headless_awaiting_background = False
         self.headless_steer_preempted = False
         self.abort_in_progress = False
         self.tui_preempt_cancelled = False
@@ -348,9 +343,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.awaiting_turn_start = False
             self.awaiting_start_deadline = None
             self.awaiting_background_tasks = False
-            self.background_wait_deadline = None
-            self.background_wait_started_wall = 0.0
-            self.background_wait_started_mono = 0.0
             self.subagents.pending_step_spawns = 0
             self.completed_step_cancelled = False
             self.failure = None
@@ -791,13 +783,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                     )
                     self.enqueue_prompt(delivered_message, "steer", sender)
                     if has_live_proc:
-                        self.headless_awaiting_background = False
                         self.headless_steer_preempted = True
                         preempt_proc = self.headless_process
                         preempt_job = self.headless_job
                     elif self.active_turn or self.awaiting_turn_start:
                         # Close pre-spawn race while `ensure_agy_headless_auth` or spawn is running.
-                        self.headless_awaiting_background = False
                         self.headless_steer_preempted = True
                     elif self.headless_runner_task is None or self.headless_runner_task.done():
                         self.awaiting_turn_start = True
@@ -868,7 +858,6 @@ class AntigravityAgentRuntime(AgentRuntime):
                     self.awaiting_turn_start = False
                     self.awaiting_start_deadline = None
                     self.awaiting_background_tasks = False
-                    self.background_wait_deadline = None
                     self.tui_preempt_cancelled = False
                     self.changed.notify_all()
 
@@ -1017,46 +1006,12 @@ class AntigravityAgentRuntime(AgentRuntime):
                         and not self.active_turn
                         and not self.has_ready_steers
                         and self.pending_input_count == 0
+                        and (self.step_completed or self.completed_step_cancelled)
                     ):
-                        if self.step_completed or self.completed_step_cancelled:
-                            self.awaiting_background_tasks = False
-                            self.background_wait_deadline = None
-                            self.workflow_turn_active = False
-                            self.completed_step_cancelled = False
-                            self.changed.notify_all()
-                        else:
-                            if self.background_wait_deadline is not None:
-                                _, _, child_mtime = self.subagents.inspect(
-                                    self.conversation_files(),
-                                    id_file=self.id_file,
-                                    include_child_mtime=True,
-                                )
-                                if (
-                                    child_mtime > 0.0
-                                    and child_mtime >= self.background_wait_started_wall - 1.0
-                                ):
-                                    child_mono = self.background_wait_started_mono + max(
-                                        0.0, child_mtime - self.background_wait_started_wall
-                                    )
-                                    self.background_wait_deadline = max(
-                                        self.background_wait_deadline,
-                                        child_mono + self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS,
-                                    )
-                            if (
-                                self.background_wait_deadline is not None
-                                and time.monotonic() >= self.background_wait_deadline
-                            ):
-                                self.awaiting_background_tasks = False
-                                self.background_wait_deadline = None
-                                self.workflow_turn_active = False
-                                self.completed_step_cancelled = False
-                                self.status_ready = False
-                                self.mcp_ready = False
-                                self.changed.notify_all()
-                                raise RuntimeError(
-                                    "Antigravity background task did not wake the workflow turn within "
-                                    f"{self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS:.0f}s."
-                                )
+                        self.awaiting_background_tasks = False
+                        self.workflow_turn_active = False
+                        self.completed_step_cancelled = False
+                        self.changed.notify_all()
                     if (
                         not self.has_ready_steers
                         and not self.has_pending_prompt
@@ -1083,11 +1038,6 @@ class AntigravityAgentRuntime(AgentRuntime):
                                 f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s."
                             )
                         timeout = min(0.5, remaining)
-                    elif (
-                        self.awaiting_background_tasks and self.background_wait_deadline is not None
-                    ):
-                        remaining = max(0.0, self.background_wait_deadline - time.monotonic())
-                        timeout = min(0.5, remaining)
                     elif self.idle_since is not None or self.error_since is not None:
                         timeout = 0.25
                     else:
@@ -1107,21 +1057,6 @@ class AntigravityAgentRuntime(AgentRuntime):
                 await asyncio.to_thread(self.snapshot_active_conversation)
 
         self._snapshot_task = asyncio.create_task(_run())
-
-    def has_active_foreground_work(self) -> bool:
-        """Return whether native `agy` is running an active invocation or foreground tool call."""
-        if self.headless_active:
-            return (
-                bool(self.headless_in_flight_steps)
-                or self.native_active_subagents() > 0
-                or (self.active_turn and not self.headless_stop_received)
-            )
-        sync_agy_status_from_disk(self)
-        return (
-            self.active_turn
-            or self.pending_input_count > 0
-            or self.agent_state in ACTIVE_TURN_STATES
-        )
 
     async def interrupt_completed_turn(self, *, force: bool = False) -> None:
         """Settle a completed `agy` turn once idle (or force-abort post-exit runaway foreground work)."""
@@ -1153,7 +1088,6 @@ class AntigravityAgentRuntime(AgentRuntime):
                     ):
                         self.active_turn = False
                         self.workflow_turn_active = False
-                        self.headless_awaiting_background = False
                         self.completed_step_cancelled = False
                     self.changed.notify_all()
             if process is not None and process.returncode is None:
@@ -1188,9 +1122,6 @@ class AntigravityAgentRuntime(AgentRuntime):
                 return
             if not force and self.agent_state in SETTLED_COMPOSER_STATES:
                 self.awaiting_background_tasks = False
-                self.background_wait_deadline = None
-                self.background_wait_started_wall = 0.0
-                self.background_wait_started_mono = 0.0
                 self.workflow_turn_active = False
                 self.completed_step_cancelled = False
                 self.changed.notify_all()
@@ -1225,9 +1156,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.awaiting_turn_start = False
             self.awaiting_start_deadline = None
             self.awaiting_background_tasks = False
-            self.background_wait_deadline = None
-            self.background_wait_started_wall = 0.0
-            self.background_wait_started_mono = 0.0
             self.subagents.pending_step_spawns = 0
             self.active_turn = False
             self.workflow_turn_active = False
@@ -1419,7 +1347,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             prompt = self.begin_prompt(mode)
             self.completed_step_cancelled = False
             self.awaiting_background_tasks = False
-            self.background_wait_deadline = None
             self.workflow_turn_active = True
             self.awaiting_turn_start = True
             if mode == "queue":

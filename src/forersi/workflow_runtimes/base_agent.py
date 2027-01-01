@@ -5,7 +5,6 @@
 
 import asyncio
 import inspect
-import os
 import random
 import sqlite3
 import time
@@ -17,13 +16,9 @@ from functools import wraps
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
-    Annotated,
     Any,
     ClassVar,
     Literal,
-    get_args,
-    get_origin,
-    get_type_hints,
     overload,
 )
 
@@ -47,6 +42,7 @@ from forersi.agent_runtimes.account_profiles import (
     release_member_session_oauth_lease,
 )
 from forersi.agent_runtimes.base_runtime import (
+    DEFAULT_TURN_SAFETY_TIMEOUT_SECONDS,
     PRESERVED_PAUSE_MEMBER_STATES,
     MessageDeliveryMode,
     PromptStartTimeout,
@@ -119,7 +115,6 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
 )
 from forersi.workflow_runtimes.monitoring.active_work import TurnActiveWorkTracker
 from forersi.workflow_runtimes.state_graph import (
-    MAX_PROGRESS_CONTINUATION_GRANTS,
     ExpectedToolCalls,
     InboxMessage,
     StepModelT,
@@ -240,13 +235,12 @@ class BaseAgent:
     mounts_session_knowledge: ClassVar[bool] = True
     enables_knowledge_search: ClassVar[bool] = False
     allows_team_messaging: ClassVar[bool] = True
-    turn_timeout_seconds: ClassVar[float | None] = None
+    turn_timeout_seconds: ClassVar[float | None] = DEFAULT_TURN_SAFETY_TIMEOUT_SECONDS
     turn_timeout_retry_limit: ClassVar[int] = 1
     turn_soft_wrapup_ratio: ClassVar[float | None] = None
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     POST_EXIT_SETTLE_GRACE_SECONDS: ClassVar[float] = 90.0
-    INFLIGHT_USAGE_REFRESH_SECONDS: ClassVar[float] = 8.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     CONTEXT_OVERFLOW_RECOVERY_LIMIT: ClassVar[int] = 2
     MIN_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 1.0
@@ -276,8 +270,6 @@ class BaseAgent:
         self._allocated_skill_names: tuple[str, ...] = agent_config.skills
         self._allocated_knowledge_names: tuple[str, ...] = agent_config.knowledge
         self.system_prompt: str | None = None
-        self._latest_requested_system_prompt: str | None = None
-        self._pending_system_prompt_delta: str | None = None
         self.model_verified = False
         self.state = AgentState.READY
         self.active_step_name: str | None = None
@@ -377,6 +369,8 @@ class BaseAgent:
         self.on_entry_activated: Callable[[], None] | None = None
         self._entry_handoff_in_flight = False
         self.agent_runtime.on_entry_pane_activated = self.promote_paused_entry_state
+        self.agent_runtime.on_compaction_completed = self._on_runtime_compaction_completed
+        self.agent_runtime.on_prompt_usage_observed = self._on_runtime_prompt_usage_observed
         self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
         if not workflow.storage_abandoned:
             init_turn_senders_ledger(
@@ -754,7 +748,6 @@ class BaseAgent:
         reanchor_triggered: bool,
         intent_context_block: str,
         is_fresh_turn1: bool = False,
-        omit_compaction_note: bool = False,
     ) -> str:
         """Assemble `message` with concise natural-language path pointers (never 10-24 KB dumps)."""
         composed = message
@@ -783,7 +776,7 @@ class BaseAgent:
                     compaction_events=self.observed_compaction_events,
                     compaction_reanchor_due=bool(reanchor_triggered),
                 )
-        if not pending_handoff and reanchor_triggered and not omit_compaction_note:
+        if not pending_handoff and reanchor_triggered:
             reanchor_note = build_agent_compaction_note(
                 self,
                 omit_inlined_intent=bool(intent_context_block),
@@ -1042,35 +1035,10 @@ class BaseAgent:
                             self,
                             node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                         )
-                    live_non_mcp_tools: int | None = None
-                    if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
-                        from forersi.agent_runtimes.usage.saved_transcript import (
-                            count_member_tool_breakdown,
-                        )
-
-                        with suppress(OSError, ValueError):
-                            live_steps, disk_non_mcp = await asyncio.to_thread(
-                                count_member_tool_breakdown,
-                                self.base_workflow.session_directory,
-                                self.workgroup.workgroup_name,
-                                self.agent_name,
-                                active_files=self.agent_runtime.conversation_files(),
-                            )
-                            self.agent_runtime.desired_pane_tool_calls = live_steps
-                            self.base_workflow.member_tool_call_counts[self.get_full_name()] = (
-                                live_steps
-                            )
-                            if live_steps > 0:
-                                live_non_mcp_tools = disk_non_mcp
-                    current_ws_sig = await asyncio.to_thread(
-                        self.active_workspace_progress_signature
-                    )
                     if post_turn_check is not None:
                         await post_turn_check()
                     loop_state.status = self.tool_submission_status(
                         max_attempts=loop_state.effective_limit,
-                        current_workspace_sig=current_ws_sig,
-                        current_non_mcp_tools=live_non_mcp_tools,
                     )
                     self.log_step_attempt(
                         expected,
@@ -1538,14 +1506,11 @@ class BaseAgent:
         previous_dispatched_intent_digest = self.last_dispatched_operator_intent_digest
         previous_dispatched_intent_blocks = self.last_dispatched_operator_intent_blocks
         previous_reanchored_events = self.last_reanchored_compaction_events
-        previous_system_prompt_delta = self._pending_system_prompt_delta
         pending: list[InboxMessage] = []
         reanchor_triggered = False
-        already_steered_inflight_compaction = False
         is_fresh_turn1 = False
         pending_handoff: str | None = None
         intent_context_block = ""
-        queued_prompt_delta: str | None = None
         mutated_queue_state = False
 
         try:
@@ -1567,8 +1532,6 @@ class BaseAgent:
                 self.agent_runtime.reset_step_completion()
             if expected_tool_calls is not None:
                 attempt_number = 1
-                idle_attempts = 1
-                continuation_grants = 0
                 preserved_tools: set[str] = set()
                 if (
                     previous_step_tool_calls is not None
@@ -1576,33 +1539,15 @@ class BaseAgent:
                 ):
                     if previous_step_tool_calls.outcome == "not_submitted":
                         attempt_number = previous_step_tool_calls.attempt_number + 1
-                        idle_attempts = previous_step_tool_calls.idle_attempts + 1
-                        continuation_grants = previous_step_tool_calls.continuation_grants
                         preserved_tools = set(previous_step_tool_calls.successful_tools)
                     elif previous_step_tool_calls.outcome == "interrupted":
                         attempt_number = previous_step_tool_calls.attempt_number
-                        idle_attempts = previous_step_tool_calls.idle_attempts
-                        continuation_grants = previous_step_tool_calls.continuation_grants
                         preserved_tools = set(previous_step_tool_calls.successful_tools)
-                baseline_non_mcp, baseline_ws_sig = await asyncio.to_thread(
-                    self._capture_tool_error_progress_snapshot
-                )
                 self.step_tool_calls = StepToolCalls(
                     expected_tool_calls,
                     attempt_number,
                     completion_check=completion_check,
                     successful_tools=preserved_tools,
-                    idle_attempts=idle_attempts,
-                    continuation_grants=continuation_grants,
-                    attempt_baseline_calls=self.observed_call_count,
-                    attempt_baseline_member_tools=max(
-                        0,
-                        self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0),
-                    ),
-                    attempt_baseline_non_mcp_tools=baseline_non_mcp,
-                    attempt_baseline_workspace_sig=baseline_ws_sig,
-                    attempt_baseline_conversation=self.observed_conversation_key,
-                    attempt_baseline_tools=len(preserved_tools),
                 )
             elif (
                 mode == "queue"
@@ -1660,12 +1605,6 @@ class BaseAgent:
                 reanchor_triggered = (
                     self.consume_compaction_notice()
                     or self.observed_compaction_events > self.last_reanchored_compaction_events
-                )
-                already_steered_inflight_compaction = (
-                    reanchor_triggered
-                    and self.observed_compaction_events > 0
-                    and self.last_inflight_reanchored_compaction_events
-                    >= self.observed_compaction_events
                 )
                 self.last_reanchored_compaction_events = self.observed_compaction_events
                 intent_session_dir = self.resolve_operator_intent_session_dir()
@@ -1739,10 +1678,6 @@ class BaseAgent:
                 self.last_dispatched_handoff = (
                     handoff_already_in_transcript or pending_handoff is not None
                 )
-                queued_prompt_delta, self._pending_system_prompt_delta = (
-                    self._pending_system_prompt_delta,
-                    None,
-                )
 
             composed = await asyncio.to_thread(
                 self.compose_operator_intent_and_reanchor,
@@ -1751,10 +1686,7 @@ class BaseAgent:
                 reanchor_triggered=reanchor_triggered,
                 intent_context_block=intent_context_block,
                 is_fresh_turn1=(is_fresh_turn1 and self.role_name != "Checker"),
-                omit_compaction_note=(mode == "queue" and already_steered_inflight_compaction),
             )
-            if queued_prompt_delta:
-                composed = f"{composed.rstrip()}\n\n{queued_prompt_delta.strip()}"
             resolved_sender = self.sender_label(sender)
             attribution_sender = resolved_sender
             attribution_step_text = message
@@ -1797,7 +1729,6 @@ class BaseAgent:
                     self.last_dispatched_handoff = previous_dispatched_handoff
                     self.last_dispatched_operator_intent_digest = previous_dispatched_intent_digest
                     self.last_dispatched_operator_intent_blocks = previous_dispatched_intent_blocks
-                    self._pending_system_prompt_delta = previous_system_prompt_delta
                     if reanchor_triggered and pending_handoff is None:
                         self.compaction_detected_since_last_step = True
                 if turn_permit_acquired:
@@ -1853,11 +1784,15 @@ class BaseAgent:
         _ = step, elapsed_seconds, timeout_seconds, diagnostic_path
 
     async def wait_for_settle(self, *, timeout_seconds: float | None = None) -> None:
-        """Wait for the active native turn to complete, enforcing any unattended wall-clock timeout."""
+        """Wait for the active native turn to complete, enforcing the unified safety-net timeout."""
         started = time.monotonic()
         effective_timeout = (
-            self.turn_timeout_seconds if timeout_seconds is None else timeout_seconds
+            timeout_seconds
+            if timeout_seconds is not None
+            else getattr(self.workflow_config, "turn_timeout_seconds", None)
         )
+        if effective_timeout is None:
+            effective_timeout = self.turn_timeout_seconds
         soft_wrapup_sent = False
         ephemeral_workflow_steers: set[str] = set()
 
@@ -1937,9 +1872,8 @@ class BaseAgent:
             )
 
         watcher = asyncio.create_task(log_pending_turn())
-        linger_settler = asyncio.create_task(self.agent_runtime.settle_lingering_completed_turn())
-        usage_refresher = asyncio.create_task(
-            self.stream_inflight_turn_usage(ephemeral_steers=ephemeral_workflow_steers)
+        stray_tool_watcher = asyncio.create_task(
+            self.agent_runtime.watch_post_completion_tool_calls()
         )
         soft_wrapup_task: asyncio.Task[None] | None = None
         if (
@@ -2037,7 +1971,7 @@ class BaseAgent:
                 await self.agent_runtime.wait_for_settle()
             settled_cleanly = True
         finally:
-            helpers: list[asyncio.Task[Any]] = [watcher, linger_settler, usage_refresher]
+            helpers: list[asyncio.Task[Any]] = [watcher, stray_tool_watcher]
             if soft_wrapup_task is not None:
                 helpers.append(soft_wrapup_task)
             for helper in helpers:
@@ -2112,123 +2046,6 @@ class BaseAgent:
         if self.state == AgentState.RUNNING:
             with suppress(*TURN_RUNTIME_EXCEPTIONS):
                 await self.set_state(self.idle_state)
-
-    async def stream_inflight_turn_usage(
-        self,
-        *,
-        ephemeral_steers: set[str] | None = None,
-    ) -> None:
-        """Refresh incremental token/USD billing, mid-turn compaction re-anchors, and 55% wrap-up steers."""
-        last_activity = 0.0
-        last_mtime = 0.0
-        last_inflight_compaction_count = max(
-            self.last_reanchored_compaction_events,
-            self.last_inflight_reanchored_compaction_events,
-        )
-        watermark_wrapup_steered = False
-        while not self.base_workflow.shutting_down:
-            await asyncio.sleep(self.INFLIGHT_USAGE_REFRESH_SECONDS)
-            current_activity = self.agent_runtime.last_stream_activity_at
-
-            def _latest_conv_mtime() -> float:
-                latest = 0.0
-                with suppress(OSError):
-                    for path in self.agent_runtime.conversation_files():
-                        latest = max(latest, path.stat().st_mtime)
-                return latest
-
-            current_mtime = await asyncio.to_thread(_latest_conv_mtime)
-            if current_activity <= last_activity and current_mtime <= last_mtime:
-                continue
-            last_activity = current_activity
-            last_mtime = current_mtime
-            with suppress(OSError, ValueError, sqlite3.Error):
-                await asyncio.to_thread(
-                    self.base_workflow.record_member_turn_usage,
-                    self,
-                    node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
-                )
-            if (
-                self.observed_compaction_events > last_inflight_compaction_count
-                and self.role_name != "Checker"
-                and not self.agent_runtime.step_completed
-            ):
-                last_inflight_compaction_count = self.observed_compaction_events
-                if (
-                    not self.agent_runtime.operator_chat_owned
-                    and self.agent_runtime.has_live_headless_process()
-                ):
-                    reanchor_notice = (
-                        await asyncio.to_thread(build_agent_compaction_note, self)
-                    ).strip()
-                    if reanchor_notice:
-                        if ephemeral_steers is not None:
-                            ephemeral_steers.add(reanchor_notice)
-                        if not self.base_workflow.storage_abandoned:
-                            await asyncio.to_thread(
-                                record_dispatched_turn_sender,
-                                self.base_workflow.session_directory,
-                                self.workgroup.workgroup_name,
-                                self.agent_name,
-                                reanchor_notice,
-                                "workflow",
-                            )
-                        with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                            await self.agent_runtime.send_message(
-                                reanchor_notice,
-                                mode="steer",
-                                sender="workflow",
-                                preempt_background_wait=False,
-                            )
-                            self.last_inflight_reanchored_compaction_events = (
-                                self.observed_compaction_events
-                            )
-                            self.last_reanchored_compaction_events = self.observed_compaction_events
-                            self.compaction_detected_since_last_step = False
-            if (
-                not watermark_wrapup_steered
-                and self.role_name != "Explorer"
-                and not self.agent_runtime.operator_chat_owned
-                and not self.agent_runtime.step_completed
-                and self.agent_runtime.has_live_headless_process()
-            ):
-                lifecycle = evaluate_window_lifecycle(
-                    compaction_events=self.observed_compaction_events,
-                    latest_prompt_tokens=self.last_observed_prompt_tokens,
-                    auto_compact_tokens=self.agent_runtime.effective_auto_compact_tokens(),
-                )
-                if lifecycle.should_recycle:
-                    watermark_wrapup_steered = True
-                    wrapup_msg = (
-                        "This conversation reached its context rotation threshold after repeated "
-                        "compactions. Finish your current verification check and submit the active "
-                        "review tool now."
-                        if self.role_name == "Checker"
-                        else (
-                            "This conversation reached its context rotation threshold after "
-                            "repeated compactions. Finish stabilizing your current probe or edit, "
-                            "update your seat register on disk if needed, and submit the active "
-                            "step tool now so we can continue cleanly in a fresh conversation window."
-                        )
-                    )
-                    if ephemeral_steers is not None:
-                        ephemeral_steers.add(wrapup_msg)
-                    if not self.base_workflow.storage_abandoned:
-                        await asyncio.to_thread(
-                            record_dispatched_turn_sender,
-                            self.base_workflow.session_directory,
-                            self.workgroup.workgroup_name,
-                            self.agent_name,
-                            wrapup_msg,
-                            "workflow",
-                        )
-                    with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                        await self.agent_runtime.send_message(
-                            wrapup_msg,
-                            mode="steer",
-                            sender="workflow",
-                            preempt_background_wait=False,
-                        )
 
     # ------------------------------------------------------------------
     # Out-of-band preemption and error recovery
@@ -2589,71 +2406,6 @@ class BaseAgent:
             self.agent_name,
             extra_files=self.agent_runtime.conversation_files(),
         )
-
-    def _capture_tool_error_progress_snapshot(self) -> tuple[int, str]:
-        """Capture `(non_mcp_native_tool_count, workspace_signature)` at a step boundary or `ToolError`."""
-        in_mem_tools = max(
-            0,
-            self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0),
-        )
-        non_mcp_tools = in_mem_tools
-        if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
-            from forersi.agent_runtimes.usage.saved_transcript import (
-                count_member_tool_breakdown,
-            )
-
-            with suppress(OSError, ValueError):
-                disk_total, disk_non_mcp = count_member_tool_breakdown(
-                    self.base_workflow.session_directory,
-                    self.workgroup.workgroup_name,
-                    self.agent_name,
-                    active_files=self.agent_runtime.conversation_files(),
-                )
-                if disk_total > 0:
-                    if disk_total > in_mem_tools:
-                        self.agent_runtime.desired_pane_tool_calls = disk_total
-                        self.base_workflow.member_tool_call_counts[self.get_full_name()] = (
-                            disk_total
-                        )
-                    non_mcp_tools = disk_non_mcp
-        return non_mcp_tools, self.active_workspace_progress_signature()
-
-    def active_workspace_progress_signature(self) -> str:
-        """Return a fast stat-only signature of the active bound candidate workspace (zero content hashing)."""
-        from forersi.workflow_runtimes.workspaces.provisioning import FINGERPRINT_SKIPPED_DIRS
-
-        bound_ids = tuple(nid for nid in self.resolved_active_work_node_ids() if nid)
-        if not bound_ids:
-            return ""
-        pool = getattr(self.base_workflow, "exploration_pool", None)
-        if pool is None:
-            return ""
-        parts: list[str] = []
-        for nid in bound_ids[:2]:
-            with suppress(OSError, ValueError, FileNotFoundError, sqlite3.Error):
-                item = pool.get(nid)
-                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                    ws_root = Path(item.code_workspace_path)
-                    file_count = 0
-                    total_bytes = 0
-                    max_mtime_ns = 0
-                    for dirpath, dirnames, filenames in os.walk(ws_root, followlinks=False):
-                        dirnames[:] = [
-                            d for d in dirnames if d != ".git" and d not in FINGERPRINT_SKIPPED_DIRS
-                        ]
-                        for fname in filenames:
-                            file_count += 1
-                            with suppress(OSError):
-                                st = os.lstat(os.path.join(dirpath, fname))
-                                total_bytes += st.st_size
-                                if st.st_mtime_ns > max_mtime_ns:
-                                    max_mtime_ns = st.st_mtime_ns
-                            if file_count >= 10_000:
-                                break
-                        if file_count >= 10_000:
-                            break
-                    parts.append(f"{nid}:{file_count}:{total_bytes}:{max_mtime_ns}")
-        return "|".join(parts)
 
     async def try_switch_quota_exhausted_account_in_place(self, reason: str) -> bool:
         """Cool the exhausted account bucket and switch `self` in place onto another healthy pool account.
@@ -3115,46 +2867,21 @@ class BaseAgent:
         self.agent_runtime.set_extra_directories(self.extra_accessible_directories())
 
     def update_system_prompt(self, system_prompt: str) -> None:
-        """Update `self.system_prompt` on fresh conversations; freeze prefix on resumed conversations.
+        """Freeze `system_prompt` permanently at conversation birth without diff-patching resumed runs.
 
-        Once a conversation is saved on disk (including on the first call after a cross-process
-        `forersi resume`), never overwrite its frozen system prompt prefix (`forersi-role.md` /
-        `.instructions.md`). Compare against the persisted disk prefix and route any additive
-        delta to the tail of the next queued message so cloud KV-cache prefix bytes stay intact.
+        On a brand-new conversation (`not has_saved_conversation()`), sets `self.system_prompt` and
+        `self.agent_runtime.system_prompt_text`. Once a conversation is saved on disk (including
+        across `forersi resume`), preserves the persisted prefix byte-for-byte without mutating it
+        or injecting line-set diff fragments into user prompts.
         """
-        if self._latest_requested_system_prompt == system_prompt and (
-            self.system_prompt == system_prompt or self.agent_runtime.has_saved_conversation()
-        ):
-            return
-        has_saved = self.agent_runtime.has_saved_conversation()
-        disk_prefix = (
-            self.agent_runtime.read_persisted_system_prompt_prefix()
-            if has_saved and self.system_prompt is None
-            else None
-        )
-        prior_requested = (
-            self._latest_requested_system_prompt or self.system_prompt or disk_prefix or ""
-        )
-        self._latest_requested_system_prompt = system_prompt
-        if has_saved and (
-            (self.system_prompt is not None and self.agent_runtime.system_prompt_text is not None)
-            or disk_prefix is not None
-        ):
-            if self.system_prompt is None and disk_prefix is not None:
-                self.system_prompt = disk_prefix
-            if self.agent_runtime.system_prompt_text is None and disk_prefix is not None:
-                self.agent_runtime.system_prompt_text = disk_prefix
-            old_lines = {ln.strip() for ln in prior_requested.splitlines() if ln.strip()}
-            added_lines = [
-                ln.rstrip()
-                for ln in system_prompt.splitlines()
-                if ln.strip() and ln.strip() not in old_lines
-            ]
-            if added_lines:
-                delta_body = "\n".join(added_lines[:80]).strip()
-                self._pending_system_prompt_delta = (
-                    f"Updated guidance for this session:\n{delta_body}"
-                )
+        if self.agent_runtime.has_saved_conversation():
+            if self.system_prompt is None or self.agent_runtime.system_prompt_text is None:
+                disk_prefix = self.agent_runtime.read_persisted_system_prompt_prefix()
+                frozen_prefix = disk_prefix if disk_prefix is not None else system_prompt
+                if self.system_prompt is None:
+                    self.system_prompt = frozen_prefix
+                if self.agent_runtime.system_prompt_text is None:
+                    self.agent_runtime.system_prompt_text = frozen_prefix
             return
         if (
             self.system_prompt == system_prompt
@@ -3378,6 +3105,22 @@ class BaseAgent:
             call_count=call_count,
             conversation_key=conversation_key,
         )
+
+    def _on_runtime_compaction_completed(self) -> None:
+        """Record an event-driven native compaction completion directly from the runtime stream."""
+        self.observe_turn_prompt_tokens(
+            0,
+            compaction_events=self.observed_compaction_events + 1,
+            conversation_key=self.observed_conversation_key or None,
+        )
+
+    def _on_runtime_prompt_usage_observed(self, prompt_tokens: int) -> None:
+        """Record an event-driven prompt-token watermark directly from a native stream frame."""
+        if prompt_tokens > 0:
+            self.observe_turn_prompt_tokens(
+                prompt_tokens,
+                conversation_key=self.observed_conversation_key or None,
+            )
 
     def ensure_model_verified_from_history(self) -> bool:
         """Return `self.model_verified`, hydrating from saved on-disk member usage across resumes first."""
@@ -3675,7 +3418,6 @@ class BaseAgent:
         self.last_dispatched_operator_intent_digest = ""
         self.delivered_operator_intent_blocks = ()
         self.last_dispatched_operator_intent_blocks = ()
-        self._pending_system_prompt_delta = None
         if not self.base_workflow.storage_abandoned:
             clear_operator_intent_delivery(
                 self.base_workflow.session_directory,
@@ -4015,140 +3757,23 @@ class BaseAgent:
         self,
         *,
         max_attempts: int,
-        current_workspace_sig: str = "",
-        current_non_mcp_tools: int | None = None,
     ) -> ToolSubmissionStatus:
-        """Evaluate and latch the tool-submission outcome after a native turn settles.
-
-        Resets `calls.idle_attempts` (up to `MAX_PROGRESS_CONTINUATION_GRANTS`) whenever an
-        attempt executed real native/MCP tool work or modified active workspace files relative to
-        its baseline without leaving an unrecovered trailing `ToolError`. An `unrecovered_tool_error`
-        clears only when a subsequent MCP call succeeds or when native tool calls or workspace
-        files advance strictly past the snapshot captured at the moment that error occurred.
-        """
+        """Evaluate and latch the tool-submission outcome after a native turn settles."""
         calls = self.step_tool_calls
         if calls is None:
             raise RuntimeError("The settled step did not declare its expected tool calls.")
         if calls.outcome is None or calls.outcome == "interrupted":
             if calls.is_step_complete():
                 calls.outcome = "submitted"
+            elif calls.attempt_number >= max_attempts:
+                calls.outcome = "exceed_limit_try"
             else:
-                same_or_fresh_conv = (
-                    not calls.attempt_baseline_conversation
-                    or not self.observed_conversation_key
-                    or self.observed_conversation_key == calls.attempt_baseline_conversation
-                )
-                baseline_calls = calls.attempt_baseline_calls if same_or_fresh_conv else 0
-                call_delta = max(0, self.observed_call_count - baseline_calls)
-                current_member_tools = max(
-                    0,
-                    self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0),
-                )
-                member_tool_delta = max(
-                    0,
-                    current_member_tools - calls.attempt_baseline_member_tools,
-                )
-                resolved_non_mcp = (
-                    current_member_tools
-                    if current_non_mcp_tools is None
-                    else max(0, current_non_mcp_tools)
-                )
-                mcp_progress = (
-                    calls.successful_mcp_calls_in_attempt > 0
-                    or len(calls.successful_tools) > calls.attempt_baseline_tools
-                )
-                workspace_changed = bool(
-                    calls.attempt_baseline_workspace_sig
-                    and current_workspace_sig
-                    and current_workspace_sig != calls.attempt_baseline_workspace_sig
-                )
-                if calls.unrecovered_tool_error is not None:
-                    post_error_native_tools = resolved_non_mcp > calls.error_snapshot_non_mcp_tools
-                    post_error_workspace_changed = bool(
-                        calls.error_snapshot_workspace_sig
-                        and current_workspace_sig
-                        and current_workspace_sig != calls.error_snapshot_workspace_sig
-                    )
-                    if post_error_native_tools or post_error_workspace_changed:
-                        calls.unrecovered_tool_error = None
-                made_tool_progress = (
-                    max_attempts >= 2
-                    and calls.unrecovered_tool_error is None
-                    and (
-                        call_delta >= 2
-                        or member_tool_delta >= 1
-                        or mcp_progress
-                        or workspace_changed
-                    )
-                )
-                if (
-                    made_tool_progress
-                    and calls.continuation_grants < MAX_PROGRESS_CONTINUATION_GRANTS
-                ):
-                    calls.continuation_grants += 1
-                    calls.idle_attempts = 0
-                    calls.outcome = "not_submitted"
-                elif calls.idle_attempts >= max_attempts:
-                    calls.outcome = "exceed_limit_try"
-                else:
-                    calls.outcome = "not_submitted"
+                calls.outcome = "not_submitted"
         return calls.outcome
 
-    def _build_interactive_compaction_reanchor_payload(self) -> str:
-        """Assemble concise natural-language disk pointers (`operator_intent.md`, heritage, register) for interactive `Coordinator`."""
-        intent_session_dir = self.resolve_operator_intent_session_dir()
-        _, current_digest, _, full_intent_text = read_operator_intent_snapshot(intent_session_dir)
-        intent_pointer = ""
-        if current_digest:
-            intent_pointer, _ = format_operator_intent_context_block(intent_session_dir)
-            self.last_dispatched_operator_intent_digest = current_digest
-            self.last_dispatched_operator_intent_blocks = read_operator_intent_block_signatures(
-                full_intent_text
-            )
-            self._commit_delivered_operator_intent()
-        compaction_note = build_agent_compaction_note(
-            self,
-            omit_inlined_intent=bool(intent_pointer),
-        ).strip()
-        return "\n\n".join(part for part in (intent_pointer, compaction_note) if part)
-
-    @staticmethod
-    def _tool_accepts_string_notice_keys(tool: AgentTool) -> bool:
-        """Return whether `tool`'s return annotation allows injecting extra string-valued notice keys."""
-        try:
-            return_ann: Any = inspect.signature(tool).return_annotation
-        except (TypeError, ValueError):
-            return_ann = getattr(tool, "__annotations__", {}).get("return", inspect.Signature.empty)
-        if isinstance(return_ann, str):
-            try:
-                hints = get_type_hints(tool, include_extras=True)
-                return_ann = hints.get("return", return_ann)
-            except Exception:
-                tool_globals = getattr(tool, "__globals__", None)
-                if isinstance(tool_globals, dict):
-                    with suppress(Exception):
-                        return_ann = eval(return_ann, tool_globals)
-        while get_origin(return_ann) is Annotated:
-            args = get_args(return_ann)
-            if not args:
-                break
-            return_ann = args[0]
-        if return_ann in (inspect.Signature.empty, Any, object, dict):
-            return True
-        if get_origin(return_ann) is dict:
-            args = get_args(return_ann)
-            if not args:
-                return True
-            if len(args) == 2:
-                key_type, val_type = args
-                return key_type in (str, Any, object) and val_type in (object, Any)
-        return False
-
     def observe_tool_submission(self, tool: AgentTool) -> AgentTool:
-        """Wrap `tool` to record accepted submissions and `ToolError` rejections per step attempt."""
+        """Wrap `tool` to record step submissions and errors, returning pure schema-faithful outputs."""
         from mcp.server.mcpserver.exceptions import ToolError
-
-        allows_notice_injection = self._tool_accepts_string_notice_keys(tool)
 
         @wraps(tool)
         async def observed(*args: object, **kwargs: object) -> Any:
@@ -4188,14 +3813,9 @@ class BaseAgent:
                         and step_tool_calls is self.active_step_calls
                         and step_tool_calls.outcome is None
                     ):
-                        err_non_mcp, err_ws_sig = await asyncio.to_thread(
-                            self._capture_tool_error_progress_snapshot
-                        )
                         err_pair = (tool.__name__, str(error))
                         step_tool_calls.tool_errors.append(err_pair)
                         step_tool_calls.unrecovered_tool_error = err_pair
-                        step_tool_calls.error_snapshot_non_mcp_tools = err_non_mcp
-                        step_tool_calls.error_snapshot_workspace_sig = err_ws_sig
                     raise
                 except Exception as error:
                     detail = f"{tool.__name__}: {type(error).__name__}: {error}"
@@ -4205,14 +3825,9 @@ class BaseAgent:
                         and step_tool_calls is self.active_step_calls
                         and step_tool_calls.outcome is None
                     ):
-                        err_non_mcp, err_ws_sig = await asyncio.to_thread(
-                            self._capture_tool_error_progress_snapshot
-                        )
                         err_pair = (tool.__name__, detail)
                         step_tool_calls.tool_errors.append(err_pair)
                         step_tool_calls.unrecovered_tool_error = err_pair
-                        step_tool_calls.error_snapshot_non_mcp_tools = err_non_mcp
-                        step_tool_calls.error_snapshot_workspace_sig = err_ws_sig
                     raise
                 finally:
                     self.sync_turn_active_work_bindings()
@@ -4249,71 +3864,12 @@ class BaseAgent:
                     result = await _invoke_and_record()
             else:
                 result = await _invoke_and_record()
-            folded_result = await asyncio.to_thread(
+            return await asyncio.to_thread(
                 _fold_mcp_result_recursive,
                 result,
                 log_directory=self.agent_runtime.tool_output_spill_directory(),
                 tool_name=tool.__name__,
             )
-            if (
-                is_exit_tool
-                and step_tool_calls is not None
-                and not step_tool_calls.expected.allow_multiple
-                and step_tool_calls.is_step_complete()
-                and allows_notice_injection
-                and isinstance(folded_result, dict)
-                and "step_exit_notice" not in folded_result
-            ):
-                folded_result = {
-                    **folded_result,
-                    "step_exit_notice": (
-                        f"Step `{step_tool_calls.expected.step}` has committed cleanly. "
-                        "End this turn immediately without further edits or commands; the next "
-                        "step prompt will arrive right away."
-                    ),
-                }
-            if (
-                self.agent_runtime.operator_chat_owned
-                and isinstance(folded_result, dict)
-                and tool.__name__ != "rotate_coordinator_session"
-            ):
-                with suppress(OSError, ValueError, sqlite3.Error):
-                    await asyncio.to_thread(self.base_workflow.record_member_turn_usage, self)
-                if allows_notice_injection:
-                    if (
-                        self.consume_compaction_notice()
-                        or self.observed_compaction_events > self.last_reanchored_compaction_events
-                    ):
-                        self.last_reanchored_compaction_events = self.observed_compaction_events
-                        reanchor_payload = await asyncio.to_thread(
-                            self._build_interactive_compaction_reanchor_payload
-                        )
-                        if reanchor_payload:
-                            folded_result = {
-                                **folded_result,
-                                "context_reanchor_notice": reanchor_payload,
-                            }
-                    rotation_reason = self.evaluate_window_lifecycle_decision().reason
-                    if rotation_reason is not None and not getattr(
-                        self, "operator_rotation_requested", False
-                    ):
-                        threshold_phrase = (
-                            "passed the 5-compaction ceiling"
-                            if rotation_reason.startswith("post_compaction_ceiling_exceeded")
-                            else "reached the post-4-compaction 55% context watermark"
-                        )
-                        folded_result = {
-                            **folded_result,
-                            "context_rotation_notice": (
-                                f"Heads-up: your Coordinator conversation has {threshold_phrase}. "
-                                "After answering the user's current request, ask naturally in one "
-                                "plain sentence whether they would like to refresh the Coordinator "
-                                "conversation now (preserving all verbatim user prompts, recent "
-                                "visible dialogue, and live ledgers), and call "
-                                "`rotate_coordinator_session` once they agree."
-                            ),
-                        }
-            return folded_result
 
         return observed
 
@@ -4342,14 +3898,13 @@ class BaseAgent:
         submitted = ", ".join(sorted(calls.successful_tools)) or "none"
         errors = "; ".join(f"{name}: {msg}" for name, msg in calls.tool_errors) or "none"
         logger.warning(
-            "{agent} step {step} {status} (attempt {attempt}, idle {idle}/{limit}, expected={expected}, "
+            "{agent} step {step} {status} (attempt {attempt}/{limit}, expected={expected}, "
             "submitted={submitted}, attempt_elapsed={attempt_elapsed:.1f}s, total_elapsed={total_elapsed:.1f}s, "
             "tool_errors={errors})",
             agent=self.get_full_name(),
             step=expected.step,
             status=status,
             attempt=calls.attempt_number,
-            idle=calls.idle_attempts,
             limit=limit,
             expected=", ".join(sorted(expected.tools)),
             submitted=submitted,
