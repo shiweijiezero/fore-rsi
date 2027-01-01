@@ -428,36 +428,6 @@ class Task:
         """Return cadence fields explicitly updated in `revision_number` via `update_runtime_preferences`."""
         return self._explicit_cadence_fields_by_revision.get(revision_number, frozenset())
 
-    def _clear_persisted_cadence_overrides(self, fields: Sequence[str]) -> None:
-        """Clear matching Watchdog `<field>_override` keys in `<session>/runtime/workflow/checkpoint.json`."""
-        if not fields:
-            return
-        ckpt_path = (
-            self.session_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-            / "checkpoint.json"
-        )
-        if not ckpt_path.is_file():
-            return
-        try:
-            raw = json.loads(ckpt_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            return
-        if not isinstance(raw, dict):
-            return
-        changed = False
-        for field_name in fields:
-            override_key = f"{field_name}_override"
-            if override_key in raw and raw[override_key] is not None:
-                raw[override_key] = None
-                changed = True
-        if changed:
-            try:
-                write_private_text(ckpt_path, json.dumps(raw, indent=2) + "\n")
-            except OSError as error:
-                logger.warning("Failed to clear cadence override in {}: {}", ckpt_path, error)
-
     # ------------------------------------------------------------------
     # Core lifecycle operations: publication, observation, and stop latch
     # ------------------------------------------------------------------
@@ -676,7 +646,6 @@ class Task:
                 self._explicit_cadence_fields_by_revision[revision.revision_number] = frozenset(
                     cadence_updated
                 )
-                self._clear_persisted_cadence_overrides(cadence_updated)
             if (
                 clear_stop_if_extended
                 and budget_extended

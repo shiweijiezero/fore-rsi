@@ -678,6 +678,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             current=current,
         )
         self.explorers.notify_direction_selection_limit_changed()
+        if self.explorers.unpark_faulted_slots():
+            self.ensure_worker_pool_capacity()
 
     def apply_watchdog_exploration_policy(
         self,
@@ -717,6 +719,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def on_coordinator_resumed(self) -> None:
         """Wake `Explorer` and `Experimenter` pools after `Coordinator.resume_workflow`."""
+        if self.explorers.unpark_faulted_slots():
+            self.ensure_worker_pool_capacity()
         self.explorers.wake_all()
         self.experiments.notify_queue()
 
@@ -1795,6 +1799,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             required_role_names=self.required_team_role_names,
         )
         if updated_quotas:
+            self.explorers.unpark_faulted_slots()
             self.ensure_worker_pool_capacity()
             if rev := self.task.current_task:
                 await self.checker_sidecar.ensure_ready_if_enabled(rev)

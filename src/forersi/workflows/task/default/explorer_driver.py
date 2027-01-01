@@ -1259,6 +1259,16 @@ class ExplorerPoolDriver:
     def clear_slot_tasks(self) -> None:
         self._slot_tasks.clear()
 
+    def unpark_faulted_slots(self) -> int:
+        """Reset fault-parked Explorer slots and isolation counters after recovery or quota changes."""
+        unparked = 0
+        for slot in self.slots:
+            if slot.fault_parked:
+                slot.fault_parked = False
+                unparked += 1
+            slot.consecutive_local_isolations = 0
+        return unparked
+
     def wake_all(self) -> None:
         """Wake waiting `ExplorerSlot` coroutines and direction-selection waiters safely across threads."""
 
@@ -1602,7 +1612,14 @@ class ExplorerPoolDriver:
 
         if eid == BASELINE_ID:
             if isolations >= _MAX_CONSECUTIVE_BASELINE_ISOLATIONS:
-                await _te.isolate_local_worker_fault(agent, reason=isolation_reason)
+                if agent.agent_name in agent.workgroup.agents:
+                    await agent.workgroup.discard_member(
+                        agent,
+                        forget_saved_name=False,
+                        record_retired=True,
+                    )
+                else:
+                    await _te.isolate_local_worker_fault(agent, reason=isolation_reason)
                 if slot.agent is agent:
                     slot.agent = None
                 wf.request_watchdog_review(
@@ -1665,7 +1682,14 @@ class ExplorerPoolDriver:
 
         if isolations >= _MAX_CONSECUTIVE_SLOT_ISOLATIONS:
             slot.fault_parked = True
-            await _te.isolate_local_worker_fault(agent, reason=isolation_reason)
+            if agent.agent_name in agent.workgroup.agents:
+                await agent.workgroup.discard_member(
+                    agent,
+                    forget_saved_name=False,
+                    record_retired=True,
+                )
+            else:
+                await _te.isolate_local_worker_fault(agent, reason=isolation_reason)
             if slot.agent is agent:
                 slot.agent = None
             wf.request_watchdog_review(
