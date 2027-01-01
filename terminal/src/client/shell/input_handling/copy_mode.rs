@@ -310,7 +310,6 @@ impl ClientShellState {
         if self.mode != ClientShellMode::Copy
             || self.overlay.is_some()
             || self.popup_terminal_id.is_some()
-            || self.popup_pending
         {
             return false;
         }

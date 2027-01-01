@@ -6,7 +6,6 @@ use tracing::warn;
 
 use super::Config;
 use crate::input::TerminalKey;
-use crate::popup_size::PopupSize;
 
 pub type KeyCombo = (KeyCode, KeyModifiers);
 
@@ -106,53 +105,6 @@ impl BindingConfig {
         }
         labels
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum CommandKeybindType {
-    #[default]
-    Shell,
-    Pane,
-    Popup,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct CommandKeybindConfig {
-    /// Key that runs a command. Use `prefix+g` for prefix mode or a modified chord for direct mode.
-    pub key: BindingConfig,
-    /// Command executed either in the background shell or inside a pane.
-    pub command: String,
-    /// Command execution mode. Default: "shell".
-    #[serde(rename = "type")]
-    pub action_type: CommandKeybindType,
-    /// Optional user-defined description for this custom command.
-    pub description: Option<String>,
-    /// Optional popup width as cells or a percentage string when type = "popup".
-    pub width: Option<PopupSize>,
-    /// Optional popup height as cells or a percentage string when type = "popup".
-    pub height: Option<PopupSize>,
-}
-
-impl Default for CommandKeybindConfig {
-    fn default() -> Self {
-        Self {
-            key: BindingConfig::empty(),
-            command: String::new(),
-            action_type: CommandKeybindType::Shell,
-            description: None,
-            width: None,
-            height: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CustomCommandAction {
-    Shell,
-    Pane,
-    Popup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,17 +275,6 @@ impl IndexedKeybind {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct CustomCommandKeybind {
-    pub bindings: ActionKeybinds,
-    pub label: String,
-    pub command: String,
-    pub action: CustomCommandAction,
-    pub description: Option<String>,
-    pub width: Option<PopupSize>,
-    pub height: Option<PopupSize>,
-}
-
 /// Parsed keybinds for Herdr actions.
 #[derive(Debug, Clone)]
 pub struct NavigateKeybinds {
@@ -352,9 +293,6 @@ pub struct Keybinds {
     pub help: ActionKeybinds,
     pub settings: ActionKeybinds,
     pub new_workspace: ActionKeybinds,
-    pub new_worktree: ActionKeybinds,
-    pub open_worktree: ActionKeybinds,
-    pub remove_worktree: ActionKeybinds,
     pub rename_workspace: ActionKeybinds,
     pub close_workspace: ActionKeybinds,
     pub workspace_picker: ActionKeybinds,
@@ -401,7 +339,6 @@ pub struct Keybinds {
     pub resize_pane_up: ActionKeybinds,
     pub resize_pane_right: ActionKeybinds,
     pub toggle_sidebar: ActionKeybinds,
-    pub custom_commands: Vec<CustomCommandKeybind>,
 }
 
 impl Default for Keybinds {
@@ -535,9 +472,6 @@ impl Config {
             help: empty_action!(),
             settings: empty_action!(),
             new_workspace: empty_action!(),
-            new_worktree: empty_action!(),
-            open_worktree: empty_action!(),
-            remove_worktree: empty_action!(),
             rename_workspace: empty_action!(),
             close_workspace: empty_action!(),
             workspace_picker: empty_action!(),
@@ -584,7 +518,6 @@ impl Config {
             resize_pane_up: empty_action!(),
             resize_pane_right: empty_action!(),
             toggle_sidebar: empty_action!(),
-            custom_commands: Vec::new(),
         };
 
         macro_rules! field_source {
@@ -664,9 +597,6 @@ impl Config {
             apply_action!(keybinds.help, help, source);
             apply_action!(keybinds.settings, settings, source);
             apply_action!(keybinds.new_workspace, new_workspace, source);
-            apply_action!(keybinds.new_worktree, new_worktree, source);
-            apply_action!(keybinds.open_worktree, open_worktree, source);
-            apply_action!(keybinds.remove_worktree, remove_worktree, source);
             apply_action!(keybinds.rename_workspace, rename_workspace, source);
             apply_action!(keybinds.close_workspace, close_workspace, source);
             apply_action!(keybinds.workspace_picker, workspace_picker, source);
@@ -759,15 +689,6 @@ impl Config {
                     source,
                 );
             }
-
-            if source == BindingSource::User {
-                append_custom_command_bindings(
-                    self,
-                    &mut keybinds,
-                    &mut registry,
-                    &mut diagnostics,
-                );
-            }
         }
 
         (prefix_diag, prefix, diagnostics, keybinds)
@@ -793,64 +714,6 @@ fn reserve_navigate_runtime_keys(registry: &mut BindingRegistry) {
             "navigate reserved keys",
             BindingSource::Default,
         );
-    }
-}
-
-fn append_custom_command_bindings(
-    config: &Config,
-    keybinds: &mut Keybinds,
-    registry: &mut BindingRegistry,
-    diagnostics: &mut Vec<String>,
-) {
-    for (index, command) in config.keys.command.iter().enumerate() {
-        let key_field = format!("keys.command[{index}].key");
-        let command_field = format!("keys.command[{index}].command");
-
-        if command.command.trim().is_empty() {
-            let diag = format!("empty custom command: {command_field}; disabling custom command");
-            warn!(message = %diag, "config diagnostic");
-            diagnostics.push(diag);
-            continue;
-        }
-
-        let bindings = parse_action_bindings(
-            &key_field,
-            &command.key,
-            registry,
-            diagnostics,
-            BindingSource::User,
-        );
-        if bindings.bindings.is_empty() {
-            continue;
-        }
-
-        let action = match command.action_type {
-            CommandKeybindType::Shell => CustomCommandAction::Shell,
-            CommandKeybindType::Pane => CustomCommandAction::Pane,
-            CommandKeybindType::Popup => CustomCommandAction::Popup,
-        };
-        let (width, height) = if action == CustomCommandAction::Popup {
-            (command.width, command.height)
-        } else {
-            if command.width.is_some() || command.height.is_some() {
-                let diag = format!(
-                    "popup size on non-popup custom command: keys.command[{index}]; ignoring width and height"
-                );
-                warn!(message = %diag, "config diagnostic");
-                diagnostics.push(diag);
-            }
-            (None, None)
-        };
-        let label = bindings.label().unwrap_or_else(|| "unset".to_string());
-        keybinds.custom_commands.push(CustomCommandKeybind {
-            bindings,
-            label,
-            command: command.command.clone(),
-            action,
-            description: command.description.clone(),
-            width,
-            height,
-        });
     }
 }
 
@@ -1661,18 +1524,6 @@ next_tab = "prefix+n"
     }
 
     #[test]
-    fn new_worktree_defaults_to_prefix_shift_g() {
-        let kb = Config::default().keybinds();
-        assert_eq!(
-            binding_triggers(&kb.new_worktree),
-            vec![BindingTrigger::Prefix((
-                KeyCode::Char('g'),
-                KeyModifiers::SHIFT
-            ))]
-        );
-    }
-
-    #[test]
     fn goto_defaults_to_prefix_g() {
         let kb = Config::default().keybinds();
         assert_eq!(
@@ -1682,13 +1533,6 @@ next_tab = "prefix+n"
                 KeyModifiers::empty()
             ))]
         );
-    }
-
-    #[test]
-    fn open_and_remove_worktree_keybinds_are_unset_by_default() {
-        let kb = Config::default().keybinds();
-        assert!(kb.open_worktree.bindings.is_empty());
-        assert!(kb.remove_worktree.bindings.is_empty());
     }
 
     #[test]
@@ -2143,10 +1987,6 @@ navigate_workspace_up = ["esc", "alt+esc", "enter", "1", "tab", "shift+tab", "le
             r#"
 [keys]
 navigate_workspace_down = ["n", "f"]
-
-[[keys.command]]
-key = "prefix+f"
-command = "echo hi"
 "#,
         )
         .unwrap();
@@ -2161,10 +2001,8 @@ command = "echo hi"
             .navigate
             .workspace_down
             .matches_direct_key(&TerminalKey::new(KeyCode::Char('f'), KeyModifiers::empty())));
-        assert!(!keybinds.custom_commands.is_empty());
         assert!(!diagnostics.iter().any(|diag| {
-            diag.contains("disabled keys.navigate_workspace_down")
-                && (diag.contains("keys.next_tab") || diag.contains("keys.command"))
+            diag.contains("disabled keys.navigate_workspace_down") && diag.contains("keys.next_tab")
         }));
     }
 
@@ -2207,67 +2045,6 @@ navigate_workspace_down = "ctrl+a"
         }));
         assert!(diagnostics.iter().any(|diag| {
             diag.contains("kept keys.prefix") && diag.contains("keys.navigate_workspace_down")
-        }));
-    }
-
-    #[test]
-    fn custom_command_prefix_rhs_equal_to_configured_prefix_is_rejected() {
-        let config: Config = toml::from_str(
-            r#"
-[keys]
-prefix = "ctrl+b"
-
-[[keys.command]]
-key = "prefix+ctrl+b"
-command = "echo no"
-"#,
-        )
-        .unwrap();
-        let diagnostics = config.collect_diagnostics();
-        assert!(config.keybinds().custom_commands.is_empty());
-        assert!(diagnostics.iter().any(|diag| {
-            diag.contains("reserved keybinding") && diag.contains("keys.command[0].key")
-        }));
-    }
-
-    #[test]
-    fn direct_custom_printable_binding_is_rejected_as_unsafe() {
-        let config: Config = toml::from_str(
-            r#"
-[keys]
-
-[[keys.command]]
-key = "g"
-command = "echo no"
-"#,
-        )
-        .unwrap();
-        let diagnostics = config.collect_diagnostics();
-        assert!(config.keybinds().custom_commands.is_empty());
-        assert!(diagnostics.iter().any(|diag| {
-            diag.contains("unsafe direct keybinding") && diag.contains("keys.command[0].key")
-        }));
-    }
-
-    #[test]
-    fn direct_custom_binding_conflicting_with_builtin_is_disabled() {
-        let config: Config = toml::from_str(
-            r#"
-[keys]
-new_tab = "ctrl+alt+g"
-
-[[keys.command]]
-key = "ctrl+alt+g"
-command = "echo no"
-"#,
-        )
-        .unwrap();
-        let diagnostics = config.collect_diagnostics();
-        let keybinds = config.keybinds();
-        assert!(!keybinds.new_tab.bindings.is_empty());
-        assert!(keybinds.custom_commands.is_empty());
-        assert!(diagnostics.iter().any(|diag| {
-            diag.contains("kept keys.new_tab") && diag.contains("disabled keys.command[0].key")
         }));
     }
 
@@ -2501,74 +2278,5 @@ swap_pane_right = "prefix+shift+l"
             diag.contains("kept keys.previous_workspace")
                 && diag.contains("disabled keys.swap_pane_right")
         }));
-    }
-
-    #[test]
-    fn custom_command_with_description_parses() {
-        let config: Config = toml::from_str(
-            r#"
-[[keys.command]]
-key = "prefix+y"
-command = "echo hello"
-description = "say hello"
-"#,
-        )
-        .unwrap();
-        let keybinds = config.keybinds();
-        assert_eq!(keybinds.custom_commands.len(), 1);
-        assert_eq!(
-            keybinds.custom_commands[0].description,
-            Some("say hello".to_string())
-        );
-    }
-
-    #[test]
-    fn custom_popup_command_parses() {
-        let config: Config = toml::from_str(
-            r#"
-[[keys.command]]
-key = "prefix+g"
-command = "lazygit"
-type = "popup"
-width = 90
-height = "80%"
-"#,
-        )
-        .unwrap();
-        let keybinds = config.keybinds();
-        assert_eq!(keybinds.custom_commands.len(), 1);
-        assert_eq!(
-            keybinds.custom_commands[0].action,
-            CustomCommandAction::Popup
-        );
-        assert_eq!(
-            keybinds.custom_commands[0].width,
-            Some(PopupSize::Cells(90))
-        );
-        assert_eq!(
-            keybinds.custom_commands[0].height,
-            Some(PopupSize::Percent(80))
-        );
-    }
-
-    #[test]
-    fn non_popup_custom_command_ignores_popup_size_with_diagnostic() {
-        let config: Config = toml::from_str(
-            r#"
-[[keys.command]]
-key = "prefix+g"
-command = "lazygit"
-type = "pane"
-width = "80%"
-"#,
-        )
-        .unwrap();
-
-        let keybinds = config.keybinds();
-        assert_eq!(keybinds.custom_commands[0].width, None);
-        assert!(config
-            .collect_diagnostics()
-            .iter()
-            .any(|diag| diag.contains("popup size on non-popup custom command")));
     }
 }

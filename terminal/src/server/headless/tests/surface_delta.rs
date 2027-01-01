@@ -98,58 +98,6 @@ async fn surface_delta_reconstructs_metadata_text_and_hyperlinks() {
 }
 
 #[tokio::test]
-async fn surface_delta_updates_global_popup_without_affecting_legacy_peer() {
-    let mut server = test_headless_server();
-    let mut workspace = crate::workspace::Workspace::test_new("popup-delta");
-    let pane_id = workspace.focused_pane_id().expect("focused pane");
-    workspace.insert_test_runtime(
-        pane_id,
-        crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 23, b"base"),
-    );
-    server.app.state.workspaces = vec![workspace];
-    server.app.state.active = Some(0);
-    server.app.state.selected = 0;
-    server.app.state.mode = crate::app::Mode::Terminal;
-    let popup_runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(40, 12, b"POPUP");
-    let (_, popup_terminal_id) = server.app.install_test_popup_runtime(popup_runtime);
-
-    let (_delta_control, delta_render) = connect_matching_test_shell(&mut server, 1);
-    let (_legacy_control, legacy_render) = connect_matching_test_shell(&mut server, 2);
-    enable_delta(&mut server, 1);
-    server.render_and_stream();
-    let (initial_bytes, initial_message) = receive_message(&delta_render);
-    let (_, _legacy_initial) = receive_message(&legacy_render);
-    let mut decoder = protocol::surface_reuse::Decoder::new(true, false);
-    let _ = decode_surface_message(&mut decoder, initial_message);
-
-    server
-        .app
-        .terminal_runtimes
-        .get(&popup_terminal_id)
-        .expect("popup runtime")
-        .test_process_pty_bytes(b"\rPOPUP updated");
-    server.clients.get_mut(&1).unwrap().request_recompute();
-    server.render_and_stream();
-
-    let (delta_bytes, delta_message) = receive_message(&delta_render);
-    assert!(delta_bytes.len() * 4 < initial_bytes.len());
-    assert!(matches!(
-        &delta_message,
-        ServerMessage::EndpointControl { kind, .. }
-            if kind == protocol::surface_delta::MESSAGE_KIND
-    ));
-    let decoded = decode_surface_message(&mut decoder, delta_message);
-    assert!(decoded
-        .popup
-        .as_ref()
-        .is_some_and(|popup| frame_text(&popup.frame).contains("POPUP updated")));
-
-    let (_, legacy_message) = receive_message(&legacy_render);
-    assert!(matches!(legacy_message, ServerMessage::PaneSurface(_)));
-    shutdown_test_runtimes(&mut server);
-}
-
-#[tokio::test]
 async fn surface_delta_preserves_graphics_baseline_through_queue_recovery() {
     let (mut server, _control_rx, render_rx, pane_id) =
         retained_test_server_with_control(b"text before image");

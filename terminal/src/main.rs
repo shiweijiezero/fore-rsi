@@ -32,7 +32,6 @@ mod pane;
 use ghostty_vt::pane_graphics_files;
 mod persist;
 mod platform;
-mod popup_size;
 mod protocol;
 mod pty;
 mod server;
@@ -130,9 +129,6 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # workspace_picker = "prefix+w"
 # goto = "prefix+g"
 # new_workspace = "prefix+shift+n"
-# new_worktree = "prefix+shift+g"
-# open_worktree = ""    # optional, unset by default
-# remove_worktree = ""  # optional, unset by default; opens confirmation
 # rename_workspace = "prefix+shift+w"
 # close_workspace = "prefix+shift+d"
 # previous_workspace = "" # optional, unset by default
@@ -322,27 +318,6 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Accepts: hex (#89b4fa), named colors (cyan, blue, magenta), or rgb(r,g,b)
 # accent = "cyan"
 
-# Expanded agent rows. Built-ins are state_icon, state_text, machine, workspace, tab,
-# pane, agent, terminal_title, and terminal_title_stripped.
-# Custom values reported through pane metadata use a $name token.
-# A token occurrence may be styled with { token = "workspace", fg = "#89b4fa", bold = true, dim = false }.
-# Omitted style fields preserve the contextual default.
-# [ui.sidebar.agents]
-# Blank rows between agent entries. Set to 1 to restore the previous spacing.
-# row_gap = 0
-# rows = [["state_icon", "machine", "workspace", "tab"], ["agent"]]
-# Optional canonical agent IDs replace the default rows for matching agents.
-# [ui.sidebar.agents.rows_by_agent]
-# claude = [["state_icon", "machine", "workspace", "tab"], ["terminal_title_stripped"], ["agent"]]
-
-# Expanded space rows. Built-ins are state_icon, state_text, workspace, branch, and git_status.
-# Custom values reported through workspace metadata use a $name token, for example $jj_status.
-# Inline token styles accept strict #RGB/#RRGGBB foregrounds plus bold and dim booleans.
-# [ui.sidebar.spaces]
-# Blank rows between space entries. Set to 1 to restore the previous spacing.
-# row_gap = 0
-# rows = [["state_icon", "workspace"], ["branch", "git_status"]]
-
 # Background notification popup delivery
 [ui.toast]
 # off = disable pop-up notifications
@@ -492,10 +467,6 @@ fn main() -> io::Result<()> {
             std::process::exit(2);
         }
     };
-    #[cfg(windows)]
-    if let Some(result) = platform::maybe_activate_desktop_notification(&raw_args) {
-        return result;
-    }
     let args = match session::configure_from_args(&raw_args) {
         Ok(args) => args,
         Err(err) => {
@@ -566,7 +537,6 @@ fn main() -> io::Result<()> {
         println!("Usage: herdr [options]");
         println!("       herdr --session <name> [options]");
         println!("       herdr session attach <name>");
-        println!("       herdr completion <shell>");
         println!("       herdr server stop");
         println!("       herdr server reload-config");
         println!("       herdr api snapshot");
@@ -585,7 +555,6 @@ fn main() -> io::Result<()> {
                 "herdr status [server|client]",
                 "Show local client and running server status",
             ),
-            ("herdr completion zsh", "Generate shell completions for zsh"),
             (
                 "herdr server stop",
                 "Stop the running server via the API socket",
@@ -711,9 +680,9 @@ mod tests {
         assert_eq!(DEFAULT_CONFIG.matches(accent_marker).count(), 1);
 
         let accent = DEFAULT_CONFIG.find(accent_marker).unwrap();
-        let sidebar = DEFAULT_CONFIG.find("# [ui.sidebar.agents]").unwrap();
+        let toast = DEFAULT_CONFIG.find("[ui.toast]").unwrap();
 
-        assert!(accent < sidebar);
+        assert!(accent < toast);
     }
 
     #[test]

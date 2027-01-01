@@ -13,9 +13,8 @@ use super::{
 };
 
 pub(crate) use super::unix_common::{
-    configure_status_command, hostname, local_datetime, shutdown_client_stream,
-    status_commands_supported, wait_client_stream_readable, write_client_stream,
-    ClientStreamReader, StatusCommandGuard,
+    hostname, shutdown_client_stream, wait_client_stream_readable, write_client_stream,
+    ClientStreamReader,
 };
 
 mod bootstrap;
@@ -23,8 +22,6 @@ pub(crate) use bootstrap::{configure_server_daemon_context, prepare_server_proce
 
 mod shutdown;
 pub(crate) use shutdown::monitor_host_shutdown;
-mod power;
-pub(crate) use power::monitor_host_power;
 
 mod launchd_spawn;
 pub(crate) use launchd_spawn::{leave_launchd_job, spawn_launchd_job};
@@ -128,23 +125,6 @@ pub(crate) fn should_draw_host_cursor_by_default() -> bool {
 
 pub(crate) fn should_query_host_terminal_palette() -> bool {
     true
-}
-
-fn raw_command_argv(command: &str, flag: &str) -> Vec<std::ffi::OsString> {
-    vec!["/bin/sh".into(), flag.into(), command.into()]
-}
-
-pub(crate) fn detached_custom_command_process_platform(command: &str) -> std::process::Command {
-    let argv = raw_command_argv(command, "-lc");
-    let mut command = std::process::Command::new(&argv[0]);
-    command.args(&argv[1..]);
-    command
-}
-
-pub(crate) fn pane_custom_command_pty_builder_platform(
-    command: &str,
-) -> portable_pty::CommandBuilder {
-    portable_pty::CommandBuilder::from_argv(raw_command_argv(command, "-c"))
 }
 
 pub(crate) fn scrollback_editor_argv(path: &Path) -> std::io::Result<Vec<String>> {
@@ -637,33 +617,83 @@ pub fn open_url(url: &str) -> std::io::Result<Option<std::process::Child>> {
 }
 
 pub fn read_clipboard_image() -> Option<ClipboardImage> {
-    let path = std::env::temp_dir().join(format!(
-        "herdr-clipboard-image-{}-{}.png",
-        std::process::id(),
-        unique_timestamp_nanos()
-    ));
-    let script = format!(
-        "set png_data to (the clipboard as «class PNGf»)\nset fp to open for access POSIX file \"{}\" with write permission\nwrite png_data to fp\nclose access fp",
-        path.display()
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_CLIPBOARD_ID: AtomicU64 = AtomicU64::new(0);
+    const SCRIPT: &str = concat!(
+        "on run argv\n",
+        "set target_path to item 1 of argv\n",
+        "set png_data to (the clipboard as «class PNGf»)\n",
+        "set fp to open for access POSIX file target_path with write permission\n",
+        "try\n",
+        "set eof of fp to 0\n",
+        "write png_data to fp\n",
+        "close access fp\n",
+        "on error errMsg\n",
+        "try\n",
+        "close access fp\n",
+        "end try\n",
+        "error errMsg\n",
+        "end try\n",
+        "end run",
     );
+
+    let mut path = None;
+    for _ in 0..8 {
+        let seq = NEXT_CLIPBOARD_ID.fetch_add(1, Ordering::Relaxed);
+        let candidate = std::env::temp_dir().join(format!(
+            "herdr-clipboard-image-{}-{}-{seq}.png",
+            std::process::id(),
+            unique_timestamp_nanos()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                drop(file);
+                path = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    let path = path?;
 
     let status = Command::new("osascript")
         .arg("-e")
-        .arg(script)
+        .arg(SCRIPT)
+        .arg("--")
+        .arg(&path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .ok()?;
+        .ok();
+
+    let Some(status) = status else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
 
     if !status.success() {
         let _ = std::fs::remove_file(&path);
         return None;
     }
 
-    let bytes = match std::fs::File::open(&path).ok().and_then(|file| {
-        read_limited_reader(file, crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD).ok()
-    }) {
+    let bytes = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .ok()
+        .and_then(|file| {
+            read_limited_reader(file, crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD).ok()
+        }) {
         Some(LimitedRead::Complete(bytes)) => bytes,
         Some(LimitedRead::Empty | LimitedRead::Oversized) | None => {
             let _ = std::fs::remove_file(&path);

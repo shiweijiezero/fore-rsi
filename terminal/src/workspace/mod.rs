@@ -16,47 +16,29 @@ use crate::terminal::{TerminalId, TerminalRuntime, TerminalRuntimeRegistry, Term
 use crate::ui::render_signal::RenderSignal;
 
 mod aggregate;
-mod git;
 mod tab;
 
-#[cfg(test)]
-pub use self::git::{GitSpaceMetadata, GitStatusCacheEntry, GitStatusRefreshDemand};
 pub(crate) use self::tab::MovedPane;
 #[allow(unused_imports)]
-pub use self::{
-    git::{derive_label_from_cwd, fallback_label_from_cwd},
-    tab::{NewPane, Tab},
-};
+pub use self::tab::{NewPane, Tab};
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct WorktreeSpaceMembership {
-    pub key: String,
-    pub label: String,
-    pub repo_root: PathBuf,
-    pub checkout_path: PathBuf,
-    pub is_linked_worktree: bool,
+pub fn derive_label_from_cwd(cwd: &std::path::Path) -> String {
+    fallback_label_from_cwd(cwd)
 }
 
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkspaceGitStatus {
-    pub workspace_id: String,
-    pub resolved_identity_cwd: PathBuf,
-    pub status_cache_key: PathBuf,
-    pub demand: GitStatusRefreshDemand,
-    pub auto_label: String,
-    pub branch: Option<String>,
-    pub ahead_behind: Option<(usize, usize)>,
-    pub space: Option<GitSpaceMetadata>,
-}
+pub fn fallback_label_from_cwd(cwd: &std::path::Path) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        let home = std::path::Path::new(&home);
+        if cwd == home {
+            return "~".to_string();
+        }
+    }
 
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkspaceGitStatusSnapshot {
-    pub auto_label: String,
-    pub branch: Option<String>,
-    pub ahead_behind: Option<(usize, usize)>,
-    pub space: Option<GitSpaceMetadata>,
+    cwd.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| cwd.display().to_string())
 }
 
 static NEXT_WORKSPACE_ID: AtomicU64 = AtomicU64::new(1);
@@ -138,22 +120,10 @@ pub struct Workspace {
     pub custom_name: Option<String>,
     /// Fallback workspace identity source for tests, old snapshots, or missing runtimes.
     pub identity_cwd: PathBuf,
-    /// CWD from which the cached automatic label and Git metadata were derived.
+    /// CWD from which the cached automatic label was derived.
     pub(crate) cached_identity_cwd: PathBuf,
     /// Automatic workspace label cached outside the render path.
     pub(crate) cached_auto_label: String,
-    /// Cache key for periodic Git status associated with `cached_identity_cwd`.
-    #[cfg(test)]
-    pub(crate) cached_git_status_key: PathBuf,
-    /// Cached current git branch for the workspace repo.
-    pub(crate) cached_git_branch: Option<String>,
-    /// Cached ahead/behind counts for the workspace repo's current branch upstream.
-    pub(crate) cached_git_ahead_behind: Option<(usize, usize)>,
-    /// Cached derived Git repo metadata for worktree actions and status display.
-    #[cfg(test)]
-    pub(crate) cached_git_space: Option<GitSpaceMetadata>,
-    /// Explicit Herdr-managed worktree grouping provenance.
-    pub worktree_space: Option<WorktreeSpaceMembership>,
     pub(crate) metadata_tokens: crate::agent_meta::metadata_tokens::MetadataTokens,
     pub(crate) metadata_token_sequences: HashMap<String, u64>,
     /// Public pane numbers within this workspace. Closed pane numbers are not reused.
@@ -213,13 +183,6 @@ impl Workspace {
             identity_cwd: identity_cwd.clone(),
             cached_identity_cwd: identity_cwd.clone(),
             cached_auto_label: fallback_label_from_cwd(&identity_cwd),
-            #[cfg(test)]
-            cached_git_status_key: identity_cwd,
-            cached_git_branch: None,
-            cached_git_ahead_behind: None,
-            #[cfg(test)]
-            cached_git_space: None,
-            worktree_space: None,
             metadata_tokens: crate::agent_meta::metadata_tokens::MetadataTokens::default(),
             metadata_token_sequences: HashMap::new(),
             public_pane_numbers,
@@ -297,13 +260,6 @@ impl Workspace {
                 identity_cwd: initial_cwd.clone(),
                 cached_identity_cwd: initial_cwd.clone(),
                 cached_auto_label: fallback_label_from_cwd(&initial_cwd),
-                #[cfg(test)]
-                cached_git_status_key: initial_cwd,
-                cached_git_branch: None,
-                cached_git_ahead_behind: None,
-                #[cfg(test)]
-                cached_git_space: None,
-                worktree_space: None,
                 metadata_tokens: crate::agent_meta::metadata_tokens::MetadataTokens::default(),
                 metadata_token_sequences: HashMap::new(),
                 public_pane_numbers,
@@ -338,13 +294,6 @@ impl Workspace {
                 identity_cwd: initial_cwd.clone(),
                 cached_identity_cwd: initial_cwd.clone(),
                 cached_auto_label: fallback_label_from_cwd(&initial_cwd),
-                #[cfg(test)]
-                cached_git_status_key: initial_cwd,
-                cached_git_branch: None,
-                cached_git_ahead_behind: None,
-                #[cfg(test)]
-                cached_git_space: None,
-                worktree_space: None,
                 metadata_tokens: crate::agent_meta::metadata_tokens::MetadataTokens::default(),
                 metadata_token_sequences: HashMap::new(),
                 public_pane_numbers,
@@ -571,43 +520,6 @@ impl Workspace {
     #[cfg(test)]
     pub fn close_active_tab(&mut self) -> bool {
         self.close_tab(self.active_tab)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn split_focused_command(
-        &mut self,
-        direction: Direction,
-        rows: u16,
-        cols: u16,
-        cwd: Option<PathBuf>,
-        command: &str,
-        extra_env: Vec<(String, String)>,
-        scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::host_term::theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
-    ) -> std::io::Result<crate::workspace::tab::NewPane> {
-        let pane_number = self.next_public_pane_number;
-        let tab_number = self
-            .active_tab()
-            .map(|tab| tab.number)
-            .expect("workspace must always have at least one tab");
-        let launch_env = self.launch_env_for_new_pane(tab_number, pane_number, extra_env);
-        let new_pane = self
-            .active_tab_mut()
-            .expect("workspace must always have at least one tab")
-            .split_focused_command(
-                direction,
-                rows,
-                cols,
-                cwd,
-                command,
-                &launch_env,
-                scrollback_limit_bytes,
-                host_terminal_theme,
-                host_terminal_appearance,
-            )?;
-        self.register_new_pane_with_number(new_pane.pane_id, pane_number);
-        Ok(new_pane)
     }
 
     // Workspace split routing carries pane identity, geometry, host context, and focus policy.
@@ -1023,18 +935,6 @@ impl Workspace {
         }
     }
 
-    pub fn branch(&self) -> Option<String> {
-        self.cached_git_branch.clone()
-    }
-
-    pub fn git_ahead_behind(&self) -> Option<(usize, usize)> {
-        self.cached_git_ahead_behind
-    }
-
-    pub fn worktree_space(&self) -> Option<&WorktreeSpaceMembership> {
-        self.worktree_space.as_ref()
-    }
-
     pub fn find_tab_index_for_pane(&self, pane_id: PaneId) -> Option<usize> {
         self.tabs
             .iter()
@@ -1147,13 +1047,6 @@ impl Workspace {
             identity_cwd: identity_cwd.clone(),
             cached_identity_cwd: identity_cwd.clone(),
             cached_auto_label: fallback_label_from_cwd(&identity_cwd),
-            #[cfg(test)]
-            cached_git_status_key: identity_cwd.clone(),
-            cached_git_branch: None,
-            cached_git_ahead_behind: None,
-            #[cfg(test)]
-            cached_git_space: None,
-            worktree_space: None,
             metadata_tokens: crate::agent_meta::metadata_tokens::MetadataTokens::default(),
             metadata_token_sequences: HashMap::new(),
             public_pane_numbers,

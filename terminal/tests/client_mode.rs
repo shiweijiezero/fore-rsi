@@ -253,7 +253,7 @@ fn first_pane_id_in_workspace(socket_path: &PathBuf, workspace_id: &str) -> Stri
 }
 
 fn app_dir_name() -> &'static str {
-    "forersi"
+    support::app_dir_name()
 }
 
 // ---------------------------------------------------------------------------
@@ -415,7 +415,7 @@ fn client_sees_headless_startup_config_diagnostic() {
     let api_socket = runtime_dir.join("herdr.sock");
     let client_socket = runtime_dir.join("herdr-client.sock");
 
-    let app_dir = "forersi";
+    let app_dir = support::app_dir_name();
     fs::create_dir_all(config_home.join(app_dir)).unwrap();
     fs::write(
         config_home.join(app_dir).join("config.toml"),
@@ -487,14 +487,11 @@ fn server_unreachable_shows_clear_error() {
     let runtime_dir = base.join("runtime");
     let api_socket = runtime_dir.join("herdr.sock");
 
-    fs::create_dir_all(config_home.join("forersi")).unwrap();
+    let app_config_dir = config_home.join(support::app_dir_name());
+    fs::create_dir_all(&app_config_dir).unwrap();
     fs::create_dir_all(&runtime_dir).unwrap();
     register_runtime_dir(&runtime_dir);
-    fs::write(
-        config_home.join("forersi/config.toml"),
-        "onboarding = false\n",
-    )
-    .unwrap();
+    fs::write(app_config_dir.join("config.toml"), "onboarding = false\n").unwrap();
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_forersi-terminal"))
         .arg("client")
@@ -1457,14 +1454,18 @@ fn unavailable_restored_pane_keeps_saved_cwd_in_server() {
     let missing_cwd = missing_cwd.to_str().expect("test cwd should be UTF-8");
     fs::create_dir_all(&data_dir).unwrap();
     let session = serde_json::json!({
-        "version": 2,
+        "version": 3,
         "workspaces": [{
             "custom_name": "missing-cwd",
-            "layout": { "Pane": 0 },
-            "panes": { "0": { "cwd": missing_cwd } },
-            "zoomed": false,
-            "focused": 0,
-            "root_pane": 0
+            "identity_cwd": missing_cwd,
+            "tabs": [{
+                "layout": { "Pane": 0 },
+                "panes": { "0": { "cwd": missing_cwd } },
+                "zoomed": false,
+                "focused": 0,
+                "root_pane": 0
+            }],
+            "active_tab": 0
         }],
         "active": 0,
         "selected": 0

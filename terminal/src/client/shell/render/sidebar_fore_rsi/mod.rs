@@ -278,14 +278,12 @@ fn row_height(
     row: &NavigationRow<'_>,
     snapshot: &ClientShellSnapshot,
     collapsed_groups: &HashSet<String>,
-    config: &ClientShellConfig,
 ) -> u16 {
     match row {
         NavigationRow::Workspace { entry, workspace } => workspace_rows(
             workspace,
             displayed_workspace_status(snapshot, workspace, collapsed_groups),
             entry.indented,
-            &config.spaces,
         )
         .len()
         .max(1)
@@ -321,7 +319,7 @@ pub(crate) fn render_sidebar(
     );
     let heights: Vec<u16> = rows
         .iter()
-        .map(|row| row_height(row, snapshot, state.collapsed_groups, config))
+        .map(|row| row_height(row, snapshot, state.collapsed_groups))
         .collect();
     let gaps: Vec<u16> = rows
         .iter()
@@ -487,30 +485,11 @@ pub(crate) fn render_endpoint_sidebar(
                         &endpoint.endpoint_id,
                     )
                     .unwrap_or(&empty_collapsed);
-                row_height(row, snapshot_for(endpoint), collapsed, config)
+                row_height(row, snapshot_for(endpoint), collapsed)
             }
         })
         .collect();
-    let gaps: Vec<u16> = rows
-        .iter()
-        .enumerate()
-        .map(|(idx, row)| match (row, rows.get(idx + 1)) {
-            (
-                EndpointNavigationRow::Content {
-                    endpoint,
-                    row: NavigationRow::Workspace { .. },
-                },
-                Some(EndpointNavigationRow::Content {
-                    endpoint: next,
-                    row: NavigationRow::Workspace { entry, .. },
-                }),
-            ) if endpoint.endpoint_id == next.endpoint_id => {
-                u16::from(!entry.indented) * config.spaces.row_gap
-            }
-            _ => 0,
-        })
-        .collect();
-
+    let gaps = vec![0u16; rows.len()];
     let can_reveal = body.height > 1;
     let reveal_focused = can_reveal && std::mem::take(state.reveal_focused_workspace);
     let reveal_nav = can_reveal && std::mem::take(state.reveal_navigation_workspace);
@@ -1112,7 +1091,7 @@ fn render_row(
         NavigationRow::Workspace { entry, workspace } => {
             let status =
                 displayed_workspace_status(context.snapshot, workspace, context.collapsed_groups);
-            let ws_rows = workspace_rows(workspace, status, entry.indented, &context.config.spaces);
+            let ws_rows = workspace_rows(workspace, status, entry.indented);
             render_workspace_rows(
                 buffer,
                 rect,

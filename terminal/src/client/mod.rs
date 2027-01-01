@@ -232,6 +232,7 @@ fn run_client_with_mode(
         mouse_capture_active: mouse_capture,
         host_escape_disambiguation_active: false,
         host_sgr_pixel_mouse: None,
+        host_capability_probe_timed_out: false,
         initial_host_input: Vec::new(),
         endpoint_keybindings,
         remote_image_paste_key,
@@ -292,6 +293,7 @@ fn run_client_with_mode(
         (0, 0, false)
     };
     loop_config.host_sgr_pixel_mouse = terminal_guard.host_sgr_pixel_mouse();
+    loop_config.host_capability_probe_timed_out = terminal_guard.host_capability_probe_timed_out();
     loop_config.initial_host_input = terminal_guard.take_buffered_host_input();
 
     let shell_surface_size = loop_config
@@ -518,17 +520,6 @@ async fn run_client_loop(
                 .as_ref()
                 .and_then(|(_, handshake)| handshake.endpoint_methods.clone()),
         );
-        shell.set_endpoint_agent_view_projection_supported(
-            &endpoint::ClientEndpointId::Local,
-            initial
-                .as_ref()
-                .and_then(|(_, handshake)| handshake.endpoint_capabilities.as_ref())
-                .is_some_and(|capabilities| {
-                    capabilities.iter().any(|capability| {
-                        capability == crate::protocol::endpoint::AGENT_VIEW_PROJECTION_CAPABILITY
-                    })
-                }),
-        );
         if local_unavailable {
             shell.set_endpoint_status(
                 &endpoint::ClientEndpointId::Local,
@@ -566,6 +557,7 @@ async fn run_client_loop(
     let stdin_mouse_capture_active = host_mouse_capture_active.clone();
     let stdin_sgr_pixels_active = host_sgr_pixels_active.clone();
     let stdin_escape_disambiguation_active = config.host_escape_disambiguation_active;
+    let stdin_capability_probe_timed_out = config.host_capability_probe_timed_out;
     let stdin_initial_host_input = std::mem::take(&mut config.initial_host_input);
     #[cfg(unix)]
     let stdin_direct_response = state.direct_graphics_response.clone();
@@ -584,6 +576,7 @@ async fn run_client_loop(
             stdin_mouse_capture_active,
             stdin_sgr_pixels_active,
             stdin_escape_disambiguation_active,
+            stdin_capability_probe_timed_out,
             stdin_initial_host_input,
             #[cfg(unix)]
             stdin_direct_response,
@@ -690,9 +683,6 @@ async fn run_client_loop(
 
     // Main event loop.
     let mut client_timer = timer::ClientLoopTimer::new();
-    let mut power_monitor = crate::platform::HostPowerMonitor::start(
-        state.shell.is_some() && !is_remote_client && state.attach_escape.is_none(),
-    );
     #[cfg(windows)]
     let mut stdin_open = true;
     while !should_quit.load(Ordering::Acquire) {
@@ -806,11 +796,6 @@ async fn run_client_loop(
             }
         }
         let now = std::time::Instant::now();
-        while let Some(event) = power_monitor.try_recv() {
-            if supervisors.host_power_event(event, now) {
-                write_stream.resume_health(now);
-            }
-        }
         if let Some(shell) = state.shell.as_mut() {
             for endpoint_id in shell.take_machine_retries() {
                 supervisors.retry_now(&endpoint_id, now);
@@ -846,7 +831,6 @@ async fn run_client_loop(
             event
         } else {
             tokio::select! {
-                ev = power_monitor.recv() => ClientLoopEvent::HostPower(ev),
                 _ = tokio::time::sleep_until(timer_deadline.into()) => ClientLoopEvent::Timer,
                 ev = stdin_rx.recv(), if stdin_open => match ev {
                     Some(event) => event,
@@ -865,23 +849,14 @@ async fn run_client_loop(
         } else {
             tokio::select! {
                 biased;
-                ev = power_monitor.recv() => ClientLoopEvent::HostPower(ev),
                 _ = tokio::time::sleep_until(timer_deadline.into()) => ClientLoopEvent::Timer,
                 ev = supervisor_rx.recv() => ev.map(ClientLoopEvent::EndpointSupervisor).unwrap_or(ClientLoopEvent::Timer),
                 ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
             }
         };
         let now = std::time::Instant::now();
-        if let Some(shell) = state.shell.as_mut() {
-            shell.tick_popup_pending(now);
-        }
 
         match event {
-            ClientLoopEvent::HostPower(event) => {
-                if supervisors.host_power_event(event, now) {
-                    write_stream.resume_health(now);
-                }
-            }
             #[cfg(unix)]
             ClientLoopEvent::StdinInput(mut data) => {
                 // Coalesce back-to-back SGR trackpad scroll/motion bursts already queued in `event_rx`
@@ -1355,31 +1330,6 @@ async fn run_client_loop(
                     }
                 }
             }
-            #[cfg(windows)]
-            ClientLoopEvent::NotificationActivated(target) => {
-                if let Some(shell) = state.shell.as_mut() {
-                    let outcome = shell.activate_system_notification(target);
-                    if !outcome.actions.is_empty() {
-                        crate::platform::foreground_desktop_notification_host();
-                    }
-                    let frame = outcome
-                        .repaint
-                        .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
-                        .flatten();
-                    if let Some(exit) = finish_client_shell_input(
-                        &mut state,
-                        outcome,
-                        frame,
-                        &mut write_stream,
-                        &mut pending_activation,
-                        &mut endpoint_commands,
-                        &mut prefix_input_source,
-                        &mut scheduled_activation,
-                    )? {
-                        return Ok(exit);
-                    }
-                }
-            }
             ClientLoopEvent::TerminalUnavailable(err) => {
                 info!(err = %err, "client terminal unavailable; detaching");
                 let _ = write_to_server(&mut write_stream, &ClientMessage::Detach);
@@ -1491,15 +1441,8 @@ async fn run_client_loop(
                         continue;
                     }
                     let surface_decoder = negotiated_surface_decoder(&negotiation);
-                    let agent_view_projection_supported = negotiation.supports_capability(
-                        crate::protocol::endpoint::AGENT_VIEW_PROJECTION_CAPABILITY,
-                    );
                     let frame = state.shell.as_mut().and_then(|shell| {
                         shell.set_endpoint_methods_for(&endpoint_id, Some(negotiation.methods()));
-                        shell.set_endpoint_agent_view_projection_supported(
-                            &endpoint_id,
-                            agent_view_projection_supported,
-                        );
                         shell.compose(state.reported_size.0, state.reported_size.1)
                     });
                     let reader_quit = writer.stop_handle();
@@ -1949,12 +1892,7 @@ async fn run_client_loop(
                                     .flatten();
                                 (effects, frame)
                             };
-                            handle_shell_notification_effects(
-                                effects,
-                                &state.sound_config,
-                                #[cfg(windows)]
-                                &event_tx,
-                            );
+                            handle_shell_notification_effects(effects, &state.sound_config);
                             if let Some(frame) = frame {
                                 state.present_frame(frame);
                             }
@@ -2226,18 +2164,6 @@ async fn run_client_loop(
                         }
                         let snapshot = match endpoint::decode_endpoint_control(&kind, &data) {
                             Ok(endpoint::EndpointControlMessage::HealthPong) => continue,
-                            Ok(endpoint::EndpointControlMessage::AgentViewProjection(
-                                projection,
-                            )) => {
-                                if let Some(shell) = state.shell.as_mut() {
-                                    shell.set_endpoint_agent_view_projection_for_generation(
-                                        &endpoint_id,
-                                        generation,
-                                        projection,
-                                    );
-                                }
-                                continue;
-                            }
                             Ok(endpoint::EndpointControlMessage::AgentCompletions(projection)) => {
                                 if let Some(shell) = state.shell.as_mut() {
                                     shell.set_endpoint_agent_completions(
@@ -2487,12 +2413,7 @@ async fn run_client_loop(
                             .flatten();
                         (effects, outcome, frame)
                     };
-                    handle_shell_notification_effects(
-                        effects,
-                        &state.sound_config,
-                        #[cfg(windows)]
-                        &event_tx,
-                    );
+                    handle_shell_notification_effects(effects, &state.sound_config);
                     if let Some(exit) = finish_client_shell_input(
                         &mut state,
                         outcome,

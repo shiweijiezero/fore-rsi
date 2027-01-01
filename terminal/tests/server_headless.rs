@@ -104,14 +104,11 @@ fn spawn_server(
     api_socket_path: &Path,
     _client_socket_path: &Path,
 ) -> SpawnedHerdr {
-    fs::create_dir_all(config_home.join("forersi")).unwrap();
+    let app_config_dir = config_home.join(support::app_dir_name());
+    fs::create_dir_all(&app_config_dir).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
     register_runtime_dir(runtime_dir);
-    fs::write(
-        config_home.join("forersi/config.toml"),
-        "onboarding = false\n",
-    )
-    .unwrap();
+    fs::write(app_config_dir.join("config.toml"), "onboarding = false\n").unwrap();
 
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -539,7 +536,7 @@ fn no_hello_client_closed_within_five_seconds() {
 }
 
 fn server_log_path(config_home: &Path) -> PathBuf {
-    let app_dir_name = "forersi";
+    let app_dir_name = support::app_dir_name();
     config_home.join(app_dir_name).join("herdr-server.log")
 }
 

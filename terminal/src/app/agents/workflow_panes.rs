@@ -45,36 +45,6 @@ impl App {
                 }
             }
         }
-
-        // Closing the last tab or pane of a worktree parent can also close its children.
-        if targets.is_empty() {
-            return targets;
-        }
-        for (idx, ws) in self.state.workspaces.iter().enumerate() {
-            if targets.contains(&ws.id)
-                || ws
-                    .worktree_space()
-                    .is_none_or(|space| space.is_linked_worktree)
-            {
-                continue;
-            }
-            let closes_protected_child = self
-                .state
-                .workspace_close_indices(idx)
-                .into_iter()
-                .any(|i| targets.contains(&self.state.workspaces[i].id));
-            if closes_protected_child {
-                targets.insert(ws.id.clone());
-                if let [tab] = ws.tabs.as_slice() {
-                    targets.insert(crate::workspace::public_tab_id_for_number(
-                        &ws.id, tab.number,
-                    ));
-                    if tab.layout.pane_count() == 1 {
-                        targets.extend(self.public_pane_id(idx, tab.root_pane));
-                    }
-                }
-            }
-        }
         targets
     }
 }

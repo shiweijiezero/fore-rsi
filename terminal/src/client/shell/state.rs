@@ -25,8 +25,6 @@ pub(crate) struct ClientShellConfig {
     pub(super) mobile_width_threshold: u16,
     pub(super) tab_bar_position: TabBarPositionConfig,
     pub(super) hide_tab_bar_when_single_tab: bool,
-    pub(super) spaces: SpacesSidebarConfig,
-    pub(super) agents: crate::config::AgentsSidebarConfig,
     pub(super) agent_panel_sort: crate::config::AgentPanelSortConfig,
     pub(super) status_indicators: crate::config::StatusIndicatorStyle,
     pub(super) sound_enabled: bool,
@@ -498,7 +496,6 @@ impl ClientShellOverlay {
 #[derive(Debug)]
 pub(super) enum PendingEndpointKind {
     Generic,
-    PopupCommand,
     ReloadConfig,
     SelectionCopy,
     PaneScroll {
@@ -580,17 +577,7 @@ pub(crate) enum ClientShellNotificationEffect {
     System {
         title: String,
         body: Option<String>,
-        #[cfg(windows)]
-        target: Option<ClientSystemNotificationTarget>,
     },
-}
-
-#[cfg(windows)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ClientSystemNotificationTarget {
-    pub(crate) endpoint_id: ClientEndpointId,
-    pub(crate) boot_id: String,
-    pub(crate) pane_id: String,
 }
 
 pub(super) struct ClientPendingNotification {
@@ -618,7 +605,6 @@ pub(super) struct ClientInputContext {
     pub(super) mode: ClientShellMode,
     pub(super) overlay: Option<ClientShellOverlayKind>,
     pub(super) popup_terminal_id: Option<String>,
-    pub(super) popup_pending: bool,
     pub(super) retained_selection: bool,
 }
 
@@ -799,8 +785,6 @@ pub(crate) struct ClientShellState {
     pub(super) copy_feedback_deadline: Option<std::time::Instant>,
     pub(super) host_mouse_pixels: Option<crate::input::mouse::HostPixels>,
     pub(super) input_leases: ClientInputLeases,
-    pub(super) popup_pending: bool,
-    pub(super) popup_pending_deadline: Option<std::time::Instant>,
     pub(super) next_request_id: u64,
     pub(super) pending_requests: HashMap<String, PendingEndpointRequest>,
     pub(super) pending_notifications: Vec<ClientPendingNotification>,
@@ -822,7 +806,6 @@ pub(crate) struct ClientShellState {
     pub(super) fore_rsi_language_is_zh: bool,
     pub(super) saw_fore_rsi_agents: bool,
     pub(super) fore_rsi_sidebar: render::sidebar_fore_rsi::ForeRsiSidebarState,
-    pub(super) last_sent_client_capabilities: Option<crate::api::types::ClientCapabilities>,
 }
 
 #[derive(Clone, Copy)]
@@ -948,8 +931,6 @@ impl ClientShellState {
             copy_feedback_deadline: None,
             host_mouse_pixels: None,
             input_leases: ClientInputLeases::default(),
-            popup_pending: false,
-            popup_pending_deadline: None,
             next_request_id: 1,
             pending_requests: HashMap::new(),
             pending_notifications: Vec::new(),
@@ -971,38 +952,7 @@ impl ClientShellState {
             fore_rsi_language_is_zh,
             saw_fore_rsi_agents: false,
             fore_rsi_sidebar: render::sidebar_fore_rsi::ForeRsiSidebarState::default(),
-            last_sent_client_capabilities: None,
         }
-    }
-
-    /// Compute the client shell's current live capabilities (`kitty_active`, `ssh_session`,
-    /// `light_theme`, `cell_size_px`) for reporting over the endpoint control channel.
-    pub(crate) fn current_client_capabilities(&self) -> crate::api::types::ClientCapabilities {
-        let cell_size_px = (self.graphics_cell_size.width_px >= 4
-            && self.graphics_cell_size.height_px >= 8)
-            .then_some([
-                self.graphics_cell_size.width_px,
-                self.graphics_cell_size.height_px,
-            ]);
-        crate::api::types::ClientCapabilities {
-            kitty_active: self.kitty_brand_logo_active(),
-            ssh_session: crate::client::host::terminal_setup::is_ssh_session(),
-            light_theme: Some(self.sidebar_is_light()),
-            cell_size_px,
-        }
-    }
-
-    /// Return a `ClientCapabilities` update when any live frontend capability changed since the
-    /// last reported state.
-    pub(crate) fn take_pending_client_capabilities(
-        &mut self,
-    ) -> Option<crate::api::types::ClientCapabilities> {
-        let current = self.current_client_capabilities();
-        if self.last_sent_client_capabilities.as_ref() == Some(&current) {
-            return None;
-        }
-        self.last_sent_client_capabilities = Some(current.clone());
-        Some(current)
     }
 
     /// Return whether `Ctrl+C` requires a second press before stopping a ForeRSI session.
@@ -1177,8 +1127,6 @@ impl ClientShellState {
         self.pane_scroll_in_flight.clear();
         self.pane_scroll_queued.clear();
         self.pane_scroll_targets.clear();
-        self.popup_pending = false;
-        self.popup_pending_deadline = None;
         self.endpoint_notice_seen.clear();
         self.visible_endpoint_notice = None;
         self.endpoint_error = None;
@@ -1560,10 +1508,6 @@ impl ClientShellState {
             self.endpoint_error = None;
             self.endpoint_error_deadline = None;
         }
-        if next_popup.is_some() {
-            self.popup_pending = false;
-            self.popup_pending_deadline = None;
-        }
         let selection_pane = match &self.word_selection_gesture {
             Some(gesture) => Some(&gesture.pane_id),
             None => self.selection.as_ref().map(|selection| &selection.pane_id),
@@ -1662,16 +1606,6 @@ impl ClientShellState {
         self.reconcile_input_source();
     }
 
-    pub(crate) fn tick_popup_pending(&mut self, now: std::time::Instant) {
-        if self
-            .popup_pending_deadline
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.popup_pending = false;
-            self.popup_pending_deadline = None;
-        }
-    }
-
     pub(crate) fn show_copy_feedback(&mut self, now: std::time::Instant) -> bool {
         if !self.config.clipboard_toast_enabled {
             return false;
@@ -1748,6 +1682,19 @@ impl ClientShellState {
             repaint = true;
         }
         if self.config.fore_rsi {
+            if render::sidebar_fore_rsi::expire_optimistic_deadlines(
+                &mut self.fore_rsi_sidebar,
+                now,
+            ) {
+                repaint = true;
+            }
+            if render::sidebar_fore_rsi::charts_overlay_changed_on_disk(
+                &self.fore_rsi_sidebar,
+                self.snapshot.as_deref(),
+                self.kitty_brand_logo_active(),
+            ) {
+                repaint = true;
+            }
             let is_zh = render::sidebar_fore_rsi::ui_language_is_chinese();
             if self.fore_rsi_language_is_zh != is_zh {
                 self.fore_rsi_language_is_zh = is_zh;
@@ -1759,10 +1706,16 @@ impl ClientShellState {
 
     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {
         let default = std::time::Duration::from_millis(100);
+        let sidebar_deadline = if self.config.fore_rsi {
+            render::sidebar_fore_rsi::next_optimistic_deadline(&self.fore_rsi_sidebar)
+        } else {
+            None
+        };
         self.selection_autoscroll_deadline
             .into_iter()
             .chain(self.selection_repaint_deadline)
             .chain(self.fore_rsi_stop_armed_until)
+            .chain(sidebar_deadline)
             .min()
             .map(|deadline| deadline.saturating_duration_since(now).min(default))
             .unwrap_or(default)

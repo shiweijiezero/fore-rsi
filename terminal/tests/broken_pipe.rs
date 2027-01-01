@@ -42,8 +42,3 @@ fn cli_exits_via_sigpipe_without_panicking_when_stdout_closes() {
 fn terminal_help_uses_cli_sigpipe_behavior_before_attach_starts() {
     assert_quiet_sigpipe(run_with_closed_stdout(&["terminal", "attach", "--help"]));
 }
-
-#[test]
-fn completion_direct_writer_uses_cli_sigpipe_behavior() {
-    assert_quiet_sigpipe(run_with_closed_stdout(&["completion", "bash"]));
-}

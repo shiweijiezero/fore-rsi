@@ -1,4 +1,6 @@
-use crate::api::types::{EmptyParams, Method, Request};
+use super::projection::{self, ParseError};
+use crate::api::types::server::ServerLiveHandoffProjection;
+use crate::api::types::{EmptyParams, Method, Request, ServerLiveHandoffParams};
 
 pub(super) fn run_server_command(args: &[String]) -> std::io::Result<Option<i32>> {
     #[cfg(windows)]
@@ -13,6 +15,8 @@ pub(super) fn run_server_command(args: &[String]) -> std::io::Result<Option<i32>
     match subcommand {
         "start" => server_start(&args[1..]).map(Some),
         "stop" => server_stop(&args[1..]).map(Some),
+        "live-handoff" => server_live_handoff(&args[1..]).map(Some),
+        "--handoff-import" => Ok(None),
         "reload-config" => server_reload_config(&args[1..]).map(Some),
         "agent-manifests" => server_agent_manifests(&args[1..]).map(Some),
         "reload-agent-manifests" => server_reload_agent_manifests(&args[1..]).map(Some),
@@ -101,6 +105,15 @@ fn server_reload_agent_manifests(args: &[String]) -> std::io::Result<i32> {
 
 fn print_agent_manifest_status(response: &serde_json::Value) {
     let result = &response["result"];
+    let last_check = result["last_check_unix"]
+        .as_u64()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "never".to_string());
+    let last_result = result["last_result"].as_str().unwrap_or("not checked");
+    println!("last check: {last_check}");
+    println!("result: {last_result}");
+    println!();
+
     let Some(manifests) = result["manifests"].as_array() else {
         return;
     };
@@ -108,11 +121,81 @@ fn print_agent_manifest_status(response: &serde_json::Value) {
         let agent = manifest["agent"].as_str().unwrap_or("-");
         let source = manifest["source_kind"].as_str().unwrap_or("-");
         let active_version = manifest["active_version"].as_str().unwrap_or("-");
-        println!("  {agent:<9} {source:<14} active {active_version:<14}");
-        if let Some(warning) = manifest["warning"].as_str() {
+        let remote_version = manifest["cached_remote_version"].as_str().unwrap_or("-");
+        let remote_result = manifest["remote_update_result"]
+            .as_str()
+            .unwrap_or("not checked");
+        let local_override_shadowing_remote = manifest["local_override_shadowing_remote"]
+            .as_bool()
+            .unwrap_or(false);
+        let marker = if local_override_shadowing_remote {
+            "!"
+        } else if manifest["remote_update_error"].as_str().is_some() {
+            "x"
+        } else {
+            " "
+        };
+        println!(
+            "{marker} {agent:<9} {source:<14} active {active_version:<14} remote {remote_version:<14} {remote_result}"
+        );
+        if let Some(error) = manifest["remote_update_error"].as_str() {
+            println!("  {error}");
+        } else if local_override_shadowing_remote {
+            println!("  local override shadows cached remote rules");
+        } else if let Some(warning) = manifest["warning"].as_str() {
             println!("  {warning}");
         }
     }
+}
+
+pub(super) fn live_handoff_command() -> clap::Command {
+    projection::command("live-handoff", ServerLiveHandoffProjection::arguments())
+        .about("Hand off live panes to a new local server")
+        .hide(true)
+}
+
+fn server_live_handoff(args: &[String]) -> std::io::Result<i32> {
+    let params = match parse_live_handoff_params(args) {
+        Ok(params) => params,
+        Err(ParseError::Clap(error)) => return super::print_clap_error(&error),
+        Err(ParseError::Usage(message)) => {
+            eprintln!("{message}");
+            return Ok(2);
+        }
+        Err(ParseError::Io(error)) => return Err(error),
+    };
+
+    // Live handoff is itself a protocol-mismatch recovery path, so it must
+    // reach the running server without the normal CLI compatibility guard.
+    let response = super::send_request_unchecked(&Request {
+        id: "cli:server:live-handoff".into(),
+        method: Method::ServerLiveHandoff(params),
+    })?;
+    if response.get("error").is_some() {
+        let rendered = serde_json::to_string(&response).unwrap_or_else(|err| {
+            format!(
+                "{{\"error\":{{\"code\":\"render_failed\",\"message\":\"failed to render error response: {err}\"}}}}"
+            )
+        });
+        eprintln!("{rendered}");
+        return Ok(1);
+    }
+
+    eprintln!(
+        "live handoff complete; server log: {}",
+        crate::session::data_dir()
+            .join("herdr-server.log")
+            .display()
+    );
+    Ok(0)
+}
+
+fn parse_live_handoff_params(args: &[String]) -> Result<ServerLiveHandoffParams, ParseError> {
+    projection::parse(
+        live_handoff_command().bin_name("herdr server live-handoff"),
+        args,
+        ServerLiveHandoffProjection::from_matches,
+    )
 }
 
 fn print_server_help() {
@@ -124,7 +207,55 @@ fn print_server_help() {
     #[cfg(windows)]
     eprintln!("  herdr server --allow-unelevated-clients  allow ordinary same-account clients to control an elevated server");
     eprintln!("  herdr server stop           stop the running server via the API socket");
+    eprintln!("  herdr server live-handoff   hand off live panes to a new local server");
     eprintln!("  herdr server reload-config  reload config.toml in the running server");
     eprintln!("  herdr server agent-manifests [--json]  show agent detection manifest status");
     eprintln!("  herdr server reload-agent-manifests  reload agent detection manifests in the running server");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_handoff_projection_preserves_defaults_and_stays_hidden() {
+        assert_eq!(
+            serde_json::to_value(parse_live_handoff_params(&[]).unwrap()).unwrap(),
+            serde_json::json!({})
+        );
+        assert!(live_handoff_command().is_hide_set());
+        let args = vec!["--help".into()];
+        assert!(
+            matches!(parse_live_handoff_params(&args), Err(ParseError::Clap(error)) if error.exit_code() == 0)
+        );
+        for values in [
+            vec!["--expected-protocol", "bad"],
+            vec!["--expected-protocol", "4294967296"],
+            vec!["--import-exe"],
+            vec!["--other", "value"],
+        ] {
+            let args = values.into_iter().map(String::from).collect::<Vec<_>>();
+            assert!(parse_live_handoff_params(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn live_handoff_params_parse_remote_update_fields() {
+        let args = vec![
+            "--import-exe".to_string(),
+            "/home/me/.local/bin/herdr".to_string(),
+            "--expected-protocol=9".to_string(),
+            "--expected-version".to_string(),
+            "0.6.2".to_string(),
+        ];
+
+        let params = parse_live_handoff_params(&args).expect("params");
+
+        assert_eq!(
+            params.import_exe.as_deref(),
+            Some("/home/me/.local/bin/herdr")
+        );
+        assert_eq!(params.expected_protocol, Some(9));
+        assert_eq!(params.expected_version.as_deref(), Some("0.6.2"));
+    }
 }

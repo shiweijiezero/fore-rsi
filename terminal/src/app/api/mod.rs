@@ -1,7 +1,6 @@
 pub(crate) mod helpers;
 use std::time::{Duration, Instant};
 
-mod agent_view;
 mod agents;
 mod env;
 mod layouts;
@@ -28,16 +27,6 @@ enum RuntimeExitAction {
 impl App {
     pub(crate) fn handle_internal_event_with_render_impact(&mut self, ev: AppEvent) -> bool {
         match ev {
-            #[cfg(test)]
-            AppEvent::GitStatusRefreshed {
-                results,
-                cache_updates,
-            } => self.handle_git_status_refreshed(results, cache_updates),
-            AppEvent::TabBarCommandFinished {
-                generation,
-                segment_index,
-                result,
-            } => self.handle_tab_bar_command_finished(generation, segment_index, result),
             ev @ AppEvent::TerminalBell { .. } => {
                 self.handle_internal_event(ev);
                 false
@@ -47,32 +36,6 @@ impl App {
                 true
             }
         }
-    }
-
-    #[cfg(test)]
-    fn handle_git_status_refreshed(
-        &mut self,
-        results: Vec<crate::workspace::WorkspaceGitStatus>,
-        cache_updates: Vec<(std::path::PathBuf, crate::workspace::GitStatusCacheEntry)>,
-    ) -> bool {
-        self.git_refresh_in_flight = false;
-        for (key, entry) in cache_updates {
-            self.git_status_cache.insert(key, entry);
-        }
-        if self.git_refresh_due_after_in_flight {
-            self.mark_git_status_refresh_due(Instant::now());
-            self.git_refresh_due_after_in_flight = false;
-        } else {
-            self.last_git_remote_status_refresh = Instant::now();
-        }
-        let changed = self
-            .state
-            .apply_workspace_git_statuses(&self.terminal_runtimes, results);
-        if changed {
-            self.render_dirty.request_generic();
-            self.render_notify.notify_one();
-        }
-        changed
     }
 
     pub(crate) fn handle_internal_event(&mut self, ev: AppEvent) {
@@ -90,64 +53,7 @@ impl App {
             return Vec::new();
         }
 
-        #[cfg(test)]
-        if let AppEvent::GitStatusRefreshed {
-            results,
-            cache_updates,
-        } = ev
-        {
-            self.handle_git_status_refreshed(results, cache_updates);
-            return Vec::new();
-        }
-
-        if let AppEvent::RestoredWorktreeSpaceChecked {
-            workspace_id,
-            expected,
-            valid,
-        } = ev
-        {
-            self.pending_restored_worktree_spaces
-                .retain(|(id, space)| id != &workspace_id || space != &expected);
-            let changed_workspace = (!valid)
-                .then(|| {
-                    self.state.workspaces.iter().position(|workspace| {
-                        workspace.id == workspace_id
-                            && workspace.worktree_space.as_ref() == Some(&expected)
-                    })
-                })
-                .flatten();
-            self.state
-                .handle_app_event(AppEvent::RestoredWorktreeSpaceChecked {
-                    workspace_id,
-                    expected,
-                    valid,
-                });
-            if let Some(ws_idx) = changed_workspace {
-                self.emit_workspace_updated(ws_idx);
-            }
-            return Vec::new();
-        }
-
-        if let AppEvent::TabBarCommandFinished {
-            generation,
-            segment_index,
-            result,
-        } = ev
-        {
-            let _ = self.handle_tab_bar_command_finished(generation, segment_index, result);
-            return Vec::new();
-        }
-
         if let AppEvent::PaneDied { pane_id, .. } = &ev {
-            if self
-                .state
-                .popup_pane
-                .as_ref()
-                .is_some_and(|popup| popup.pane_id == *pane_id)
-            {
-                self.close_popup_pane();
-                return Vec::new();
-            }
             if let Some(remove_entry) =
                 self.pending_expected_runtime_exits
                     .get_mut(pane_id)
@@ -284,7 +190,6 @@ impl App {
         }
         self.sync_full_lifecycle_authority_detection_pauses();
         if terminal_cwd_reported {
-            self.request_git_identity_refresh(Instant::now());
             self.render_dirty.request_generic();
             self.render_notify.notify_one();
         }
@@ -653,15 +558,6 @@ impl App {
         }
     }
 
-    pub(super) fn emit_workspace_updated(&mut self, ws_idx: usize) {
-        self.emit_event(crate::api::types::EventEnvelope {
-            event: crate::api::types::EventKind::WorkspaceUpdated,
-            data: crate::api::types::EventData::WorkspaceUpdated {
-                workspace: self.workspace_info(ws_idx),
-            },
-        });
-    }
-
     pub(crate) fn emit_workspace_token_updated(&mut self, ws_idx: usize) {
         self.event_hub.push(crate::api::types::EventEnvelope {
             event: crate::api::types::EventKind::WorkspaceMetadataUpdated,
@@ -835,11 +731,11 @@ impl App {
                     result: ResponseResult::Ok {},
                 }
             }
-            Method::ServerSshAgentRegister(_) => {
+            Method::ServerLiveHandoff(_) => {
                 return responses::encode_error(
                     request.id,
-                    "connection_local_only",
-                    "SSH agent registration requires a persistent local JSON API connection",
+                    "unsupported_in_app_mode",
+                    "live handoff is only supported by the headless server",
                 );
             }
             Method::ServerReloadConfig(_) => {
@@ -880,9 +776,6 @@ impl App {
             }
             Method::NotificationShow(params) => {
                 return self.handle_notification_show(request.id, params);
-            }
-            Method::CommandInvoke(params) => {
-                return self.handle_command_invoke(request.id, params);
             }
             Method::ClientWindowTitleSet(_) | Method::ClientWindowTitleClear(_) => {
                 return responses::encode_success(
@@ -928,10 +821,6 @@ impl App {
             Method::AgentGet(target) => return self.handle_agent_get(request.id, target),
             Method::AgentFocus(target) => return self.handle_agent_focus(request.id, target),
             Method::AgentRename(params) => return self.handle_agent_rename(request.id, params),
-            Method::AgentViewSet(params) => return self.handle_agent_view_set(request.id, params),
-            Method::AgentViewClear(params) => {
-                return self.handle_agent_view_clear(request.id, params);
-            }
             Method::AgentStart(params) => return self.handle_agent_start(request.id, params),
             Method::AgentPrompt(_) => {
                 return responses::encode_error(
@@ -1020,13 +909,6 @@ impl App {
                 return self.handle_pane_send_input(request.id, params);
             }
             Method::PaneClose(target) => return self.handle_pane_close(request.id, target),
-            Method::PopupClose(_) => {
-                return if self.close_popup_pane() {
-                    responses::encode_success(request.id, ResponseResult::Ok {})
-                } else {
-                    responses::encode_error(request.id, "popup_not_open", "no popup is open")
-                };
-            }
             Method::PaneSendKeys(params) => return self.handle_pane_send_keys(request.id, params),
             Method::SidebarModelSet(params) => {
                 self.state.fore_rsi_sidebar = Some(params.model);

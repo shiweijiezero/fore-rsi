@@ -180,23 +180,6 @@ fn request_round_trips_for_agent_explain() {
 }
 
 #[test]
-fn command_invoke_request_round_trips_without_command_text() {
-    let request = Request {
-        id: "req_command".into(),
-        method: Method::CommandInvoke(CommandInvokeParams {
-            command_id: "cmd_0123456789abcdef0123456789abcdef".into(),
-            workspace_id: Some("w1".into()),
-            tab_id: Some("w1:t1".into()),
-            pane_id: Some("w1:p1".into()),
-            selection: None,
-        }),
-    };
-    let json = serde_json::to_value(&request).unwrap();
-    assert_eq!(json["method"], "command.invoke");
-    assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
-}
-
-#[test]
 fn notification_show_request_parses() {
     let json = r#"{"id":"req_1","method":"notification.show","params":{"title":"build failed","body":"api workspace","position":"top-left","sound":"request"}}"#;
     let request: Request = serde_json::from_str(json).unwrap();
@@ -245,49 +228,6 @@ fn client_window_title_requests_round_trip() {
     assert_eq!(json["method"], "client.window_title.clear");
     let restored: Request = serde_json::from_value(json).unwrap();
     assert_eq!(restored, clear);
-}
-
-#[test]
-fn agent_view_requests_round_trip() {
-    let set_json = serde_json::json!({
-        "id": "view-set",
-        "method": "agent.view.set",
-        "params": {
-            "source": "example.views",
-            "label": "current + attention",
-            "filter": {
-                "op": "any",
-                "filters": [
-                    {
-                        "op": "eq",
-                        "field": "workspace_id",
-                        "value": {"context": "current_workspace_id"}
-                    },
-                    {
-                        "op": "in",
-                        "field": "status",
-                        "values": ["blocked", "done"]
-                    }
-                ]
-            },
-            "sort": [
-                {"field": "attention", "order": "desc"},
-                {"field": "state_change_seq", "order": "desc"}
-            ]
-        }
-    });
-    let request: Request = serde_json::from_value(set_json.clone()).unwrap();
-    assert!(matches!(request.method, Method::AgentViewSet(_)));
-    assert_eq!(serde_json::to_value(request).unwrap(), set_json);
-
-    let clear_json = serde_json::json!({
-        "id": "view-clear",
-        "method": "agent.view.clear",
-        "params": {"source": "example.views"}
-    });
-    let request: Request = serde_json::from_value(clear_json.clone()).unwrap();
-    assert!(matches!(request.method, Method::AgentViewClear(_)));
-    assert_eq!(serde_json::to_value(request).unwrap(), clear_json);
 }
 
 #[test]
@@ -596,11 +536,11 @@ fn success_response_round_trips() {
             version: "0.1.2".into(),
             protocol: 6,
             capabilities: Some(ServerCapabilities {
+                live_handoff: true,
                 detached_server_daemon: true,
                 endpoint_protocol_generation: Some(1),
                 surface_interest: true,
                 health_check: true,
-                ssh_agent_registration: false,
             }),
         },
     };
@@ -631,9 +571,7 @@ fn session_snapshot_request_and_response_round_trip() {
                 focused_tab_id: None,
                 focused_pane_id: None,
                 attached_clients: 0,
-                focused_clients: None,
                 viewed_pane_ids: Vec::new(),
-                client_capabilities: None,
                 workspaces: Vec::new(),
                 tabs: Vec::new(),
                 panes: Vec::new(),
@@ -838,7 +776,6 @@ fn create_response_round_trips_with_root_pane() {
                 created: false,
                 dormant: false,
                 dormant_text_loaded: false,
-                dormant_buffer_state: None,
                 pane_id: "w_1-3".into(),
                 terminal_id: "term_example".into(),
                 workspace_id: "w_1".into(),
@@ -940,19 +877,6 @@ fn pane_link_activate_round_trips() {
     let json = serde_json::to_string(&response).unwrap();
     let restored: ResponseResult = serde_json::from_str(&json).unwrap();
     assert_eq!(restored, response);
-}
-
-#[test]
-fn popup_close_request_round_trips() {
-    let request = Request {
-        id: "popup-close".into(),
-        method: Method::PopupClose(EmptyParams::default()),
-    };
-
-    let json = serde_json::to_value(request).unwrap();
-
-    assert_eq!(json["method"], "popup.close");
-    assert_eq!(json["params"], serde_json::json!({}));
 }
 
 #[test]

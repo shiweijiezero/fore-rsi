@@ -223,14 +223,6 @@ impl EndpointSupervisors {
         true
     }
 
-    pub(crate) fn host_power_event(
-        &mut self,
-        _event: crate::platform::HostPowerEvent,
-        _now: Instant,
-    ) -> bool {
-        false
-    }
-
     #[cfg(unix)]
     pub(crate) fn user_activity(&mut self, _now: Instant) {}
 

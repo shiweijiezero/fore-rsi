@@ -1,7 +1,6 @@
 pub(crate) mod resume;
 #[cfg(test)]
 mod suspend_tests;
-pub(crate) mod view;
 pub(crate) mod workflow_panes;
 
 use std::time::{Duration, Instant};

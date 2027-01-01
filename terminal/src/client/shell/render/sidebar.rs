@@ -405,10 +405,9 @@ pub(in crate::client::shell) fn displayed_workspace_status(
 
 pub(in crate::client::shell) fn workspace_rows(
     workspace: &ClientShellWorkspace,
-    status: crate::api::types::AgentStatus,
+    _status: crate::api::types::AgentStatus,
     indented: bool,
-    config: &SpacesSidebarConfig,
-) -> Vec<Vec<crate::ui::ResolvedToken>> {
+) -> Vec<String> {
     let label = if indented && !workspace.custom_label {
         workspace
             .branch
@@ -418,18 +417,17 @@ pub(in crate::client::shell) fn workspace_rows(
     } else {
         &workspace.label
     };
-    let token_values = workspace.tokens.iter().cloned().collect::<HashMap<_, _>>();
-    crate::ui::sidebar_space_rows(
-        config,
-        crate::ui::SpaceTokenContext {
-            workspace: label,
-            branch: workspace.branch.as_deref(),
-            state_text: status_text(status),
-            ahead_behind: workspace.git_ahead_behind,
-            tokens: &token_values,
-            suppress_git_details: indented,
-        },
-    )
+    let mut rows = vec![label.to_owned()];
+    if !indented {
+        if let Some(branch) = workspace
+            .branch
+            .as_deref()
+            .filter(|branch| !branch.is_empty())
+        {
+            rows.push(branch.to_owned());
+        }
+    }
+    rows
 }
 
 pub(in crate::client::shell) fn render_workspace_rows(
@@ -438,7 +436,7 @@ pub(in crate::client::shell) fn render_workspace_rows(
     status: crate::api::types::AgentStatus,
     indicators: crate::config::StatusIndicatorStyle,
     entry: &WorkspaceEntry,
-    rows: Vec<Vec<crate::ui::ResolvedToken>>,
+    rows: Vec<String>,
     focused: bool,
     selected: bool,
     navigating: bool,
@@ -493,19 +491,25 @@ pub(in crate::client::shell) fn render_workspace_rows(
         } else {
             palette.overlay0
         });
-        let spans = crate::ui::resolved_token_spans(
-            row,
-            (
-                status_icon(status, indicators),
-                Style::default().fg(status_color(status, palette)),
-            ),
-            Style::default().fg(status_color(status, palette)),
-            workspace_style,
-            secondary_style,
-            Style::default().fg(palette.overlay1),
-            palette,
-            area.right().saturating_sub(2).saturating_sub(x) as usize,
-        );
+        let max_width = area.right().saturating_sub(2).saturating_sub(x) as usize;
+        let spans = if row_index == 0 {
+            let icon = status_icon(status, indicators);
+            let icon_width = unicode_width::UnicodeWidthStr::width(icon);
+            let label = crate::ui::truncate_end(row, max_width.saturating_sub(icon_width + 1));
+            vec![
+                ratatui::text::Span::styled(
+                    icon.to_owned(),
+                    Style::default().fg(status_color(status, palette)),
+                ),
+                ratatui::text::Span::raw(" "),
+                ratatui::text::Span::styled(label, workspace_style),
+            ]
+        } else {
+            vec![ratatui::text::Span::styled(
+                crate::ui::truncate_end(row, max_width),
+                secondary_style,
+            )]
+        };
         Paragraph::new(Line::from(spans)).render(
             Rect::new(x, y, area.right().saturating_sub(2).saturating_sub(x), 1),
             buffer,

@@ -326,7 +326,6 @@ pub(in crate::client::shell) fn render_expanded(
                                     collapsed_groups,
                                 ),
                                 entry.indented,
-                                &config.spaces,
                             )
                             .len()
                             .max(1)
@@ -337,20 +336,7 @@ pub(in crate::client::shell) fn render_expanded(
             }
         })
         .collect::<Vec<_>>();
-    let gaps = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| match (row, rows.get(index + 1)) {
-            (
-                Row::Workspace { endpoint, .. },
-                Some(Row::Workspace {
-                    endpoint: next_endpoint,
-                    entry,
-                }),
-            ) if endpoint == next_endpoint => u16::from(!entry.indented) * config.spaces.row_gap,
-            _ => 0,
-        })
-        .collect::<Vec<_>>();
+    let gaps = vec![0u16; rows.len()];
     let reveal_navigation = !body.is_empty() && std::mem::take(state.reveal_navigation_workspace);
     let reveal_focus = !body.is_empty() && std::mem::take(state.reveal_focused_workspace);
     if reveal_navigation || reveal_focus {
@@ -454,7 +440,6 @@ pub(in crate::client::shell) fn render_expanded(
                     workspace,
                     status,
                     entry.indented,
-                    &config.spaces,
                 );
                 let height = (tokens.len().max(1).min(u16::MAX as usize) as u16).min(body.height);
                 if y.saturating_add(height) > body.bottom() {

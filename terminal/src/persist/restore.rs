@@ -239,7 +239,7 @@ fn restore_workspace(
         if let Some(public_tab_number) = snap.public_tab_numbers.get(idx).copied() {
             tab.number = public_tab_number;
         }
-        next_public_tab_number = next_public_tab_number.max(tab.number + 1);
+        next_public_tab_number = next_public_tab_number.max(tab.number.saturating_add(1));
         for pane_id in tab.layout.pane_ids() {
             let public_number = public_pane_numbers_by_old_raw
                 .get(
@@ -251,11 +251,11 @@ fn restore_workspace(
                 .copied()
                 .unwrap_or_else(|| {
                     let number = next_public_pane_number;
-                    next_public_pane_number += 1;
+                    next_public_pane_number = next_public_pane_number.saturating_add(1);
                     number
                 });
             public_pane_numbers.insert(pane_id, public_number);
-            next_public_pane_number = next_public_pane_number.max(public_number + 1);
+            next_public_pane_number = next_public_pane_number.max(public_number.saturating_add(1));
         }
         terminals.extend(restored_terminals);
         terminal_runtimes.extend(restored_runtimes);
@@ -275,13 +275,6 @@ fn restore_workspace(
             // Repository metadata is optional and may block on unavailable
             // storage. The app refreshes it after restoring the session.
             cached_auto_label: crate::workspace::fallback_label_from_cwd(&snap.identity_cwd),
-            #[cfg(test)]
-            cached_git_status_key: snap.identity_cwd.clone(),
-            cached_git_branch: None,
-            cached_git_ahead_behind: None,
-            #[cfg(test)]
-            cached_git_space: None,
-            worktree_space: snap.worktree_space.clone(),
             metadata_tokens: crate::agent_meta::metadata_tokens::MetadataTokens::default(),
             metadata_token_sequences: HashMap::new(),
             public_pane_numbers,
@@ -1173,14 +1166,6 @@ mod tests {
                     }
                 }
             }
-            let membership = crate::workspace::WorktreeSpaceMembership {
-                key: "saved-repo-key".into(),
-                label: "saved-repo".into(),
-                repo_root: cwd.clone(),
-                checkout_path: missing.clone(),
-                is_linked_worktree: true,
-            };
-            snapshot.workspaces[0].worktree_space = Some(membership.clone());
             let failed = snapshot.workspaces[0].tabs[0].panes.get_mut(&1).unwrap();
             failed.cwd = missing.clone();
             failed.label = Some("keep my pane".into());
@@ -1216,11 +1201,6 @@ mod tests {
                 "a launch failure must not delete a workspace"
             );
             assert_eq!(captured.workspaces[0].tabs.len(), 2);
-            assert_eq!(
-                captured.workspaces[0].worktree_space,
-                Some(membership),
-                "an unavailable checkout must retain its saved repository group across restart"
-            );
             let pane = captured.workspaces[0].tabs[0]
                 .panes
                 .values()
@@ -1263,7 +1243,6 @@ mod tests {
                 id: Some("workspace".into()),
                 custom_name: None,
                 identity_cwd: cwd.clone(),
-                worktree_space: None,
                 public_pane_numbers: HashMap::new(),
                 next_public_pane_number: 0,
                 public_tab_numbers: Vec::new(),
@@ -1346,7 +1325,6 @@ mod tests {
                 id: Some("w1".into()),
                 custom_name: None,
                 identity_cwd: cwd.clone(),
-                worktree_space: None,
                 public_pane_numbers: HashMap::from([(10, 1), (20, 3)]),
                 next_public_pane_number: 4,
                 public_tab_numbers: vec![5],
@@ -1467,7 +1445,6 @@ mod tests {
                 id: Some("w1".into()),
                 custom_name: None,
                 identity_cwd: cwd.clone(),
-                worktree_space: None,
                 public_pane_numbers: HashMap::from([(10, 1), (11, 2), (12, 3), (13, 4)]),
                 next_public_pane_number: 5,
                 public_tab_numbers: vec![1, 3, 4, 5],
@@ -1550,7 +1527,6 @@ mod tests {
             id: Some("w1".into()),
             custom_name: None,
             identity_cwd: cwd,
-            worktree_space: None,
             public_pane_numbers: HashMap::new(),
             next_public_pane_number: 0,
             public_tab_numbers: Vec::new(),
@@ -1589,7 +1565,6 @@ mod tests {
                 id: Some("workspace".into()),
                 custom_name: None,
                 identity_cwd: cwd.clone(),
-                worktree_space: None,
                 public_pane_numbers: HashMap::new(),
                 next_public_pane_number: 0,
                 public_tab_numbers: Vec::new(),
@@ -1823,7 +1798,6 @@ mod tests {
                 id: Some("workspace".into()),
                 custom_name: None,
                 identity_cwd: cwd,
-                worktree_space: None,
                 public_pane_numbers: HashMap::new(),
                 next_public_pane_number: 0,
                 public_tab_numbers: Vec::new(),

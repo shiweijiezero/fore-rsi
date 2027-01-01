@@ -22,31 +22,13 @@ pub struct SoundConfig {
     pub agents: AgentSoundOverrides,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(default)]
 pub struct AgentSoundOverrides {
     pub pi: AgentSoundSetting,
     pub claude: AgentSoundSetting,
     pub codex: AgentSoundSetting,
-    pub gemini: AgentSoundSetting,
-    pub cursor: AgentSoundSetting,
-    pub devin: AgentSoundSetting,
     pub agy: AgentSoundSetting,
-    pub cline: AgentSoundSetting,
-    pub open_code: AgentSoundSetting,
-    pub github_copilot: AgentSoundSetting,
-    pub kimi: AgentSoundSetting,
-    pub kiro: AgentSoundSetting,
-    pub droid: AgentSoundSetting,
-    pub amp: AgentSoundSetting,
-    pub grok: AgentSoundSetting,
-    pub hermes: AgentSoundSetting,
-    pub kilo: AgentSoundSetting,
-    pub qodercli: AgentSoundSetting,
-    pub qwen: AgentSoundSetting,
-    pub letta: AgentSoundSetting,
-    pub maki: AgentSoundSetting,
-    pub muse: AgentSoundSetting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -145,35 +127,6 @@ impl Default for SoundConfig {
     }
 }
 
-impl Default for AgentSoundOverrides {
-    fn default() -> Self {
-        Self {
-            pi: AgentSoundSetting::Default,
-            claude: AgentSoundSetting::Default,
-            codex: AgentSoundSetting::Default,
-            gemini: AgentSoundSetting::Default,
-            cursor: AgentSoundSetting::Default,
-            devin: AgentSoundSetting::Default,
-            agy: AgentSoundSetting::Default,
-            cline: AgentSoundSetting::Default,
-            open_code: AgentSoundSetting::Default,
-            github_copilot: AgentSoundSetting::Default,
-            kimi: AgentSoundSetting::Default,
-            kiro: AgentSoundSetting::Default,
-            droid: AgentSoundSetting::Off,
-            amp: AgentSoundSetting::Default,
-            grok: AgentSoundSetting::Default,
-            hermes: AgentSoundSetting::Default,
-            kilo: AgentSoundSetting::Default,
-            qodercli: AgentSoundSetting::Default,
-            qwen: AgentSoundSetting::Default,
-            letta: AgentSoundSetting::Default,
-            maki: AgentSoundSetting::Default,
-            muse: AgentSoundSetting::Default,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -191,7 +144,7 @@ done_path = "sounds/done.mp3"
 request_path = "/tmp/request.mp3"
 
 [ui.sound.agents]
-droid = "off"
+codex = "off"
 claude = "on"
 "#;
         let config: Config = toml::from_str(toml).unwrap();
@@ -205,10 +158,10 @@ claude = "on"
             config.ui.sound.request_path,
             Some(PathBuf::from("/tmp/request.mp3"))
         );
-        assert_eq!(config.ui.sound.agents.droid, AgentSoundSetting::Off);
+        assert_eq!(config.ui.sound.agents.codex, AgentSoundSetting::Off);
         assert_eq!(config.ui.sound.agents.claude, AgentSoundSetting::On);
         assert_eq!(config.ui.sound.agents.pi, AgentSoundSetting::Default);
-        assert_eq!(config.ui.sound.agents.letta, AgentSoundSetting::Default);
+        assert_eq!(config.ui.sound.agents.agy, AgentSoundSetting::Default);
     }
 
     #[test]

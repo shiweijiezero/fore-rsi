@@ -1,66 +1,4 @@
 use super::*;
-use crate::input::TerminalKey;
-
-#[test]
-fn plus_commands_survive_snapshots_and_reload_for_both_keybinding_sources() {
-    for source in [
-        ClientShellKeybindingSource::Local,
-        ClientShellKeybindingSource::Endpoint,
-    ] {
-        let mut state = ClientShellState::new(
-            ClientShellConfig::from_config(&Config::default()).with_keybinding_source(source),
-        );
-        for (revision, key, modifiers) in [
-            (1, "prefix+plus", KeyModifiers::empty()),
-            (2, "prefix+ctrl+plus", KeyModifiers::CONTROL),
-        ] {
-            let config: Config = toml::from_str(&format!(
-                "[[keys.command]]\nkey = {key:?}\ntype = \"shell\"\ncommand = \"echo plus\"\n"
-            ))
-            .unwrap();
-            assert!(config.collect_diagnostics().is_empty());
-            let (_api_tx, api_rx) = crate::api::api_request_channel();
-            let app = crate::app::App::new(
-                &config,
-                crate::app::AppPolicy::TEST,
-                None,
-                api_rx,
-                crate::api::EventHub::default(),
-            );
-            let mut projection = snapshot();
-            projection.revision = revision;
-            projection.server_keybindings_toml = config.local_keybindings_profile_toml().ok();
-            projection.commands = app.client_shell_command_manifest();
-            assert_eq!(projection.commands.len(), 1);
-            let command_id = projection.commands[0].command_id.clone();
-            state.set_snapshot(Box::new(projection));
-            state.set_pane_surface(surface());
-            assert_eq!(state.config.keybinds.keybinds.custom_commands.len(), 1);
-
-            for plus in [
-                TerminalKey::new(KeyCode::Char('+'), modifiers),
-                TerminalKey::new(KeyCode::Char('+'), modifiers | KeyModifiers::SHIFT),
-                TerminalKey::new(KeyCode::Char('='), modifiers | KeyModifiers::SHIFT)
-                    .with_shifted_codepoint('+' as u32),
-            ] {
-                let outcome = state.handle_raw_events(vec![
-                    RawInputEvent::Key(TerminalKey::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-                    RawInputEvent::Key(plus),
-                ]);
-                let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
-                    panic!(
-                        "expected endpoint command invocation: {:?}",
-                        outcome.actions
-                    );
-                };
-                let crate::api::types::Method::CommandInvoke(params) = &request.method else {
-                    panic!("expected command.invoke");
-                };
-                assert_eq!(params.command_id, command_id);
-            }
-        }
-    }
-}
 
 #[test]
 fn shell_new_controls_use_the_same_client_action_routes_as_keybinds() {
@@ -335,83 +273,15 @@ fn remote_keybinding_sources_keep_local_commands_off_endpoints_and_apply_server_
 [keys]
 prefix = "ctrl+a"
 new_tab = "prefix+c"
-
-[[keys.command]]
-key = "prefix+c"
-command = "local-only"
 "#,
     )
     .unwrap();
     let remote_local = ClientShellConfig::from_config(&local)
         .with_keybinding_source(ClientShellKeybindingSource::RemoteLocal);
     assert_eq!(remote_local.keybinds.prefix[0].0, KeyCode::Char('a'));
-    assert!(remote_local.keybinds.keybinds.custom_commands.is_empty());
     assert_eq!(
         remote_local.keybinds.keybinds.new_tab.label().as_deref(),
         Some("prefix+c")
-    );
-
-    let mut local_state = ClientShellState::new(
-        ClientShellConfig::from_config(&local)
-            .with_keybinding_source(ClientShellKeybindingSource::Local),
-    );
-    let mut local_projection = snapshot();
-    local_projection
-        .commands
-        .push(crate::protocol::ClientShellCommand {
-            command_id: "cmd_loaded_endpoint".into(),
-            binding_label: "prefix+c / prefix+y".into(),
-            binding_labels: vec!["prefix+c".into(), "prefix+y".into()],
-            action: crate::protocol::ClientShellCommandAction::Shell,
-            description: Some("loaded endpoint command".into()),
-        });
-    local_state.set_snapshot(Box::new(local_projection));
-    assert_eq!(
-        local_state.config.keybinds.keybinds.custom_commands[0].label,
-        "prefix+y"
-    );
-    assert_eq!(
-        local_state
-            .config
-            .keybinds
-            .keybinds
-            .new_tab
-            .label()
-            .as_deref(),
-        Some("prefix+c")
-    );
-    let mut command_outcome = ClientShellInput::default();
-    local_state.record_binding(
-        crate::input::KeybindMatch::Command(
-            local_state.config.keybinds.keybinds.custom_commands[0].clone(),
-        ),
-        &mut command_outcome,
-    );
-    let [ClientShellAction::Endpoint { request, .. }] = &command_outcome.actions[..] else {
-        panic!("expected surviving endpoint command binding");
-    };
-    let crate::api::types::Method::CommandInvoke(params) = &request.method else {
-        panic!("expected command invocation");
-    };
-    assert_eq!(params.command_id, "cmd_loaded_endpoint");
-
-    let mut id_only_projection = snapshot();
-    id_only_projection.revision = 2;
-    id_only_projection
-        .commands
-        .push(crate::protocol::ClientShellCommand {
-            command_id: "cmd_reloaded_endpoint".into(),
-            binding_label: "prefix+c / prefix+y".into(),
-            binding_labels: vec!["prefix+c".into(), "prefix+y".into()],
-            action: crate::protocol::ClientShellCommandAction::Shell,
-            description: Some("loaded endpoint command".into()),
-        });
-    local_state.mode = ClientShellMode::Prefix;
-    local_state.set_snapshot(Box::new(id_only_projection));
-    assert_eq!(local_state.mode, ClientShellMode::Prefix);
-    assert_eq!(
-        local_state.config.keybinds.keybinds.custom_commands[0].command,
-        "cmd_reloaded_endpoint"
     );
 
     let endpoint: Config = toml::from_str(
@@ -428,15 +298,6 @@ new_tab = "prefix+n"
     );
     let mut projection = snapshot();
     projection.server_keybindings_toml = endpoint.local_keybindings_profile_toml().ok();
-    projection
-        .commands
-        .push(crate::protocol::ClientShellCommand {
-            command_id: "cmd_remote".into(),
-            binding_label: "prefix+z".into(),
-            binding_labels: vec!["prefix+z".into()],
-            action: crate::protocol::ClientShellCommandAction::Shell,
-            description: Some("remote command".into()),
-        });
     state.set_snapshot(Box::new(projection));
 
     assert_eq!(state.config.keybinds.prefix[0].0, KeyCode::Char('x'));
@@ -444,63 +305,6 @@ new_tab = "prefix+n"
         state.config.keybinds.keybinds.new_tab.label().as_deref(),
         Some("prefix+n")
     );
-    assert_eq!(
-        state.config.keybinds.keybinds.custom_commands[0].label,
-        "prefix+z"
-    );
-    assert_eq!(
-        state.config.keybinds.keybinds.custom_commands[0]
-            .description
-            .as_deref(),
-        Some("remote command")
-    );
-    assert_eq!(
-        state.config.keybinds.keybinds.custom_commands[0].command,
-        "cmd_remote"
-    );
-}
-
-#[test]
-fn custom_binding_invokes_only_the_endpoint_manifest_id() {
-    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
-    let binding = crate::config::CustomCommandKeybind {
-        bindings: crate::config::ActionKeybinds::prefix("z"),
-        label: "prefix+z".into(),
-        command: "secret-command --token hidden".into(),
-        action: crate::config::CustomCommandAction::Shell,
-        description: None,
-        width: None,
-        height: None,
-    };
-    let mut projection = snapshot();
-    projection
-        .commands
-        .push(crate::protocol::ClientShellCommand {
-            command_id: "cmd_0123456789abcdef0123456789abcdef".into(),
-            binding_label: binding.label.clone(),
-            binding_labels: binding.bindings.labels(),
-            action: crate::protocol::ClientShellCommandAction::Shell,
-            description: None,
-        });
-    state.set_snapshot(Box::new(projection));
-
-    let mut outcome = ClientShellInput::default();
-    state.record_binding(crate::input::KeybindMatch::Command(binding), &mut outcome);
-
-    let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
-        panic!("expected endpoint command invocation");
-    };
-    let crate::api::types::Method::CommandInvoke(params) = &request.method else {
-        panic!("expected command.invoke");
-    };
-    assert_eq!(params.command_id, "cmd_0123456789abcdef0123456789abcdef");
-    assert_eq!(params.workspace_id.as_deref(), Some("ws_1"));
-    assert_eq!(params.tab_id.as_deref(), Some("tab_1"));
-    assert_eq!(params.pane_id.as_deref(), Some("pane_1"));
-    assert_eq!(params.selection, None);
-    assert!(!serde_json::to_string(request)
-        .unwrap()
-        .contains("secret-command"));
 }
 
 #[test]
@@ -681,44 +485,9 @@ fn endpoint_notice_dedupe_resets_for_a_new_server_boot() {
 }
 
 #[test]
-fn custom_binding_missing_from_endpoint_manifest_is_not_forwarded() {
+fn help_overlay_restores_released_search_and_scroll_behavior() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     state.set_snapshot(Box::new(snapshot()));
-    let binding = crate::config::CustomCommandKeybind {
-        bindings: crate::config::ActionKeybinds::prefix("z"),
-        label: "prefix+z".into(),
-        command: "secret-command".into(),
-        action: crate::config::CustomCommandAction::Shell,
-        description: None,
-        width: None,
-        height: None,
-    };
-
-    let mut outcome = ClientShellInput::default();
-    state.record_binding(crate::input::KeybindMatch::Command(binding), &mut outcome);
-
-    assert!(outcome.actions.is_empty());
-    assert!(outcome.repaint);
-    assert!(state
-        .endpoint_error
-        .as_deref()
-        .is_some_and(|error| error.contains("not available")));
-}
-
-#[test]
-fn help_overlay_restores_released_search_scroll_and_custom_binding_behavior() {
-    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
-    let mut projection = snapshot();
-    projection
-        .commands
-        .push(crate::protocol::ClientShellCommand {
-            command_id: "custom-action".into(),
-            binding_label: "prefix+z".into(),
-            binding_labels: vec!["prefix+z".into()],
-            action: crate::protocol::ClientShellCommandAction::Shell,
-            description: Some("run custom action".into()),
-        });
-    state.set_snapshot(Box::new(projection));
     state.set_pane_surface(surface());
     let mut open = ClientShellInput::default();
     state.record_binding(
@@ -741,11 +510,11 @@ fn help_overlay_restores_released_search_scroll_and_custom_binding_behavior() {
     assert_ne!(state.hits.help_scrollbar, Rect::default());
 
     state.handle_input_bytes(b"/");
-    state.handle_input_bytes(b"custom");
-    let custom = state.compose(106, 30).expect("custom help search");
-    let text = custom
+    state.handle_input_bytes(b"settings");
+    let filtered = state.compose(106, 30).expect("settings help search");
+    let text = filtered
         .cells
-        .chunks(custom.width as usize)
+        .chunks(filtered.width as usize)
         .map(|row| {
             row.iter()
                 .map(|cell| cell.symbol.as_str())
@@ -753,8 +522,7 @@ fn help_overlay_restores_released_search_scroll_and_custom_binding_behavior() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("custom"));
-    assert!(text.contains("run custom action"));
+    assert!(text.contains("settings"));
     state.handle_input_bytes(b"\x1b");
 
     state.handle_input_bytes(b"/");

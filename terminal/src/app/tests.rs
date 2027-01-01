@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::sync::Mutex;
 
 fn test_app() -> App {
-    let (_api_tx, api_rx) = crate::api::api_request_channel();
+    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(
         &Config::default(),
         crate::app::AppPolicy::TEST,
@@ -40,101 +40,6 @@ fn temp_config_path(name: &str) -> std::path::PathBuf {
             .as_nanos()
     );
     std::env::temp_dir().join(unique).join("config.toml")
-}
-
-#[test]
-fn git_refresh_deadline_is_suppressed_while_in_flight() {
-    let mut app = test_app();
-    app.state.workspaces.push(Workspace::test_new("one"));
-    app.git_refresh_in_flight = true;
-
-    assert_eq!(app.git_refresh_deadline(), None);
-}
-
-#[test]
-fn unchanged_git_status_event_has_no_render_impact() {
-    let mut app = test_app();
-    app.git_refresh_in_flight = true;
-
-    let changed = app.handle_internal_event_with_render_impact(AppEvent::GitStatusRefreshed {
-        results: Vec::new(),
-        cache_updates: Vec::new(),
-    });
-
-    assert!(!changed);
-    assert!(!app.git_refresh_in_flight);
-}
-
-#[test]
-fn tab_bar_command_events_render_only_when_visible_output_changes() {
-    if !crate::platform::status_commands_supported() {
-        return;
-    }
-
-    let mut app = test_app();
-    app.configure_tab_bar_status(
-        &[crate::config::TabBarRightEntryConfig::Command {
-            command: "status".into(),
-            interval_seconds: 5,
-            timeout_seconds: 2,
-        }],
-        " ",
-    );
-    let generation = app.tab_bar_status_generation;
-    let event = |generation, output: Option<&str>| AppEvent::TabBarCommandFinished {
-        generation,
-        segment_index: 0,
-        result: Ok(output.map(str::to_string)),
-    };
-
-    assert!(!app.handle_internal_event_with_render_impact(event(generation, None)));
-    assert!(app.handle_internal_event_with_render_impact(event(generation, Some("ready"))));
-    assert!(!app.handle_internal_event_with_render_impact(event(generation, Some("ready"))));
-    assert!(!app.handle_internal_event_with_render_impact(event(
-        generation.wrapping_add(1),
-        Some("stale"),
-    )));
-}
-
-#[test]
-fn git_status_event_clears_in_flight_refresh() {
-    let mut app = test_app();
-    app.git_refresh_in_flight = true;
-    let previous_refresh = Instant::now() - Duration::from_secs(10);
-    app.last_git_remote_status_refresh = previous_refresh;
-
-    app.handle_internal_event(AppEvent::GitStatusRefreshed {
-        results: Vec::new(),
-        cache_updates: Vec::new(),
-    });
-
-    assert!(!app.git_refresh_in_flight);
-    assert!(app.last_git_remote_status_refresh > previous_refresh);
-}
-
-#[test]
-fn git_status_event_marks_render_dirty_when_status_changes() {
-    let mut app = test_app();
-    app.state.workspaces.push(Workspace::test_new("one"));
-    let _ = app.render_dirty.take();
-    let workspace_id = app.state.workspaces[0].id.clone();
-    let resolved_identity_cwd = app.state.workspaces[0].resolved_identity_cwd().unwrap();
-
-    app.handle_internal_event(AppEvent::GitStatusRefreshed {
-        results: vec![crate::workspace::WorkspaceGitStatus {
-            workspace_id,
-            resolved_identity_cwd: resolved_identity_cwd.clone(),
-            status_cache_key: resolved_identity_cwd,
-            demand: crate::workspace::GitStatusRefreshDemand::ALL,
-            auto_label: "one".into(),
-            branch: Some("render-dirty-test".into()),
-            ahead_behind: Some((1, 0)),
-            space: None,
-        }],
-        cache_updates: Vec::new(),
-    });
-
-    assert!(app.render_dirty.is_pending());
 }
 
 #[test]
@@ -272,21 +177,6 @@ fn notification_show_api_is_rate_limited() {
 }
 
 #[test]
-fn unchanged_git_status_drain_has_no_render_impact() {
-    let mut app = test_app();
-    app.git_refresh_in_flight = true;
-    app.event_tx
-        .try_send(AppEvent::GitStatusRefreshed {
-            results: Vec::new(),
-            cache_updates: Vec::new(),
-        })
-        .unwrap();
-
-    assert!(!app.drain_internal_events());
-    assert!(!app.git_refresh_in_flight);
-}
-
-#[test]
 fn internal_event_drain_limits_work_per_tick() {
     let mut app = test_app();
     app.state.workspaces = vec![crate::workspace::Workspace::test_new("drain")];
@@ -297,27 +187,18 @@ fn internal_event_drain_limits_work_per_tick() {
         .clone();
     for i in 0..=APP_EVENT_DRAIN_LIMIT {
         app.event_tx
-            .try_send(AppEvent::HookStateReported {
+            .try_send(AppEvent::TerminalCwdReported {
                 pane_id,
-                source: "test".into(),
-                agent_label: "codex".into(),
-                state: AgentState::Working,
-                message: Some(format!("checked-{i}")),
-                seq: None,
-                session_ref: None,
+                cwd: std::path::PathBuf::from(format!("/tmp/drain-{i}")),
             })
             .unwrap();
     }
 
     assert!(app.drain_internal_events());
 
-    let expected = format!("checked-{}", APP_EVENT_DRAIN_LIMIT - 1);
     assert_eq!(
-        app.state.terminals[&terminal_id]
-            .hook_authority
-            .as_ref()
-            .and_then(|h| h.message.as_deref()),
-        Some(expected.as_str())
+        app.state.terminals.get(&terminal_id).unwrap().cwd,
+        std::path::PathBuf::from(format!("/tmp/drain-{}", APP_EVENT_DRAIN_LIMIT - 1))
     );
     assert!(app.event_rx.try_recv().is_ok());
 }
@@ -325,7 +206,7 @@ fn internal_event_drain_limits_work_per_tick() {
 #[test]
 fn api_request_drains_all_pending_internal_events_before_reading_state() {
     let mut app = test_app();
-    app.state.workspaces = vec![crate::workspace::Workspace::test_new("drain")];
+    app.state.workspaces = vec![crate::workspace::Workspace::test_new("drain-api")];
     app.state.ensure_test_terminals();
     let pane_id = app.state.workspaces[0].tabs[0].root_pane;
     let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
@@ -333,14 +214,9 @@ fn api_request_drains_all_pending_internal_events_before_reading_state() {
         .clone();
     for i in 0..=APP_EVENT_DRAIN_LIMIT {
         app.event_tx
-            .try_send(AppEvent::HookStateReported {
+            .try_send(AppEvent::TerminalCwdReported {
                 pane_id,
-                source: "test".into(),
-                agent_label: "codex".into(),
-                state: AgentState::Working,
-                message: Some(format!("checked-{i}")),
-                seq: None,
-                session_ref: None,
+                cwd: std::path::PathBuf::from(format!("/tmp/drain-{i}")),
             })
             .unwrap();
     }
@@ -352,13 +228,9 @@ fn api_request_drains_all_pending_internal_events_before_reading_state() {
     let response: serde_json::Value = serde_json::from_str(&response).unwrap();
 
     assert_eq!(response["result"]["type"], "ok");
-    let expected = format!("checked-{APP_EVENT_DRAIN_LIMIT}");
     assert_eq!(
-        app.state.terminals[&terminal_id]
-            .hook_authority
-            .as_ref()
-            .and_then(|h| h.message.as_deref()),
-        Some(expected.as_str())
+        app.state.terminals.get(&terminal_id).unwrap().cwd,
+        std::path::PathBuf::from(format!("/tmp/drain-{APP_EVENT_DRAIN_LIMIT}"))
     );
     assert!(app.event_rx.try_recv().is_err());
 }
@@ -367,7 +239,7 @@ fn api_request_drains_all_pending_internal_events_before_reading_state() {
 fn startup_uses_configured_agent_panel_sort() {
     let mut config = Config::default();
     config.ui.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
-    let (_api_tx, api_rx) = crate::api::api_request_channel();
+    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let app = App::new(
         &config,
@@ -395,7 +267,7 @@ fn theme_auto_switch_is_opt_in_and_preserves_manual_default() {
         }),
         ..Default::default()
     });
-    let (_api_tx, api_rx) = crate::api::api_request_channel();
+    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let app = App::new(
         &config,
@@ -415,7 +287,7 @@ fn theme_auto_switch_uses_sibling_map_and_explicit_appearance() {
     let mut config = Config::default();
     config.theme.name = Some("tokyo-night".to_string());
     config.theme.auto_switch = Some(true);
-    let (_api_tx, api_rx) = crate::api::api_request_channel();
+    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(
         &config,
         crate::app::AppPolicy::TEST,
@@ -443,7 +315,7 @@ fn theme_auto_switch_applies_custom_overrides_after_active_base() {
         accent: Some("#010203".to_string()),
         ..Default::default()
     });
-    let (_api_tx, api_rx) = crate::api::api_request_channel();
+    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(
         &config,
         crate::app::AppPolicy::TEST,
@@ -484,7 +356,7 @@ fn theme_auto_switch_layers_active_mode_overrides_last() {
         }),
         ..Default::default()
     });
-    let (_api_tx, api_rx) = crate::api::api_request_channel();
+    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(
         &config,
         crate::app::AppPolicy::TEST,
@@ -529,7 +401,7 @@ fn reload_config_updates_live_state() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         &path,
-        "[terminal]\ndefault_shell = \"nu\"\nshell_mode = \"non_login\"\nnew_cwd = \"home\"\n[keys]\nnew_workspace = \"prefix+m\"\nprefix = \"ctrl+a\"\n[update]\nversion_check = false\nmanifest_check = false\n[server]\nheadless_cols = 160\nheadless_rows = 50\n[ui]\nagent_panel_sort = \"priority\"\n[ui.toast]\ndelivery = \"herdr\"\n",
+        "[terminal]\ndefault_shell = \"nu\"\nshell_mode = \"non_login\"\nnew_cwd = \"home\"\n[keys]\nnew_workspace = \"prefix+m\"\nprefix = \"ctrl+a\"\n[server]\nheadless_cols = 160\nheadless_rows = 50\n[ui]\nagent_panel_sort = \"priority\"\n[ui.toast]\ndelivery = \"herdr\"\n",
     )
     .unwrap();
     std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
@@ -667,81 +539,6 @@ fn reload_config_requests_client_reload_for_host_cursor_only_change() {
         crate::config::HostCursorModeConfig::Native
     );
     assert!(app.state.request_client_config_reload);
-
-    std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
-}
-
-#[test]
-fn reload_config_updates_sidebar_token_rows() {
-    let _guard = config_env_lock().lock().unwrap();
-    let path = temp_config_path("reload-config-sidebar-tokens");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
-    let mut app = test_app();
-
-    std::fs::write(
-        &path,
-        "[ui.sidebar.agents]\nrows = [[\"state_icon\", \"$summary\"]]\nrow_gap = 1\n\n[ui.sidebar.agents.rows_by_agent]\nclaude = [[\"terminal_title_stripped\"]]\n\n[ui.sidebar.spaces]\nrows = [[\"workspace\", \"$jj_status\"]]\nrow_gap = 3\n",
-    )
-    .unwrap();
-    let report = app.reload_config();
-
-    assert_eq!(report.status, crate::config::ConfigReloadStatus::Applied);
-    assert_eq!(
-        app.state.sidebar_agents.rows,
-        vec![vec![
-            crate::config::AgentSidebarToken::StateIcon,
-            crate::config::AgentSidebarToken::Custom("summary".into()),
-        ]]
-    );
-    assert_eq!(
-        app.state.sidebar_agents.rows_by_agent["claude"],
-        vec![vec![
-            crate::config::AgentSidebarToken::TerminalTitleStripped,
-        ]]
-    );
-    assert_eq!(app.state.sidebar_agents.row_gap, 1);
-    assert_eq!(
-        app.state.sidebar_spaces.rows,
-        vec![vec![
-            crate::config::SpaceSidebarToken::Workspace,
-            crate::config::SpaceSidebarToken::Custom("jj_status".into()),
-        ]]
-    );
-    assert_eq!(app.state.sidebar_spaces.row_gap, 3);
-
-    let conditional =
-        "[ui.sidebar.agents]\nrows = [[{ token = '$load', rules = [{ gt = 80, bold = true }] }]]\n";
-    std::fs::write(&path, conditional).unwrap();
-    assert_eq!(
-        app.reload_config().status,
-        crate::config::ConfigReloadStatus::Applied
-    );
-    assert_eq!(
-        app.state.sidebar_agents.rows[0][0]
-            .style_for_value("90")
-            .unwrap()
-            .bold,
-        Some(true)
-    );
-    let previous = app.state.sidebar_agents.clone();
-    std::fs::write(&path, conditional.replace("gt = 80", "gt = 'invalid'")).unwrap();
-    assert_eq!(
-        app.reload_config().status,
-        crate::config::ConfigReloadStatus::Partial
-    );
-    assert_eq!(app.state.sidebar_agents, previous);
-
-    let previous_agents = app.state.sidebar_agents.clone();
-    std::fs::write(
-        &path,
-        "[ui.sidebar.agents]\nrows = [[\"agent\"]]\n\n[ui.sidebar.agents.rows_by_agent]\nclaude-code = [[\"terminal_title\"]]\n",
-    )
-    .unwrap();
-    let report = app.reload_config();
-    assert_eq!(report.status, crate::config::ConfigReloadStatus::Partial);
-    assert_eq!(app.state.sidebar_agents, previous_agents);
 
     std::env::remove_var(crate::config::CONFIG_PATH_ENV_VAR);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1019,22 +816,6 @@ fn read_only_api_requests_do_not_force_rerender() {
             amount: Some(0.05),
         }),
     };
-    let agent_view = crate::api::types::Request {
-        id: "req_9".into(),
-        method: crate::api::types::Method::AgentViewClear(
-            crate::api::types::AgentViewClearParams::default(),
-        ),
-    };
-    let command_invoke = crate::api::types::Request {
-        id: "req_10".into(),
-        method: crate::api::types::Method::CommandInvoke(crate::api::types::CommandInvokeParams {
-            command_id: "cmd_boot_1_0".into(),
-            workspace_id: Some("w1".into()),
-            tab_id: Some("w1:t1".into()),
-            pane_id: Some("w1:p1".into()),
-            selection: None,
-        }),
-    };
 
     assert!(!crate::api::request_changes_ui(&read_only));
     assert!(crate::api::request_changes_ui(&mutating));
@@ -1042,8 +823,6 @@ fn read_only_api_requests_do_not_force_rerender() {
     assert!(crate::api::request_changes_ui(&pane_swap));
     assert!(crate::api::request_changes_ui(&pane_focus_direction));
     assert!(crate::api::request_changes_ui(&pane_resize));
-    assert!(crate::api::request_changes_ui(&agent_view));
-    assert!(crate::api::request_changes_ui(&command_invoke));
 }
 
 #[test]
@@ -1841,46 +1620,6 @@ fn pane_close_request_closes_workspace_when_it_removes_the_last_pane() {
 }
 
 #[test]
-fn pane_close_request_requires_confirmation_before_closing_parent_worktree_group() {
-    let mut app = test_app();
-    let mut parent = Workspace::test_new("api-pane-close-parent");
-    parent.worktree_space = Some(crate::workspace::WorktreeSpaceMembership {
-        key: "repo-key".into(),
-        label: "herdr".into(),
-        repo_root: "/repo/herdr".into(),
-        checkout_path: "/repo/herdr".into(),
-        is_linked_worktree: false,
-    });
-    let mut child = Workspace::test_new("api-pane-close-child");
-    child.worktree_space = Some(crate::workspace::WorktreeSpaceMembership {
-        key: "repo-key".into(),
-        label: "herdr".into(),
-        repo_root: "/repo/herdr".into(),
-        checkout_path: "/repo/herdr-child".into(),
-        is_linked_worktree: true,
-    });
-    app.state.workspaces = vec![parent, child];
-    app.state.ensure_test_terminals();
-    app.state.active = Some(0);
-    app.state.selected = 1;
-
-    let target_pane = app.state.workspaces[0].tabs[0].root_pane;
-    let target_pane_id = app.pane_info(0, target_pane).unwrap().pane_id;
-
-    let response = app.handle_api_request(crate::api::types::Request {
-        id: "req_pane_close_parent_group".into(),
-        method: crate::api::types::Method::PaneClose(crate::api::types::PaneTarget {
-            pane_id: target_pane_id,
-        }),
-    });
-    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
-
-    assert_eq!(response["error"]["code"], "confirmation_required");
-    assert_eq!(app.state.selected, 1);
-    assert_eq!(app.state.workspaces.len(), 2);
-}
-
-#[test]
 fn session_dirty_flag_schedules_debounced_save() {
     let mut app = test_app();
     app.policy.persist_session = true;
@@ -1899,7 +1638,7 @@ fn headless_next_loop_deadline_ignores_resize_poll() {
     app.session_save_deadline = Some(now + Duration::from_secs(2));
 
     assert_eq!(
-        app.next_headless_loop_deadline_with_git_refresh(now, false, true),
+        app.next_headless_loop_deadline(now, false),
         app.session_save_deadline
     );
 }
@@ -1913,10 +1652,7 @@ fn headless_next_loop_deadline_returns_none_when_resize_poll_is_only_deadline() 
     app.session_save_deadline = None;
     app.state.workspaces.clear();
 
-    assert_eq!(
-        app.next_headless_loop_deadline_with_git_refresh(now, false, true),
-        None
-    );
+    assert_eq!(app.next_headless_loop_deadline(now, false), None);
 }
 
 #[test]
@@ -2201,7 +1937,7 @@ async fn full_internal_event_queue_eventually_applies_working_to_idle_transition
         app.event_tx
             .try_send(AppEvent::TerminalCwdReported {
                 pane_id,
-                cwd: std::path::PathBuf::from(format!("/tmp/cap-{i}")),
+                cwd: std::path::PathBuf::from(format!("/tmp/fill-{i}")),
             })
             .unwrap();
     }

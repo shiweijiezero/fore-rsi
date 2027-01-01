@@ -44,6 +44,7 @@ pub fn stdin_reader_loop(
     host_mouse_capture_active: Arc<AtomicBool>,
     host_sgr_pixels_active: Arc<AtomicBool>,
     host_escape_disambiguation_active: bool,
+    host_capability_probe_timed_out: bool,
     initial_host_input: Vec<u8>,
     #[cfg(unix)] direct_response: Arc<
         std::sync::Mutex<crate::client::graphics::direct::ResponseMatcher>,
@@ -58,7 +59,11 @@ pub fn stdin_reader_loop(
             host_mouse_capture_active,
             host_sgr_pixels_active,
         );
-        let _ = (host_escape_disambiguation_active, initial_host_input);
+        let _ = (
+            host_escape_disambiguation_active,
+            host_capability_probe_timed_out,
+            initial_host_input,
+        );
         windows_stdin_reader_loop(event_tx, should_quit, host_color_query_sent);
     }
 
@@ -72,6 +77,7 @@ pub fn stdin_reader_loop(
         host_mouse_capture_active,
         host_sgr_pixels_active,
         host_escape_disambiguation_active,
+        host_capability_probe_timed_out,
         initial_host_input,
         direct_response,
         direct_response_active,
@@ -88,6 +94,7 @@ fn unix_stdin_reader_loop(
     host_mouse_capture_active: Arc<AtomicBool>,
     host_sgr_pixels_active: Arc<AtomicBool>,
     host_escape_disambiguation_active: bool,
+    host_capability_probe_timed_out: bool,
     initial_host_input: Vec<u8>,
     direct_response: Arc<std::sync::Mutex<crate::client::graphics::direct::ResponseMatcher>>,
     direct_response_active: Arc<AtomicBool>,
@@ -110,6 +117,8 @@ fn unix_stdin_reader_loop(
     let mut pending_mode = None;
     let mut last_geometry = None;
     let mut direct_filter = crate::client::graphics::direct::InputFilter::default();
+    let mut late_probe_deadline = host_capability_probe_timed_out
+        .then(|| std::time::Instant::now() + std::time::Duration::from_secs(2));
 
     if !initial_host_input.is_empty() {
         let sgr_pixels = host_sgr_pixels_active.load(Ordering::Acquire);
@@ -123,6 +132,7 @@ fn unix_stdin_reader_loop(
             &mut pending_palette,
             sgr_pixels,
             last_geometry,
+            &mut late_probe_deadline,
         ) {
             return;
         }
@@ -141,6 +151,7 @@ fn unix_stdin_reader_loop(
                 &mut pending_palette,
                 sgr_pixels,
                 last_geometry,
+                &mut late_probe_deadline,
             ) || !flush_unix_palette_input(&event_tx, &mut pending_palette)
             {
                 return;
@@ -153,6 +164,7 @@ fn unix_stdin_reader_loop(
                     &mut pending_palette,
                     sgr_pixels,
                     last_geometry,
+                    &mut late_probe_deadline,
                 )
             {
                 return;
@@ -229,6 +241,7 @@ fn unix_stdin_reader_loop(
                     &mut pending_palette,
                     sgr_pixels,
                     last_geometry,
+                    &mut late_probe_deadline,
                 ) {
                     return;
                 }
@@ -255,6 +268,7 @@ fn unix_stdin_reader_loop(
                         &mut pending_palette,
                         sgr_pixels,
                         last_geometry,
+                        &mut late_probe_deadline,
                     ) || !flush_unix_palette_input(&event_tx, &mut pending_palette)
                     {
                         return;
@@ -273,6 +287,7 @@ fn unix_stdin_reader_loop(
                             &mut pending_palette,
                             sgr_pixels,
                             last_geometry,
+                            &mut late_probe_deadline,
                         ) {
                             return;
                         }
@@ -308,14 +323,61 @@ fn filter_direct_input(
 }
 
 #[cfg(unix)]
+fn is_late_capability_probe_reply(data: &[u8]) -> Option<bool> {
+    if data.starts_with(b"\x1b_Gi=31;") && data.ends_with(b"\x1b\\") {
+        return Some(false);
+    }
+    let body = data.strip_prefix(b"\x1b[?")?;
+    if let Some(rest) = body.strip_suffix(b"$y") {
+        let mut fields = rest.split(|byte| *byte == b';');
+        if fields.next() == Some(b"1016")
+            && fields
+                .next()
+                .is_some_and(|status| status.len() == 1 && matches!(status[0], b'0'..=b'4'))
+            && fields.next().is_none()
+        {
+            return Some(false);
+        }
+        return None;
+    }
+    if let Some(rest) = body.strip_suffix(b"u") {
+        if !rest.is_empty() && rest.iter().all(u8::is_ascii_digit) {
+            return Some(false);
+        }
+        return None;
+    }
+    if let Some(rest) = body.strip_suffix(b"c") {
+        if !rest.is_empty()
+            && rest
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || *byte == b';')
+        {
+            return Some(true);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
 fn send_unix_input_chunks(
     chunks: Vec<Vec<u8>>,
     event_tx: &mpsc::Sender<ClientLoopEvent>,
     pending_palette: &mut Vec<Vec<u8>>,
     sgr_pixels: bool,
     geometry: Option<crate::input::mouse::HostGeometry>,
+    late_probe_deadline: &mut Option<std::time::Instant>,
 ) -> bool {
     for data in chunks {
+        if let Some(deadline) = *late_probe_deadline {
+            if std::time::Instant::now() >= deadline {
+                *late_probe_deadline = None;
+            } else if let Some(is_da1) = is_late_capability_probe_reply(&data) {
+                if is_da1 {
+                    *late_probe_deadline = None;
+                }
+                continue;
+            }
+        }
         let palette_response = std::str::from_utf8(&data)
             .ok()
             .and_then(crate::host_term::theme::parse_palette_color_response)

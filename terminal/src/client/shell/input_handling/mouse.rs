@@ -1008,9 +1008,6 @@ impl ClientShellState {
                 return;
             }
         }
-        if self.popup_pending {
-            return;
-        }
         if let Some(hit) = self.hits.popup.clone() {
             if crate::client::shell::contains(hit.inner_rect, point) {
                 match mouse.kind {

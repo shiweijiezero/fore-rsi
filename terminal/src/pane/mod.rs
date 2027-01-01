@@ -216,9 +216,18 @@ impl PaneLaunchEnv {
     }
 }
 
+const HERDR_PANE_ID_ENV_VAR: &str = "HERDR_PANE_ID";
+const HERDR_TAB_ID_ENV_VAR: &str = "HERDR_TAB_ID";
+const HERDR_WORKSPACE_ID_ENV_VAR: &str = "HERDR_WORKSPACE_ID";
+
+fn apply_pane_base_env(cmd: &mut CommandBuilder) {
+    cmd.env(crate::api::SOCKET_PATH_ENV_VAR, crate::api::socket_path());
+    if let Ok(executable) = crate::platform::launch_executable() {
+        cmd.env("HERDR_BIN_PATH", executable);
+    }
+}
+
 fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
-    #[cfg(unix)]
-    crate::platform::ssh_agent::apply_pane_env(cmd);
     // A new pane is not a child agent of the process that started the server.
     // Explicit launch env below can opt back into an intentional child session.
     for key in [
@@ -238,10 +247,7 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
         cmd.env(key, value);
     }
     cmd.env(crate::HERDR_ENV_VAR, crate::HERDR_ENV_VALUE);
-    cmd.env(crate::api::SOCKET_PATH_ENV_VAR, crate::api::socket_path());
-    if let Ok(executable) = crate::platform::launch_executable() {
-        cmd.env("HERDR_BIN_PATH", executable);
-    }
+    apply_pane_base_env(cmd);
     crate::platform::apply_pane_runtime_marker(cmd);
     match &launch_env.identity {
         PaneLaunchIdentity::Inherit => {}
@@ -250,12 +256,12 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
             tab_id,
             pane_id,
         } => {
-            cmd.env("HERDR_WORKSPACE_ID", workspace_id);
-            cmd.env("HERDR_TAB_ID", tab_id);
-            cmd.env("HERDR_PANE_ID", pane_id);
+            cmd.env(HERDR_WORKSPACE_ID_ENV_VAR, workspace_id);
+            cmd.env(HERDR_TAB_ID_ENV_VAR, tab_id);
+            cmd.env(HERDR_PANE_ID_ENV_VAR, pane_id);
         }
         PaneLaunchIdentity::OmitPane => {
-            cmd.env_remove("HERDR_PANE_ID");
+            cmd.env_remove(HERDR_PANE_ID_ENV_VAR);
         }
     }
 }
@@ -2515,44 +2521,6 @@ impl PaneRuntime {
         )
     }
 
-    // Runtime construction needs to thread PTY size, environment, theme, and render hooks together.
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_shell_command(
-        pane_id: PaneId,
-        rows: u16,
-        cols: u16,
-        cwd: std::path::PathBuf,
-        command: &str,
-        launch_env: &PaneLaunchEnv,
-        agent_detection: AgentDetection,
-        scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::host_term::theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
-        events: mpsc::Sender<AppEvent>,
-        render_notify: Arc<Notify>,
-        render_dirty: Arc<RenderSignal>,
-    ) -> std::io::Result<Self> {
-        let mut cmd = crate::platform::pane_custom_command_pty_builder(command);
-        cmd.cwd(crate::platform::normalize_cwd_for_launch(&cwd));
-        apply_pane_terminal_env(&mut cmd);
-        apply_pane_launch_env(&mut cmd, launch_env);
-        Self::spawn_command_builder(
-            pane_id,
-            rows,
-            cols,
-            scrollback_limit_bytes,
-            host_terminal_theme,
-            host_terminal_appearance,
-            events,
-            render_notify,
-            render_dirty,
-            cmd,
-            "failed to spawn command pane",
-            SpawnInitialState::default(),
-            agent_detection,
-        )
-    }
-
     // Runtime construction needs to thread PTY size, environment, theme, render hooks, and detection policy together.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_argv_command(
@@ -4256,12 +4224,16 @@ mod tests {
     #[tokio::test]
     async fn unidentified_text_cache_resets_in_spawned_runtime_without_output() {
         let (events, _event_rx) = mpsc::channel(8);
-        let runtime = PaneRuntime::spawn_shell_command(
+        let runtime = PaneRuntime::spawn_argv_command(
             PaneId::from_raw(42),
             4,
             20,
             std::env::temp_dir(),
-            "printf 'cache-ready'; exec sleep 30",
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf 'cache-ready'; exec sleep 30".into(),
+            ],
             &PaneLaunchEnv::default(),
             AgentDetection::Enabled,
             0,
@@ -6618,12 +6590,16 @@ mod tests {
         let output_path = output_dir.join("out.txt");
         let (events, _event_rx) = mpsc::channel(8);
         // The cwd keeps the temp path out of the shell command line.
-        let runtime = PaneRuntime::spawn_shell_command(
+        let runtime = PaneRuntime::spawn_argv_command(
             PaneId::from_raw(42),
             24,
             80,
             output_dir.clone(),
-            "printf '%s\\n' \"$fish_handle_reflow\" > out.txt",
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf '%s\\n' \"$fish_handle_reflow\" > out.txt".into(),
+            ],
             &PaneLaunchEnv::default(),
             AgentDetection::Disabled,
             0,
@@ -6659,12 +6635,16 @@ mod tests {
     async fn spawned_pty_reader_aggregates_terminal_bells() {
         let (events, mut event_rx) = mpsc::channel(8);
         let pane_id = PaneId::from_raw(42);
-        let runtime = PaneRuntime::spawn_shell_command(
+        let runtime = PaneRuntime::spawn_argv_command(
             pane_id,
             24,
             80,
             std::env::temp_dir(),
-            "printf '\\a\\a'; sleep 0.05",
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf '\\a\\a'; sleep 0.05".into(),
+            ],
             &PaneLaunchEnv::default(),
             AgentDetection::Disabled,
             0,

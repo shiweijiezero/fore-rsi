@@ -858,6 +858,17 @@ impl RawInputByteFramer {
                 let Some(terminator_len) =
                     control_string_terminator_for_family(&self.buffer, family)
                 else {
+                    self.discarded_tail_bytes = self
+                        .discarded_tail_bytes
+                        .saturating_add(self.buffer.len().saturating_sub(1));
+                    let keep_esc = self.buffer.last() == Some(&ESC);
+                    self.buffer.clear();
+                    if self.discarded_tail_bytes > MAX_DISCARD_CONTROL_STRING_BYTES {
+                        self.discard_until = None;
+                        self.discarded_tail_bytes = 0;
+                    } else if keep_esc {
+                        self.buffer.push(ESC);
+                    }
                     break;
                 };
                 self.buffer.drain(..terminator_len);
@@ -879,6 +890,32 @@ impl RawInputByteFramer {
             }
 
             let Some((event, consumed)) = extract_one_event(&self.buffer) else {
+                if self.buffer.starts_with(BRACKETED_PASTE_START) {
+                    if let Some(end) = find_subsequence(&self.buffer, BRACKETED_PASTE_END) {
+                        // Complete paste with invalid UTF-8 must be consumed so later input does not stall.
+                        self.buffer.drain(..end + BRACKETED_PASTE_END.len());
+                        continue;
+                    }
+                    if self.buffer.len() > MAX_BUFFERED_BRACKETED_PASTE_BYTES {
+                        tracing::warn!(
+                            len = self.buffer.len(),
+                            "dropping oversized unclosed bracketed paste buffer"
+                        );
+                        self.buffer.clear();
+                    }
+                    break;
+                }
+                if self.buffer.first().is_some_and(|byte| *byte != ESC) {
+                    if let Some(bad_len) = invalid_utf8_prefix_len(&self.buffer) {
+                        self.buffer.drain(..bad_len);
+                        continue;
+                    }
+                } else if self.buffer.len() >= 2 && self.buffer[0] == ESC {
+                    if let Some(bad_len) = invalid_utf8_prefix_len(&self.buffer[1..]) {
+                        self.buffer.drain(..1 + bad_len);
+                        continue;
+                    }
+                }
                 break;
             };
             if matches!(
@@ -921,6 +958,8 @@ impl RawInputByteFramer {
 }
 
 const MAX_DISCARDED_CONTROL_TAIL_BYTES: usize = 128;
+const MAX_DISCARD_CONTROL_STRING_BYTES: usize = 64 * 1024;
+const MAX_BUFFERED_BRACKETED_PASTE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Whether `bytes` starts with a complete sequence shaped like a kitty key
 /// report, `CSI <code>[:alternates][;mods[:event][;text]] u`. Only the shape is
@@ -1045,7 +1084,9 @@ fn extract_one_event(buffer: &[u8]) -> Option<(RawInputEvent, usize)> {
                 .unwrap_or(RawInputEvent::Unsupported);
             return Some((event, seq_len));
         }
-        let seq = std::str::from_utf8(&buffer[..seq_len]).ok()?;
+        let Ok(seq) = std::str::from_utf8(&buffer[..seq_len]) else {
+            return Some((RawInputEvent::Unsupported, seq_len));
+        };
 
         if let Some((kind, color)) = parse_default_color_response(seq) {
             return Some((RawInputEvent::HostDefaultColor { kind, color }, seq_len));
@@ -1256,6 +1297,14 @@ fn starts_with_incomplete_utf8_char(buffer: &[u8]) -> bool {
     }
 }
 
+fn invalid_utf8_prefix_len(buffer: &[u8]) -> Option<usize> {
+    match std::str::from_utf8(buffer) {
+        Ok(_) => None,
+        Err(err) if err.valid_up_to() == 0 => err.error_len(),
+        Err(_) => None,
+    }
+}
+
 fn utf8_char_width(first: u8) -> Option<usize> {
     if first < 0x80 {
         Some(1)
@@ -1271,60 +1320,66 @@ fn utf8_char_width(first: u8) -> Option<usize> {
 }
 
 fn complete_escape_sequence_len(buffer: &[u8]) -> Option<usize> {
-    if buffer.len() == 1 {
-        return None;
-    }
+    let mut offset = 0usize;
+    loop {
+        let slice = &buffer[offset..];
+        if slice.len() <= 1 {
+            return None;
+        }
 
-    if buffer.starts_with(b"\x1b\x1b[<") {
-        if let Some(mouse_len) = find_csi_final(&buffer[1..], b"Mm") {
-            let mouse_sequence = std::str::from_utf8(&buffer[1..1 + mouse_len]).ok()?;
-            if parse_sgr_mouse(mouse_sequence).is_some() {
-                return Some(1);
+        if slice.starts_with(b"\x1b\x1b[<") {
+            if let Some(mouse_len) = find_csi_final(&slice[1..], b"Mm") {
+                let mouse_sequence = std::str::from_utf8(&slice[1..1 + mouse_len]).ok()?;
+                if parse_sgr_mouse(mouse_sequence).is_some() {
+                    return Some(offset + 1);
+                }
             }
         }
-    }
 
-    if buffer.len() >= 7
-        && buffer.starts_with(b"\x1b\x1b[M")
-        && parse_default_mouse(&buffer[1..7]).is_some()
-    {
-        return Some(1);
-    }
-
-    if buffer.starts_with(b"\x1b\x1b") {
-        return complete_escape_sequence_len(&buffer[1..]).map(|len| len + 1);
-    }
-
-    if buffer.starts_with(b"\x1b[") {
-        if buffer.starts_with(b"\x1b[<") {
-            return find_csi_final(buffer, b"Mm");
+        if slice.len() >= 7
+            && slice.starts_with(b"\x1b\x1b[M")
+            && parse_default_mouse(&slice[1..7]).is_some()
+        {
+            return Some(offset + 1);
         }
-        if buffer.starts_with(b"\x1b[M") {
-            return (buffer.len() >= 6).then_some(6);
+
+        if slice.starts_with(b"\x1b\x1b") {
+            offset += 1;
+            continue;
         }
-        return find_csi_final(
-            buffer,
-            b"@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
-        );
-    }
 
-    if let Some(control) = control_string(buffer) {
-        return match control {
-            ControlString::Complete { len, .. } => Some(len),
-            ControlString::Incomplete { .. } => None,
-        };
-    }
+        if slice.starts_with(b"\x1b[") {
+            if slice.starts_with(b"\x1b[<") {
+                return find_csi_final(slice, b"Mm").map(|len| offset + len);
+            }
+            if slice.starts_with(b"\x1b[M") {
+                return (slice.len() >= 6).then_some(offset + 6);
+            }
+            return find_csi_final(
+                slice,
+                b"@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
+            )
+            .map(|len| offset + len);
+        }
 
-    if buffer.starts_with(b"\x1bO") {
-        return (buffer.len() >= 3).then_some(3);
-    }
+        if let Some(control) = control_string(slice) {
+            return match control {
+                ControlString::Complete { len, .. } => Some(offset + len),
+                ControlString::Incomplete { .. } => None,
+            };
+        }
 
-    let escaped_char_width = utf8_char_width(buffer[1])?;
-    if buffer.len() < 1 + escaped_char_width {
-        return None;
+        if slice.starts_with(b"\x1bO") {
+            return (slice.len() >= 3).then_some(offset + 3);
+        }
+
+        let escaped_char_width = utf8_char_width(slice[1])?;
+        if slice.len() < 1 + escaped_char_width {
+            return None;
+        }
+        std::str::from_utf8(&slice[1..1 + escaped_char_width]).ok()?;
+        return Some(offset + 1 + escaped_char_width);
     }
-    std::str::from_utf8(&buffer[1..1 + escaped_char_width]).ok()?;
-    Some(1 + escaped_char_width)
 }
 
 fn starts_with_incomplete_sgr_mouse_sequence(buffer: &[u8]) -> bool {

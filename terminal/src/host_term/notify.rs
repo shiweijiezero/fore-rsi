@@ -1,4 +1,7 @@
 use std::io::{self, Write as _};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_OSC99_NOTIFICATION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalNotificationBackend {
@@ -21,6 +24,15 @@ pub fn detect_backend() -> Option<TerminalNotificationBackend> {
 
     if std::env::var_os("KITTY_WINDOW_ID").is_some() {
         return Some(TerminalNotificationBackend::Kitty);
+    }
+    if std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some() {
+        return Some(TerminalNotificationBackend::Ghostty);
+    }
+    if std::env::var_os("ITERM_SESSION_ID").is_some() {
+        return Some(TerminalNotificationBackend::Iterm2);
+    }
+    if std::env::var_os("WEZTERM_PANE").is_some() {
+        return Some(TerminalNotificationBackend::WezTerm);
     }
 
     match term.as_deref() {
@@ -75,7 +87,9 @@ fn build_osc99_notification(title: &str, body: Option<&str>) -> Vec<u8> {
     match body {
         Some(body) if !body.is_empty() => {
             let body = sanitize_text(body);
-            format!("\x1b]99;i=1:d=0;{title}\x1b\\\x1b]99;i=1:p=body;{body}\x1b\\").into_bytes()
+            let id = NEXT_OSC99_NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
+            format!("\x1b]99;i={id}:d=0;{title}\x1b\\\x1b]99;i={id}:p=body;{body}\x1b\\")
+                .into_bytes()
         }
         _ => format!("\x1b]99;;{title}\x1b\\").into_bytes(),
     }
@@ -129,10 +143,24 @@ mod tests {
 
     #[test]
     fn kitty_notification_uses_structured_title_and_body() {
-        let sequence = String::from_utf8(build_osc99_notification("pi finished", Some("ws · 1")))
+        let first = String::from_utf8(build_osc99_notification("pi finished", Some("ws · 1")))
             .expect("utf8");
-        assert!(sequence.contains("]99;i=1:d=0;pi finished"));
-        assert!(sequence.contains("]99;i=1:p=body;ws · 1"));
+        let second = String::from_utf8(build_osc99_notification("pi finished", Some("ws · 2")))
+            .expect("utf8");
+        assert!(first.contains(":d=0;pi finished"));
+        assert!(first.contains(":p=body;ws · 1"));
+        assert!(second.contains(":d=0;pi finished"));
+        assert!(second.contains(":p=body;ws · 2"));
+        let first_id = first
+            .split("]99;i=")
+            .nth(1)
+            .and_then(|s| s.split(':').next());
+        let second_id = second
+            .split("]99;i=")
+            .nth(1)
+            .and_then(|s| s.split(':').next());
+        assert!(first_id.is_some());
+        assert_ne!(first_id, second_id);
     }
 
     #[test]

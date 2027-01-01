@@ -37,15 +37,6 @@ impl HeadlessServer {
         &self,
         client_id: u64,
     ) -> Option<(&crate::terminal::TerminalRuntime, crate::layout::PaneId)> {
-        if self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id) {
-            if let Some(popup) = &self.app.state.popup_pane {
-                return self
-                    .app
-                    .terminal_runtimes
-                    .get(&popup.terminal_id)
-                    .map(|runtime| (runtime, popup.pane_id));
-            }
-        }
         let target = self.shell_target_for_client(client_id)?;
         let tab = self
             .app
@@ -316,11 +307,6 @@ impl HeadlessServer {
                 } else {
                     pane_ids.extend(tab.layout.pane_ids());
                 }
-                if self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id) {
-                    if let Some(popup) = &self.app.state.popup_pane {
-                        pane_ids.insert(popup.pane_id);
-                    }
-                }
             }
         }
         if !direct_terminal_targets.is_empty() {
@@ -331,11 +317,6 @@ impl HeadlessServer {
                             .contains(pane.attached_terminal_id.as_str())
                             .then_some(pane_id)
                     }));
-                }
-            }
-            if let Some(popup) = &self.app.state.popup_pane {
-                if direct_terminal_targets.contains(popup.terminal_id.as_str()) {
-                    pane_ids.insert(popup.pane_id);
                 }
             }
         }
@@ -398,15 +379,6 @@ impl HeadlessServer {
         &self,
         pane_id: crate::layout::PaneId,
     ) -> Option<&crate::terminal::TerminalId> {
-        if let Some(popup) = self
-            .app
-            .state
-            .popup_pane
-            .as_ref()
-            .filter(|popup| popup.pane_id == pane_id)
-        {
-            return Some(&popup.terminal_id);
-        }
         self.app
             .find_pane(pane_id)
             .map(|(_, pane)| &pane.attached_terminal_id)
@@ -416,15 +388,6 @@ impl HeadlessServer {
         self.clients.iter().any(|(&client_id, client)| {
             if !client.is_active_shell_client() || client.writer.is_none() {
                 return false;
-            }
-            if self
-                .app
-                .state
-                .popup_pane
-                .as_ref()
-                .is_some_and(|popup| popup.pane_id == pane_id)
-            {
-                return self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id);
             }
             let Some(target) = self.shell_target_for_client(client_id) else {
                 return false;
@@ -571,8 +534,6 @@ impl HeadlessServer {
             }
             let area = Rect::new(0, 0, cols, rows);
             let shell_target = self.shell_target_for_client(client_id);
-            let shell_tab_id = self.shell_tab_id_for_client(client_id);
-            let shell_shows_popup = shell_tab_id.as_deref() == self.popup_owner_tab_id.as_deref();
             let shell_graphics_delivery = self
                 .clients
                 .get(&client_id)
@@ -595,7 +556,6 @@ impl HeadlessServer {
                     shell_target,
                     area,
                     false,
-                    shell_shows_popup,
                     render_cell_size,
                     &shell_graphics_delivery,
                     client_id,
@@ -628,7 +588,6 @@ impl HeadlessServer {
                     .clients
                     .get(&client_id)
                     .and_then(|client| client.shell_location.clone());
-                let agent_view = self.app.state.agent_view_override.clone();
                 let Some(client) = self.clients.get_mut(&client_id) else {
                     continue;
                 };
@@ -647,7 +606,6 @@ impl HeadlessServer {
                 candidate.revision = client.shell_projection_revision;
                 if client.shell_snapshot.as_ref() != Some(&candidate)
                     || client.shell_agent_completions.as_ref() != Some(&completions)
-                    || client.shell_agent_view != agent_view
                 {
                     client.shell_projection_revision =
                         client.shell_projection_revision.saturating_add(1);
@@ -666,24 +624,6 @@ impl HeadlessServer {
                                 continue;
                             }
                         };
-                    let projection_message = if agent_view.is_some()
-                        || client.shell_agent_view.is_some()
-                    {
-                        match crate::protocol::endpoint::agent_view_projection_message(
-                            &candidate.boot_id,
-                            candidate.revision,
-                            agent_view.as_ref(),
-                        ) {
-                            Ok(message) => Some(message),
-                            Err(err) => {
-                                warn!(client_id, err = %err, "failed to encode endpoint agent view");
-                                broken_clients.push(client_id);
-                                continue;
-                            }
-                        }
-                    } else {
-                        None
-                    };
                     let snapshot_message =
                         match crate::protocol::endpoint::snapshot_message(&candidate) {
                             Ok(message) => message,
@@ -693,18 +633,6 @@ impl HeadlessServer {
                                 continue;
                             }
                         };
-                    let projection_framed = match projection_message
-                        .as_ref()
-                        .map(Self::frame_server_message)
-                        .transpose()
-                    {
-                        Ok(framed) => framed,
-                        Err(err) => {
-                            warn!(client_id, err = %err, "failed to frame endpoint agent view");
-                            broken_clients.push(client_id);
-                            continue;
-                        }
-                    };
                     let snapshot_framed = match Self::frame_server_message(&snapshot_message) {
                         Ok(framed) => framed,
                         Err(err) => {
@@ -717,8 +645,7 @@ impl HeadlessServer {
                         broken_clients.push(client_id);
                         continue;
                     };
-                    if projection_framed.is_some_and(|framed| writer.control.send(framed).is_err())
-                        || writer.control.send(completion_framed).is_err()
+                    if writer.control.send(completion_framed).is_err()
                         || writer.control.send(snapshot_framed).is_err()
                     {
                         broken_clients.push(client_id);
@@ -726,7 +653,6 @@ impl HeadlessServer {
                     }
                     client.shell_snapshot = Some(candidate);
                     client.shell_agent_completions = Some(completions);
-                    client.shell_agent_view = agent_view;
                 }
                 shell_projection_revision = client.shell_projection_revision;
                 if !client.shell_surface_active {

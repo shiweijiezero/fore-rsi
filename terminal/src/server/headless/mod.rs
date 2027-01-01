@@ -65,9 +65,8 @@ use crate::server::notifications::{
     should_forward_toast_to_clients, toast_message_from_state_change, toast_notify_kind,
 };
 use crate::server::pane_input::{
-    apply_client_pane_input_events, apply_client_popup_input_events,
-    apply_client_terminal_input_events, apply_terminal_attach_input, apply_terminal_attach_scroll,
-    terminal_attach_mouse_position,
+    apply_client_pane_input_events, apply_client_terminal_input_events,
+    apply_terminal_attach_input, apply_terminal_attach_scroll, terminal_attach_mouse_position,
 };
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 use crate::server::socket_paths::{
@@ -205,8 +204,6 @@ pub struct HeadlessServer {
     foreground_client_id: Option<u64>,
     /// Ephemeral shell connection controlling PTY geometry for each stable tab id.
     tab_geometry_controllers: HashMap<String, u64>,
-    /// Stable tab id whose viewers may see and interact with the one terminal popup.
-    popup_owner_tab_id: Option<String>,
     /// Process-local identity used to reject shell replacements from an earlier server boot.
     client_shell_boot_id: String,
     /// Outer window title last pushed, paired with the client that received it.
@@ -392,7 +389,6 @@ impl HeadlessServer {
             next_client_id: 1,
             foreground_client_id: None,
             tab_geometry_controllers: HashMap::new(),
-            popup_owner_tab_id: None,
             client_shell_boot_id: format!(
                 "{}-{}",
                 std::process::id(),
@@ -468,7 +464,6 @@ impl HeadlessServer {
         loop {
             crate::ui::render_prof::event("loop.tick");
             crate::ui::render_prof::flush_if_due();
-            self.app.reap_finished_detached_processes();
 
             // If shutdown has been initiated, complete it and exit.
             if self.shutting_down {
@@ -655,11 +650,7 @@ impl HeadlessServer {
             }
 
             // 8. Wait for next event.
-            let next_deadline = self.app.next_headless_loop_deadline_with_git_refresh(
-                now,
-                needs_render,
-                self.git_refresh_scheduled(),
-            );
+            let next_deadline = self.app.next_headless_loop_deadline(now, needs_render);
             let next_deadline = if self.handoff_in_progress {
                 next_deadline
             } else {
@@ -1017,17 +1008,6 @@ impl HeadlessServer {
         })
     }
 
-    fn has_app_client(&self) -> bool {
-        self.app_client_count() > 0
-    }
-
-    /// Resolve new workspace identities without a client, but poll Git only while attached.
-    fn git_refresh_scheduled(&self) -> bool {
-        self.has_app_client()
-            || self.app.git_identity_refresh_requested
-            || self.app.git_refresh_spawn_retry_pending
-    }
-
     fn remove_client(&mut self, client_id: u64) -> bool {
         self.disconnect_native_graphics(client_id);
         let disconnected_focus = self
@@ -1098,12 +1078,7 @@ impl HeadlessServer {
                     };
                     apply_client_pane_input_events(runtime, &[held.release])
                 }
-                ClientShellInputTarget::Popup(terminal_id) => {
-                    let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) else {
-                        continue;
-                    };
-                    apply_client_popup_input_events(runtime, &[held.release])
-                }
+                ClientShellInputTarget::Popup(_) => continue,
             };
             if let Err(err) = result {
                 warn!(client_id, err = %err, "client shell teardown release failed");
@@ -1223,26 +1198,13 @@ impl HeadlessServer {
             }
             protocol::ClientClipboardImageTarget::Pane(pane_id) => {
                 !self.handoff_in_progress
-                    && self.app.state.popup_pane.is_none()
                     && self
                         .clients
                         .get(&client_id)
                         .is_some_and(ClientConnection::is_active_shell_client)
                     && self.app.parse_pane_id(pane_id).is_some()
             }
-            protocol::ClientClipboardImageTarget::Popup(terminal_id) => {
-                !self.handoff_in_progress
-                    && self
-                        .clients
-                        .get(&client_id)
-                        .is_some_and(ClientConnection::is_active_shell_client)
-                    && self
-                        .app
-                        .state
-                        .popup_pane
-                        .as_ref()
-                        .is_some_and(|popup| popup.terminal_id.as_str() == terminal_id)
-            }
+            protocol::ClientClipboardImageTarget::Popup(_) => false,
         }
     }
 
@@ -1293,11 +1255,7 @@ impl HeadlessServer {
                 else {
                     return false;
                 };
-                let popup_blocks_input = self.app.state.popup_pane.is_some()
-                    && self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id);
-                if popup_blocks_input
-                    || !self.shell_client_views_pane(client_id, workspace_index, runtime_pane_id)
-                {
+                if !self.shell_client_views_pane(client_id, workspace_index, runtime_pane_id) {
                     return false;
                 }
                 let foreground_changed = self.promote_client_to_foreground(client_id);
@@ -1317,42 +1275,7 @@ impl HeadlessServer {
                 }
                 true
             }
-            protocol::ClientClipboardImageTarget::Popup(terminal_id) => {
-                if self.handoff_in_progress
-                    || !self
-                        .clients
-                        .get(&client_id)
-                        .is_some_and(ClientConnection::is_active_shell_client)
-                {
-                    return false;
-                }
-                let Some(popup_terminal_id) = self
-                    .app
-                    .state
-                    .popup_pane
-                    .as_ref()
-                    .map(|popup| popup.terminal_id.clone())
-                else {
-                    return false;
-                };
-                if popup_terminal_id.as_str() != terminal_id
-                    || self.popup_owner_tab_id != self.shell_tab_id_for_client(client_id)
-                {
-                    return false;
-                }
-                let foreground_changed = self.promote_client_to_foreground(client_id);
-                let geometry_changed = self.claim_shell_tab_geometry(client_id, false);
-                let Some(runtime) = self.app.terminal_runtimes.get(&popup_terminal_id) else {
-                    return foreground_changed | geometry_changed;
-                };
-                if let Err(err) = apply_client_popup_input_events(
-                    runtime,
-                    &[protocol::ClientPaneInputEvent::Paste(path)],
-                ) {
-                    warn!(client_id, terminal_id, err = %err, "client shell popup clipboard image paste failed");
-                }
-                true
-            }
+            protocol::ClientClipboardImageTarget::Popup(_) => false,
         }
     }
 
@@ -2311,7 +2234,6 @@ impl HeadlessServer {
                     "client connected"
                 );
                 self.app.ensure_default_workspace();
-                let first_app_client = self.app_client_count() == 0;
                 let last_activity = self.allocate_activity_stamp();
                 let observed = crate::kitty_graphics::HostCellSize {
                     width_px: cell_width_px,
@@ -2352,21 +2274,6 @@ impl HeadlessServer {
                     crate::server::client_io::clients::ClientShellLocation::from_snapshot(
                         &seed_snapshot,
                     );
-                let agent_view = self.app.state.agent_view_override.clone();
-                let projection_message = match agent_view.as_ref() {
-                    Some(view) => match crate::protocol::endpoint::agent_view_projection_message(
-                        &seed_snapshot.boot_id,
-                        seed_snapshot.revision,
-                        Some(view),
-                    ) {
-                        Ok(message) => Some(message),
-                        Err(err) => {
-                            warn!(client_id, err = %err, "failed to encode endpoint agent view");
-                            return false;
-                        }
-                    },
-                    None => None,
-                };
                 let snapshot_message =
                     match crate::protocol::endpoint::snapshot_message(&seed_snapshot) {
                         Ok(message) => message,
@@ -2387,21 +2294,11 @@ impl HeadlessServer {
                 connection.shell_location = Some(location);
                 connection.shell_snapshot = Some(seed_snapshot);
                 connection.shell_agent_completions = Some(completion_projection);
-                connection.shell_agent_view = agent_view;
                 self.clients.insert(client_id, connection);
-                if self.app.state.popup_pane.is_some() && self.popup_owner_tab_id.is_none() {
-                    self.popup_owner_tab_id = self.shell_tab_id_for_client(client_id);
-                }
-                if let Some(message) = projection_message {
-                    self.send_to_client(client_id, message);
-                }
                 self.send_to_client(client_id, completion_message);
                 self.send_to_client(client_id, snapshot_message);
                 if surface_active {
                     self.foreground_client_id = Some(client_id);
-                }
-                if first_app_client {
-                    self.app.mark_git_status_refresh_due(Instant::now());
                 }
                 self.sync_foreground_client_state();
                 self.claim_unowned_shell_tab_geometry(client_id, true);
@@ -2820,8 +2717,6 @@ impl HeadlessServer {
                 else {
                     return false;
                 };
-                let popup_blocks_input = self.app.state.popup_pane.is_some()
-                    && self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id);
                 if self
                     .app
                     .state
@@ -2832,13 +2727,7 @@ impl HeadlessServer {
                     )
                     .is_none()
                 {
-                    if popup_blocks_input
-                        || !self.shell_client_views_pane(
-                            client_id,
-                            workspace_index,
-                            runtime_pane_id,
-                        )
-                    {
+                    if !self.shell_client_views_pane(client_id, workspace_index, runtime_pane_id) {
                         return false;
                     }
                     let interaction = client_pane_input_has_interaction(&events);
@@ -2868,9 +2757,7 @@ impl HeadlessServer {
                     runtime.current_size(),
                     runtime.pixel_size(),
                 );
-                if popup_blocks_input
-                    || !self.shell_client_views_pane(client_id, workspace_index, runtime_pane_id)
-                {
+                if !self.shell_client_views_pane(client_id, workspace_index, runtime_pane_id) {
                     let Some(runtime) = self.app.state.runtime_for_pane_in_workspace(
                         &self.app.terminal_runtimes,
                         workspace_index,
@@ -2930,95 +2817,7 @@ impl HeadlessServer {
                 }
                 foreground_changed | geometry_changed || scroll_changed
             }
-            ServerEvent::ClientShellPopupInput {
-                client_id,
-                terminal_id,
-                events,
-            } => {
-                if self.handoff_in_progress
-                    || !self
-                        .clients
-                        .get(&client_id)
-                        .is_some_and(ClientConnection::is_active_shell_client)
-                {
-                    return false;
-                }
-                let pixel_mouse = self.clients.get(&client_id).is_some_and(|client| {
-                    client.pixel_mouse && client.host_sgr_pixels_active == Some(true)
-                });
-                let mut events = events;
-                let Some((popup_terminal_id, popup_pane_id)) = self
-                    .app
-                    .state
-                    .popup_pane
-                    .as_ref()
-                    .map(|popup| (popup.terminal_id.clone(), popup.pane_id))
-                else {
-                    return false;
-                };
-                if popup_terminal_id.as_str() != terminal_id {
-                    return false;
-                }
-                let Some(runtime) = self.app.terminal_runtimes.get(&popup_terminal_id) else {
-                    return false;
-                };
-                super::pane_input::downgrade_ineligible_pixel_mouse(
-                    &mut events,
-                    pixel_mouse,
-                    runtime.current_size(),
-                    runtime.pixel_size(),
-                );
-                if self.popup_owner_tab_id != self.shell_tab_id_for_client(client_id) {
-                    let releases = events
-                        .into_iter()
-                        .filter(client_pane_input_releases_press)
-                        .collect::<Vec<_>>();
-                    if releases.is_empty() {
-                        return false;
-                    }
-                    if let Some(client) = self.clients.get_mut(&client_id) {
-                        client.track_shell_input(
-                            ClientShellInputTarget::Popup(terminal_id.clone()),
-                            &releases,
-                        );
-                    }
-                    let scroll_before = runtime.scroll_metrics();
-                    if let Err(err) = apply_client_popup_input_events(runtime, &releases) {
-                        warn!(client_id, terminal_id, err = %err, "targeted client popup release failed");
-                    }
-                    return runtime.scroll_metrics() != scroll_before;
-                }
-                let interaction = client_pane_input_has_interaction(&events);
-                if let Some(client) = self.clients.get_mut(&client_id) {
-                    client.track_shell_input(
-                        ClientShellInputTarget::Popup(terminal_id.clone()),
-                        &events,
-                    );
-                }
-                let foreground_changed =
-                    interaction && self.promote_client_to_foreground(client_id);
-                let geometry_changed =
-                    interaction && self.claim_shell_tab_geometry(client_id, false);
-                let Some(runtime) = self.app.terminal_runtimes.get(&popup_terminal_id) else {
-                    return foreground_changed | geometry_changed;
-                };
-                let scroll_before = runtime.scroll_metrics();
-                let mut keyboard_forwarded = false;
-                let input_result = apply_client_terminal_input_events(
-                    runtime,
-                    &events,
-                    false,
-                    &mut keyboard_forwarded,
-                );
-                let scroll_changed = runtime.scroll_metrics() != scroll_before;
-                if keyboard_forwarded {
-                    self.note_interactive_input(popup_pane_id, Instant::now());
-                }
-                if let Err(err) = input_result {
-                    warn!(client_id, terminal_id, err = %err, "targeted client popup input failed");
-                }
-                foreground_changed | geometry_changed || scroll_changed
-            }
+            ServerEvent::ClientShellPopupInput { .. } => false,
             ServerEvent::ClientShellEndpointRequestError {
                 client_id,
                 boot_id,
@@ -3728,18 +3527,6 @@ impl HeadlessServer {
 
         if self
             .app
-            .restored_worktree_validation_retry_at
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.app.start_restored_worktree_validation(now);
-        }
-
-        if self.git_refresh_scheduled() {
-            self.app.start_git_status_refresh_if_due(now);
-        }
-
-        if self
-            .app
             .session_save_deadline
             .is_some_and(|deadline| now >= deadline)
         {
@@ -3762,7 +3549,6 @@ impl HeadlessServer {
         }
 
         changed |= self.app.release_host_appearance_if_ready(now);
-        changed |= self.app.handle_tab_bar_status_tasks(now);
 
         if geometry_dirty {
             self.app.pending_agent_resume_deadline = None;

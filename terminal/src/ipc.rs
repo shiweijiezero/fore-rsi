@@ -14,13 +14,6 @@ type PrivateLocalListener = LocalListener;
 #[cfg(all(windows, test))]
 type PrivateLocalListener = crate::platform::PrivateLocalListener;
 
-#[cfg(unix)]
-pub(crate) enum LocalStreamRead {
-    Data,
-    Pending,
-    Closed,
-}
-
 pub(crate) enum LocalStreamReadCount {
     Data(usize),
     Pending,
@@ -179,8 +172,10 @@ pub(crate) fn prepare_socket_path(
         fs::create_dir_all(parent)?;
     }
 
-    if !path.exists() {
-        return Ok(());
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+        Ok(_) => {}
     }
 
     let identity = socket_file_identity(path).ok();
@@ -198,6 +193,12 @@ pub(crate) fn prepare_socket_path(
 
     if let Some(identity) = identity {
         remove_socket_file_if_owned(path, &identity)?;
+    } else if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
     }
 
     Ok(())
@@ -251,21 +252,6 @@ pub(crate) fn bind_private_local_listener(path: &Path) -> io::Result<PrivateLoca
         let listener = PrivateLocalListener::bind(path)?;
         fs::write(path, windows_socket_marker())?;
         Ok(listener)
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn poll_local_stream_read(
-    stream: &mut LocalStream,
-    buf: &mut [u8],
-) -> io::Result<LocalStreamRead> {
-    match poll_local_stream_read_count(stream, buf)? {
-        LocalStreamReadCount::Data(read) => {
-            let _ = read;
-            Ok(LocalStreamRead::Data)
-        }
-        LocalStreamReadCount::Pending => Ok(LocalStreamRead::Pending),
-        LocalStreamReadCount::Closed => Ok(LocalStreamRead::Closed),
     }
 }
 
@@ -335,24 +321,36 @@ pub(crate) fn wait_local_stream_readable(
 
 #[cfg(unix)]
 fn probe_stream_closed(stream: &mut LocalStream) -> io::Result<bool> {
-    stream.set_nonblocking(true)?;
+    use std::os::fd::{AsFd, AsRawFd};
+
+    let LocalStream::UdSocket(socket) = stream;
     let mut probe = [0u8; 1];
-    let status = match stream.read(&mut probe) {
-        Ok(0) => Ok(true),
-        Ok(_) => Ok(true),
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(err) if is_connection_closed_error(&err) => Ok(true),
-        Err(err) => Err(err),
+    // SAFETY: `probe` is a valid 1-byte writable buffer and `socket` owns its fd.
+    let rc = unsafe {
+        libc::recv(
+            socket.as_fd().as_raw_fd(),
+            probe.as_mut_ptr().cast(),
+            probe.len(),
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
     };
-    stream.set_nonblocking(false)?;
-    status
+    if rc == 0 {
+        return Ok(true);
+    }
+    if rc > 0 {
+        return Ok(false);
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    ) {
+        return Ok(false);
+    }
+    if is_connection_closed_error(&err) {
+        return Ok(true);
+    }
+    Err(err)
 }
 
 #[cfg(windows)]
@@ -414,7 +412,7 @@ pub(crate) fn socket_file_identity(path: &Path) -> io::Result<SocketFileIdentity
 
     #[cfg(unix)]
     {
-        let metadata = fs::metadata(path)?;
+        let metadata = fs::symlink_metadata(path)?;
         Ok(SocketFileIdentity {
             dev: metadata.dev(),
             ino: metadata.ino(),

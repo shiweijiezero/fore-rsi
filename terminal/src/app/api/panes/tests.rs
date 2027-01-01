@@ -786,13 +786,6 @@ fn app_with_linked_worktree() -> App {
     );
     app.state.workspaces = vec![Workspace::test_new("issue")];
     app.state.ensure_test_terminals();
-    app.state.workspaces[0].worktree_space = Some(crate::workspace::WorktreeSpaceMembership {
-        key: "repo-key".into(),
-        label: "herdr".into(),
-        repo_root: "/repo/herdr".into(),
-        checkout_path: "/repo/herdr-issue".into(),
-        is_linked_worktree: true,
-    });
     app
 }
 
@@ -1581,7 +1574,6 @@ fn api_pane_move_recovery_restores_removed_source_workspace() {
         previous_workspace_id: previous_workspace_id.clone(),
         previous_workspace_label: app.state.workspaces[0].custom_name.clone(),
         previous_tab_label: app.state.workspaces[0].tabs[0].custom_name.clone(),
-        previous_worktree_space: app.state.workspaces[0].worktree_space.clone(),
         identity_cwd: app.state.workspaces[0].identity_cwd.clone(),
     };
     let taken = app.state.workspaces[0]

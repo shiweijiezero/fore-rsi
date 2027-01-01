@@ -136,7 +136,6 @@ impl ClientShellState {
             return false;
         };
         if self.overlay.is_some()
-            || self.popup_pending
             || self.hits.popup.is_some()
             || contains(self.hits.notification_toast, (mouse.column, mouse.row))
         {

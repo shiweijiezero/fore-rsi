@@ -3,62 +3,6 @@
 //! Centralizes OS-dependent behavior behind a clean boundary so core
 //! modules don't scatter `#[cfg]` branches through product logic.
 
-#[cfg(unix)]
-pub(crate) mod ssh_agent;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// Native adapters construct only the event classifications their OS can report.
-#[allow(dead_code)]
-pub(crate) enum HostPowerEvent {
-    Suspend,
-    AutomaticResume,
-    InteractiveResume,
-    UnclassifiedResume,
-}
-
-pub(crate) struct HostPowerMonitor {
-    events: tokio::sync::mpsc::UnboundedReceiver<HostPowerEvent>,
-    task: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl HostPowerMonitor {
-    pub(crate) fn start(enabled: bool) -> Self {
-        let (sender, events) = tokio::sync::mpsc::unbounded_channel();
-        let task = if enabled {
-            monitor_host_power(sender)
-        } else {
-            None
-        };
-        Self { events, task }
-    }
-
-    pub(crate) fn try_recv(&mut self) -> Option<HostPowerEvent> {
-        self.events.try_recv().ok()
-    }
-
-    pub(crate) async fn recv(&mut self) -> HostPowerEvent {
-        match self.events.recv().await {
-            Some(event) => event,
-            None => std::future::pending().await,
-        }
-    }
-}
-
-impl Drop for HostPowerMonitor {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn monitor_host_power(
-    _sender: tokio::sync::mpsc::UnboundedSender<HostPowerEvent>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    None
-}
-
 pub(crate) struct HostShutdownMonitor {
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -235,16 +179,6 @@ pub(crate) fn classify_child_exit(_status: &portable_pty::ExitStatus) -> ChildEx
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn launch_executable() -> std::io::Result<std::path::PathBuf> {
     std::env::current_exe()
-}
-
-pub(crate) fn detached_custom_command_process(command: &str) -> std::process::Command {
-    let mut process = detached_custom_command_process_platform(command);
-    configure_background_command(&mut process);
-    process
-}
-
-pub(crate) fn pane_custom_command_pty_builder(command: &str) -> portable_pty::CommandBuilder {
-    pane_custom_command_pty_builder_platform(command)
 }
 
 pub(crate) fn apply_pane_runtime_marker(command: &mut portable_pty::CommandBuilder) {
@@ -924,29 +858,6 @@ mod tests {
         for program in ["vim", "nvim", "cargo", "test-runner", "opencode"] {
             assert!(!is_pane_shell_process_name(program), "{program}");
         }
-    }
-
-    #[test]
-    fn detached_custom_command_preserves_unix_login_shell_flag() {
-        let cmd = detached_custom_command_process("echo hello");
-        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/bin/sh"));
-        assert_eq!(
-            cmd.get_args().collect::<Vec<_>>(),
-            [
-                std::ffi::OsStr::new("-lc"),
-                std::ffi::OsStr::new("echo hello")
-            ]
-        );
-    }
-
-    #[test]
-    fn pane_custom_command_builder_preserves_unix_shell_flag() {
-        let expected: Vec<std::ffi::OsString> =
-            vec!["/bin/sh".into(), "-c".into(), "echo hello".into()];
-        assert_eq!(
-            pane_custom_command_pty_builder("echo hello").get_argv(),
-            &expected
-        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -11,7 +11,6 @@ mod tab_surface;
 mod text;
 mod widgets;
 
-use self::panes::resize_popup_pane;
 pub(crate) use self::panes::{
     apply_pane_chrome, dormant_copy_motion_target, dormant_logical_line_at_viewport_row,
     dormant_pane_layout_and_metrics, dormant_scroll_offset_for_line, dormant_visible_line_range,
@@ -24,9 +23,7 @@ pub(crate) use self::scrollbar::{
     scrollbar_offset_from_row, scrollbar_thumb, scrollbar_thumb_grab_offset,
 };
 pub(crate) use self::sidebar::{
-    agent_panel_entries_from, expanded_sidebar_sections, resolved_token_spans, sidebar_agent_rows,
-    sidebar_section_divider_rect, sidebar_space_rows, AgentPanelEntry, AgentTokenContext,
-    ResolvedToken, ResolvedTokenKind, SpaceTokenContext,
+    agent_panel_entries_from, expanded_sidebar_sections, sidebar_section_divider_rect,
 };
 use self::status::copy_feedback_rect;
 pub(crate) use self::status::{render_config_diagnostic_buffer, render_copy_feedback_buffer};
@@ -88,7 +85,6 @@ fn compute_view_internal(
 
     if resize_panes {
         resize_background_tab_panes(app, terminal_runtimes, area, cell_size);
-        resize_popup_pane(app, terminal_runtimes, area, cell_size);
     }
 
     app.view = crate::app::ViewState {

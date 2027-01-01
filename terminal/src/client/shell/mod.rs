@@ -33,10 +33,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::endpoint::{ClientEndpointId, ClientEndpointStatus, SavedSshEndpoint};
 use crate::app::state::Palette;
-use crate::config::{
-    Config, LiveKeybindConfig, SidebarCollapsedModeConfig, SpacesSidebarConfig,
-    TabBarPositionConfig,
-};
+use crate::config::{Config, LiveKeybindConfig, SidebarCollapsedModeConfig, TabBarPositionConfig};
 #[cfg(test)]
 use crate::input::raw_input::RawInputEvent;
 use crate::protocol::{

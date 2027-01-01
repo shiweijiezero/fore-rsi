@@ -30,7 +30,13 @@ impl SessionConfig {
     }
 
     fn session_dir(&self, name: &str) -> PathBuf {
-        let app_dir = "forersi";
+        let app_dir = if option_env!("FORERSI_VERSION").is_some() {
+            "forersi"
+        } else if cfg!(debug_assertions) {
+            "herdr-dev"
+        } else {
+            "herdr"
+        };
         self.root.join(app_dir).join("sessions").join(name)
     }
 
@@ -41,26 +47,10 @@ impl SessionConfig {
         dir
     }
 
-    #[cfg(unix)]
-    fn list_json(&self) -> serde_json::Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_forersi-terminal"))
-            .args(["session", "list", "--json"])
-            .env("XDG_CONFIG_HOME", &self.root)
-            .env("XDG_RUNTIME_DIR", &self.root)
-            .env_remove("HERDR_SESSION")
-            .env_remove("HERDR_SOCKET_PATH")
-            .env_remove("HERDR_CLIENT_SOCKET_PATH")
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        serde_json::from_slice(&output.stdout).unwrap()
-    }
-
     fn delete(&self, name: &str) -> Output {
         Command::new(env!("CARGO_BIN_EXE_forersi-terminal"))
             .args(["session", "delete", name, "--json"])
             .env("XDG_CONFIG_HOME", &self.root)
-            .env("XDG_RUNTIME_DIR", &self.root)
             .env_remove("HERDR_SESSION")
             .env_remove("HERDR_SOCKET_PATH")
             .env_remove("HERDR_CLIENT_SOCKET_PATH")
@@ -161,21 +151,7 @@ fn delete_session_distinguishes_case_sensitive_siblings() {
 fn delete_session_preserves_running_session() {
     let config = SessionConfig::new();
     let dir = config.create_session("Foo");
-    let sessions = config.list_json();
-    let socket_path = PathBuf::from(
-        sessions["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|session| session["name"] == "Foo")
-            .unwrap()["socket_path"]
-            .as_str()
-            .unwrap(),
-    );
-    assert!(!socket_path.starts_with(&dir));
-    fs::create_dir_all(socket_path.parent().unwrap()).unwrap();
-    let _ = fs::remove_file(&socket_path);
-    let _listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(dir.join("herdr.sock")).unwrap();
 
     let output = config.delete("Foo");
 
@@ -189,8 +165,6 @@ fn delete_session_preserves_running_session() {
         fs::read(dir.join("session.json")).unwrap(),
         b"saved session"
     );
-    drop(_listener);
-    let _ = fs::remove_file(&socket_path);
 }
 
 #[test]
