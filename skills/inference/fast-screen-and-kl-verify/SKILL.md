@@ -54,9 +54,20 @@ Before timed sweeps, pre-capture target device-graph batch buckets during warmup
 Foreground `ssh host "run_bench.sh"` pipes abort with `rc=255` on transient network or multiplex drops. Launch remote sweeps inside a detached `tmux` (or `setsid`) session that writes an atomic `status.json` on exit, and poll `status.json` across reconnects:
 
 ```bash
-ssh -o BatchMode=yes user@gpu-host "mkdir -p /tmp/eval_run && rm -f /tmp/eval_run/status.json && \
-  tmux new-session -d -s eval-run 'bash -c \"trap '\''rc=\$?; printf \"{\\\"state\\\":\\\"done\\\",\\\"rc\\\":%d}\\n\" \$rc > /tmp/eval_run/status.json.tmp && mv -f /tmp/eval_run/status.json.tmp /tmp/eval_run/status.json'\'' EXIT; \
-  echo \$\$ > /tmp/eval_run/pid; /path/to/run_bench.sh > /tmp/eval_run/run.log 2>&1\"'"
+ssh -o BatchMode=yes user@gpu-host bash -s <<'EOF'
+set -euo pipefail
+mkdir -p /tmp/eval_run
+rm -f /tmp/eval_run/status.json
+cat > /tmp/eval_run/run_wrapper.sh <<'WRAPPER'
+#!/usr/bin/env bash
+set -uo pipefail
+trap 'rc=$?; printf "{\"state\":\"done\",\"rc\":%d}\n" "$rc" > /tmp/eval_run/status.json.tmp && mv -f /tmp/eval_run/status.json.tmp /tmp/eval_run/status.json' EXIT
+echo $$ > /tmp/eval_run/pid
+/path/to/run_bench.sh > /tmp/eval_run/run.log 2>&1
+WRAPPER
+chmod +x /tmp/eval_run/run_wrapper.sh
+tmux new-session -d -s eval-run /tmp/eval_run/run_wrapper.sh
+EOF
 
 while true; do
   st="$(ssh -o ConnectTimeout=8 user@gpu-host 'cat /tmp/eval_run/status.json 2>/dev/null' || true)"

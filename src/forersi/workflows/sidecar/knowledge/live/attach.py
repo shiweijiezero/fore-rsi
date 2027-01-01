@@ -3,18 +3,17 @@
 
 """Lean resident attachment mounting `SidecarKnowledgeLiveWorkflow` onto parent sessions.
 
-Wakeup lifecycle (zero idle polling, zero online Checker loop):
-    1. `#0` baseline settles --> async opening pioneer turn (`opening_pioneer_done=True`).
-    2. Afterward, sleep at 0 CPU / 0 tokens until either a direct teammate/`Watchdog`/`Coordinator`
-       message arrives OR new settled nodes exist and the gentle periodic interval has elapsed.
-    3. Unified 4-compaction 55% (force 5) lossless rotation via `rotate_lead_if_needed`.
+Pure event-driven wakeup lifecycle (zero wall-clock timers, zero idle polling):
+    1. Direct message from teammate / `Watchdog` / `Coordinator` / operator (or card disproof).
+    2. `#0` baseline first real measurement persisted (opening pioneer turn once), and thereafter
+       every `N` (default `5`, via `TaskConstraints.knowledge_curation_interval`; `0` = message-only)
+       new `mature`/`reference` settlements.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-import time
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -25,7 +24,10 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
-from forersi.workflow_runtimes.knowledge.shared_docs import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
+)
+from forersi.workflow_runtimes.knowledge.research_corpus import (
     NATIVE_SEARCH_HARNESSES,
     NETWORK_REACHABILITY_ENV_VAR,
     probe_network_reachability,
@@ -43,9 +45,9 @@ from forersi.workflow_runtimes.subworkflows import (
 
 from ..agents import KnowledgeAgent
 from .workflow import (
-    DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS,
     SidecarKnowledgeLiveWorkflow,
     evaluate_live_wake,
+    has_settled_baseline,
     normalize_focus_note,
     resolve_last_positive_settled_count,
     resolve_live_wake_reason,
@@ -68,16 +70,10 @@ CLOSEOUT_KNOWLEDGE_FLUSH_TIMEOUT_SECONDS = 300.0
 
 
 class AttachedKnowledgeLiveSidecar:
-    """Drive `<session>/subworkflows/sidecar-knowledge-live/` via one zero-idle-spin coroutine."""
+    """Drive `<session>/subworkflows/sidecar-knowledge-live/` via one pure event-driven coroutine."""
 
-    def __init__(
-        self,
-        parent: TaskPoolWorkflow,
-        *,
-        interval_seconds: float = DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS,
-    ) -> None:
+    def __init__(self, parent: TaskPoolWorkflow) -> None:
         self.parent = parent
-        self.interval_seconds = max(60.0, float(interval_seconds))
         self.wake_event = asyncio.Event()
         self.flush_event = asyncio.Event()
         self._start_lock = asyncio.Lock()
@@ -90,7 +86,6 @@ class AttachedKnowledgeLiveSidecar:
         self._synced_prompts_dirs: tuple[Path, ...] = ()
         self._pending_focuses: list[str] = []
         self._pending_watchdog_notes: list[tuple[str, bool, str]] = []
-        self._periodic_wait_interval_seconds: float | None = None
         self.closing = False
         self._closing_event = asyncio.Event()
 
@@ -110,9 +105,9 @@ class AttachedKnowledgeLiveSidecar:
         urgent: bool = False,
         sender: str = "watchdogs/watchdog-1",
     ) -> bool:
-        """Deliver a Watchdog note immediately if running, or buffer until `sidecar-knowledge-live` starts."""
+        """Deliver a Watchdog/teammate note immediately or buffer until startup; returns `False` if disabled."""
         cleaned = message.strip()
-        if not cleaned:
+        if not cleaned or not self.is_enabled():
             return False
         sub_wf = self.subworkflow
         note_reason = "watchdog_guidance" if sender.startswith("watchdogs/") else "team_message"
@@ -157,7 +152,7 @@ class AttachedKnowledgeLiveSidecar:
         )
 
     def notify_progress(self) -> None:
-        """Wake the background coroutine when `#0` settles, a node settles, or a message arrives."""
+        """Wake the background coroutine when `#0` records results, a node settles, or a message arrives."""
         self.wake_event.set()
 
     def request_flush(self, *, scout_focus: str | None = None) -> None:
@@ -175,34 +170,16 @@ class AttachedKnowledgeLiveSidecar:
             self.wake_event.set()
 
     async def run(self) -> None:
-        """Single background `while` loop sleeping at 0 CPU unless new settled nodes await the gentle timer."""
+        """Pure event-driven background loop sleeping at 0 CPU until woken by event or stop."""
         self.wake_event.set()
         consecutive_errors = 0
         while not self._is_stopping():
-            wait_timeout: float | None = None
-            if (
-                self._periodic_wait_interval_seconds is not None
-                and self.subworkflow is not None
-                and self.subworkflow.checkpoint.last_turn_epoch > 0.0
-            ):
-                elapsed = max(0.0, time.time() - self.subworkflow.checkpoint.last_turn_epoch)
-                wait_timeout = min(
-                    self._periodic_wait_interval_seconds,
-                    max(1.0, self._periodic_wait_interval_seconds - elapsed),
-                )
-
-            waiter = self.parent.wait_for_first_signal(
+            await self.parent.wait_for_first_signal(
                 self.wake_event.wait(),
                 self.parent.stop_requested.wait(),
                 self.parent.task.wait_for_stop(),
                 self._closing_event.wait(),
             )
-            if wait_timeout is not None:
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(waiter, timeout=wait_timeout)
-            else:
-                await waiter
-
             self.wake_event.clear()
             explicit = self.flush_event.is_set()
             self.flush_event.clear()
@@ -262,7 +239,7 @@ class AttachedKnowledgeLiveSidecar:
         *,
         timeout_seconds: float = CLOSEOUT_KNOWLEDGE_FLUSH_TIMEOUT_SECONDS,
     ) -> bool:
-        """Run one bounded final pass on normal session completion if new nodes settled since last turn."""
+        """Run one bounded final pass on normal session completion if new outcomes settled since last turn."""
         if self._parent_blocked_by_budget_quota_or_stop():
             return False
         self.flush_event.clear()
@@ -318,18 +295,15 @@ class AttachedKnowledgeLiveSidecar:
         explicit_flush: bool = False,
         allow_proactive_scouting: bool = True,
     ) -> bool:
-        """Start `sidecar-knowledge-live` at 0 tokens and run a turn on `#0` ready, message, or gentle timer."""
+        """Start `sidecar-knowledge-live` at 0 tokens and run strictly on message or `#0`/milestone events."""
         async with self._curation_lock:
             if self._parent_blocked_by_budget_quota_or_stop():
-                self._periodic_wait_interval_seconds = None
                 return False
             revision = self.parent.task.current_task
             if revision is None:
-                self._periodic_wait_interval_seconds = None
                 return False
 
             if build_knowledge_live_sidecar_submission(self.parent, revision) is None:
-                self._periodic_wait_interval_seconds = None
                 if self.subworkflow is not None or self.runner_task is not None:
                     await self.sync_with_parent(revision)
                     await self._stop_and_reclaim_if_disabled(
@@ -351,7 +325,6 @@ class AttachedKnowledgeLiveSidecar:
 
             await self.sync_with_parent(revision)
             if not sub_wf.agent_scheduler.has_healthy_role_quota(KnowledgeAgent):
-                self._periodic_wait_interval_seconds = None
                 return False
 
             items = await asyncio.to_thread(self.parent.exploration_pool.list)
@@ -367,35 +340,36 @@ class AttachedKnowledgeLiveSidecar:
             raw_kb_interval = (
                 getattr(policy, "knowledge_curation_interval", None) if policy is not None else None
             )
-            periodic_enabled = not (
-                isinstance(raw_kb_interval, int)
-                and not isinstance(raw_kb_interval, bool)
-                and raw_kb_interval == 0
+            kb_interval: int = (
+                max(0, int(raw_kb_interval))
+                if isinstance(raw_kb_interval, int) and not isinstance(raw_kb_interval, bool)
+                else DEFAULT_KNOWLEDGE_CURATION_INTERVAL
             )
+            baseline_settled = has_settled_baseline(items)
             wake_eval = evaluate_live_wake(
                 items,
                 last_seen_settled_count=sub_wf.checkpoint.last_seen_settled_count,
                 last_positive_settled_count=baseline_positive,
-                last_turn_epoch=sub_wf.checkpoint.last_turn_epoch,
                 opening_pioneer_done=sub_wf.checkpoint.opening_pioneer_done,
-                interval_seconds=self.interval_seconds,
-                periodic_enabled=periodic_enabled,
+                kb_interval=kb_interval,
             )
-            has_message = sub_wf.has_pending_explicit_signal()
-            opening_due = allow_proactive_scouting and wake_eval.opening_due
-            periodic_due = allow_proactive_scouting and wake_eval.periodic_due
+            has_message = sub_wf.has_pending_live_message()
+            opening_due = (
+                kb_interval > 0
+                and allow_proactive_scouting
+                and not sub_wf.checkpoint.opening_pioneer_done
+                and baseline_settled
+            )
+            milestone_due = allow_proactive_scouting and wake_eval.milestone_due
             closeout_due = (
-                not allow_proactive_scouting and explicit_flush and wake_eval.settled_delta > 0
+                not allow_proactive_scouting and explicit_flush and wake_eval.positive_delta > 0
             )
 
-            if not (has_message or explicit_flush or opening_due or periodic_due or closeout_due):
-                self._periodic_wait_interval_seconds = wake_eval.wait_interval_seconds
+            if not (has_message or explicit_flush or opening_due or milestone_due or closeout_due):
                 return False
             if not allow_proactive_scouting and not closeout_due and not has_message:
-                self._periodic_wait_interval_seconds = None
                 return False
 
-            self._periodic_wait_interval_seconds = None
             wake_reason = resolve_live_wake_reason(
                 has_message=has_message,
                 opening_due=opening_due,
@@ -426,9 +400,9 @@ class AttachedKnowledgeLiveSidecar:
                 settled_count=wake_eval.settled_count,
                 positive_settled_count=wake_eval.positive_settled_count,
                 network_reachability=net_state,
-                baseline_settled=wake_eval.baseline_settled,
+                baseline_settled=baseline_settled,
             )
-            if sub_wf.has_pending_explicit_signal():
+            if sub_wf.has_pending_live_message():
                 self.wake_event.set()
             return outcome.published
 

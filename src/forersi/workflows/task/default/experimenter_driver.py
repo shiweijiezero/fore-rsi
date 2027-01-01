@@ -674,6 +674,9 @@ class ExperimenterDriver:
             self._signal_item_event(cid)
             self.notify_queue()
         self.workflow.request_report_refresh()
+        self.workflow.save_checkpoint()
+        if cid == BASELINE_ID:
+            self.workflow.notify_knowledge_curation_progress()
         self.workflow.explorers.wake_all()
 
         outcome: dict[str, object] = {

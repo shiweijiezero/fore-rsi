@@ -709,16 +709,35 @@ def materialize_agy_ephemeral_workspace(
     use_gemini_api_key: bool,
 ) -> tuple[bool, list[Path]]:
     """Stage transient `.agents/` hooks/skills and `settings.json` for `run_agy_ephemeral_subagent`."""
+    from forersi.agent_runtimes.isolation import assign_unique_skill_slugs
+    from forersi.workflow_runtimes.knowledge.skills import _link_or_copy_skill_directory
+
     agents_dir = _ensure_agy_workspace_agents_dir(ephemeral_workspace)
     has_mounted_skills = False
-    skill_parent_dirs: list[Path] = []
+    skill_access_dirs: list[Path] = []
     if skill_directories:
-        has_mounted_skills = write_agy_skills_manifest(agents_dir, skill_directories)
-        if has_mounted_skills:
-            for skill_dir in skill_directories:
-                candidate_parent = Path(skill_dir).expanduser().resolve().parent
-                if candidate_parent.is_dir():
-                    skill_parent_dirs.append(candidate_parent)
+        resolved_skills = tuple(
+            dict.fromkeys(
+                Path(d).expanduser().resolve()
+                for d in skill_directories
+                if (Path(d).expanduser() / "SKILL.md").is_file()
+            )
+        )
+        if resolved_skills:
+            # Materialize only the mounted leaf skills as real hardlinked/copied subdirs inside
+            # the private ephemeral workspace so `.agents/skills.json` resolves strictly inside
+            # `ephemeral_workspace` and `--add-dir` never exposes `skill_dir.parent` siblings.
+            staged_root = agents_dir / "_mounted_skills"
+            staged_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            staged_leaf_dirs: list[Path] = []
+            for skill_dir, slug in zip(
+                resolved_skills, assign_unique_skill_slugs(resolved_skills), strict=True
+            ):
+                staged_dest = staged_root / slug
+                _link_or_copy_skill_directory(skill_dir, staged_dest)
+                staged_leaf_dirs.append(staged_dest)
+                skill_access_dirs.append(skill_dir)
+            has_mounted_skills = write_agy_skills_manifest(agents_dir, staged_leaf_dirs)
 
     hook_command = agy_python_command("FORERSI_AGY_TURN_HOOK")
     hooks_config = {
@@ -742,7 +761,7 @@ def materialize_agy_ephemeral_workspace(
     if use_gemini_api_key:
         settings["modelProvider"] = "gemini"
     write_private_text(settings_path, json.dumps(settings, ensure_ascii=False) + "\n")
-    return has_mounted_skills, skill_parent_dirs
+    return has_mounted_skills, skill_access_dirs
 
 
 def write_agy_skills_manifest(

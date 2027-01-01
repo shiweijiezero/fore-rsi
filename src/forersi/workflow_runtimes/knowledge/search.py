@@ -5,17 +5,20 @@
 
 The derived `.sqlite3` index is stored strictly outside knowledge Git trees (under
 `<session>/runtime/cache/knowledge_fts.sqlite3` or `<XDG_CACHE_HOME>/forersi/knowledge-fts/`),
-may be deleted at any time without data loss, and syncs incrementally by `(rel_path, mtime_ns, size)`.
+may be deleted at any time without data loss, syncs incrementally by `(rel_path, mtime_ns, size,
+companions_sig)` with all disk I/O and tokenization performed outside SQLite write locks, and
+ranks session empirically-curated cards ahead of same-topic static prior cards.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 import sqlite3
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +31,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     HTML_COMMENT_RE,
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
+    KNOWLEDGE_DIR_NAME,
     _bundle_card_path,
     extract_lead_summary,
     find_enclosing_companion_card,
@@ -51,39 +55,39 @@ __all__ = [
 _SCHEMA_VERSION = "5"
 _SQLITE_BUSY_TIMEOUT_MS = 30_000
 _AUTO_FAST_SYNC_DOC_THRESHOLD = 2000
-_MAX_APPLICABILITY_CHARS = 4000
-_MAX_BOUNDARIES_CHARS = 8000
+_WRITE_BATCH_SIZE = 500
+_MAX_CORE_CHARS = 12000
 _MAX_BODY_EXCERPT_CHARS = 18000
+_MAX_PITFALLS_CHARS = 6000
+_MAX_COMPANION_DOC_CHARS = 6000
 _MAX_SNIPPET_CHARS = 260
 _MAX_QUERY_TOKENS = 24
-_SNIPPET_START_MARK = "\x01"
-_SNIPPET_END_MARK = "\x02"
 
 _SQLITE_BUSY = 5
 _SQLITE_LOCKED = 6
 _SQLITE_CORRUPT = 11
 _SQLITE_NOTADB = 26
 
-_CJK_CHAR_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
-_TOKEN_EXTRACT_RE = re.compile(rf"[A-Za-z0-9]+|[{_CJK_CHAR_CLASS}]+")
-_CAMEL_SPLIT_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
-_CJK_SINGLE_RE = re.compile(rf"([{_CJK_CHAR_CLASS}])")
-_ASCII_CAMEL_WORD_RE = re.compile(r"[A-Za-z0-9]+")
-_CJK_ADJACENT_SPACE_RE = re.compile(rf"(?<=[{_CJK_CHAR_CLASS}])\s+(?=[{_CJK_CHAR_CLASS}])")
-_CJK_PUNCT_SPACE_RE = re.compile(
-    rf"(?<=[{_CJK_CHAR_CLASS}A-Za-z0-9])\s+(?=[，。；：、！？）】》])|(?<=[，。；：、！？（【《])\s+(?=[{_CJK_CHAR_CLASS}A-Za-z0-9])"
-)
-_ASCII_TO_CJK_SPACE_RE = re.compile(rf"(?<=[A-Za-z0-9])\s+(?=[{_CJK_CHAR_CLASS}])")
+_TOKEN_EXTRACT_RE = re.compile(r"[a-z0-9]+|[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
 
-_APPLICABILITY_HEADINGS: frozenset[str] = frozenset(
-    {"applicability", "适用场景", "applicability and boundaries", "适用场景与边界"}
-)
-_BOUNDARY_HEADINGS: frozenset[str] = frozenset(
+_CORE_HEADINGS: frozenset[str] = frozenset(
     {
-        "results",
-        "效果",
-        "results and boundaries",
-        "效果与边界",
+        "verdict & trigger",
+        "verdict and trigger",
+        "applicability",
+        "适用场景",
+        "applicability and boundaries",
+        "适用场景与边界",
+        "principles and analysis",
+        "原理与分析",
+        "method and implementation",
+        "方法与实现",
+        "mechanism & invariants",
+        "mechanism and invariants",
+    }
+)
+_PITFALL_HEADINGS: frozenset[str] = frozenset(
+    {
         "pitfalls and troubleshooting",
         "常见坑与排查",
     }
@@ -103,6 +107,9 @@ class KnowledgeSearchHit:
     summary: str
     score: float
     snippet: str
+    scope: str = "mounted"
+    package: str = ""
+    companions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,76 +123,39 @@ class KnowledgeSearchSyncStats:
     unchanged: int = 0
 
 
-def _split_camel_parts(chunk: str) -> list[str]:
-    """Split mixed-case CamelCase identifiers (`FlashAttention`, `CUDAKernel`) while preserving uniform tokens (`sm90`, `CUDA`)."""
-    if chunk.islower() or chunk.isupper() or chunk.isdigit():
-        return [chunk]
-    parts = _CAMEL_SPLIT_RE.findall(chunk)
-    return parts if len(parts) > 1 else [chunk]
+@dataclass(frozen=True, slots=True)
+class _PreparedCardRow:
+    """Pre-tokenized card record prepared outside SQLite write transactions."""
+
+    rel_posix: str
+    mtime_ns: int
+    size_bytes: int
+    companions_sig: str
+    companions_json: str
+    title: str
+    summary: str
+    snippet: str
+    title_tok: str
+    summary_tok: str
+    core_tok: str
+    body_tok: str
+    pitfalls_tok: str
+    rel_tok: str
+    existing_doc_id: int | None
 
 
 def tokenize_bilingual(text: str) -> str:
-    """Tokenize English/CamelCase words and CJK unigrams/bigrams into space-separated FTS5 terms."""
+    """Tokenize English/ASCII words and CJK character bigrams into space-separated FTS5 terms."""
     if not text:
         return ""
     tokens: list[str] = []
-    for match in _TOKEN_EXTRACT_RE.finditer(text):
+    for match in _TOKEN_EXTRACT_RE.finditer(text.lower()):
         chunk = match.group(0)
-        if chunk[0].isascii():
-            parts = _split_camel_parts(chunk)
-            lowered_parts = [p.lower() for p in parts]
-            tokens.extend(lowered_parts)
-            if len(lowered_parts) > 1:
-                tokens.append(chunk.lower())
-        elif len(chunk) == 1:
+        if chunk[0].isascii() or len(chunk) == 1:
             tokens.append(chunk)
         else:
-            for idx, ch in enumerate(chunk):
-                tokens.append(ch)
-                if idx + 1 < len(chunk):
-                    tokens.append(chunk[idx : idx + 2])
+            tokens.extend(chunk[idx : idx + 2] for idx in range(len(chunk) - 1))
     return " ".join(tokens)
-
-
-def _prepare_fts_text(text: str) -> tuple[str, str]:
-    """Prepare readable FTS5 text (CJK char-spaced + CamelCase-split) and compound lowercase aliases.
-
-    Preserves original ASCII casing, punctuation, and snake_case identifiers so FTS5 `snippet()`
-    returns genuine, readable hit context while `unicode61` indexes CJK unigrams, adjacent CJK
-    phrases, and CamelCase subwords accurately.
-    """
-    if not text:
-        return "", ""
-    aliases: list[str] = []
-    seen_aliases: set[str] = set()
-
-    def _expand_ascii(match: re.Match[str]) -> str:
-        word = match.group(0)
-        parts = _split_camel_parts(word)
-        if len(parts) <= 1:
-            return word
-        compound = word.lower()
-        if compound not in seen_aliases:
-            seen_aliases.add(compound)
-            aliases.append(compound)
-        return " ".join(parts)
-
-    camel_expanded = _ASCII_CAMEL_WORD_RE.sub(_expand_ascii, text)
-    cjk_spaced = _CJK_SINGLE_RE.sub(r" \1 ", camel_expanded)
-    normalized = " ".join(cjk_spaced.split())
-    return normalized, " ".join(aliases)
-
-
-def _clean_fts_snippet(raw_snippet: str) -> str:
-    """Strip FTS5 highlight sentinels and restore natural spacing across CJK text and punctuation."""
-    plain = raw_snippet.replace(_SNIPPET_START_MARK, "").replace(_SNIPPET_END_MARK, "")
-    plain = _CJK_ADJACENT_SPACE_RE.sub("", plain)
-    plain = _CJK_PUNCT_SPACE_RE.sub("", plain)
-    plain = _ASCII_TO_CJK_SPACE_RE.sub(" ", plain)
-    cleaned = " ".join(plain.split())
-    if len(cleaned) <= _MAX_SNIPPET_CHARS:
-        return cleaned
-    return cleaned[: _MAX_SNIPPET_CHARS - 1].rstrip() + "…"
 
 
 def resolve_knowledge_search_session_dir(workflow: object) -> Path:
@@ -243,6 +213,34 @@ def _normalize_roots(roots: Sequence[Path | str] | Path | str) -> tuple[Path, ..
             seen.add(cand)
             ordered.append(cand)
     return tuple(ordered)
+
+
+def _infer_root_scope_and_package(
+    root: Path,
+    *,
+    session_directory: Path | None,
+    root_labels: Mapping[Path, tuple[str, str]] | None,
+) -> tuple[str, str]:
+    """Return `(scope, package_label)` for `root` (`scope` in `{'session', 'mounted'}`)."""
+    if root_labels is not None:
+        if (explicit := root_labels.get(root)) is not None:
+            return explicit
+        for k, val in root_labels.items():
+            with suppress(OSError):
+                if k.expanduser().resolve() == root:
+                    return val
+    if session_directory is not None:
+        session_kb = (session_directory.expanduser().resolve() / KNOWLEDGE_DIR_NAME).resolve()
+        if root == session_kb:
+            return ("session", "session")
+        snap_root = (
+            session_directory.expanduser().resolve() / "runtime" / KNOWLEDGE_DIR_NAME
+        ).resolve()
+        if root.is_relative_to(snap_root) and root != snap_root:
+            return ("mounted", root.relative_to(snap_root).as_posix())
+    if root.name == KNOWLEDGE_DIR_NAME and (root.parent / "runtime").is_dir():
+        return ("session", "session")
+    return ("mounted", root.name)
 
 
 def _ensure_db_outside_roots(db_path: Path, roots: Sequence[Path]) -> Path:
@@ -355,6 +353,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
                 rel_path TEXT NOT NULL,
                 mtime_ns INTEGER NOT NULL,
                 size_bytes INTEGER NOT NULL,
+                companions_sig TEXT NOT NULL DEFAULT '',
+                companions_json TEXT NOT NULL DEFAULT '[]',
                 title TEXT NOT NULL,
                 summary TEXT NOT NULL,
                 snippet TEXT NOT NULL,
@@ -362,24 +362,27 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             )
             """
         )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_kb_docs_root ON kb_docs(root_path)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_kb_docs_root_rel ON kb_docs(root_path, rel_path)"
+        )
         conn.execute(
             """
             CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(
                 title_tok,
                 summary_tok,
-                applicability_tok,
-                boundaries_tok,
+                core_tok,
                 body_tok,
+                pitfalls_tok,
                 rel_path_tok,
-                aliases_tok,
                 root_key_tok,
                 tokenize='unicode61 remove_diacritics 2'
             )
             """
         )
+        # Weight hierarchy: Title (6.0) > TL;DR (4.0) > Principles/Method/Applicability (3.5)
+        # > rel_path (2.0) > Body/Results/code_refs (1.5) > Pitfalls (1.0) > root_key (0.0).
         conn.execute(
-            "INSERT INTO kb_fts(kb_fts, rank) VALUES ('rank', 'bm25(6.0, 4.0, 3.0, 3.0, 1.0, 2.0, 1.5, 0.0)')"
+            "INSERT INTO kb_fts(kb_fts, rank) VALUES ('rank', 'bm25(6.0, 4.0, 3.5, 1.5, 1.0, 2.0, 0.0)')"
         )
         conn.execute(
             "INSERT OR REPLACE INTO kb_meta(key, value) VALUES ('schema_version', ?)",
@@ -391,14 +394,15 @@ def _extract_card_search_fields(
     markdown_text: str,
     *,
     fallback_stem: str,
+    companion_docs_text: str = "",
 ) -> tuple[str, str, str, str, str, str]:
-    """Extract `(title, summary, applicability, boundaries, body_excerpt, snippet)` in one pass."""
+    """Extract `(title, summary, core, body_excerpt, pitfalls, snippet)` in one pass."""
     cleaned = HTML_COMMENT_RE.sub("", markdown_text.lstrip("\ufeff"))
     title = ""
     lead_lines: list[str] = []
-    app_lines: list[str] = []
-    bound_lines: list[str] = []
+    core_lines: list[str] = []
     body_lines: list[str] = []
+    pitfall_lines: list[str] = []
     current_bucket: list[str] | None = None
     active_fence: str | None = None
 
@@ -412,19 +416,16 @@ def _extract_card_search_fields(
                 active_fence = None
             continue
         if active_fence is not None:
-            if stripped:
-                target_bucket = current_bucket if current_bucket is not None else body_lines
-                target_bucket.append(stripped)
             continue
         if not title and raw_line.startswith("# ") and not raw_line.startswith("## "):
             title = raw_line[2:].strip()
             continue
         if title and raw_line.startswith("## ") and not raw_line.startswith("### "):
             heading_norm = raw_line[3:].strip().lower()
-            if heading_norm in _APPLICABILITY_HEADINGS:
-                current_bucket = app_lines
-            elif heading_norm in _BOUNDARY_HEADINGS:
-                current_bucket = bound_lines
+            if heading_norm in _CORE_HEADINGS:
+                current_bucket = core_lines
+            elif heading_norm in _PITFALL_HEADINGS:
+                current_bucket = pitfall_lines
             else:
                 current_bucket = body_lines
             continue
@@ -437,25 +438,92 @@ def _extract_card_search_fields(
         else:
             current_bucket.append(stripped)
 
+    if companion_docs_text:
+        body_lines.append(companion_docs_text)
+
     clean_title = " ".join(title.split()) or fallback_stem.replace("-", " ").capitalize()
     summary = extract_lead_summary("\n".join(lead_lines))
-    applicability = " ".join(" ".join(app_lines).split())[:_MAX_APPLICABILITY_CHARS]
-    boundaries = " ".join(" ".join(bound_lines).split())[:_MAX_BOUNDARIES_CHARS]
+    core = " ".join(" ".join(core_lines).split())[:_MAX_CORE_CHARS]
     body_excerpt = " ".join(" ".join(body_lines).split())[:_MAX_BODY_EXCERPT_CHARS]
-    snippet_source = summary or applicability or boundaries or body_excerpt
+    pitfalls = " ".join(" ".join(pitfall_lines).split())[:_MAX_PITFALLS_CHARS]
+    snippet_source = summary or core or body_excerpt or pitfalls
     snippet = (
         snippet_source
         if len(snippet_source) <= _MAX_SNIPPET_CHARS
         else snippet_source[: _MAX_SNIPPET_CHARS - 1].rstrip() + "…"
     )
-    return clean_title, summary, applicability, boundaries, body_excerpt, snippet
+    return clean_title, summary, core, body_excerpt, pitfalls, snippet
+
+
+def _scan_card_companions(card_file: Path) -> tuple[tuple[str, ...], str, tuple[Path, ...]]:
+    """Inspect `<card_dir>/<slug>/` (single-file) or `<slug>/` (page-bundle) companions."""
+    is_bundle = card_file.parent.name == card_file.stem
+    comp_dir = card_file.parent if is_bundle else (card_file.parent / card_file.stem)
+    if not comp_dir.is_dir() or comp_dir.is_symlink():
+        return (), "", ()
+    rel_names: list[str] = []
+    md_files: list[tuple[int, str, Path]] = []
+    sig_parts: list[str] = []
+    stack: list[tuple[str, str]] = [(str(comp_dir), "")]
+    while stack:
+        cur_dir, rel_prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if name.startswith(".") or name in IGNORED_KNOWLEDGE_ASSET_NAMES:
+                continue
+            if is_bundle and not rel_prefix and name == card_file.name:
+                continue
+            if entry.is_symlink():
+                continue
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if entry.is_dir(follow_symlinks=False):
+                stack.append((entry.path, rel))
+            elif entry.is_file(follow_symlinks=False):
+                with suppress(OSError):
+                    st = entry.stat(follow_symlinks=False)
+                    rel_names.append(rel)
+                    sig_parts.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+                    if name.endswith(".md"):
+                        # Prioritize `code_refs.md` ahead of other companion docs.
+                        prio = 0 if name == "code_refs.md" else 1
+                        md_files.append((prio, rel, Path(entry.path)))
+    if not rel_names:
+        return (), "", ()
+    rel_names.sort()
+    md_files.sort(key=lambda item: (item[0], item[1]))
+    sig_parts.sort()
+    sig = hashlib.sha256("\n".join(sig_parts).encode("utf-8")).hexdigest()[:16]
+    return tuple(rel_names), sig, tuple(path for _, _, path in md_files)
+
+
+def _read_companion_markdown_excerpt(md_files: Sequence[Path]) -> str:
+    """Read bounded searchable text from companion Markdown files (including `code_refs.md`)."""
+    if not md_files:
+        return ""
+    chunks: list[str] = []
+    remaining = _MAX_COMPANION_DOC_CHARS
+    for md_path in md_files:
+        if remaining <= 0:
+            break
+        with suppress(OSError):
+            raw = md_path.read_text(encoding="utf-8", errors="replace")
+            cleaned = " ".join(HTML_COMMENT_RE.sub("", raw).split())
+            if cleaned:
+                chunks.append(cleaned[:remaining])
+                remaining -= len(chunks[-1])
+    return " ".join(chunks)
 
 
 def _scan_card_files(
     root: Path, *, start_dir: Path | None = None
-) -> dict[str, tuple[int, int, str]]:
-    """Scan all single-file `<dir>/<slug>.md` and page-bundle `<dir>/<slug>/<slug>.md` cards."""
-    found: dict[str, tuple[int, int, str]] = {}
+) -> dict[str, tuple[int, int, str, str]]:
+    """Scan all single-file and page-bundle cards under `root` -> `{rel: (mtime, size, full_path, comp_sig)}`."""
+    found: dict[str, tuple[int, int, str, str]] = {}
     base = start_dir if start_dir is not None else root
     if not base.is_dir() or base.is_symlink():
         return found
@@ -464,10 +532,25 @@ def _scan_card_files(
         if bundle_card is not None:
             with suppress(OSError):
                 st = bundle_card.stat(follow_symlinks=False)
+                _, comp_sig, _ = _scan_card_companions(bundle_card)
                 rel_posix = bundle_card.relative_to(root).as_posix()
-                found[rel_posix] = (st.st_mtime_ns, st.st_size, str(bundle_card))
+                found[rel_posix] = (st.st_mtime_ns, st.st_size, str(bundle_card), comp_sig)
             return found
     init_rel = "" if base == root else base.relative_to(root).as_posix()
+    # Allow cards directly under a sliced subtopic root (`base == root` when `root` itself is a
+    # subtopic slice without package-root `index.md`, or when cards live directly under a focused dir).
+    root_has_direct_cards = False
+    with suppress(OSError), os.scandir(base) as it:
+        for entry in it:
+            if (
+                entry.is_file(follow_symlinks=False)
+                and entry.name.endswith(".md")
+                and entry.name != INDEX_FILENAME
+                and not entry.name.startswith(".")
+            ):
+                root_has_direct_cards = True
+                break
+
     stack: list[tuple[str, str]] = [(str(base), init_rel)]
     while stack:
         cur_dir, rel_dir = stack.pop()
@@ -483,7 +566,11 @@ def _scan_card_files(
                     if entry.is_symlink():
                         continue
                     if entry.is_file(follow_symlinks=False):
-                        if not is_root and name.endswith(".md") and name != INDEX_FILENAME:
+                        if (
+                            (not is_root or root_has_direct_cards)
+                            and name.endswith(".md")
+                            and name != INDEX_FILENAME
+                        ):
                             st = entry.stat(follow_symlinks=False)
                             md_entries.append((name, entry.path, st))
                     elif entry.is_dir(follow_symlinks=False):
@@ -492,9 +579,14 @@ def _scan_card_files(
             continue
 
         card_stems = {name[:-3] for name, _, _ in md_entries}
+        subdir_names = {name for name, _ in subdir_entries}
         for name, full_path, st in md_entries:
             rel_posix = f"{rel_dir}/{name}" if rel_dir else name
-            found[rel_posix] = (st.st_mtime_ns, st.st_size, full_path)
+            stem = name[:-3]
+            comp_sig = ""
+            if stem in subdir_names:
+                _, comp_sig, _ = _scan_card_companions(Path(full_path))
+            found[rel_posix] = (st.st_mtime_ns, st.st_size, full_path, comp_sig)
         for name, full_path in subdir_entries:
             if name in card_stems:
                 continue
@@ -503,8 +595,9 @@ def _scan_card_files(
                 if bundle_card is not None:
                     with suppress(OSError):
                         st = bundle_card.stat(follow_symlinks=False)
+                        _, comp_sig, _ = _scan_card_companions(bundle_card)
                         rel_posix = f"{rel_dir}/{name}/{bundle_card.name}"
-                        found[rel_posix] = (st.st_mtime_ns, st.st_size, str(bundle_card))
+                        found[rel_posix] = (st.st_mtime_ns, st.st_size, str(bundle_card), comp_sig)
                     continue
             next_rel = f"{rel_dir}/{name}" if rel_dir else name
             stack.append((full_path, next_rel))
@@ -520,135 +613,148 @@ def _stat_root_index(root: Path) -> tuple[int, int]:
     return 0, 0
 
 
-def _prepare_card_record(
+def _prepare_card_row(
     *,
     rel_posix: str,
     full_path: Path,
     mtime_ns: int,
     size_bytes: int,
-) -> tuple[str, int, int, str, str, str, str, str, str, str, str, str] | None:
-    """Read and tokenize one card off-lock before opening a SQLite write transaction."""
+    existing_doc_id: int | None,
+) -> _PreparedCardRow | None:
+    """Read card + companion docs and tokenize entirely outside any SQLite write lock."""
     try:
         raw_text = full_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    title, summary, applicability, boundaries, body_excerpt, snippet = _extract_card_search_fields(
+    comp_names, comp_sig, comp_md_files = _scan_card_companions(full_path)
+    comp_excerpt = _read_companion_markdown_excerpt(comp_md_files)
+    title, summary, core, body_excerpt, pitfalls, snippet = _extract_card_search_fields(
         raw_text,
         fallback_stem=full_path.stem,
+        companion_docs_text=comp_excerpt,
     )
-    title_tok, title_aliases = _prepare_fts_text(title)
-    summary_tok, summary_aliases = _prepare_fts_text(summary)
-    app_tok, app_aliases = _prepare_fts_text(applicability)
-    bound_tok, bound_aliases = _prepare_fts_text(boundaries)
-    body_tok, body_aliases = _prepare_fts_text(body_excerpt)
-    rel_tok, rel_aliases = _prepare_fts_text(rel_posix.removesuffix(".md"))
-    aliases_tok = " ".join(
-        dict.fromkeys(
-            tok
-            for part in (
-                title_aliases,
-                summary_aliases,
-                app_aliases,
-                bound_aliases,
-                body_aliases,
-                rel_aliases,
-            )
-            if part
-            for tok in part.split()
-        )
+    return _PreparedCardRow(
+        rel_posix=rel_posix,
+        mtime_ns=mtime_ns,
+        size_bytes=size_bytes,
+        companions_sig=comp_sig,
+        companions_json=json.dumps(list(comp_names), ensure_ascii=False),
+        title=title,
+        summary=summary,
+        snippet=snippet,
+        title_tok=tokenize_bilingual(title),
+        summary_tok=tokenize_bilingual(summary),
+        core_tok=tokenize_bilingual(core),
+        body_tok=tokenize_bilingual(body_excerpt),
+        pitfalls_tok=tokenize_bilingual(pitfalls),
+        rel_tok=tokenize_bilingual(rel_posix.removesuffix(".md")),
+        existing_doc_id=existing_doc_id,
     )
 
 
-def _write_prepared_card_row(
+def _apply_prepared_row(
     conn: sqlite3.Connection,
     *,
     root_str: str,
     root_tok: str,
-    record: tuple[str, int, int, str, str, str, str, str, str, str, str, str],
-    existing_doc_id: int | None,
+    row: _PreparedCardRow,
 ) -> None:
-    (
-        rel_posix,
-        mtime_ns,
-        size_bytes,
-        title,
-        summary,
-        snippet,
-        title_tok,
-        summary_tok,
-        app_tok,
-        bound_tok,
-        body_tok,
-        rel_tok,
-    ) = record
-    if existing_doc_id is not None:
+    """Write one pre-tokenized `_PreparedCardRow` inside an active SQLite write transaction."""
+    if row.existing_doc_id is not None:
         conn.execute(
             """
             UPDATE kb_docs
-            SET mtime_ns = ?, size_bytes = ?, title = ?, summary = ?, snippet = ?
+            SET mtime_ns = ?, size_bytes = ?, companions_sig = ?, companions_json = ?,
+                title = ?, summary = ?, snippet = ?
             WHERE doc_id = ?
             """,
-            (mtime_ns, size_bytes, title, summary, snippet, existing_doc_id),
+            (
+                row.mtime_ns,
+                row.size_bytes,
+                row.companions_sig,
+                row.companions_json,
+                row.title,
+                row.summary,
+                row.snippet,
+                row.existing_doc_id,
+            ),
         )
-        conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (existing_doc_id,))
-        doc_id = existing_doc_id
+        conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (row.existing_doc_id,))
+        doc_id = row.existing_doc_id
     else:
         cursor = conn.execute(
             """
-            INSERT INTO kb_docs(root_path, rel_path, mtime_ns, size_bytes, title, summary, snippet)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO kb_docs(
+                root_path, rel_path, mtime_ns, size_bytes, companions_sig, companions_json,
+                title, summary, snippet
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (root_str, rel_posix, mtime_ns, size_bytes, title, summary, snippet),
+            (
+                root_str,
+                row.rel_posix,
+                row.mtime_ns,
+                row.size_bytes,
+                row.companions_sig,
+                row.companions_json,
+                row.title,
+                row.summary,
+                row.snippet,
+            ),
         )
         doc_id = int(cursor.lastrowid or 0)
 
     conn.execute(
         """
         INSERT INTO kb_fts(
-            rowid, title_tok, summary_tok, applicability_tok, boundaries_tok,
-            body_tok, rel_path_tok, aliases_tok, root_key_tok
+            rowid, title_tok, summary_tok, core_tok, body_tok,
+            pitfalls_tok, rel_path_tok, root_key_tok
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             doc_id,
-            title_tok,
-            summary_tok,
-            app_tok,
-            bound_tok,
-            body_tok,
-            rel_tok,
-            aliases_tok,
+            row.title_tok,
+            row.summary_tok,
+            row.core_tok,
+            row.body_tok,
+            row.pitfalls_tok,
+            row.rel_tok,
             root_tok,
         ),
     )
 
 
-def _upsert_card_row(
-    conn: sqlite3.Connection,
-    *,
-    root_str: str,
-    root_tok: str,
-    rel_posix: str,
-    full_path: Path,
-    mtime_ns: int,
-    size_bytes: int,
-    existing_doc_id: int | None,
-) -> None:
-    record = _prepare_card_record(
-        rel_posix=rel_posix,
-        full_path=full_path,
-        mtime_ns=mtime_ns,
-        size_bytes=size_bytes,
-    )
-    if record is not None:
-        _write_prepared_card_row(
-            conn,
-            root_str=root_str,
-            root_tok=root_tok,
-            record=record,
-            existing_doc_id=existing_doc_id,
-        )
+def _prune_orphan_roots(conn: sqlite3.Connection) -> int:
+    """Remove `kb_roots` / `kb_docs` / `kb_fts` rows whose on-disk root directory no longer exists."""
+    rows = conn.execute("SELECT root_path FROM kb_roots").fetchall()
+    orphan_roots = [str(r[0]) for r in rows if not Path(str(r[0])).is_dir()]
+    if not orphan_roots:
+        return 0
+    removed = 0
+    with _write_tx(conn):
+        for root_str in orphan_roots:
+            doc_ids = [
+                int(r[0])
+                for r in conn.execute(
+                    "SELECT doc_id FROM kb_docs WHERE root_path = ?",
+                    (root_str,),
+                ).fetchall()
+            ]
+            for doc_id in doc_ids:
+                conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (doc_id,))
+            conn.execute("DELETE FROM kb_docs WHERE root_path = ?", (root_str,))
+            conn.execute("DELETE FROM kb_roots WHERE root_path = ?", (root_str,))
+            removed += 1
+    return removed
+
+
+def _prefix_range_bounds(prefix: str) -> tuple[str, str]:
+    """Return `(lower_inclusive, upper_exclusive)` B-tree bounds for `rel_path` under `prefix/`."""
+    low = f"{prefix}/"
+    # ASCII `'/'` is 47; `'0'` is 48, so `[prefix + '/', prefix + '0')` matches every `prefix/...`.
+    high = f"{prefix}0"
+    return low, high
 
 
 def _sync_single_root(
@@ -662,256 +768,259 @@ def _sync_single_root(
     added = updated = removed = unchanged = 0
 
     if dirty_paths is not None:
+        # Cold-root guard: never run an incremental `dirty_paths` write on an unindexed root,
+        # otherwise `kb_roots.doc_count` would be written as 1 and silently drop all other cards.
         root_row = conn.execute(
             "SELECT index_mtime_ns, index_size FROM kb_roots WHERE root_path = ?",
             (root_str,),
         ).fetchone()
-        if root_row is None:
-            # Cold DB for this root: run a full sync once so `doc_count` never hides untouched cards.
-            dirty_paths = None
-
-    if dirty_paths is not None:
-        candidate_card_rels: set[str] = set()
-        deleted_dir_prefixes: set[str] = set()
-        for raw in dirty_paths:
-            raw_p = Path(raw)
-            cand = (
-                raw_p.expanduser().resolve(strict=False)
-                if raw_p.is_absolute()
-                else (root / raw_p).resolve(strict=False)
-            )
-            if not cand.is_relative_to(root) or cand == root:
-                continue
-            if find_enclosing_companion_card(cand, root) is not None:
-                continue
-            rel = cand.relative_to(root).as_posix()
-            if not rel or rel == "." or rel == INDEX_FILENAME or rel.endswith(f"/{INDEX_FILENAME}"):
-                continue
-            if cand.is_dir() and not cand.is_symlink():
-                for sub_rel in _scan_card_files(root, start_dir=cand):
-                    candidate_card_rels.add(sub_rel)
-                continue
-            if rel.endswith(".md"):
-                if "/" in rel:
+        if root_row is not None:
+            candidate_card_rels: set[str] = set()
+            deleted_dir_prefixes: set[str] = set()
+            for raw in dirty_paths:
+                raw_p = Path(raw)
+                cand = (
+                    raw_p.expanduser().resolve(strict=False)
+                    if raw_p.is_absolute()
+                    else (root / raw_p).resolve(strict=False)
+                )
+                if not cand.is_relative_to(root) or cand == root:
+                    continue
+                if (enclosing_card := find_enclosing_companion_card(cand, root)) is not None:
+                    candidate_card_rels.add(enclosing_card.relative_to(root).as_posix())
+                    continue
+                rel = cand.relative_to(root).as_posix()
+                if (
+                    not rel
+                    or rel == "."
+                    or rel == INDEX_FILENAME
+                    or rel.endswith(f"/{INDEX_FILENAME}")
+                ):
+                    continue
+                if cand.is_dir() and not cand.is_symlink():
+                    for sub_rel in _scan_card_files(root, start_dir=cand):
+                        candidate_card_rels.add(sub_rel)
+                    continue
+                if rel.endswith(".md"):
                     candidate_card_rels.add(rel)
-            elif not cand.exists():
-                deleted_dir_prefixes.add(rel.strip("/"))
+                elif not cand.exists():
+                    deleted_dir_prefixes.add(rel.strip("/"))
 
-        idx_mtime, idx_size = _stat_root_index(root)
-        sorted_dir_prefixes = sorted(deleted_dir_prefixes)
-        sorted_candidate_rels = sorted(candidate_card_rels)
-        needs_write = False
-        pre_unchanged = 0
-        if int(root_row[0]) != idx_mtime or int(root_row[1]) != idx_size:
-            needs_write = True
-        if not needs_write:
+            idx_mtime, idx_size = _stat_root_index(root)
+            sorted_dir_prefixes = sorted(deleted_dir_prefixes)
+            sorted_candidate_rels = sorted(candidate_card_rels)
+
+            # Prepare all disk reads & tokenization OUTSIDE `_write_tx(conn)`.
+            to_prepare: list[tuple[str, Path, int, int, int | None]] = []
+            to_delete_rels: list[int] = []
+            ghost_delete_prefixes: list[str] = []
+            needs_write = int(root_row[0]) != idx_mtime or int(root_row[1]) != idx_size
+
             for dir_prefix in sorted_dir_prefixes:
-                escaped = _escape_like_prefix(dir_prefix)
+                lo, hi = _prefix_range_bounds(dir_prefix)
                 if conn.execute(
-                    "SELECT 1 FROM kb_docs WHERE root_path = ? AND rel_path LIKE ? ESCAPE '\\' LIMIT 1",
-                    (root_str, f"{escaped}/%"),
+                    "SELECT 1 FROM kb_docs WHERE root_path = ? AND rel_path >= ? AND rel_path < ? LIMIT 1",
+                    (root_str, lo, hi),
                 ).fetchone():
                     needs_write = True
-                    break
-        if not needs_write:
+
             for rel in sorted_candidate_rels:
                 row = conn.execute(
-                    "SELECT mtime_ns, size_bytes FROM kb_docs WHERE root_path = ? AND rel_path = ?",
+                    "SELECT doc_id, mtime_ns, size_bytes, companions_sig FROM kb_docs WHERE root_path = ? AND rel_path = ?",
                     (root_str, rel),
                 ).fetchone()
                 card_file = root / rel
                 if card_file.is_file() and not card_file.is_symlink():
-                    escaped_stem = _escape_like_prefix(rel.removesuffix(".md"))
+                    stem_prefix = rel.removesuffix(".md")
+                    lo, hi = _prefix_range_bounds(stem_prefix)
                     if conn.execute(
-                        "SELECT 1 FROM kb_docs WHERE root_path = ? AND rel_path LIKE ? ESCAPE '\\' LIMIT 1",
-                        (root_str, f"{escaped_stem}/%"),
+                        "SELECT 1 FROM kb_docs WHERE root_path = ? AND rel_path >= ? AND rel_path < ? LIMIT 1",
+                        (root_str, lo, hi),
                     ).fetchone():
+                        ghost_delete_prefixes.append(stem_prefix)
                         needs_write = True
-                        break
                     st = card_file.stat(follow_symlinks=False)
-                    if row is None or int(row[0]) != st.st_mtime_ns or int(row[1]) != st.st_size:
-                        needs_write = True
-                        break
-                    pre_unchanged += 1
-                elif row is not None:
-                    needs_write = True
-                    break
-        if not needs_write:
-            return 0, 0, 0, pre_unchanged
-
-        with _write_tx(conn):
-            for dir_prefix in sorted_dir_prefixes:
-                escaped = _escape_like_prefix(dir_prefix)
-                stale_rows = conn.execute(
-                    "SELECT doc_id FROM kb_docs WHERE root_path = ? AND rel_path LIKE ? ESCAPE '\\'",
-                    (root_str, f"{escaped}/%"),
-                ).fetchall()
-                for (doc_id,) in stale_rows:
-                    conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (int(doc_id),))
-                    conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (int(doc_id),))
-                    removed += 1
-
-            for rel in sorted_candidate_rels:
-                row = conn.execute(
-                    "SELECT doc_id, mtime_ns, size_bytes FROM kb_docs WHERE root_path = ? AND rel_path = ?",
-                    (root_str, rel),
-                ).fetchone()
-                card_file = root / rel
-                if card_file.is_file() and not card_file.is_symlink():
-                    escaped_stem = _escape_like_prefix(rel.removesuffix(".md"))
-                    ghost_rows = conn.execute(
-                        "SELECT doc_id FROM kb_docs WHERE root_path = ? AND rel_path LIKE ? ESCAPE '\\'",
-                        (root_str, f"{escaped_stem}/%"),
-                    ).fetchall()
-                    for (ghost_id,) in ghost_rows:
-                        conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (int(ghost_id),))
-                        conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (int(ghost_id),))
-                        removed += 1
-                    st = card_file.stat(follow_symlinks=False)
-                    if row is not None and row[1] == st.st_mtime_ns and row[2] == st.st_size:
+                    _, comp_sig, _ = _scan_card_companions(card_file)
+                    if (
+                        row is not None
+                        and int(row[1]) == st.st_mtime_ns
+                        and int(row[2]) == st.st_size
+                        and str(row[3]) == comp_sig
+                    ):
                         unchanged += 1
                         continue
-                    _upsert_card_row(
-                        conn,
-                        root_str=root_str,
-                        root_tok=root_tok,
+                    needs_write = True
+                    to_prepare.append(
+                        (
+                            rel,
+                            card_file,
+                            st.st_mtime_ns,
+                            st.st_size,
+                            int(row[0]) if row is not None else None,
+                        )
+                    )
+                elif row is not None:
+                    needs_write = True
+                    to_delete_rels.append(int(row[0]))
+
+            if not needs_write:
+                return 0, 0, 0, unchanged
+
+            prepared_rows: list[_PreparedCardRow] = []
+            for rel, card_file, mtime_ns, size_bytes, existing_id in to_prepare:
+                if (
+                    prep := _prepare_card_row(
                         rel_posix=rel,
                         full_path=card_file,
-                        mtime_ns=st.st_mtime_ns,
-                        size_bytes=st.st_size,
-                        existing_doc_id=int(row[0]) if row is not None else None,
+                        mtime_ns=mtime_ns,
+                        size_bytes=size_bytes,
+                        existing_doc_id=existing_id,
                     )
-                    if row is None:
-                        added += 1
-                    else:
-                        updated += 1
-                elif row is not None:
-                    doc_id = int(row[0])
+                ) is not None:
+                    prepared_rows.append(prep)
+
+            with _write_tx(conn):
+                for dir_prefix in (*sorted_dir_prefixes, *ghost_delete_prefixes):
+                    lo, hi = _prefix_range_bounds(dir_prefix)
+                    stale_rows = conn.execute(
+                        "SELECT doc_id FROM kb_docs WHERE root_path = ? AND rel_path >= ? AND rel_path < ?",
+                        (root_str, lo, hi),
+                    ).fetchall()
+                    for (doc_id,) in stale_rows:
+                        conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (int(doc_id),))
+                        conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (int(doc_id),))
+                        removed += 1
+
+                for doc_id in to_delete_rels:
                     conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (doc_id,))
                     conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (doc_id,))
                     removed += 1
 
-            doc_count = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM kb_docs WHERE root_path = ?",
-                    (root_str,),
-                ).fetchone()[0]
-            )
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO kb_roots(root_path, index_mtime_ns, index_size, doc_count)
-                VALUES (?, ?, ?, ?)
-                """,
-                (root_str, idx_mtime, idx_size, doc_count),
-            )
-        return added, updated, removed, unchanged
+                for prep in prepared_rows:
+                    _apply_prepared_row(conn, root_str=root_str, root_tok=root_tok, row=prep)
+                    if prep.existing_doc_id is None:
+                        added += 1
+                    else:
+                        updated += 1
 
+                doc_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM kb_docs WHERE root_path = ?",
+                        (root_str,),
+                    ).fetchone()[0]
+                )
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO kb_roots(root_path, index_mtime_ns, index_size, doc_count)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (root_str, idx_mtime, idx_size, doc_count),
+                )
+            return added, updated, removed, unchanged
+
+    # Full-root incremental diff: scan disk and prepare tokenized records strictly OUTSIDE SQLite write locks.
     live_cards = _scan_card_files(root)
     idx_mtime, idx_size = _stat_root_index(root)
     ro_existing = conn.execute(
-        "SELECT rel_path, mtime_ns, size_bytes FROM kb_docs WHERE root_path = ?",
+        "SELECT doc_id, rel_path, mtime_ns, size_bytes, companions_sig FROM kb_docs WHERE root_path = ?",
         (root_str,),
     ).fetchall()
     ro_root = conn.execute(
         "SELECT index_mtime_ns, index_size, doc_count FROM kb_roots WHERE root_path = ?",
         (root_str,),
     ).fetchone()
+    existing_map: dict[str, tuple[int, int, int, str]] = {
+        str(rel): (int(doc_id), int(mtime), int(size), str(comp_sig))
+        for doc_id, rel, mtime, size, comp_sig in ro_existing
+    }
     if (
         ro_root is not None
         and int(ro_root[0]) == idx_mtime
         and int(ro_root[1]) == idx_size
         and int(ro_root[2]) == len(live_cards)
-        and len(ro_existing) == len(live_cards)
+        and len(existing_map) == len(live_cards)
         and all(
-            (live := live_cards.get(str(rel))) is not None
-            and live[0] == int(mtime)
-            and live[1] == int(size)
-            for rel, mtime, size in ro_existing
+            (live := live_cards.get(rel)) is not None
+            and live[0] == mtime
+            and live[1] == size
+            and live[3] == comp_sig
+            for rel, (_, mtime, size, comp_sig) in existing_map.items()
         )
     ):
         return 0, 0, 0, len(live_cards)
 
-    ro_existing_map: dict[str, tuple[int, int]] = {
-        str(rel): (int(mtime), int(size)) for rel, mtime, size in ro_existing
-    }
-    prepared_records: dict[
-        str, tuple[str, int, int, str, str, str, str, str, str, str, str, str]
-    ] = {}
-    for rel, (mtime_ns, size_bytes, full_path_str) in live_cards.items():
-        prev_stat = ro_existing_map.get(rel)
-        if prev_stat is not None and prev_stat[0] == mtime_ns and prev_stat[1] == size_bytes:
-            continue
-        if rec := _prepare_card_record(
-            rel_posix=rel,
-            full_path=Path(full_path_str),
-            mtime_ns=mtime_ns,
-            size_bytes=size_bytes,
+    to_delete_ids = [
+        doc_id for rel, (doc_id, _, _, _) in existing_map.items() if rel not in live_cards
+    ]
+    to_upsert: list[tuple[str, int, int, Path, int | None]] = []
+    for rel, (mtime_ns, size_bytes, full_path_str, comp_sig) in live_cards.items():
+        prev = existing_map.get(rel)
+        if (
+            prev is not None
+            and prev[1] == mtime_ns
+            and prev[2] == size_bytes
+            and prev[3] == comp_sig
         ):
-            prepared_records[rel] = rec
-
-    with _write_tx(conn):
-        existing_rows = conn.execute(
-            "SELECT doc_id, rel_path, mtime_ns, size_bytes FROM kb_docs WHERE root_path = ?",
-            (root_str,),
-        ).fetchall()
-        existing_map: dict[str, tuple[int, int, int]] = {
-            str(rel): (int(doc_id), int(mtime), int(size))
-            for doc_id, rel, mtime, size in existing_rows
-        }
-
-        to_delete_ids = [
-            doc_id for rel, (doc_id, _, _) in existing_map.items() if rel not in live_cards
-        ]
-        to_upsert: list[tuple[str, int, int, Path, int | None]] = []
-        for rel, (mtime_ns, size_bytes, full_path_str) in live_cards.items():
-            prev = existing_map.get(rel)
-            if prev is not None and prev[1] == mtime_ns and prev[2] == size_bytes:
-                unchanged += 1
-                continue
-            to_upsert.append(
-                (
-                    rel,
-                    mtime_ns,
-                    size_bytes,
-                    Path(full_path_str),
-                    prev[0] if prev is not None else None,
-                )
+            unchanged += 1
+            continue
+        to_upsert.append(
+            (
+                rel,
+                mtime_ns,
+                size_bytes,
+                Path(full_path_str),
+                prev[0] if prev is not None else None,
             )
+        )
 
-        for doc_id in to_delete_ids:
-            conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (doc_id,))
-            conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (doc_id,))
-            removed += 1
-        for rel, mtime_ns, size_bytes, full_path, prev_doc_id in to_upsert:
-            if (prepared := prepared_records.get(rel)) is not None:
-                _write_prepared_card_row(
-                    conn,
-                    root_str=root_str,
-                    root_tok=root_tok,
-                    record=prepared,
-                    existing_doc_id=prev_doc_id,
-                )
-            else:
-                _upsert_card_row(
-                    conn,
-                    root_str=root_str,
-                    root_tok=root_tok,
+    # Delete removed rows in bounded transactions.
+    for start in range(0, len(to_delete_ids), _WRITE_BATCH_SIZE):
+        batch_ids = to_delete_ids[start : start + _WRITE_BATCH_SIZE]
+        with _write_tx(conn):
+            for doc_id in batch_ids:
+                conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (doc_id,))
+                conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (doc_id,))
+                removed += 1
+
+    # Read files and tokenize outside the write lock in bounded chunks so 100k-card rebuilds
+    # never hold `BEGIN IMMEDIATE` across disk I/O.
+    for start in range(0, len(to_upsert), _WRITE_BATCH_SIZE):
+        chunk = to_upsert[start : start + _WRITE_BATCH_SIZE]
+        prepared_chunk: list[_PreparedCardRow] = []
+        for rel, mtime_ns, size_bytes, full_path, prev_doc_id in chunk:
+            if (
+                prep := _prepare_card_row(
                     rel_posix=rel,
                     full_path=full_path,
                     mtime_ns=mtime_ns,
                     size_bytes=size_bytes,
                     existing_doc_id=prev_doc_id,
                 )
-            if prev_doc_id is None:
-                added += 1
-            else:
-                updated += 1
+            ) is not None:
+                prepared_chunk.append(prep)
+        if not prepared_chunk:
+            continue
+        with _write_tx(conn):
+            for prep in prepared_chunk:
+                _apply_prepared_row(conn, root_str=root_str, root_tok=root_tok, row=prep)
+                if prep.existing_doc_id is None:
+                    added += 1
+                else:
+                    updated += 1
+
+    with _write_tx(conn):
+        doc_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM kb_docs WHERE root_path = ?",
+                (root_str,),
+            ).fetchone()[0]
+        )
         conn.execute(
             """
             INSERT OR REPLACE INTO kb_roots(root_path, index_mtime_ns, index_size, doc_count)
             VALUES (?, ?, ?, ?)
             """,
-            (root_str, idx_mtime, idx_size, len(live_cards)),
+            (root_str, idx_mtime, idx_size, doc_count),
         )
     return added, updated, removed, unchanged
 
@@ -943,6 +1052,7 @@ def sync_knowledge_search_index(
             total_updated += u
             total_removed += r
             total_unchanged += un
+        _prune_orphan_roots(conn)
     finally:
         conn.close()
     return KnowledgeSearchSyncStats(
@@ -955,84 +1065,57 @@ def sync_knowledge_search_index(
 
 
 def _build_fts_queries(query: str) -> tuple[str | None, str | None]:
-    """Build `(and_expr, or_expr)` FTS5 MATCH clauses supporting CamelCase, CJK unigrams, and CJK phrases."""
-    and_clauses: list[str] = []
-    or_clauses: list[str] = []
-    seen_and: set[str] = set()
-    seen_or: set[str] = set()
-
-    def _add_and(clause: str) -> None:
-        if clause not in seen_and and len(and_clauses) < _MAX_QUERY_TOKENS:
-            seen_and.add(clause)
-            and_clauses.append(clause)
-
-    def _add_or(clause: str) -> None:
-        if clause not in seen_or and len(or_clauses) < _MAX_QUERY_TOKENS:
-            seen_or.add(clause)
-            or_clauses.append(clause)
-
-    for match in _TOKEN_EXTRACT_RE.finditer(query):
-        chunk = match.group(0)
-        if chunk[0].isascii():
-            parts = [p.lower() for p in _split_camel_parts(chunk)]
-            if len(parts) > 1:
-                compound = chunk.lower()
-                split_and = " AND ".join(f'"{part}"' for part in parts)
-                _add_and(f'(({split_and}) OR "{compound}")')
-                _add_or(f'"{compound}"')
-                for part in parts:
-                    _add_or(f'"{part}"')
-            else:
-                quoted = f'"{parts[0]}"'
-                _add_and(quoted)
-                _add_or(quoted)
-        elif len(chunk) == 1:
-            quoted = f'"{chunk}"'
-            _add_and(quoted)
-            _add_or(quoted)
-        else:
-            phrase = '"' + " ".join(chunk) + '"'
-            _add_and(phrase)
-            for idx in range(len(chunk) - 1):
-                bigram_phrase = f'"{chunk[idx]} {chunk[idx + 1]}"'
-                _add_or(bigram_phrase)
-            if len(chunk) == 2:
-                _add_or(f'"{chunk[0]}"')
-                _add_or(f'"{chunk[1]}"')
-
-    if not and_clauses:
+    raw_tokens = tokenize_bilingual(query).split()
+    unique_tokens: list[str] = []
+    seen: set[str] = set()
+    for tok in raw_tokens:
+        if tok not in seen:
+            seen.add(tok)
+            unique_tokens.append(tok)
+            if len(unique_tokens) >= _MAX_QUERY_TOKENS:
+                break
+    if not unique_tokens:
         return None, None
-    and_expr = " AND ".join(and_clauses)
-    or_expr = (
-        " OR ".join(or_clauses) if (len(or_clauses) > 1 or or_clauses != and_clauses) else None
-    )
+    quoted = [f'"{tok}"' for tok in unique_tokens]
+    and_expr = " ".join(quoted)
+    or_expr = " OR ".join(quoted) if len(quoted) > 1 else None
     return and_expr, or_expr
 
 
-def _select_best_fts_snippet(
-    candidates: Sequence[str | None],
-    *,
-    fallback_snippet: str,
-) -> str:
-    """Pick the highest-hit FTS5 `snippet()` window across content columns, falling back to `fallback_snippet`."""
-    best_raw = ""
-    best_hits = 0
-    for raw in candidates:
-        if not raw:
+def _resolve_root_prefix_filters(
+    resolved_roots: Sequence[Path],
+    root_meta: Mapping[Path, tuple[str, str]],
+    clean_prefix_stem: str,
+) -> list[tuple[Path, str | None]]:
+    """Map `path_prefix` onto `(root, rel_prefix_or_none)` honoring `<pkg>/<subtopic>` and bare prefixes."""
+    if not clean_prefix_stem:
+        return [(root, None) for root in resolved_roots]
+
+    low_prefix = clean_prefix_stem.lower()
+    pkg_matched: list[tuple[Path, str | None]] = []
+    known_top_packages: set[str] = set()
+    for root in resolved_roots:
+        _, pkg_label = root_meta[root]
+        norm_pkg = pkg_label.strip("/").lower()
+        if norm_pkg:
+            known_top_packages.add(norm_pkg.split("/", 1)[0])
+        if not norm_pkg:
             continue
-        hit_count = raw.count(_SNIPPET_START_MARK)
-        if hit_count > best_hits:
-            best_hits = hit_count
-            best_raw = raw
-    if best_hits > 0:
-        cleaned = _clean_fts_snippet(best_raw)
-        if cleaned:
-            return cleaned
-    return fallback_snippet
+        if low_prefix == norm_pkg or norm_pkg.startswith(f"{low_prefix}/"):
+            pkg_matched.append((root, None))
+        elif low_prefix.startswith(f"{norm_pkg}/"):
+            tail = clean_prefix_stem[len(norm_pkg) + 1 :].strip("/")
+            pkg_matched.append((root, tail or None))
+    if pkg_matched:
+        return pkg_matched
 
+    # If caller explicitly named a mounted package prefix (e.g. `inference/nonexistent`) that
+    # matches a top-level mounted package name, do not bleed into other packages.
+    first_seg = low_prefix.split("/", 1)[0]
+    if first_seg in known_top_packages:
+        return []
 
-def _escape_like_prefix(prefix: str) -> str:
-    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return [(root, clean_prefix_stem) for root in resolved_roots]
 
 
 def search_knowledge(
@@ -1044,6 +1127,7 @@ def search_knowledge(
     db_path: Path | None = None,
     session_directory: Path | None = None,
     sync: _SyncMode = "auto",
+    root_labels: Mapping[Path, tuple[str, str]] | None = None,
 ) -> list[KnowledgeSearchHit]:
     """Search pure-Markdown knowledge trees with bilingual EN+ZH SQLite FTS5 + BM25 ranking."""
     resolved_roots = _normalize_roots(roots)
@@ -1059,13 +1143,17 @@ def search_knowledge(
         raise ValueError(f"Invalid path_prefix {path_prefix!r}: parent traversal is not allowed.")
     clean_prefix_stem = clean_prefix.removesuffix(".md") if clean_prefix else ""
 
-    active_roots = resolved_roots
-    if clean_prefix_stem:
-        first_seg, _, tail_seg = clean_prefix_stem.partition("/")
-        matched_roots = tuple(r for r in resolved_roots if r.name.lower() == first_seg.lower())
-        if matched_roots:
-            active_roots = matched_roots
-            clean_prefix_stem = tail_seg.strip("/")
+    root_meta: dict[Path, tuple[str, str]] = {
+        root: _infer_root_scope_and_package(
+            root,
+            session_directory=session_directory,
+            root_labels=root_labels,
+        )
+        for root in resolved_roots
+    }
+    filtered_roots = _resolve_root_prefix_filters(resolved_roots, root_meta, clean_prefix_stem)
+    if not filtered_roots:
+        return []
 
     target_db = _ensure_db_outside_roots(
         db_path
@@ -1073,11 +1161,10 @@ def search_knowledge(
         else default_knowledge_search_db_path(resolved_roots, session_directory=session_directory),
         resolved_roots,
     )
-    root_strs = [str(r) for r in active_roots]
-    root_tokens = [_root_key_token(r) for r in root_strs]
 
     def _run_query(conn: sqlite3.Connection) -> list[KnowledgeSearchHit]:
-        for root in active_roots:
+        did_sync = False
+        for root, _ in filtered_roots:
             root_str = str(root)
             row = conn.execute(
                 "SELECT index_mtime_ns, index_size, doc_count FROM kb_roots WHERE root_path = ?",
@@ -1085,6 +1172,7 @@ def search_knowledge(
             ).fetchone()
             if row is None or sync == "always":
                 _sync_single_root(conn, root)
+                did_sync = True
             elif sync == "auto":
                 idx_mtime, idx_size = _stat_root_index(root)
                 prev_mtime, prev_size, prev_count = int(row[0]), int(row[1]), int(row[2])
@@ -1094,102 +1182,99 @@ def search_knowledge(
                     or idx_size != prev_size
                 ):
                     _sync_single_root(conn, root)
+                    did_sync = True
+        if did_sync:
+            _prune_orphan_roots(conn)
 
-        placeholders = ", ".join("?" for _ in root_strs)
+        active_root_strs = [str(r) for r, _ in filtered_roots]
+        root_tokens = [_root_key_token(r) for r in active_root_strs]
+        # Only filter `root_key_tok` (BM25 weight 0.0) in FTS5; apply `path_prefix` purely via
+        # B-tree range predicates on `kb_docs` so `path_prefix` never distorts BM25 scores.
         root_fts_clause = (
             "root_key_tok : (" + " OR ".join(f'"{tok}"' for tok in root_tokens) + ") AND "
         )
-        prefix_sql = ""
-        prefix_params: list[object] = []
-        prefix_fts_clause = ""
-        if clean_prefix_stem:
-            escaped = _escape_like_prefix(clean_prefix_stem)
-            prefix_sql = " AND (d.rel_path LIKE ? ESCAPE '\\' OR d.rel_path = ?)"
-            prefix_params = [f"{escaped}/%", f"{clean_prefix_stem}.md"]
-            prefix_tokens, _ = _prepare_fts_text(clean_prefix_stem)
-            prefix_terms = [t.lower() for t in _TOKEN_EXTRACT_RE.findall(prefix_tokens)]
-            if prefix_terms:
-                quoted_pfx = " ".join(f'"{tok}"' for tok in prefix_terms[:12])
-                prefix_fts_clause = f"rel_path_tok : ({quoted_pfx}) AND "
 
-        # Drive the join strictly from `kb_fts` using FTS5's native `ORDER BY rank` index while
-        # filtering `root_key_tok` (and optional `rel_path_tok`) inside FTS5 to prevent cross-root
-        # Top-K starvation, and extract real hit context via native FTS5 `snippet()`.
-        inner_limit = max(bounded_limit * 4, 64)
+        filter_clauses: list[str] = []
+        filter_params: list[object] = []
+        has_rel_prefix = False
+        for root, rel_pfx in filtered_roots:
+            root_str = str(root)
+            if rel_pfx is None:
+                filter_clauses.append("d.root_path = ?")
+                filter_params.append(root_str)
+            else:
+                has_rel_prefix = True
+                lo, hi = _prefix_range_bounds(rel_pfx)
+                filter_clauses.append(
+                    "(d.root_path = ? AND ((d.rel_path >= ? AND d.rel_path < ?) OR d.rel_path = ?))"
+                )
+                filter_params.extend((root_str, lo, hi, f"{rel_pfx}.md"))
+        where_sql = " OR ".join(filter_clauses)
+
         sql = (
-            "SELECT d.root_path, d.rel_path, d.title, d.summary, d.snippet, f.rank AS rank_score, "
-            "f.snip_bound, f.snip_app, f.snip_body, f.snip_sum, f.snip_title "
+            "SELECT d.root_path, d.rel_path, d.title, d.summary, d.snippet, d.companions_json, "
+            "f.rank AS rank_score "
             "FROM ("
-            "  SELECT rowid, rank, "
-            "    snippet(kb_fts, 3, char(1), char(2), '…', 28) AS snip_bound, "
-            "    snippet(kb_fts, 2, char(1), char(2), '…', 28) AS snip_app, "
-            "    snippet(kb_fts, 4, char(1), char(2), '…', 28) AS snip_body, "
-            "    snippet(kb_fts, 1, char(1), char(2), '…', 28) AS snip_sum, "
-            "    snippet(kb_fts, 0, char(1), char(2), '…', 16) AS snip_title "
-            "  FROM kb_fts WHERE kb_fts MATCH ? ORDER BY rank LIMIT ?"
+            "  SELECT rowid, rank FROM kb_fts WHERE kb_fts MATCH ? ORDER BY rank LIMIT ?"
             ") AS f "
             "JOIN kb_docs AS d ON d.doc_id = f.rowid "
-            f"WHERE d.root_path IN ({placeholders}){prefix_sql} "
+            f"WHERE ({where_sql}) "
             "ORDER BY f.rank ASC "
             "LIMIT ?"
         )
 
-        hits: list[KnowledgeSearchHit] = []
+        # Fetch extra candidates so session priority ranking and B-tree prefix filtering never starve Top-K.
+        inner_limits = (
+            (max(bounded_limit * 8, 256), 4096) if has_rel_prefix else (max(bounded_limit * 4, 64),)
+        )
+        raw_hits: list[KnowledgeSearchHit] = []
         seen_keys: set[tuple[str, str]] = set()
-        for pass_idx, expr in enumerate((and_expr, or_expr)):
-            if expr is None or len(hits) >= bounded_limit:
+        for expr in (and_expr, or_expr):
+            if expr is None or raw_hits:
                 break
-            is_or_backfill = pass_idx > 0
-            match_expr = f"{root_fts_clause}{prefix_fts_clause}({expr})"
-            rows = conn.execute(
-                sql,
-                [match_expr, inner_limit, *root_strs, *prefix_params, bounded_limit],
-            ).fetchall()
-            has_positive_hit = any(h.score > 0.0 for h in hits)
-            for (
-                r_root,
-                r_rel,
-                r_title,
-                r_summary,
-                r_fallback_snippet,
-                r_score,
-                snip_bound,
-                snip_app,
-                snip_body,
-                snip_sum,
-                snip_title,
-            ) in rows:
-                key = (str(r_root), str(r_rel))
-                if key in seen_keys:
-                    continue
-                score = round(-float(r_score), 4)
-                if is_or_backfill and has_positive_hit and score <= 0.0:
-                    continue
-                root_path = Path(str(r_root))
-                card_path = root_path / str(r_rel)
-                if not card_path.is_file() or card_path.is_symlink():
-                    continue
-                seen_keys.add(key)
-                resolved_snippet = _select_best_fts_snippet(
-                    (snip_bound, snip_app, snip_body, snip_sum, snip_title),
-                    fallback_snippet=str(r_fallback_snippet),
-                )
-                hits.append(
-                    KnowledgeSearchHit(
-                        root=root_path,
-                        relative_path=str(r_rel),
-                        path=card_path,
-                        title=str(r_title),
-                        summary=str(r_summary),
-                        score=score,
-                        snippet=resolved_snippet,
+            match_expr = f"{root_fts_clause}({expr})"
+            for inner_limit in inner_limits:
+                rows = conn.execute(
+                    sql,
+                    [match_expr, inner_limit, *filter_params, max(bounded_limit * 2, 20)],
+                ).fetchall()
+                for r_root, r_rel, r_title, r_summary, r_snippet, r_comp_json, r_score in rows:
+                    key = (str(r_root), str(r_rel))
+                    if key in seen_keys:
+                        continue
+                    root_path = Path(str(r_root))
+                    card_path = root_path / str(r_rel)
+                    if not card_path.is_file() or card_path.is_symlink():
+                        continue
+                    seen_keys.add(key)
+                    scope, pkg_label = root_meta.get(root_path, ("mounted", root_path.name))
+                    companions: tuple[str, ...] = ()
+                    if isinstance(r_comp_json, str) and r_comp_json:
+                        with suppress(json.JSONDecodeError, TypeError):
+                            parsed_c = json.loads(r_comp_json)
+                            if isinstance(parsed_c, list):
+                                companions = tuple(str(x) for x in parsed_c if str(x).strip())
+                    base_score = -float(r_score)
+                    raw_hits.append(
+                        KnowledgeSearchHit(
+                            root=root_path,
+                            relative_path=str(r_rel),
+                            path=card_path,
+                            title=str(r_title),
+                            summary=str(r_summary),
+                            score=round(base_score, 6),
+                            snippet=str(r_snippet),
+                            scope=scope,
+                            package=pkg_label,
+                            companions=companions,
+                        )
                     )
-                )
-                if score > 0.0:
-                    has_positive_hit = True
-                if len(hits) >= bounded_limit:
+                    if len(raw_hits) >= bounded_limit:
+                        break
+                if len(raw_hits) >= bounded_limit:
                     break
-        return hits
+
+        return raw_hits[:bounded_limit]
 
     for attempt in range(2):
         conn = _open_search_db(target_db)
@@ -1220,14 +1305,23 @@ async def search_agent_knowledge(
         str | None,
         Field(
             default=None,
-            description="Optional relative directory prefix filter (for example `gpu/sm90` or `kernels`).",
+            description=(
+                "Optional `<package>/<subtopic>`, `<package>`, `session`, or relative directory "
+                "prefix filter (for example `inference/kernels`, `gpu/sm90`, or `kernels`)."
+            ),
         ),
     ] = None,
     *,
     caller: BaseAgent,
 ) -> dict[str, object]:
-    """Search mounted and session knowledge cards via local FTS5 + BM25 without loading full card bodies."""
-    roots = caller.knowledge_search_roots()
+    """Search session and mounted knowledge cards (including `code_refs.md`) via FTS5 + BM25."""
+    if hasattr(caller, "knowledge_search_specs"):
+        specs = caller.knowledge_search_specs()
+        roots = tuple(root for root, _, _ in specs)
+        root_labels = {root: (scope, pkg) for root, scope, pkg in specs}
+    else:
+        roots = caller.knowledge_search_roots()
+        root_labels = None
     if not roots:
         return {"query": query, "total_returned": 0, "hits": []}
     search_session_dir = resolve_knowledge_search_session_dir(caller.base_workflow)
@@ -1238,21 +1332,31 @@ async def search_agent_knowledge(
         limit=limit,
         path_prefix=path_prefix,
         session_directory=search_session_dir,
+        root_labels=root_labels,
     )
+    compact_hits: list[dict[str, object]] = []
+    for hit in hits:
+        rel_display = (
+            f"{hit.package}/{hit.relative_path}"
+            if hit.package and hit.scope != "session"
+            else hit.relative_path
+        )
+        entry: dict[str, object] = {
+            "scope": hit.scope,
+            "package": hit.package,
+            "relative_path": rel_display,
+            "path": str(hit.path),
+            "title": hit.title,
+            "snippet": hit.snippet,
+            "score": hit.score,
+        }
+        if hit.companions:
+            entry["companions"] = list(hit.companions)
+        compact_hits.append(entry)
     return {
         "query": query,
-        "total_returned": len(hits),
-        "hits": [
-            {
-                "relative_path": hit.relative_path,
-                "path": str(hit.path),
-                "title": hit.title,
-                "summary": hit.summary,
-                "score": hit.score,
-                "snippet": hit.snippet,
-            }
-            for hit in hits
-        ],
+        "total_returned": len(compact_hits),
+        "hits": compact_hits,
     }
 
 

@@ -8,14 +8,20 @@ Direct note:
 {{ steering_feedback }}
 
 {% endif -%}
-Phase 2 (`author_knowledge`): author, merge, split, rewrite, or retire clean, self-contained cards directly inside `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; validated and rebuilt atomically on `{{ tool }}`; task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}).
+{% if batch_review_feedback %}
+Independent batch blind review requested one revision pass before final review (any card still failing final review will be dropped cleanly):
+- Review summary: {{ batch_review_feedback.summary }}
+{% if batch_review_feedback.rejected_cards %}- Flagged cards: {{ batch_review_feedback.rejected_cards | human_list(code=true) }}
+{% endif %}{% if batch_review_feedback.issues %}- Concrete issues to resolve in one pass (re-verify primary sources as needed):
+{% for issue in batch_review_feedback.issues %}  - {{ issue }}
+{% endfor %}{% endif %}
+{% endif -%}
+Research primary multi-source evidence and author, merge, split, rewrite, or retire clean, self-contained cards directly inside `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; validated and rebuilt atomically on `{{ tool }}`; task charter: `{{ operator_intent_path }}`).
 
-- Screened topics: {{ screened_topics | human_list(code=true) }}
-- Cloned repos (`{{ repos_cache_dir }}`): {{ cached_repos | human_list(empty="none", code=true) }}
-- Unpacked literature (`{{ literature_cache_dir }}`): {{ cached_literature | human_list(empty="none", code=true) }}
-- Credibility plan: {{ credibility_plan }}
+- Session research scratch (check `{{ research_manifest_path }}` first and append newly fetched resources): repos `{{ repos_cache_dir }}`, literature `{{ literature_cache_dir }}`
 {% if paired_overlay_dir %}- Paired local companion overlay: `{{ paired_overlay_dir }}` (never create `index.md` here)
 {% endif %}
-1. Inspect the cloned repos in `{{ repos_cache_dir }}` and unpacked full texts in `{{ literature_cache_dir }}` directly to verify mechanisms, parameters, and exact premise boundaries.
-2. Apply gardener-style curation and authoring directly inside `{{ target_knowledge_dir }}/` per your system prompt (single-file `<topic>/<slug>.md` for text-only cards, `<topic>/<slug>/<slug>.md` folder cards only when carrying real reusable code, scripts, templates, configs, charts, or example subdirectories).
-3. Explain what primary sources confirmed or narrowed and what cards you merged, split, rewrote, added, or retired, then call `{{ tool }}` in this same turn.
+1. Inspect `{{ operator_intent_path }}`, mounted `general/research-and-learning` cards, `{{ target_index_path }}`, and `search_knowledge(query=..., path_prefix=...)` to map existing coverage and gaps.
+2. Pull official tutorials, specifications, full-text papers into `{{ literature_cache_dir }}`, and shallow-cloned repositories plus failure-boundary issues into `{{ repos_cache_dir }}` (recording each fetch in `{{ research_manifest_path }}`), auditing weak-baseline inflation and paper-vs-code discrepancies directly in source code.
+3. Apply gardener-style curation and authoring directly inside `{{ target_knowledge_dir }}/` per your system prompt (single-file `<topic>/<slug>.md` for text-only cards, `<topic>/<slug>/<slug>.md` folder cards only when carrying real reusable code, scripts, templates, configs, charts, or example subdirectories; an independent zero-context `Checker` will audit the entire batch in one pass after you submit).
+4. Explain what primary sources confirmed or narrowed and what cards you merged, split, rewrote, added, or retired, then call `{{ tool }}` in this same turn.

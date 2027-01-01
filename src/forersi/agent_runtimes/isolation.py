@@ -306,6 +306,26 @@ _CODEX_ISOLATED_CONFIG_STRIP_KEYS: tuple[str, ...] = (
 )
 
 
+def cwd_has_repo_local_skills(cwd: Path) -> bool:
+    """Return whether `cwd` (or any ancestor up to its enclosing Git root) has repo-local skills/rules/hooks."""
+    resolved_cwd = cwd.expanduser().resolve()
+    git_root = resolve_enclosing_git_root(resolved_cwd)
+    for directory in (resolved_cwd, *resolved_cwd.parents):
+        agents_dir = directory / ".agents"
+        gemini_dir = directory / ".gemini"
+        if (
+            (agents_dir / "skills").is_dir()
+            or (agents_dir / "skills.json").is_file()
+            or (agents_dir / "rules").is_dir()
+            or (agents_dir / "hooks.json").is_file()
+            or (gemini_dir / "skills").is_dir()
+            or (gemini_dir / "rules").is_dir()
+            or (gemini_dir / "hooks.json").is_file()
+        ):
+            return True
+        if directory == git_root or not directory.is_relative_to(git_root):
+            break
+    return False
 def _normalize_harness(harness: str) -> str:
     """Normalize a harness name (`'agy'` -> `'antigravity'`) without reverse runtime imports."""
     lowered = harness.strip().lower()

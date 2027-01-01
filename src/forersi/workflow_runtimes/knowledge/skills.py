@@ -428,6 +428,7 @@ def snapshot_session_skills(
     resolved_skills: Sequence[ResolvedSkill],
     *,
     additive: bool = False,
+    overwrite_existing: bool = True,
 ) -> tuple[SnapshottedSkill, ...]:
     """Materialize `resolved_skills` into `<session>/runtime/skills/` and write plugin metadata."""
     existing = load_snapshotted_session_skills(session_directory) if additive else ()
@@ -440,8 +441,12 @@ def snapshot_session_skills(
 
     merged_by_slug: dict[str, SnapshottedSkill] = {}
     slug_by_source: dict[str, str] = {}
+    slug_by_name: dict[str, str] = {}
+    existing_slugs: set[str] = set()
+    stale_duplicate_dirs: list[Path] = []
     for item in existing:
         merged_by_slug[item.slug] = item
+        existing_slugs.add(item.slug)
         slug_by_source[item.source_directory] = item.slug
 
     for skill in resolved_skills:
@@ -461,6 +466,13 @@ def snapshot_session_skills(
                 target_slug = _next_available_slug(skill.slug, set(merged_by_slug))
 
         target_dir = (skills_container / target_slug).resolve()
+        if (
+            additive
+            and not overwrite_existing
+            and target_slug in existing_slugs
+            and target_dir.is_dir()
+        ):
+            continue
         if skill.source_directory.resolve() != target_dir:
             _copy_skill_directory(skill.source_directory, target_dir)
 
@@ -537,9 +549,16 @@ def ensure_claude_skill_plugin_dir(
             if all_container_dirs == set(resolved_dirs):
                 return inferred_root
 
-    digest = hashlib.sha256(
-        "\n".join(str(d) for d in sorted(resolved_dirs)).encode("utf-8")
-    ).hexdigest()[:12]
+    digest_hasher = hashlib.sha256()
+    for d in sorted(resolved_dirs):
+        digest_hasher.update(f"dir:{d}\n".encode())
+        for src_file, rel_path in _iter_skill_files(d):
+            with suppress(OSError):
+                st = src_file.stat()
+                digest_hasher.update(
+                    f"{rel_path.as_posix()}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}\n".encode()
+                )
+    digest = digest_hasher.hexdigest()[:12]
     shard_parent = (
         inferred_root / "shards"
         if inferred_root is not None

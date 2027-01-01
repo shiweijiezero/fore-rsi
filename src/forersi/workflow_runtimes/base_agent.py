@@ -502,7 +502,15 @@ class BaseAgent:
             else self._allocated_knowledge_names
         )
         if not requested:
-            return tuple((kb, None, kb.directory) for kb in all_kbs)
+            default_slices: list[tuple[SnapshottedKnowledge, str | None, Path]] = []
+            for kb in all_kbs:
+                if kb.subtopics:
+                    for sub in kb.subtopics:
+                        with suppress(ValueError):
+                            default_slices.append((kb, sub, kb.resolve_focus_directory(sub)))
+                else:
+                    default_slices.append((kb, None, kb.directory))
+            return tuple(default_slices)
 
         slices: list[tuple[SnapshottedKnowledge, str | None, Path]] = []
         seen: set[tuple[str, str | None]] = set()
@@ -521,6 +529,15 @@ class BaseAgent:
                 None,
             )
             if matched is None:
+                continue
+            if subtopic is None and matched.subtopics:
+                for sub in matched.subtopics:
+                    key = (matched.slug, sub)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    with suppress(ValueError):
+                        slices.append((matched, sub, matched.resolve_focus_directory(sub)))
                 continue
             key = (matched.slug, subtopic)
             if key in seen:
@@ -550,21 +567,33 @@ class BaseAgent:
         """Return physical `<session>/runtime/knowledge/<slug>` directories mounted onto this member."""
         return tuple(kb.directory for kb in self.mounted_knowledge())
 
-    def knowledge_search_roots(self) -> tuple[Path, ...]:
-        """Return readable knowledge roots searched by the read-only `search_knowledge` MCP tool."""
+    def knowledge_search_specs(self) -> tuple[tuple[Path, str, str], ...]:
+        """Return `(focus_root, scope, package_label)` tuples searched by `search_knowledge`.
+
+        Passes each mounted slice's `focus_directory` (not the full package root) so seats sliced
+        to `<pkg>/<subtopic>` never bleed into unrelated sibling subtopics.
+        """
         if not self.mounts_session_knowledge or self.role_name == "Checker":
             return ()
         from forersi.workflow_runtimes.knowledge.store import KNOWLEDGE_DIR_NAME
 
-        roots: list[Path] = []
+        specs: list[tuple[Path, str, str]] = []
+        seen: set[Path] = set()
         session_kb = (self.base_workflow.session_directory / KNOWLEDGE_DIR_NAME).resolve()
         if session_kb.is_dir() and not session_kb.is_symlink():
-            roots.append(session_kb)
-        for directory in self.mounted_knowledge_directories():
-            resolved = directory.expanduser().resolve()
-            if resolved.is_dir() and not resolved.is_symlink() and resolved not in roots:
-                roots.append(resolved)
-        return tuple(roots)
+            seen.add(session_kb)
+            specs.append((session_kb, "session", "session"))
+        for kb, sub, focus_dir in self.mounted_knowledge_slices():
+            resolved = focus_dir.expanduser().resolve()
+            if resolved.is_dir() and not resolved.is_symlink() and resolved not in seen:
+                seen.add(resolved)
+                pkg_label = f"{kb.slug}/{sub}" if sub else kb.slug
+                specs.append((resolved, "mounted", pkg_label))
+        return tuple(specs)
+
+    def knowledge_search_roots(self) -> tuple[Path, ...]:
+        """Return readable knowledge roots searched by the read-only `search_knowledge` MCP tool."""
+        return tuple(root for root, _, _ in self.knowledge_search_specs())
 
     def seat_knowledge_store(self, base_store: "KnowledgeStore") -> "KnowledgeStore":
         """Return a `KnowledgeStore` view scoped to this member's allocated `knowledge` plus `<session>/knowledge/`."""

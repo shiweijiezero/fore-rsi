@@ -718,17 +718,22 @@ def _resolve_steerable_target_members(
                                 role=default_sub_role,
                             )
             elif sidecar is not None:
-                # Only advertise an unstarted sidecar seat when that role actually has non-zero
-                # quota on the parent revision (avoiding phantom delivery to disabled sidecars).
-                parent_rev = parent.task.current_task
-                role_allocs = (
-                    parent_rev.task_submission.agent_team.roles.get(default_sub_role, ())
-                    if parent_rev is not None
-                    else ()
-                )
-                role_enabled = bool(role_allocs) and any(
-                    getattr(alloc, "quota", None) != 0 for alloc in role_allocs
-                )
+                # Only advertise an unstarted sidecar seat when that role is actually enabled on
+                # the parent revision (avoiding phantom delivery to disabled sidecars while still
+                # allowing default-omitted `Knowledge` roles that fall back to a donor quota).
+                if sub_attr == "knowledge_live_sidecar":
+                    is_enabled_fn = getattr(sidecar, "is_enabled", None)
+                    role_enabled = bool(is_enabled_fn()) if callable(is_enabled_fn) else False
+                else:
+                    parent_rev = parent.task.current_task
+                    role_allocs = (
+                        parent_rev.task_submission.agent_team.roles.get(default_sub_role, ())
+                        if parent_rev is not None
+                        else ()
+                    )
+                    role_enabled = bool(role_allocs) and any(
+                        getattr(alloc, "quota", None) != 0 for alloc in role_allocs
+                    )
                 if role_enabled:
                     if sub_attr == "checker_sidecar":
                         register("outer", "checkers/checker-1", "checker-1", role="Checker")
@@ -777,6 +782,37 @@ def _resolve_steerable_target_members(
                     s.startswith("checkers/") for s in inner_seats
                 ):
                     register("inner", "checkers/checker-1", "checker-1", role="Checker")
+                if "Knowledge" in getattr(inner_cls, "companion_role_names", ()) and not any(
+                    s.startswith("knowledge/") for s in inner_seats
+                ):
+                    from forersi.workflow_runtimes.exploration_pool.task_state import (
+                        read_latest_task_revision,
+                    )
+
+                    inner_rev = read_latest_task_revision(inner_dir)
+                    inner_sub = (
+                        inner_rev.get("task_submission", inner_rev)
+                        if isinstance(inner_rev, dict)
+                        else {}
+                    )
+                    inner_team = (
+                        inner_sub.get("agent_team", {}) if isinstance(inner_sub, dict) else {}
+                    )
+                    inner_roles_map = (
+                        inner_team.get("roles", {}) if isinstance(inner_team, dict) else {}
+                    )
+                    raw_kb_allocs = (
+                        inner_roles_map.get("Knowledge")
+                        if isinstance(inner_roles_map, dict)
+                        else None
+                    )
+                    kb_explicitly_disabled = (
+                        isinstance(raw_kb_allocs, list)
+                        and bool(raw_kb_allocs)
+                        and all(isinstance(a, dict) and a.get("quota") == 0 for a in raw_kb_allocs)
+                    )
+                    if not kb_explicitly_disabled:
+                        register("inner", "knowledge/knowledge-1", "knowledge-1", role="Knowledge")
 
     outer_seats.sort()
     inner_seats.sort()

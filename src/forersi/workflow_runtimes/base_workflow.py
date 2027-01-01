@@ -625,25 +625,62 @@ class BaseWorkflow(ABC):
         return Path.cwd().resolve()
 
     def _initialize_session_skills(self) -> None:
-        """Resolve `cls.skills` + `config.skills` and materialize `<session>/runtime/skills/`."""
-        has_existing = (self.session_skills_root / "skills").is_dir()
-        resolved_list = []
+        """Resolve `cls.skills` + `config.skills` into `<session>/runtime/skills/`, preserving frozen snapshots on resume."""
+        existing_snapshots = load_snapshotted_session_skills(self.session_directory)
+        has_existing = bool(existing_snapshots)
+        existing_keys = {
+            *(item.slug.lower() for item in existing_snapshots),
+            *(item.name.lower() for item in existing_snapshots),
+        }
+        existing_sources = {
+            str(Path(item.source_directory).expanduser().resolve())
+            for item in existing_snapshots
+            if item.source_directory
+        }
+
+        resolved_list: list[ResolvedSkill] = []
         if self.skills:
-            resolved_list.extend(
-                resolve_skill_specs(self.skills, working_directory=self._workflow_skill_base_dir())
-            )
+            try:
+                resolved_list.extend(
+                    resolve_skill_specs(
+                        self.skills, working_directory=self._workflow_skill_base_dir()
+                    )
+                )
+            except ValueError:
+                if not has_existing:
+                    raise
         if self.config.skills:
-            resolved_list.extend(
-                resolve_skill_specs(self.config.skills, working_directory=Path.cwd().resolve())
-            )
-        if resolved_list:
+            try:
+                resolved_list.extend(
+                    resolve_skill_specs(self.config.skills, working_directory=Path.cwd().resolve())
+                )
+            except ValueError:
+                if not has_existing:
+                    raise
+
+        if has_existing:
+            new_skills = [
+                item
+                for item in resolved_list
+                if item.slug.lower() not in existing_keys
+                and item.name.lower() not in existing_keys
+                and str(item.source_directory.resolve()) not in existing_sources
+            ]
+            if new_skills:
+                self.session_skills = snapshot_session_skills(
+                    self.session_directory,
+                    new_skills,
+                    additive=True,
+                    overwrite_existing=False,
+                )
+            else:
+                self.session_skills = existing_snapshots
+        elif resolved_list:
             self.session_skills = snapshot_session_skills(
                 self.session_directory,
                 resolved_list,
-                additive=has_existing,
+                additive=False,
             )
-        elif has_existing:
-            self.session_skills = load_snapshotted_session_skills(self.session_directory)
         else:
             self.session_skills = ()
         self._sync_scheduler_available_skills()
@@ -827,7 +864,7 @@ class BaseWorkflow(ABC):
         """Optional hook invoked after `refresh_session_knowledge` updates session snapshots."""
 
     def _sync_scheduler_available_knowledge(self) -> None:
-        """Publish active session knowledge package slugs, names, and categories to `self.agent_scheduler`."""
+        """Publish active session knowledge package slugs, names, and recursive subtopics to `self.agent_scheduler`."""
         self.agent_scheduler.available_session_knowledge_names = frozenset(
             {
                 *(kb.slug for kb in self.session_knowledge),
@@ -836,9 +873,9 @@ class BaseWorkflow(ABC):
         )
         cat_map: dict[str, frozenset[str]] = {}
         for kb in self.session_knowledge:
-            cats = frozenset(kb.available_categories())
-            cat_map[kb.slug.lower()] = cats
-            cat_map[kb.name.lower()] = cats
+            subtopics = frozenset(kb.available_subtopics())
+            cat_map[kb.slug.lower()] = subtopics
+            cat_map[kb.name.lower()] = subtopics
         self.agent_scheduler.available_session_knowledge_categories = cat_map
 
     def discoverable_optional_knowledge(self) -> tuple[ResolvedKnowledge, ...]:

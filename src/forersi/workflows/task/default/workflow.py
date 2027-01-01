@@ -2116,6 +2116,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "research_dir": self.research_directory,
             "research_repos_dir": self.research_repos_dir,
             "research_literature_dir": self.research_literature_dir,
+            "research_manifest_path": (self.research_directory / "manifest.jsonl").resolve(),
             "operator_intent_path": self.operator_intent_path,
             "operator_intent_exists": self.operator_intent_path.is_file(),
             "target_profile_path": self.target_profile_path,

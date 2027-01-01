@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-knowledge-survey`
 
-`sidecar-knowledge-survey` runs a one-shot two-stage deep survey that synthesizes external specifications, repositories, and full-text papers into clean, self-contained Markdown cards and exits `COMPLETED`.
+`sidecar-knowledge-survey` synthesizes external specifications, cloned repositories, and full-text papers into clean, self-contained Markdown cards in a target knowledge package, verifies the whole batch through an independent zero-context `Checker`, and exits `COMPLETED`.
 
 ## Quick start
 
@@ -18,9 +18,9 @@ forersi run --workflow sidecar-knowledge-survey \
 
 Omit `--task` to give the survey scope in Coordinator chat. In structured YAML or JSON task files, set `output_dir: local/knowledge/inference` so target package resolution stays deterministic.
 
-## Two-stage pipeline
+## Batch research and blind review
 
-`knowledge-1` mounts `general/research-and-learning` by default and rotates cleanly at the two-compaction 55% context watermark:
+`knowledge-1` mounts `general/research-and-learning` by default and operates in one natural research-and-authoring loop paired with whole-batch independent blind review:
 
-1. `SURVEY_AND_SCREEN`: Pulls official tutorials, specifications, and full-text papers into session-scoped `runtime/research/literature/` alongside shallow-cloned repositories and failure-boundary issues in `runtime/research/repos/`. Audits weak-baseline inflation and paper-versus-code discrepancies.
-2. `AUTHOR_KNOWLEDGE`: Queries `search_knowledge` to merge, split, revise, retire, or author self-contained Markdown cards (single-file `<topic>/<slug>.md` or folder-bundle `<topic>/<slug>/<slug>.md`) directly inside the target `knowledge/` directory, splitting directories past 30 to 50 cards into subtopics. Rebuilds recursive `index.md` files atomically, verifies symlink/link/25 KB bounds, and syncs FTS5 search.
+1. Research and batch authoring: `knowledge-1` pulls official tutorials, full-text papers into `runtime/research/literature/`, and cloned repositories plus failure-boundary issues into `runtime/research/repos/` (tracking fetches in `runtime/research/manifest.jsonl`), audits weak-baseline inflation in source code, and authors, merges, splits, or retires self-contained Markdown cards (single-file `<topic>/<slug>.md` or folder-bundle `<topic>/<slug>/<slug>.md`) directly inside the target `knowledge/` directory.
+2. Independent batch blind review: A fresh zero-context `Checker` audits the entire batch in one pass for primary-source fidelity, math/code accuracy, and standalone single-topic quality. At most one revision pass is allowed; any card still failing final review is rolled back cleanly and `index.md` is rebuilt atomically (with any drop summary recorded solely in this session's `report.md`).

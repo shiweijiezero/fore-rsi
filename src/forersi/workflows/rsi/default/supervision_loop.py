@@ -1043,6 +1043,8 @@ def _drain_wake_reasons(workflow: RsiDefaultWorkflow, base: Sequence[str]) -> li
 
 def _inner_domain_knowledge_specs(workflow: RsiDefaultWorkflow) -> list[str]:
     """Collect deduplicated domain `--knowledge` specs for inner task runs (excluding outer `workflows`)."""
+    from .tools import is_outer_workflows_knowledge_spec
+
     specs: list[str] = []
     seen: set[str] = set()
 
@@ -1052,8 +1054,7 @@ def _inner_domain_knowledge_specs(workflow: RsiDefaultWorkflow) -> list[str]:
         cleaned = raw.strip()
         if not cleaned:
             return
-        low = cleaned.lower()
-        if low == "workflows" or low.startswith("workflows/"):
+        if is_outer_workflows_knowledge_spec(cleaned, working_directory=workflow.working_directory):
             return
         if cleaned not in seen:
             seen.add(cleaned)

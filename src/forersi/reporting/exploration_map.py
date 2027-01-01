@@ -184,7 +184,6 @@ def write_exploration_map(
 
     root_map = resolve_top_level_root_map(resolved)
     unabs = find_unabsorbed_adoptable_nodes(resolved)
-    disproved_kb_by_card = _collect_disproved_knowledge_cards(resolved)
     unabs_ids = {
         it.exploration_id
         for it in (*unabs.stepping_stones, *unabs.orthogonal_mature)
@@ -232,7 +231,6 @@ def write_exploration_map(
             is_zh,
             root_map=root_map,
             unabs=unabs,
-            disproved_kb_by_card=disproved_kb_by_card,
         )
     )
     lines.extend(
@@ -334,7 +332,6 @@ def write_exploration_map(
             directory,
             is_zh,
             MAX_MAP_KNOWLEDGE_ENTRIES,
-            disproved_kb_by_card=disproved_kb_by_card,
         )
     )
 
@@ -545,9 +542,6 @@ def _escape_table_cell(text: str) -> str:
     return _balance_backticks(escaped)
 
 
-_collect_disproved_knowledge_cards = collect_disproved_knowledge_cards
-
-
 def _trim_to_byte_budget(rendered: str, *, is_zh: bool) -> str:
     footer = (
         "\n（完整记录详见 `report.md` 与 `explorations/lineage.sqlite3`。）\n"
@@ -691,7 +685,6 @@ def _render_hot_index(
     *,
     root_map: Mapping[str, str] | None = None,
     unabs: UnabsorbedAdoptableNodes | None = None,
-    disproved_kb_by_card: Mapping[str, Sequence[str]] | None = None,
 ) -> list[str]:
     _ = session_dir
     rows: list[str] = []
@@ -719,26 +712,6 @@ def _render_hot_index(
                 if is_zh
                 else f"- Unabsorbed stepping stones & reusable assets (outside `#{resolved_unabs.primary_leader_id}`): {'; '.join(bits)}"
             )
-    resolved_disproved = (
-        disproved_kb_by_card
-        if disproved_kb_by_card is not None
-        else _collect_disproved_knowledge_cards(items)
-    )
-    if resolved_disproved:
-        card_bits = [
-            (
-                f"`{card}`（由 {', '.join(f'#{eid}' for eid in eids[:4])} 证伪）"
-                if is_zh
-                else f"`{card}` (disproved by {', '.join(f'#{eid}' for eid in eids[:4])})"
-            )
-            for card, eids in list(resolved_disproved.items())[:8]
-        ]
-        sep = "；" if is_zh else "; "
-        rows.append(
-            f"- 已证伪知识卡片（引用前须先核查边界或修正）：{sep.join(card_bits)}"
-            if is_zh
-            else f"- Disproved knowledge cards (verify boundaries or repair before adopting): {sep.join(card_bits)}"
-        )
     if triples := extract_dead_end_triples(items, by_id, limit=10):
         rows.append("- 最近已证伪死路三元组：" if is_zh else "- Recent falsified dead-end triples:")
         rows.extend(f"  {t}" for t in triples)
@@ -1344,46 +1317,28 @@ def _render_knowledge_lines(
     session_dir: Path,
     is_zh: bool,
     max_entries: int,
-    *,
-    disproved_kb_by_card: Mapping[str, Sequence[str]] = {},
 ) -> list[str]:
+    """Render concise index pointers for session and mounted knowledge without duplicating card summaries."""
     resolved_sess = list(kb.list_session())
     resolved_pkg = list(kb.list_packages())
     if not (resolved_sess or resolved_pkg):
         return []
+    if max_entries <= 0:
+        n = len(resolved_sess) + len(resolved_pkg)
+        idx = _rel_posix(kb.session_index_path, session_dir)
+        return [
+            f"（知识索引共 {n} 条，详见 `{idx}` 与 `search_knowledge`。）"
+            if is_zh
+            else f"(Knowledge index: {n} entries; inspect `{idx}` or call `search_knowledge`.)",
+            "",
+        ]
     out = ["## 知识索引" if is_zh else "## Knowledge Index", ""]
-    for e in resolved_sess[-max_entries:]:
-        rel = _rel_posix(e.path, session_dir)
-        code = (
-            (
-                f"；配套代码：`{_rel_posix(e.assets_directory, session_dir)}/`"
-                if is_zh
-                else f"; code: `{_rel_posix(e.assets_directory, session_dir)}/`"
-            )
-            if e.companion_assets
-            else ""
-        )
-        disproved_by = disproved_kb_by_card.get(rel)
-        disproved_tag = (
-            (
-                f" [已被 {', '.join(f'#{eid}' for eid in disproved_by[:3])} 证伪]"
-                if is_zh
-                else f" [disproved by {', '.join(f'#{eid}' for eid in disproved_by[:3])}]"
-            )
-            if disproved_by
-            else ""
-        )
-        snip = compact_report_cell(e.summary, max_chars=130)
-        out.append(
-            f"- [{'本场知识' if is_zh else 'session'}] `{rel}` ({e.title}{code}){disproved_tag}{f': {snip}' if snip else ''}"
-        )
-    if len(resolved_sess) > max_entries:
-        om = len(resolved_sess) - max_entries
+    if resolved_sess:
         idx = _rel_posix(kb.session_index_path, session_dir)
         out.append(
-            f"- （其余 {om} 条已折叠，详见 `{idx}`）"
+            f"- [本场知识] 共 {len(resolved_sess)} 张卡片，索引：`{idx}`（按需用 `search_knowledge` 检索）"
             if is_zh
-            else f"- ({om} earlier entries omitted; see `{idx}`)"
+            else f"- [session knowledge] {len(resolved_sess)} cards, index: `{idx}` (use `search_knowledge` to query on demand)"
         )
     if resolved_pkg:
         cats = Counter(
