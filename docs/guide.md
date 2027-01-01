@@ -146,14 +146,15 @@ Across all four CLI backends (`pi`, `codex`, `claude`, and `agy`), ForeRSI isola
 
 On `agy`, host `~/.agents` and `~/.gemini/config/{skills,plugins}` are blocked (zero-skill headless runs also pass `--disable-slash-commands`), while interactive checkouts on an existing repo still follow `agy`'s native repo-local `.agents/` discovery.
 
-ForeRSI resolves `--skill` targets in priority order across four locations (see [Optional Skills](../skills/README.md) for `SKILL.md` frontmatter and the five packaged inference tools):
+ForeRSI resolves `--skill` targets in priority order across five locations (see [Optional Skills](../skills/README.md) for `SKILL.md` frontmatter and the five packaged inference tools):
 
 | Location | Git tracking | Typical use |
 | --- | --- | --- |
 | Explicit path (`./my-skill` or `/abs/path/to/skills`) | Caller-managed | Mount a local skill directory or expand a parent folder to all leaf `SKILL.md` directories inside it |
 | `local/skills/` | Ignored by `.gitignore` | Keep proprietary cluster runbooks, SSH endpoints, and private hardware profilers inside a checkout without committing them |
+| `skills/` (project checkout) | Caller-managed | Share team skills inside your own project repository |
 | `~/.config/forersi/skills/` (`%APPDATA%\forersi\skills` on Windows) | Outside repo | Share personal or team private skills across projects on the same machine |
-| `skills/` | Tracked / packaged | Public project skills and ForeRSI's packaged `skills/inference/` acceleration skills |
+| Packaged `skills/` | Bundled with ForeRSI | ForeRSI's packaged `skills/inference/` acceleration skills |
 
 Mount multiple skills by name (from `local/skills/` or `~/.config/forersi/skills/`) or folder path at launch, or add a new skill onto an existing session during `forersi resume`:
 
@@ -293,7 +294,7 @@ To connect `pi` to a self-hosted OpenAI-compatible gateway (such as an internal 
 }
 ```
 
-By default, each backend uses its native default model, with `high` reasoning effort on `agy` and `medium` effort on `codex`, `claude`, and `pi`. All four backends auto-compact conversation history at 512,000 tokens (or near physical capacity on smaller-window models).
+By default, `agy` uses `gemini-4-neon` at `high` reasoning effort, while `codex`, `claude`, and `pi` use their native CLI default models at `medium` effort. All four backends auto-compact conversation history at 512,000 tokens (or near physical capacity on smaller-window models).
 
 After the first compaction, the active seat stays in the same window to preserve warm KV-cache hits. Only after two compactions when context rebounds to 55% does it rotate at a clean boundary onto a `-2` or `-3` successor seat with a lossless Turn-1 briefing. You can adjust the compaction threshold in your task file or by messaging the Coordinator.
 

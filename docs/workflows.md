@@ -25,9 +25,9 @@ Each built-in workflow documents its roles, directory conventions, and extension
 | Infrastructure | `forersi-maintain` | Updates ForeRSI runtimes, terminal, workflows, and docs in Git worktrees | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | Sidecar | `sidecar-checker` | Reviews baselines, imports, and candidate promotions in a fresh session | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | Sidecar | `sidecar-watchdog` | Runs incremental circuit-breaker checks and periodic strategic reflections to steer or reset drifted workers | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
-| Sidecar | `sidecar-knowledge-live` | Curates settled empirical trajectories and scouts uncovered primary blind spots into `<session>/knowledge/` | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
-| Sidecar | `sidecar-knowledge-distill` | Distills transferable mechanisms and boundaries from `--reference` sessions into a knowledge package | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
-| Sidecar | `sidecar-knowledge-survey` | Cross-verifies upstream repositories, full papers, and issues into a domain knowledge package | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
+| Sidecar | `sidecar-knowledge-live` | Curates settled empirical trajectories and scouts uncovered primary blind spots into `<session>/knowledge/` | [sidecar/knowledge/live/README.md](../src/forersi/workflows/sidecar/knowledge/live/README.md) |
+| Sidecar | `sidecar-knowledge-distill` | Distills transferable mechanisms and boundaries from `--reference` sessions into a knowledge package | [sidecar/knowledge/distill/README.md](../src/forersi/workflows/sidecar/knowledge/distill/README.md) |
+| Sidecar | `sidecar-knowledge-survey` | Cross-verifies upstream repositories, full papers, and issues into a domain knowledge package | [sidecar/knowledge/survey/README.md](../src/forersi/workflows/sidecar/knowledge/survey/README.md) |
 
 ## How a workflow runs
 
@@ -112,10 +112,14 @@ class ReviewWorkflow(BaseWorkflow):
         self, workspace_id: str
     ) -> Literal[WorkflowState.STOPPED] | None:
         author = await self.start_entry_agent(AuthorAgent, workspace_id)
-        review_group = await self.workgroups.create(
-            workspace_id=workspace_id, agents=(ReviewerAgent,)
+        review_group = self.workgroups.ensure("reviewers")
+        reviewer = await self.agent_scheduler.create_agent(
+            agent_class=ReviewerAgent,
+            workgroup=review_group,
+            workflow=self,
+            workspace_id=workspace_id,
+            is_entry_agent=False,
         )
-        reviewer = review_group.member(ReviewerAgent)
         task_text = self.config.task or "the user request"
         prompt = f"Implement {task_text} and call submit_draft."
         review_log = self.session_directory / "latest_review.md"
@@ -207,7 +211,7 @@ Write large artifacts or evaluation logs to disk and pass their path between wor
 
 ### Context compaction and seat rotation
 
-At clean step boundaries, call `await author.rotate_conversation_if_needed()` (or `retire_agent_onto_successor_seat` on pooled seats). ForeRSI auto-compacts at 512,000 tokens and keeps conversations warm across uncompacted turns and after the first compaction, never cutting mid-window on TTL expiry.
+At clean step boundaries, check `check_boundary_rotation_due(agent)` and retire onto a successor seat with `await retire_agent_onto_successor_seat(agent, reason=reason)` (imported from `forersi.workflow_runtimes.handoffs.briefing`). ForeRSI auto-compacts at 512,000 tokens and keeps conversations warm across uncompacted turns and after the first compaction, never cutting mid-window on TTL expiry.
 
 Rotation onto a `-2` or `-3` successor seat happens only after two auto-compactions fire and context usage rebounds to the 55% high-water mark. Rotation is decoupled from candidate non-adoption, keeping active nodes, worktrees, and in-flight experiments bound to the logical seat.
 
@@ -223,7 +227,7 @@ Anchor turns (Turn 1, 55% boundary rotation, model-quota failover, and task upda
 If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of building worker pools from scratch. Subclasses inherit the full exploration and evaluation runtime while letting you layer domain prompts, knowledge packages, and validation hooks:
 
 - Nonlinear 6-step `Explorer` StateGraph: Connects `STUDY`, `REFLECT`, `SELECT_DIRECTION`, `WORK`, `AWAIT_EXPERIMENT`, and `BLIND_CHECK`, allowing entry to `BLIND_CHECK` from `STUDY`, `SELECT_DIRECTION`, or `WORK`. Branches open isolated checkouts from any settled parent (`#0`, a frontier mature node, a historical node, a multi-parent merge, or a greenfield root) and reclaim checkouts after exporting `workspace.patch`.
-- Dual-engine primary research: Combines mounted nine-section `knowledge/` articles (plus `<category>/<slug>/` probes) with external repos and papers in `SharedCache`. Every role treats cards, skills, papers, vendor libraries, and prior records as falsifiable hypotheses; whenever a settled node disproves a cited card, `sidecar-knowledge-live` wakes immediately to revise or delete it in place.
+- Dual-engine primary research: Combines mounted nine-section `knowledge/` articles (plus `<category>/<slug>/` probes) with newly fetched external repos and papers in session-scoped `runtime/research/{repos,literature}` (falling back to `SharedCache` when offline pre-staged copies exist). Every role treats cards, skills, papers, vendor libraries, and prior records as falsifiable hypotheses; whenever a settled node disproves a cited card, `sidecar-knowledge-live` wakes immediately to revise or delete it in place.
 - First-principles modeling and clean rebuilds: Combines problem-structure modeling, architectural simplification from a clean parent or `#0`, cross-branch synthesis, and lock-free `STUDY` research. Inside `WORK`, explorers probe risky assumptions cheaply, queue experiments via `submit_experiment`, read raw logs and `artifacts/`, and route all acceptances or retirements through independent `Checker`.
 - Single-source SQLite lineage: `ExplorationPool` renders a structured `record.md` under 8 KB directly from `lineage.sqlite3` and projects the whole-tree overview into `explorations/exploration_map.md`.
 
