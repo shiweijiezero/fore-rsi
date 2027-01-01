@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 include README.md README_zh.md CONTRIBUTING.md CONTRIBUTING_zh.md AGENTS.md CLAUDE.md
-include CHANGELOG.md SECURITY.md CODE_OF_CONDUCT.md
-include scripts/verify_local.py
+include CHANGELOG.md SECURITY.md CODE_OF_CONDUCT.md CITATION.cff
+include scripts/verify_local.py scripts/build_site.py
 graft tests
 recursive-include docs *.md
 recursive-include docs/assets *.png *.svg

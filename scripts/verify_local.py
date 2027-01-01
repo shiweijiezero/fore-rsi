@@ -37,25 +37,29 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import zlib
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
 
 BOOTSTRAPPED_ENV_VAR = "FORERSI_VERIFY_LOCAL_BOOTSTRAPPED"
 VERIFY_LOCK_HELD_ENV_VAR = "FORERSI_VERIFY_LOCAL_LOCK_HELD"
 VERIFY_REMOTE_ACTIVE_ENV_VAR = "FORERSI_VERIFY_REMOTE_ACTIVE"
 VERIFY_LOCK_TIMEOUT_SECONDS = 3600.0
+REMOTE_SSH_PROBE_TIMEOUT_SECONDS = 8.0
+REMOTE_SSH_PREPARE_TIMEOUT_SECONDS = 30.0
+REMOTE_SYNC_TIMEOUT_SECONDS = 300.0
+REMOTE_EXEC_TIMEOUT_SECONDS = 3600.0
 DEFAULT_LOCAL_CARGO_JOBS = "2"
 DEFAULT_REMOTE_CARGO_JOBS = "24"
 DEFAULT_REMOTE_PYTEST_MAX_WORKERS = 16
 MAX_AGENTS_MD_BYTES = 23_500
+MAX_DISPLAYED_HYGIENE_VIOLATIONS = 40
 SPDX_MARKER = "SPDX-License-Identifier: Apache-2.0"
 
 TERMINAL_PRECOMMIT_HOOKS = ("forersi-terminal-format", "forersi-terminal-clippy")
@@ -91,6 +95,8 @@ RSYNC_EXCLUDES: tuple[str, ...] = (
     "*.local.md",
     "/terminal/target",
     "/terminal/vendor/libghostty-vt/.zig-cache",
+    "/terminal/vendor/libghostty-vt/zig-pkg",
+    "/.playwright-mcp",
     "__pycache__",
     ".ruff_cache",
     ".pytest_cache",
@@ -222,8 +228,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         violations = check_repo_hygiene(resolved_root)
         if violations:
             sys.stderr.write(f"Repo hygiene failed ({len(violations)} violation(s)):\n")
-            for violation in violations[:40]:
+            for violation in violations[:MAX_DISPLAYED_HYGIENE_VIOLATIONS]:
                 sys.stderr.write(f"  - {violation}\n")
+            if len(violations) > MAX_DISPLAYED_HYGIENE_VIOLATIONS:
+                remaining = len(violations) - MAX_DISPLAYED_HYGIENE_VIOLATIONS
+                sys.stderr.write(f"  ... and {remaining} more truncated\n")
             return 1
         sys.stdout.write("Repo hygiene checks passed.\n")
         return 0
@@ -286,14 +295,16 @@ def run_full_local_verification(
         force_local=force_local,
     )
     if remote_target is not None:
-        if probe_ssh_reachable(remote_target.host):
-            return run_remote_verification(
-                resolved_root,
-                remote_target,
-                skip_wheel_e2e=skip_wheel_e2e,
-                include_terminal_hooks=include_terminal_hooks,
-                include_knowledge_probes=include_knowledge_probes,
-            )
+        with _ssh_control_session(remote_target.host) as control_path:
+            if probe_ssh_reachable(remote_target.host, control_path=control_path):
+                return run_remote_verification(
+                    resolved_root,
+                    remote_target,
+                    skip_wheel_e2e=skip_wheel_e2e,
+                    include_terminal_hooks=include_terminal_hooks,
+                    include_knowledge_probes=include_knowledge_probes,
+                    control_path=control_path,
+                )
         if remote_target.explicit:
             sys.stderr.write(
                 f"FAILED [verify-remote] SSH target `{remote_target.host}` is unreachable.\n"
@@ -377,6 +388,19 @@ def run_full_local_verification(
     return 0
 
 
+def _ensure_forersi_importable(preferred_root: Path | None = None) -> None:
+    """Add `<root>/src` to `sys.path` only when `forersi` is not already resolvable (preserving wheel E2E)."""
+    if importlib.util.find_spec("forersi") is not None:
+        return
+    for candidate_root in (preferred_root, REPO_ROOT):
+        if candidate_root is None:
+            continue
+        candidate_src = candidate_root / "src"
+        if candidate_src.is_dir() and str(candidate_src) not in sys.path:
+            sys.path.insert(0, str(candidate_src))
+            return
+
+
 def run_fast_pulse_check(
     resolved_root: Path,
     *,
@@ -385,9 +409,7 @@ def run_fast_pulse_check(
     emit_pulse_stdout: bool = True,
 ) -> int:
     """Print `<2s` zero-token host context watermark, register, `base -> current` footprint, and standards."""
-    target_src_dir = resolved_root / "src"
-    if target_src_dir.is_dir() and str(target_src_dir) not in sys.path:
-        sys.path.insert(0, str(target_src_dir))
+    _ensure_forersi_importable(resolved_root)
 
     from forersi.workflow_runtimes.monitoring.session_snapshot import (
         compute_touched_file_line_deltas,
@@ -451,16 +473,21 @@ def run_fast_pulse_check(
 def check_repo_hygiene(root_directory: Path) -> list[str]:
     """Run workflow-neutral hygiene plus ForeRSI-repo mechanical checks (SPDX, AGENTS.md size, EN/ZH pairs)."""
     resolved_root = root_directory.expanduser().resolve()
-    target_src_dir = resolved_root / "src"
-    if target_src_dir.is_dir() and str(target_src_dir) not in sys.path:
-        sys.path.insert(0, str(target_src_dir))
+    _ensure_forersi_importable(resolved_root)
 
     from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
 
     violations: list[str] = []
     python_and_template_targets = [
         target
-        for rel in ("src/forersi", "scripts", "tests", "knowledge")
+        for rel in (
+            "src/forersi",
+            "scripts",
+            "tests",
+            "knowledge",
+            "setup.py",
+            "terminal/scripts/ensure_zig.py",
+        )
         if (target := (resolved_root / rel)).exists()
     ]
     hygiene_report = check_workflow_hygiene(
@@ -484,27 +511,41 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
     violations.extend(check_forbidden_matplotlib_imports(resolved_root))
     violations.extend(check_builtin_workflow_readmes(resolved_root))
     violations.extend(check_bilingual_counterparts(resolved_root))
-    if (resolved_root / "src" / "forersi" / "workflows").is_dir():
+    workflows_root = resolved_root / "src" / "forersi" / "workflows"
+    if workflows_root.is_dir():
         from forersi.workflow_runtimes.workflow_check import verify_all_builtin_workflows
 
-        for bundle in verify_all_builtin_workflows().values():
+        for bundle in verify_all_builtin_workflows(
+            workflows_root=workflows_root,
+            include_hygiene=False,
+        ).values():
             violations.extend(bundle.violations)
     return violations
 
 
 def check_packaged_knowledge_card_sizes(resolved_root: Path) -> list[str]:
     """Enforce the 25 KiB UTF-8 byte cap on packaged `knowledge/` cards."""
+    root = resolved_root.expanduser().resolve()
+    _ensure_forersi_importable(root)
+    from forersi.workflow_runtimes.knowledge.store import find_enclosing_companion_card
+    from forersi.workflow_runtimes.workflow_check.hygiene import has_excluded_directory
+
     max_card_bytes = 25 * 1024
-    kb_root = resolved_root / "knowledge"
+    kb_root = (root / "knowledge").resolve()
     if not kb_root.is_dir():
         return []
     violations: list[str] = []
     for md_path in sorted(kb_root.rglob("*.md")):
-        if md_path.name in ("index.md", "code_refs.md", "README.md"):
+        if (
+            not md_path.is_file()
+            or md_path.name in ("index.md", "code_refs.md", "README.md", "README_zh.md")
+            or has_excluded_directory(md_path, relative_to=root)
+            or find_enclosing_companion_card(md_path.resolve(), kb_root) is not None
+        ):
             continue
         size = md_path.stat().st_size
         if size > max_card_bytes:
-            rel = md_path.relative_to(resolved_root).as_posix()
+            rel = md_path.relative_to(root).as_posix()
             violations.append(
                 f"Packaged knowledge card `{rel}` is {size} UTF-8 bytes (>{max_card_bytes} limit); "
                 "trim prose or move long snippets into companion `code_refs.md`."
@@ -514,6 +555,7 @@ def check_packaged_knowledge_card_sizes(resolved_root: Path) -> list[str]:
 
 def check_forbidden_matplotlib_imports(resolved_root: Path) -> list[str]:
     """Forbid importing `matplotlib` in main-process modules and `ui/tui/` (must stay in `reporting/`)."""
+    _ensure_forersi_importable(resolved_root)
     from forersi.workflow_runtimes.workflow_check.hygiene import has_excluded_directory
 
     package_root = resolved_root / "src" / "forersi"
@@ -528,8 +570,14 @@ def check_forbidden_matplotlib_imports(resolved_root: Path) -> list[str]:
         if rel_path.startswith("src/forersi/reporting/"):
             continue
         try:
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel_path)
-        except (OSError, SyntaxError, UnicodeDecodeError):
+            source_text = py_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            violations.append(f"`{rel_path}` could not be read as UTF-8: {error}")
+            continue
+        try:
+            tree = ast.parse(source_text, filename=rel_path)
+        except SyntaxError as error:
+            violations.append(f"`{rel_path}:{error.lineno}` Python SyntaxError: {error.msg}")
             continue
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -553,6 +601,7 @@ def check_forbidden_matplotlib_imports(resolved_root: Path) -> list[str]:
 
 def check_spdx_headers(resolved_root: Path) -> list[str]:
     """Verify Apache-2.0 SPDX headers on ForeRSI-owned Python, Rust, and documentation files."""
+    _ensure_forersi_importable(resolved_root)
     from forersi.workflow_runtimes.workflow_check.hygiene import has_excluded_directory
 
     violations: list[str] = []
@@ -565,7 +614,11 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
         ("src/forersi/workflow_runtimes/standards", (".md",)),
         ("terminal/src/client/shell/render/sidebar_fore_rsi", (".rs",)),
     )
-    explicit_spdx_files: tuple[str, ...] = ("terminal/src/app/agents/workflow_panes.rs",)
+    explicit_spdx_files: tuple[str, ...] = (
+        "setup.py",
+        "terminal/scripts/ensure_zig.py",
+        "terminal/src/app/agents/workflow_panes.rs",
+    )
     candidates: list[tuple[Path, str]] = []
     for rel_file in explicit_spdx_files:
         file_path = resolved_root / rel_file
@@ -614,7 +667,8 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
         seen_rel_paths.add(rel_path)
         try:
             head = "\n".join(file_path.read_text(encoding="utf-8").splitlines()[:8])
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError) as error:
+            violations.append(f"`{rel_path}` could not be read as UTF-8: {error}")
             continue
         if SPDX_MARKER not in head:
             violations.append(f"`{rel_path}` is missing `{SPDX_MARKER}` header.")
@@ -623,6 +677,7 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
 
 def check_builtin_workflow_readmes(resolved_root: Path) -> list[str]:
     """Verify every built-in workflow package under `src/forersi/workflows/` maintains a sibling `README.md`."""
+    _ensure_forersi_importable(resolved_root)
     from forersi.workflow_runtimes.workflow_check.hygiene import has_excluded_directory
 
     workflows_root = resolved_root / "src" / "forersi" / "workflows"
@@ -650,8 +705,56 @@ def check_builtin_workflow_readmes(resolved_root: Path) -> list[str]:
     return violations
 
 
+def _extract_site_page_spec_sources(build_site_path: Path) -> tuple[list[str], list[str]]:
+    """Parse `PAGE_SPECS` `src_en`/`src_zh` strings from `scripts/build_site.py` without importing `markdown`."""
+    try:
+        tree = ast.parse(build_site_path.read_text(encoding="utf-8"), filename=str(build_site_path))
+    except (OSError, UnicodeDecodeError, SyntaxError) as error:
+        return [], [f"`scripts/build_site.py` could not be parsed for `PAGE_SPECS`: {error}"]
+
+    sources: list[str] = []
+    for node in tree.body:
+        value: ast.expr | None = None
+        if (
+            isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "PAGE_SPECS"
+                for target in node.targets
+            )
+        ) or (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "PAGE_SPECS"
+        ):
+            value = node.value
+        if not isinstance(value, (ast.Tuple, ast.List)):
+            continue
+        for element in value.elts:
+            if not isinstance(element, ast.Call):
+                continue
+            func = element.func
+            if not (
+                (isinstance(func, ast.Name) and func.id == "PageSpec")
+                or (isinstance(func, ast.Attribute) and func.attr == "PageSpec")
+            ):
+                continue
+            if len(element.args) >= 7:
+                for arg in (element.args[5], element.args[6]):
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        sources.append(arg.value)
+            for keyword in element.keywords:
+                if (
+                    keyword.arg in ("src_en", "src_zh")
+                    and isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, str)
+                ):
+                    sources.append(keyword.value.value)
+    return sources, []
+
+
 def check_bilingual_counterparts(resolved_root: Path) -> list[str]:
-    """Verify every tracked `docs/*.md` or `tasks/**/*.md` file has its `_zh.md` / `.md` pair."""
+    """Verify tracked EN/ZH doc pairs (`docs/`, `tasks/`, root README/CONTRIBUTING, `PAGE_SPECS`)."""
+    _ensure_forersi_importable(resolved_root)
     from forersi.workflow_runtimes.workflow_check.hygiene import has_excluded_directory
 
     violations: list[str] = []
@@ -676,17 +779,28 @@ def check_bilingual_counterparts(resolved_root: Path) -> list[str]:
                 violations.append(
                     f"`{rel_path}` is missing its bilingual counterpart `{rel_counterpart}`."
                 )
-    for top_dir in ("skills", "knowledge"):
-        readme_en = resolved_root / top_dir / "README.md"
-        readme_zh = resolved_root / top_dir / "README_zh.md"
-        if readme_en.is_file() and not readme_zh.is_file():
-            violations.append(
-                f"`{top_dir}/README.md` is missing its bilingual counterpart `{top_dir}/README_zh.md`."
-            )
-        elif readme_zh.is_file() and not readme_en.is_file():
-            violations.append(
-                f"`{top_dir}/README_zh.md` is missing its bilingual counterpart `{top_dir}/README.md`."
-            )
+    for en_rel, zh_rel in (
+        ("README.md", "README_zh.md"),
+        ("CONTRIBUTING.md", "CONTRIBUTING_zh.md"),
+        ("skills/README.md", "skills/README_zh.md"),
+        ("knowledge/README.md", "knowledge/README_zh.md"),
+    ):
+        en_file = resolved_root / en_rel
+        zh_file = resolved_root / zh_rel
+        if en_file.is_file() and not zh_file.is_file():
+            violations.append(f"`{en_rel}` is missing its bilingual counterpart `{zh_rel}`.")
+        elif zh_file.is_file() and not en_file.is_file():
+            violations.append(f"`{zh_rel}` is missing its bilingual counterpart `{en_rel}`.")
+
+    build_site_path = resolved_root / "scripts" / "build_site.py"
+    if build_site_path.is_file():
+        page_sources, parse_errors = _extract_site_page_spec_sources(build_site_path)
+        violations.extend(parse_errors)
+        for rel_src in page_sources:
+            if not (resolved_root / rel_src).is_file():
+                violations.append(
+                    f"`scripts/build_site.py` PAGE_SPECS references missing source `{rel_src}`."
+                )
     return list(dict.fromkeys(violations))
 
 
@@ -796,24 +910,94 @@ def validate_remote_root_syntax(remote_root: str) -> str | None:
     return normalized
 
 
-def probe_ssh_reachable(host: str) -> bool:
+def _build_ssh_base_args(
+    control_path: Path | None = None,
+    *,
+    connect_timeout: int = 10,
+) -> list[str]:
+    """Build single-owner compressed SSH args with keepalives, BatchMode, and optional ControlMaster."""
+    args = [
+        "ssh",
+        "-C",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={connect_timeout}",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "GSSAPIAuthentication=no",
+    ]
+    if control_path is not None:
+        args.extend(
+            [
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                f"ControlPath={control_path}",
+                "-o",
+                "ControlPersist=60",
+            ]
+        )
+    return args
+
+
+@contextmanager
+def _ssh_control_session(host: str) -> Generator[Path | None]:
+    """Manage a short ephemeral ControlMaster socket (safe under macOS 104-byte AF_UNIX limit)."""
+    if os.name == "nt" or not host or host.startswith("-") or shutil.which("ssh") is None:
+        yield None
+        return
+    base_dir = "/tmp" if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK | os.X_OK) else None
+    with tempfile.TemporaryDirectory(prefix="frsi-ssh-", dir=base_dir) as mux_dir:
+        control_path = Path(mux_dir) / "mux"
+        try:
+            yield control_path
+        finally:
+            if control_path.exists():
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run(
+                        [
+                            "ssh",
+                            "-O",
+                            "exit",
+                            "-o",
+                            f"ControlPath={control_path}",
+                            "--",
+                            host,
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=5.0,
+                        check=False,
+                        creationflags=subprocess_background_flags(),
+                    )
+
+
+def probe_ssh_reachable(host: str, *, control_path: Path | None = None) -> bool:
     """Return `True` when `host` is reachable over non-interactive SSH within 4 seconds."""
     if (
         os.name == "nt"
         or not host
         or host.startswith("-")
         or shutil.which("ssh") is None
-        or shutil.which("rsync") is None
+        or (shutil.which("tar") is None and shutil.which("rsync") is None)
     ):
         return False
-    completed = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "--", host, "true"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=False,
-        creationflags=subprocess_background_flags(),
-    )
+    try:
+        completed = subprocess.run(
+            [*_build_ssh_base_args(control_path, connect_timeout=4), "--", host, "true"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=REMOTE_SSH_PROBE_TIMEOUT_SECONDS,
+            check=False,
+            creationflags=subprocess_background_flags(),
+        )
+    except subprocess.TimeoutExpired:
+        return False
     return completed.returncode == 0
 
 
@@ -821,19 +1005,28 @@ def resolve_and_prepare_remote_root(
     target: RemoteVerifyTarget,
     *,
     slug: str,
+    control_path: Path | None = None,
 ) -> str | None:
     """Resolve remote user default root if needed, verify partition/free-space guard, and create dirs."""
+    ssh_base = _build_ssh_base_args(control_path)
     raw_root = target.remote_root
     forbid_root_mount = "0" if raw_root else "1"
     if not raw_root:
-        user_probe = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "--", target.host, "id -un"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-            creationflags=subprocess_background_flags(),
-        )
+        try:
+            user_probe = subprocess.run(
+                [*ssh_base, "--", target.host, "id -un"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=REMOTE_SSH_PREPARE_TIMEOUT_SECONDS,
+                check=False,
+                creationflags=subprocess_background_flags(),
+            )
+        except subprocess.TimeoutExpired:
+            sys.stderr.write(
+                f"FAILED [verify-remote] Timed out resolving remote username on `{target.host}`.\n"
+            )
+            return None
         remote_user = user_probe.stdout.strip() if user_probe.returncode == 0 else ""
         if not remote_user:
             sys.stderr.write(
@@ -865,7 +1058,6 @@ def resolve_and_prepare_remote_root(
         f"{shlex.quote(normalized_root + '/.cache_home/uv-python')} "
         f"{shlex.quote(normalized_root + '/.cache_home/matplotlib')} "
         f"{shlex.quote(normalized_root + '/.cache_home/xdg-data')}; "
-        f"touch {shlex.quote(remote_workspace + '.staging')}; "
         f"mount_target=$(df -Pk {quoted_root} | awk 'NR==2 {{print $NF}}'); "
         f"avail_kb=$(df -Pk {quoted_root} | awk 'NR==2 {{print $4}}'); "
         'if [ "$mount_target" = "/home" ] || [ "${mount_target#/home/}" != "$mount_target" ] || '
@@ -874,18 +1066,229 @@ def resolve_and_prepare_remote_root(
         'if [ "${avail_kb:-0}" -lt 10485760 ]; then '
         'echo "LOW_DISK_KB:${avail_kb:-0}" >&2; exit 24; fi'
     )
-    prepared = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "--", target.host, f"sh -c {shlex.quote(prepare_script)}"],
-        stdin=subprocess.DEVNULL,
-        check=False,
-        creationflags=subprocess_background_flags(),
-    )
+    try:
+        prepared = subprocess.run(
+            [*ssh_base, "--", target.host, f"sh -c {shlex.quote(prepare_script)}"],
+            stdin=subprocess.DEVNULL,
+            timeout=REMOTE_SSH_PREPARE_TIMEOUT_SECONDS,
+            check=False,
+            creationflags=subprocess_background_flags(),
+        )
+    except subprocess.TimeoutExpired:
+        sys.stderr.write(
+            f"FAILED [verify-remote] Timed out preparing remote root `{target.host}:{normalized_root}`.\n"
+        )
+        return None
     if prepared.returncode != 0:
         sys.stderr.write(
             f"FAILED [verify-remote] `{target.host}:{normalized_root}` rejected (forbidden mount or <10 GiB free).\n"
         )
         return None
     return normalized_root
+
+
+def _build_remote_tar_unpack_script(remote_workspace: str) -> str:
+    """Build remote `flock`-guarded unpacker reading `[len]\\n[manifest_gz][tar_gz]` atomically from stdin."""
+    unpack_py = (
+        "import os, shutil, subprocess, sys, zlib\n"
+        "from pathlib import Path\n"
+        "root = Path(os.environ['FORERSI_REMOTE_WS'])\n"
+        "stage = Path(os.environ['FORERSI_REMOTE_STAGE'])\n"
+        "stdin = sys.stdin.buffer\n"
+        "header = stdin.readline()\n"
+        "if not header:\n"
+        "    raise SystemExit('missing sync manifest header')\n"
+        "manifest_len = int(header.strip())\n"
+        "buf = bytearray()\n"
+        "while len(buf) < manifest_len:\n"
+        "    chunk = stdin.read(manifest_len - len(buf))\n"
+        "    if not chunk:\n"
+        "        raise SystemExit('truncated sync manifest')\n"
+        "    buf.extend(chunk)\n"
+        "expected = {\n"
+        "    p.decode('utf-8', errors='surrogateescape')\n"
+        "    for p in zlib.decompress(bytes(buf)).split(b'\\0')\n"
+        "    if p\n"
+        "}\n"
+        "if not expected:\n"
+        "    raise SystemExit('empty sync manifest')\n"
+        "tar_proc = subprocess.Popen(['tar', '-xzf', '-', '-C', str(stage)], stdin=subprocess.PIPE)\n"
+        "assert tar_proc.stdin is not None\n"
+        "try:\n"
+        "    while chunk := stdin.read(65536):\n"
+        "        tar_proc.stdin.write(chunk)\n"
+        "finally:\n"
+        "    tar_proc.stdin.close()\n"
+        "if (rc := tar_proc.wait()) != 0:\n"
+        "    raise SystemExit(rc)\n"
+        "preserve_top = {'.git', '.venv'}\n"
+        "all_dirs = []\n"
+        "for dp, dnames, fnames in os.walk(root, topdown=True, followlinks=False):\n"
+        "    cur = Path(dp)\n"
+        "    if cur == root:\n"
+        "        dnames[:] = [d for d in dnames if d not in preserve_top]\n"
+        "    kept = []\n"
+        "    for dn in dnames:\n"
+        "        p = cur / dn\n"
+        "        if p.is_symlink():\n"
+        "            if p.relative_to(root).as_posix() not in expected:\n"
+        "                p.unlink(missing_ok=True)\n"
+        "        else:\n"
+        "            kept.append(dn)\n"
+        "            all_dirs.append(p)\n"
+        "    dnames[:] = kept\n"
+        "    for fn in fnames:\n"
+        "        p = cur / fn\n"
+        "        if p.relative_to(root).as_posix() not in expected:\n"
+        "            p.unlink(missing_ok=True)\n"
+        "for d in reversed(all_dirs):\n"
+        "    try:\n"
+        "        d.rmdir()\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "for rel in sorted(expected):\n"
+        "    src = stage / rel\n"
+        "    if not (src.exists() or src.is_symlink()):\n"
+        "        continue\n"
+        "    dst = root / rel\n"
+        "    dst.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    if dst.is_dir() and not dst.is_symlink():\n"
+        "        shutil.rmtree(dst)\n"
+        "    elif dst.is_symlink() or dst.exists():\n"
+        "        dst.unlink()\n"
+        "    os.replace(src, dst)\n"
+    )
+    quoted_ws = shlex.quote(remote_workspace)
+    quoted_lock = shlex.quote(remote_workspace + ".lock")
+    return (
+        "set -eu; "
+        f"exec 9>{quoted_lock}; "
+        "flock -x 9; "
+        f'stage_dir={quoted_ws}".staging.$$"; '
+        'trap \'rm -rf "$stage_dir"\' EXIT INT TERM HUP; '
+        f'mkdir -p {quoted_ws} "$stage_dir"; '
+        f'FORERSI_REMOTE_WS={quoted_ws} FORERSI_REMOTE_STAGE="$stage_dir" '
+        f"python3 -c {shlex.quote(unpack_py)}"
+    )
+
+
+def _normalize_exit_code(returncode: int) -> int:
+    """Normalize negative signal exit codes to POSIX `128 + signal`."""
+    return 128 + abs(returncode) if returncode < 0 else returncode
+
+
+def _sync_git_worktree_over_ssh(
+    resolved_root: Path,
+    *,
+    host: str,
+    remote_workspace: str,
+    live_files: Sequence[str],
+    control_path: Path | None,
+    timeout_seconds: float = REMOTE_SYNC_TIMEOUT_SECONDS,
+) -> int:
+    """Stream one compressed tar + inline manifest over multiplexed `ssh -C` into remote `flock` staging."""
+    if not live_files:
+        sys.stderr.write("FAILED [verify-remote] No tracked or unignored files to sync.\n")
+        return 1
+    manifest_bytes = (
+        b"\0".join(p.encode("utf-8", errors="surrogateescape") for p in live_files) + b"\0"
+    )
+    manifest_gz = zlib.compress(manifest_bytes, level=6)
+    header = f"{len(manifest_gz)}\n".encode("ascii")
+    remote_unpack = _build_remote_tar_unpack_script(remote_workspace)
+
+    sync_tmp_parent = resolve_local_verify_tmp_root(resolved_root)
+    sync_tmp_parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="tar-sync-", dir=sync_tmp_parent) as sync_tmp:
+            list_path = Path(sync_tmp) / ".forersi-sync-list.nul"
+            list_path.write_bytes(manifest_bytes)
+            tar_env = {**os.environ, "COPYFILE_DISABLE": "1"}
+            tar_cmd = ["tar"]
+            if sys.platform == "darwin":
+                tar_cmd.append("--no-xattrs")
+            tar_cmd.extend(["-czf", "-", "--null", "-T", str(list_path)])
+            tar_proc = subprocess.Popen(
+                tar_cmd,
+                cwd=str(resolved_root),
+                env=tar_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                creationflags=subprocess_background_flags(),
+            )
+            ssh_proc = subprocess.Popen(
+                [
+                    *_build_ssh_base_args(control_path),
+                    "--",
+                    host,
+                    f"sh -c {shlex.quote(remote_unpack)}",
+                ],
+                stdin=subprocess.PIPE,
+                creationflags=subprocess_background_flags(),
+            )
+            pump_error: list[BaseException] = []
+
+            def _pump_archive() -> None:
+                assert tar_proc.stdout is not None and ssh_proc.stdin is not None
+                try:
+                    ssh_proc.stdin.write(header)
+                    ssh_proc.stdin.write(manifest_gz)
+                    while chunk := tar_proc.stdout.read(65536):
+                        ssh_proc.stdin.write(chunk)
+                except BrokenPipeError:
+                    pass
+                except BaseException as exc:
+                    pump_error.append(exc)
+                finally:
+                    with suppress(OSError):
+                        ssh_proc.stdin.close()
+                    with suppress(OSError):
+                        tar_proc.stdout.close()
+
+            deadline = time.monotonic() + timeout_seconds
+            pump_thread = threading.Thread(target=_pump_archive, daemon=True)
+            pump_thread.start()
+            try:
+                pump_thread.join(timeout=max(0.1, deadline - time.monotonic()))
+                if pump_thread.is_alive():
+                    raise subprocess.TimeoutExpired(
+                        cmd=["tar | ssh", host], timeout=timeout_seconds
+                    )
+                tar_rc = tar_proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+                ssh_rc = ssh_proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                for proc in (tar_proc, ssh_proc):
+                    if proc.poll() is None:
+                        with suppress(OSError):
+                            proc.kill()
+                        with suppress(OSError, subprocess.TimeoutExpired):
+                            proc.wait(timeout=5.0)
+                sys.stderr.write(
+                    f"FAILED [verify-remote] tar/ssh sync timed out after {timeout_seconds:.0f}s.\n"
+                )
+                return 124
+            except BaseException:
+                for proc in (tar_proc, ssh_proc):
+                    if proc.poll() is None:
+                        with suppress(OSError):
+                            proc.kill()
+                        with suppress(OSError, subprocess.TimeoutExpired):
+                            proc.wait(timeout=5.0)
+                raise
+            if pump_error:
+                sys.stderr.write(f"FAILED [verify-remote] tar/ssh stream error: {pump_error[0]}\n")
+                return 1
+            if ssh_rc != 0:
+                return _normalize_exit_code(ssh_rc)
+            if tar_rc != 0:
+                normalized_tar_rc = _normalize_exit_code(tar_rc)
+                sys.stderr.write(
+                    f"FAILED [verify-remote] local tar archive failed (exit code {normalized_tar_rc}).\n"
+                )
+                return normalized_tar_rc
+            return 0
+    finally:
+        prune_empty_local_tmp_root(sync_tmp_parent, resolved_root)
 
 
 def build_remote_verification_script(
@@ -897,7 +1300,6 @@ def build_remote_verification_script(
     include_terminal_hooks: bool,
     include_knowledge_probes: bool,
     remote_cargo_jobs: str,
-    manifest_path: str | None = None,
 ) -> str:
     """Build a compact remote bash runner executing `verify_local.py --local` under per-slug `flock`."""
     cache_home = f"{normalized_root}/.cache_home"
@@ -910,52 +1312,6 @@ def build_remote_verification_script(
     if include_knowledge_probes:
         flags.append("--all-probes")
     quoted_flags = " ".join(shlex.quote(flag) for flag in flags)
-    prune_block = ""
-    if manifest_path is not None:
-        prune_script = (
-            "import os\n"
-            "from pathlib import Path\n"
-            "root = Path(os.environ['FORERSI_REMOTE_WS'])\n"
-            "manifest = Path(os.environ['FORERSI_REMOTE_MANIFEST'])\n"
-            "if manifest.is_file():\n"
-            "    expected = {\n"
-            "        p.decode('utf-8', errors='surrogateescape')\n"
-            "        for p in manifest.read_bytes().split(b'\\0')\n"
-            "        if p\n"
-            "    }\n"
-            "    if expected:\n"
-            "        preserve_top = {'.git', '.venv'}\n"
-            "        all_dirs = []\n"
-            "        for dp, dnames, fnames in os.walk(root, topdown=True, followlinks=False):\n"
-            "            cur = Path(dp)\n"
-            "            if cur == root:\n"
-            "                dnames[:] = [d for d in dnames if d not in preserve_top]\n"
-            "            kept = []\n"
-            "            for dn in dnames:\n"
-            "                p = cur / dn\n"
-            "                if p.is_symlink():\n"
-            "                    if p.relative_to(root).as_posix() not in expected:\n"
-            "                        p.unlink(missing_ok=True)\n"
-            "                else:\n"
-            "                    kept.append(dn)\n"
-            "                    all_dirs.append(p)\n"
-            "            dnames[:] = kept\n"
-            "            for fn in fnames:\n"
-            "                p = cur / fn\n"
-            "                if p.relative_to(root).as_posix() not in expected:\n"
-            "                    p.unlink(missing_ok=True)\n"
-            "        for d in reversed(all_dirs):\n"
-            "            try:\n"
-            "                d.rmdir()\n"
-            "            except OSError:\n"
-            "                pass\n"
-            "    manifest.unlink(missing_ok=True)\n"
-        )
-        prune_block = (
-            f"FORERSI_REMOTE_WS={shlex.quote(remote_workspace)} "
-            f"FORERSI_REMOTE_MANIFEST={shlex.quote(manifest_path)} "
-            f"python3 -c {shlex.quote(prune_script)}\n"
-        )
     return f"""set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
 export {VERIFY_REMOTE_ACTIVE_ENV_VAR}=1
@@ -976,7 +1332,7 @@ export XDG_DATA_HOME={shlex.quote(cache_home + "/xdg-data")}
 export TMPDIR="/dev/shm/forersi-verify-{slug}-$$"
 export XDG_STATE_HOME="$TMPDIR/xdg-state"
 mkdir -p "$TMPDIR" "$XDG_STATE_HOME" "$CARGO_TARGET_DIR" "$ZIG_LOCAL_CACHE_DIR" "$ZIG_GLOBAL_CACHE_DIR"
-trap 'rm -rf "$TMPDIR" {shlex.quote(remote_workspace + ".staging")}' EXIT
+trap 'rm -rf "$TMPDIR"' EXIT
 exec 9>{shlex.quote(remote_workspace + ".lock")}
 flock -x 9
 cd {shlex.quote(remote_workspace)}
@@ -985,7 +1341,7 @@ if [ ! -d .git ]; then
   git config user.email "verify@forersi.local"
   git config user.name "ForeRSI Verify"
 fi
-{prune_block}git add -A
+git add -A
 git commit -q --allow-empty -m "verify-sync"
 uv sync --frozen --no-install-project --quiet
 .venv/bin/python scripts/verify_local.py {quoted_flags}
@@ -999,166 +1355,185 @@ def run_remote_verification(
     skip_wheel_e2e: bool,
     include_terminal_hooks: bool,
     include_knowledge_probes: bool,
+    control_path: Path | None = None,
 ) -> int:
-    """Sync `resolved_root` to `target` and execute parallel verification in a monitored process group.
+    """Sync `resolved_root` to `target` over multiplexed SSH and execute parallel verification.
 
     Remote execution lifecycle:
-        resolve_and_prepare_remote_root (reject `/` & `/home` via `df -P`, touch `<slug>.staging`)
-          --> rsync tracked and unignored worktree files to `<remote_root>/dev-workspaces/forersi-verify/<slug>`
+        _ssh_control_session (single ControlMaster socket)
+          --> resolve_and_prepare_remote_root (reject `/` & `/home` via `df -P`)
+          --> Git worktree: single compressed `tar -czf - --null -T` + inline manifest into remote `flock` staging
+              non-Git fallback: `rsync -e <ssh_mux> --timeout=60 --rsync-path="flock -x <lock> rsync"`
           --> launch `setsid bash` over open-stdin SSH pipe (stdin-EOF tears down remote PGID)
           --> acquire per-slug `flock`, commit synced snapshot, `uv sync --frozen`, run `verify_local.py --local`
-          --> `finally:` clean local transient build dirs & check clean-tree invariant
+          --> `finally:` close ControlMaster, clean local transient build dirs & check clean-tree invariant
     """
     slug = compute_worktree_slug(resolved_root)
-    normalized_root = resolve_and_prepare_remote_root(target, slug=slug)
-    if normalized_root is None:
-        return 1
-
-    remote_workspace = f"{normalized_root}/dev-workspaces/forersi-verify/{slug}"
-    sys.stdout.write(
-        f"\n==> [verify-remote] Syncing `{resolved_root}` -> `{target.host}:{remote_workspace}`\n"
+    mux_ctx = (
+        nullcontext(control_path)
+        if control_path is not None
+        else _ssh_control_session(target.host)
     )
-    sys.stdout.flush()
-
-    try:
-        git_files = (
-            run_git_nul_paths(
-                resolved_root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"
-            )
-            if (resolved_root / ".git").exists() and shutil.which("git") is not None
-            else None
+    with mux_ctx as active_control_path:
+        normalized_root = resolve_and_prepare_remote_root(
+            target,
+            slug=slug,
+            control_path=active_control_path,
         )
-        remote_manifest_path: str | None = None
-        if git_files is not None:
-            live_files = [
-                rel
-                for rel in git_files
-                if (resolved_root / rel).exists() or (resolved_root / rel).is_symlink()
-            ]
-            remote_manifest_path = f"{remote_workspace}.manifest.nul"
-            sync_tmp_parent = resolve_local_verify_tmp_root(resolved_root)
-            sync_tmp_parent.mkdir(parents=True, exist_ok=True)
-            try:
-                with tempfile.TemporaryDirectory(prefix="rsync-", dir=sync_tmp_parent) as sync_tmp:
-                    list_path = Path(sync_tmp) / ".forersi-sync-list.nul"
-                    list_path.write_bytes(
-                        b"\0".join(p.encode("utf-8", errors="surrogateescape") for p in live_files)
-                        + b"\0"
+        if normalized_root is None:
+            return 1
+
+        remote_workspace = f"{normalized_root}/dev-workspaces/forersi-verify/{slug}"
+        sys.stdout.write(
+            f"\n==> [verify-remote] Syncing `{resolved_root}` -> `{target.host}:{remote_workspace}`\n"
+        )
+        sys.stdout.flush()
+
+        try:
+            git_files = (
+                run_git_nul_paths(
+                    resolved_root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"
+                )
+                if (resolved_root / ".git").exists()
+                and shutil.which("git") is not None
+                and shutil.which("tar") is not None
+                else None
+            )
+            if git_files is not None:
+                live_files = [
+                    rel
+                    for rel in git_files
+                    if (resolved_root / rel).exists() or (resolved_root / rel).is_symlink()
+                ]
+                sync_rc = _sync_git_worktree_over_ssh(
+                    resolved_root,
+                    host=target.host,
+                    remote_workspace=remote_workspace,
+                    live_files=live_files,
+                    control_path=active_control_path,
+                )
+                if sync_rc != 0:
+                    sys.stderr.write(
+                        f"FAILED [verify-remote] worktree sync failed (exit code {sync_rc})\n"
                     )
+                    return sync_rc or 1
+            else:
+                if shutil.which("rsync") is None:
+                    sys.stderr.write(
+                        "FAILED [verify-remote] `rsync` is required for non-Git remote sync.\n"
+                    )
+                    return 1
+                ssh_mux_cmd = shlex.join(_build_ssh_base_args(active_control_path))
+                rsync_command = [
+                    "rsync",
+                    "-az",
+                    "--delete",
+                    "--timeout=60",
+                    "-e",
+                    ssh_mux_cmd,
+                    f"--rsync-path=flock -x {shlex.quote(remote_workspace + '.lock')} rsync",
+                    *(f"--exclude={pattern}" for pattern in RSYNC_EXCLUDES),
+                    f"{resolved_root}/",
+                    f"{target.host}:{remote_workspace}/",
+                ]
+                try:
                     synced = subprocess.run(
-                        [
-                            "rsync",
-                            "-az",
-                            "--from0",
-                            f"--files-from={list_path}",
-                            f"{resolved_root}/",
-                            f"{target.host}:{remote_workspace}/",
-                        ],
+                        rsync_command,
                         stdin=subprocess.DEVNULL,
+                        timeout=REMOTE_SYNC_TIMEOUT_SECONDS,
                         check=False,
                         creationflags=subprocess_background_flags(),
                     )
-                    if synced.returncode == 0:
-                        synced = subprocess.run(
-                            [
-                                "rsync",
-                                "-az",
-                                str(list_path),
-                                f"{target.host}:{remote_manifest_path}",
-                            ],
-                            stdin=subprocess.DEVNULL,
-                            check=False,
-                            creationflags=subprocess_background_flags(),
-                        )
-            finally:
-                prune_empty_local_tmp_root(sync_tmp_parent, resolved_root)
-        else:
-            rsync_command = [
-                "rsync",
-                "-az",
-                "--delete",
-                *(f"--exclude={pattern}" for pattern in RSYNC_EXCLUDES),
-                f"{resolved_root}/",
-                f"{target.host}:{remote_workspace}/",
-            ]
-            synced = subprocess.run(
-                rsync_command,
-                stdin=subprocess.DEVNULL,
-                check=False,
+                except subprocess.TimeoutExpired:
+                    sys.stderr.write(
+                        f"FAILED [verify-remote] rsync timed out after {REMOTE_SYNC_TIMEOUT_SECONDS:.0f}s\n"
+                    )
+                    return 124
+                if synced.returncode != 0:
+                    sys.stderr.write(
+                        f"FAILED [verify-remote] rsync failed (exit code {synced.returncode})\n"
+                    )
+                    return synced.returncode or 1
+
+            remote_cargo_jobs = os.environ.get(
+                "FORERSI_REMOTE_CARGO_JOBS", DEFAULT_REMOTE_CARGO_JOBS
+            )
+            remote_script = build_remote_verification_script(
+                normalized_root=normalized_root,
+                remote_workspace=remote_workspace,
+                slug=slug,
+                skip_wheel_e2e=skip_wheel_e2e,
+                include_terminal_hooks=include_terminal_hooks,
+                include_knowledge_probes=include_knowledge_probes,
+                remote_cargo_jobs=remote_cargo_jobs,
+            )
+            encoded_payload = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")
+            bash_payload = f'eval "$(printf %s {shlex.quote(encoded_payload)} | base64 -d)"'
+            remote_command = (
+                f"exec 7<&0; "
+                f"if command -v setsid >/dev/null 2>&1; then "
+                f"setsid bash -c {shlex.quote(bash_payload)} </dev/null 7<&- & "
+                f"else bash -c {shlex.quote(bash_payload)} </dev/null 7<&- & fi; "
+                f"pgid=$!; "
+                f"( trap '' HUP; while IFS= read -r _ <&7; do :; done; "
+                f'if kill -0 "$pgid" 2>/dev/null; then '
+                f'kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pgid" 2>/dev/null || true; '
+                f"sleep 2; "
+                f'kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null || true; '
+                f"fi ) >/dev/null 2>&1 & "
+                f"wd=$!; exec 7<&-; rc=0; "
+                f'wait "$pgid" || rc=$?; '
+                f'kill -TERM "$wd" 2>/dev/null || true; '
+                f'wait "$wd" 2>/dev/null || true; '
+                f'exit "$rc"'
+            )
+            sys.stdout.write(
+                f"==> [verify-remote] Executing parallel verification on `{target.host}` "
+                f"(TMPDIR=/dev/shm, CARGO_BUILD_JOBS={remote_cargo_jobs})...\n"
+            )
+            sys.stdout.flush()
+            process = subprocess.Popen(
+                [
+                    *_build_ssh_base_args(active_control_path),
+                    "--",
+                    target.host,
+                    f"sh -c {shlex.quote(remote_command)}",
+                ],
+                stdin=subprocess.PIPE,
                 creationflags=subprocess_background_flags(),
             )
-        if synced.returncode != 0:
-            sys.stderr.write(
-                f"FAILED [verify-remote] rsync failed (exit code {synced.returncode})\n"
-            )
-            return synced.returncode or 1
-
-        remote_cargo_jobs = os.environ.get("FORERSI_REMOTE_CARGO_JOBS", DEFAULT_REMOTE_CARGO_JOBS)
-        remote_script = build_remote_verification_script(
-            normalized_root=normalized_root,
-            remote_workspace=remote_workspace,
-            slug=slug,
-            skip_wheel_e2e=skip_wheel_e2e,
-            include_terminal_hooks=include_terminal_hooks,
-            include_knowledge_probes=include_knowledge_probes,
-            remote_cargo_jobs=remote_cargo_jobs,
-            manifest_path=remote_manifest_path,
-        )
-        encoded_payload = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")
-        bash_payload = f'eval "$(printf %s {shlex.quote(encoded_payload)} | base64 -d)"'
-        remote_command = (
-            f"exec 7<&0; "
-            f"if command -v setsid >/dev/null 2>&1; then "
-            f"setsid bash -c {shlex.quote(bash_payload)} </dev/null 7<&- & "
-            f"else bash -c {shlex.quote(bash_payload)} </dev/null 7<&- & fi; "
-            f"pgid=$!; "
-            f"( trap '' HUP; while IFS= read -r _ <&7; do :; done; "
-            f'if kill -0 "$pgid" 2>/dev/null; then '
-            f'kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pgid" 2>/dev/null || true; '
-            f"sleep 2; "
-            f'kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null || true; '
-            f"fi ) >/dev/null 2>&1 & "
-            f"wd=$!; exec 7<&-; rc=0; "
-            f'wait "$pgid" || rc=$?; '
-            f'kill -TERM "$wd" 2>/dev/null || true; '
-            f'wait "$wd" 2>/dev/null || true; '
-            f'exit "$rc"'
-        )
-        sys.stdout.write(
-            f"==> [verify-remote] Executing parallel verification on `{target.host}` "
-            f"(TMPDIR=/dev/shm, CARGO_BUILD_JOBS={remote_cargo_jobs})...\n"
-        )
-        sys.stdout.flush()
-        process = subprocess.Popen(
-            [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "--",
-                target.host,
-                f"sh -c {shlex.quote(remote_command)}",
-            ],
-            stdin=subprocess.PIPE,
-            creationflags=subprocess_background_flags(),
-        )
-        try:
-            return_code = process.wait()
-        except BaseException:
-            if process.stdin is not None:
-                with suppress(OSError):
-                    process.stdin.close()
-            process.terminate()
-            with suppress(subprocess.TimeoutExpired):
-                process.wait(timeout=5.0)
-            if process.poll() is None:
-                process.kill()
-            raise
+            try:
+                return_code = process.wait(timeout=REMOTE_EXEC_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                sys.stderr.write(
+                    f"FAILED [verify-remote] Remote verification timed out after "
+                    f"{REMOTE_EXEC_TIMEOUT_SECONDS:.0f}s.\n"
+                )
+                if process.stdin is not None:
+                    with suppress(OSError):
+                        process.stdin.close()
+                process.terminate()
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=5.0)
+                if process.poll() is None:
+                    process.kill()
+                return 124
+            except BaseException:
+                if process.stdin is not None:
+                    with suppress(OSError):
+                        process.stdin.close()
+                process.terminate()
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=5.0)
+                if process.poll() is None:
+                    process.kill()
+                raise
+            finally:
+                if process.stdin is not None:
+                    with suppress(OSError):
+                        process.stdin.close()
         finally:
-            if process.stdin is not None:
-                with suppress(OSError):
-                    process.stdin.close()
-    finally:
-        cleanup_temporary_build_dirs(resolved_root)
+            cleanup_temporary_build_dirs(resolved_root)
 
     if return_code != 0:
         return return_code
@@ -1291,6 +1666,7 @@ def run_knowledge_verify_probes(
     timeout_seconds: float = KNOWLEDGE_PROBE_TIMEOUT_SECONDS,
 ) -> bool:
     """Execute all pure-CPU `knowledge/**/verify_probe.py` probes in parallel using `-E -s -B`."""
+    _ensure_forersi_importable(resolved_root)
     from forersi.workflow_runtimes.workflow_check.hygiene import has_excluded_directory
 
     knowledge_root = resolved_root / "knowledge"
@@ -1318,10 +1694,19 @@ def run_knowledge_verify_probes(
 
     def _run_probe(probe_path: Path) -> tuple[Path, int | None, float, str, str]:
         probe_started = time.monotonic()
+        probe_env = {
+            **os.environ,
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "VECLIB_MAXIMUM_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
+        }
         try:
             completed = subprocess.run(
                 [sys.executable, "-E", "-s", "-B", probe_path.name],
                 cwd=str(probe_path.parent),
+                env=probe_env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -1355,7 +1740,8 @@ def run_knowledge_verify_probes(
                 f"Timed out after {timeout_seconds:.1f}s\n{err}".strip(),
             )
 
-    max_workers = min(8, os.cpu_count() or 4)
+    remote_or_ci = is_ci_environment() or os.environ.get(VERIFY_REMOTE_ACTIVE_ENV_VAR) == "1"
+    max_workers = min(8 if remote_or_ci else 2, os.cpu_count() or 2)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         results = list(executor.map(_run_probe, probes))
 
@@ -1736,6 +2122,7 @@ def cleanup_temporary_build_dirs(repository_root: Path) -> None:
 
 def list_stray_build_artifacts(worktree_root: Path) -> list[str]:
     """Return relative names of leftover temporary build/packaging directories."""
+    _ensure_forersi_importable(worktree_root)
     from forersi.workflow_runtimes.workflow_check.hygiene import find_stray_build_artifacts
 
     return find_stray_build_artifacts(worktree_root)
