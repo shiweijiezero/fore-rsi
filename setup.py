@@ -63,6 +63,7 @@ def compute_terminal_build_fingerprint(
     *,
     version: str,
     toolchain: str,
+    debug: bool = False,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint across all Rust/Zig/asset/packaging build inputs."""
     hasher = hashlib.sha256()
@@ -75,6 +76,8 @@ def compute_terminal_build_fingerprint(
         os.environ.get("CARGO_BUILD_TARGET", "").strip(),
         toolchain.strip(),
         version.strip(),
+        "debug" if debug else "release",
+        os.environ.get("ZIG", "").strip(),
         os.environ.get("HERDR_BUILD_CHANNEL", "").strip(),
         os.environ.get("HERDR_BUILD_ID", "").strip(),
         os.environ.get("HERDR_BUILD_COMMIT", "").strip(),
@@ -172,11 +175,18 @@ class BuildTerminalData(build_rust):
                 root,
                 version=project["version"],
                 toolchain=os.environ.get("RUSTUP_TOOLCHAIN") or toolchain,
+                debug=bool(getattr(self, "debug", False)),
             )
-            binary_name = "forersi-terminal.exe" if os.name == "nt" else "forersi-terminal"
+            cargo_target = os.environ.get("CARGO_BUILD_TARGET", "").strip().lower()
+            is_windows_target = "windows" in cargo_target if cargo_target else (os.name == "nt")
+            binary_name = "forersi-terminal.exe" if is_windows_target else "forersi-terminal"
             cached_bin = Path(cache_dir_env).expanduser().resolve() / fingerprint / binary_name
             if cached_bin.is_file() and cached_bin.stat().st_size > 0:
-                if os.name != "nt" and (cached_bin.stat().st_mode & 0o777) != 0o755:
+                if (
+                    os.name != "nt"
+                    and not is_windows_target
+                    and (cached_bin.stat().st_mode & 0o777) != 0o755
+                ):
                     with suppress(OSError):
                         cached_bin.chmod(0o755)
                 print(
@@ -231,19 +241,41 @@ class PlatformWheel(bdist_wheel):
     def get_tag(self) -> tuple[str, str, str]:
         """Return the platform-specific, Python-ABI-independent wheel tag."""
         _, _, wheel_platform = super().get_tag()
-        if wheel_platform.endswith("_universal2"):
-            # Cargo builds `forersi-terminal` for a single target CPU, never a fat universal2
-            # Mach-O binary, even when invoked under a universal2 CPython interpreter.
-            cargo_target = os.environ.get("CARGO_BUILD_TARGET", "").lower()
+        cargo_target = os.environ.get("CARGO_BUILD_TARGET", "").strip().lower()
+        if wheel_platform.startswith("macosx_"):
+            target_arch: str | None = None
             if cargo_target.startswith("x86_64-"):
                 target_arch = "x86_64"
             elif cargo_target.startswith("aarch64-"):
                 target_arch = "arm64"
-            else:
+            elif wheel_platform.endswith("_universal2"):
+                # Cargo builds `forersi-terminal` for a single target CPU, never a fat universal2
+                # Mach-O binary, even when invoked under a universal2 CPython interpreter.
                 host_arch = platform.machine().lower()
                 target_arch = "arm64" if host_arch in ("arm64", "aarch64") else host_arch
             if target_arch in ("arm64", "x86_64"):
-                wheel_platform = f"{wheel_platform.removesuffix('_universal2')}_{target_arch}"
+                for suffix in ("_universal2", "_arm64", "_x86_64"):
+                    if wheel_platform.endswith(suffix):
+                        wheel_platform = f"{wheel_platform.removesuffix(suffix)}_{target_arch}"
+                        break
+        elif cargo_target and wheel_platform.startswith(("linux_", "manylinux", "musllinux")):
+            linux_arch = (
+                "aarch64"
+                if cargo_target.startswith("aarch64-")
+                else ("x86_64" if cargo_target.startswith("x86_64-") else None)
+            )
+            if linux_arch is not None:
+                for suffix in ("_x86_64", "_aarch64"):
+                    if wheel_platform.endswith(suffix):
+                        wheel_platform = f"{wheel_platform.removesuffix(suffix)}_{linux_arch}"
+                        break
+        elif cargo_target and wheel_platform in ("win32", "win_amd64", "win_arm64"):
+            if cargo_target.startswith("aarch64-"):
+                wheel_platform = "win_arm64"
+            elif cargo_target.startswith("x86_64-"):
+                wheel_platform = "win_amd64"
+            elif cargo_target.startswith(("i686-", "i586-")):
+                wheel_platform = "win32"
         return "py3", "none", wheel_platform
 
 
@@ -410,7 +442,6 @@ setup(
             env={
                 **os.environ,
                 **local_shared_build_env(root),
-                "RUSTUP_TOOLCHAIN": os.environ.get("RUSTUP_TOOLCHAIN") or toolchain,
                 "FORERSI_VERSION": project["version"],
             },
         ),

@@ -12,7 +12,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import UUID
 
 from loguru import logger
@@ -49,6 +48,7 @@ from forersi.agent_runtimes.usage.pricing import (
 from forersi.agent_runtimes.usage.store import IncrementalFileLedger, TokenUsage
 from forersi.agent_runtimes.usage.transcript_heritage import is_synthetic_api_error_record
 from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV, is_isolated_session_cwd
+from forersi.utils.paths import agent_accessible_temp_dir
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, wrap_windows_batch_command
 
 from .auth_gate import (
@@ -134,11 +134,9 @@ async def run_agy_ephemeral_subagent(
     ephemeral_homes_parent = agy_isolated_homes_root(home=host_home) / "_ephemeral"
     ephemeral_homes_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (
-        TemporaryDirectory(prefix="forersi-agy-sub-") as tmp,
-        TemporaryDirectory(prefix="home-", dir=str(ephemeral_homes_parent)) as home_tmp,
+        agent_accessible_temp_dir(prefix="forersi-agy-sub-") as tmp_dir,
+        agent_accessible_temp_dir(prefix="home-", dir=ephemeral_homes_parent) as home_tmp_dir,
     ):
-        tmp_dir = Path(tmp)
-        home_tmp_dir = Path(home_tmp)
         isolated_home: Path | None = None
         cid_file = tmp_dir / "conversation.id"
         ephemeral_ws = tmp_dir / "workspace"

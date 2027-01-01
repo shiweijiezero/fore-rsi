@@ -7,7 +7,6 @@ import asyncio
 import os
 import re
 import shutil
-import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -31,6 +30,7 @@ __all__ = [
 WINDOWS_LAUNCHABLE_SUFFIXES = (".com", ".exe", ".bat", ".cmd")
 INSTALLER_CONNECT_TIMEOUT_SECONDS = 30
 INSTALLER_MAX_DOWNLOAD_SECONDS = 180
+INSTALLER_EXECUTION_TIMEOUT_SECONDS = 300
 
 
 async def get_or_install_cli(
@@ -44,28 +44,40 @@ async def get_or_install_cli(
     """Resolve `command_name` on `PATH` or at `installed_path`, running `installer_url` if absent.
 
     Called by `AgentRuntime.ensure_installed` across all four native backends. Returns the
-    resolved absolute launcher path, or raises `FileNotFoundError` / `CalledProcessError` if
+    resolved absolute launcher path, or raises `FileNotFoundError` / `RuntimeError` if
     installation fails to materialize an executable.
 
     Resolution flow:
-        find_installed_cli(command_name, installed_path)
+        find_installed_cli(command_name, installed_path, environment=installer_environment)
             +-- found   --> return absolute Path immediately
             +-- missing --> download installer_url into TemporaryDirectory
                         --> execute via PowerShell (Windows) or `shell` (POSIX)
                         --> re-check PATH / installed_path --> return absolute Path
     """
-    if (found := find_installed_cli(command_name, installed_path)) is not None:
-        return found
-
-    logger.info("Installing {} with its official installer", command_name)
     installer_environment = dict(os.environ)
     if environment is not None:
         installer_environment.update(environment)
     installer_environment["PATH"] = _augmented_search_path(installer_environment)
 
-    shell_name = "powershell.exe" if os.name == "nt" else shell
+    if (
+        found := find_installed_cli(
+            command_name,
+            installed_path,
+            environment=installer_environment,
+        )
+    ) is not None:
+        return found
+
+    logger.info("Installing {} with its official installer", command_name)
     env_path = installer_environment.get("PATH")
-    shell_executable = shutil.which(shell_name, path=env_path)
+    if os.name == "nt":
+        shell_name = "powershell.exe / pwsh.exe"
+        shell_executable = shutil.which("powershell.exe", path=env_path) or shutil.which(
+            "pwsh.exe", path=env_path
+        )
+    else:
+        shell_name = shell
+        shell_executable = shutil.which(shell_name, path=env_path)
     if shell_executable is None:
         raise FileNotFoundError(
             f"Cannot install {command_name}: required shell {shell_name!r} was not found on PATH. "
@@ -95,6 +107,9 @@ async def get_or_install_cli(
                     installer_url,
                 ],
                 installer_environment,
+                command_name=command_name,
+                installer_url=installer_url,
+                timeout_seconds=float(INSTALLER_MAX_DOWNLOAD_SECONDS + 30),
             )
         else:
             await asyncio.to_thread(_download_installer_urllib, installer_url, installer)
@@ -111,9 +126,19 @@ async def get_or_install_cli(
             if os.name == "nt"
             else [shell_executable, str(installer)]
         )
-        await _run_installation_command(command, installer_environment)
+        await _run_installation_command(
+            command,
+            installer_environment,
+            command_name=command_name,
+            installer_url=installer_url,
+            timeout_seconds=float(INSTALLER_EXECUTION_TIMEOUT_SECONDS),
+        )
 
-    executable = find_installed_cli(command_name, installed_path)
+    executable = find_installed_cli(
+        command_name,
+        installed_path,
+        environment=installer_environment,
+    )
     if executable is None:
         raise FileNotFoundError(
             f"The {command_name} installer finished without an executable on PATH or at {installed_path}."
@@ -260,10 +285,12 @@ def find_installed_cli(
     installed_path: Path,
     *,
     env: Mapping[str, str] | None = None,
+    environment: Mapping[str, str] | None = None,
 ) -> Path | None:
     """Return the resolved executable path for `command_name` or `installed_path` if installed."""
-    return resolve_cli_executable(command_name, env=env) or resolve_cli_executable(
-        str(installed_path), env=env
+    effective_env = env if env is not None else environment
+    return resolve_cli_executable(command_name, env=effective_env) or resolve_cli_executable(
+        str(installed_path), env=effective_env
     )
 
 
@@ -325,13 +352,14 @@ def resolve_cli_executable(
 
     seen_dirs: set[str] = set()
     for raw_dir in search_dirs:
-        if not raw_dir:
+        cleaned_dir = raw_dir.strip().strip('"')
+        if not cleaned_dir:
             continue
-        norm_dir = os.path.normcase(raw_dir)
+        norm_dir = os.path.normcase(cleaned_dir)
         if norm_dir in seen_dirs:
             continue
         seen_dirs.add(norm_dir)
-        dir_path = Path(raw_dir)
+        dir_path = Path(cleaned_dir)
         for candidate_name in candidate_names:
             candidate = dir_path / candidate_name
             if candidate.is_file():
@@ -357,28 +385,47 @@ def _download_installer_urllib(installer_url: str, destination: Path) -> None:
         ) from error
 
 
-async def _run_installation_command(command: Sequence[str], environment: Mapping[str, str]) -> None:
-    """Run an installer command, mirror its output to `stderr`, and reap its tree if cancelled.
-
-    Called by `get_or_install_cli`. Capturing `stdout` over a pipe (`stdout=PIPE`) makes official
-    installers detect non-TTY output so they do not auto-launch an interactive CLI session at the
-    end of installation while still streaming progress bytes to `sys.stderr`.
-    """
+async def _run_installation_command(
+    command: Sequence[str],
+    environment: Mapping[str, str],
+    *,
+    command_name: str = "CLI",
+    installer_url: str = "",
+    timeout_seconds: float = float(INSTALLER_EXECUTION_TIMEOUT_SECONDS),
+) -> None:
+    """Run an installer command with `stdin=DEVNULL`, timeout, and stderr streaming."""
     process = await asyncio.create_subprocess_exec(
         *command,
         env=environment,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
     )
+    manual_hint = f" Install {command_name} manually from {installer_url}." if installer_url else ""
     try:
         if process.stdout is None:
-            raise RuntimeError("The installer process did not expose stdout.")
-        while output := await process.stdout.read(65536):
-            sys.stderr.buffer.write(output)
-            sys.stderr.buffer.flush()
-        returncode = await process.wait()
+            raise RuntimeError(
+                f"The {command_name} installer process did not expose stdout.{manual_hint}"
+            )
+        async with asyncio.timeout(timeout_seconds):
+            while output := await process.stdout.read(65536):
+                stderr_buffer = getattr(sys.stderr, "buffer", None)
+                if stderr_buffer is not None:
+                    stderr_buffer.write(output)
+                    stderr_buffer.flush()
+                else:
+                    sys.stderr.write(output.decode("utf-8", errors="replace"))
+                    sys.stderr.flush()
+            returncode = await process.wait()
+    except TimeoutError:
+        await terminate_process_tree(process, timeout=1.5)
+        raise RuntimeError(
+            f"Installing {command_name} timed out after {timeout_seconds:.0f}s.{manual_hint}"
+        ) from None
     except BaseException:
         await terminate_process_tree(process, timeout=1.5)
         raise
 
     if returncode != 0:
-        raise subprocess.CalledProcessError(returncode, command)
+        raise RuntimeError(
+            f"Failed to install {command_name} (exit status {returncode}).{manual_hint}"
+        )

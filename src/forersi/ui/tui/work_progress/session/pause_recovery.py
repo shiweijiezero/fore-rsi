@@ -648,7 +648,7 @@ def render_overview_pause_card(
         )
     acts.extend(
         (
-            _dw.format_action_button(app.tr("Details [d]"), action="app.open_pause_details"),
+            _dw.format_action_button(app.tr("Details (d)"), action="app.open_pause_details"),
             _dw.format_action_button(app.tr("Copy details"), action="app.copy_pause_details"),
         )
     )
@@ -811,8 +811,8 @@ class PauseDetailModal(ModalScreen[str | None]):
                     "pause-detail-member",
                 )
             )
-        util.append(_btn(self._tr("Copy [c]"), "pause-detail-copy"))
-        prim = [_btn(self._tr("Close [Esc]"), "pause-detail-close")]
+        util.append(_btn(self._tr("Copy (c)"), "pause-detail-copy"))
+        prim = [_btn(self._tr("Close (Esc)"), "pause-detail-close")]
         if self.primary_label:
             prim.append(_btn(self.primary_label, "pause-detail-recover", True))
         self._has_utility_buttons = bool(util)

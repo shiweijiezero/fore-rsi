@@ -880,7 +880,7 @@ def _derive_companion_caps_from_parent(
 
     if sidecar_workflow_name == "sidecar-watchdog":
         wd_cap = sum(1 for a in effective_roles.get("Watchdog", ()) if a.quota != 0)
-        return {"watchdog": wd_cap, "auditor": wd_cap}
+        return {"watchdog": wd_cap}
 
     checker_allocs = derive_checker_sidecar_allocations(
         effective_roles,

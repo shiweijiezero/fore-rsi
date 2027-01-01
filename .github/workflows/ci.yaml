@@ -160,6 +160,8 @@ jobs:
               "terminal/Cargo.lock",
               "terminal/scripts/ensure_zig.py",
               "tasks/kaggle/data/ames_housing.csv.gz",
+              "src/forersi/ui/tui/work_progress/styles/work_progress.tcss",
+              "src/forersi/ui/tui/work_progress/styles/budget_modal.tcss",
           )
           missing = [p for p in required if p not in member_set]
           assert not missing, f"sdist missing required files: {missing}"

@@ -733,6 +733,8 @@ class TaskPoolWorkflow(BaseWorkflow):
         )
         sub = revision.task_submission
         team = sub.agent_team
+        if team.elastic_slots is not None:
+            self.config.elastic_slots = bool(team.elastic_slots)
         effective = self.effective_revision_team_roles(revision)
         async with self.agent_scheduler.role_quota_update(
             effective,
@@ -1490,8 +1492,11 @@ class TaskPoolWorkflow(BaseWorkflow):
             self._wake_report_publishers()
             self.after_operator_stop(finish_task=False)
             return "paused"
-        cleaned = reason.strip() or ("Stopped by operator" if finish_task else "Paused by operator")
-        if finish_task and self.task.current_task is not None:
+        effective_finish = finish_task and self.task.current_task is not None
+        cleaned = reason.strip() or (
+            "Stopped by operator" if effective_finish else "Paused by operator"
+        )
+        if effective_finish:
             self.before_finish_operator_stop()
             self.was_activated = True
             stop = self.task.record_operator_stop(cleaned)
@@ -1505,13 +1510,13 @@ class TaskPoolWorkflow(BaseWorkflow):
                 self.stop_reason = self.operator_pause_reason
             mode = "paused"
         self.shutting_down = True
-        self.mark_session_stopping_mode("finish" if finish_task else "pause")
+        self.mark_session_stopping_mode("finish" if effective_finish else "pause")
         self.task.close_submissions()
         self.stop_requested.set()
         self.coordinator_wake_event.set()
         self.active_event.set()
         self._wake_report_publishers()
-        self.after_operator_stop(finish_task=finish_task)
+        self.after_operator_stop(finish_task=effective_finish)
         return mode
 
     def notify_host_cancellation(self) -> None:

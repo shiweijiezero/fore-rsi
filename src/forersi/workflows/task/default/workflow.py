@@ -611,19 +611,19 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return any(a.quota != 0 for a in eff.get(ExperimenterAgent.role_name, ()))
 
     def authorized_explorer_slots(self) -> int:
-        """Return the operator-authorized maximum concurrent `Explorer` count (`>= 1`)."""
+        """Return the operator-authorized maximum concurrent `Explorer` count (`>= 0`)."""
         raw_cap = self.agent_scheduler.max_role_slots(ExplorerAgent)
-        cap = 4 if raw_cap is None else max(1, int(raw_cap))
+        cap = 4 if raw_cap is None else max(0, int(raw_cap))
         if self.explorer_quota_cap is not None:
-            cap = min(cap, max(1, int(self.explorer_quota_cap)))
+            cap = min(cap, max(0, int(self.explorer_quota_cap)))
         return cap
 
     def authorized_experimenter_slots(self) -> int:
-        """Return the operator-authorized maximum concurrent `Experimenter` count."""
+        """Return the operator-authorized maximum concurrent `Experimenter` count (`>= 0`)."""
         if not self.has_team_experimenter():
             return 0
         raw_cap = self.agent_scheduler.max_role_slots(ExperimenterAgent)
-        return 1 if raw_cap is None else max(1, int(raw_cap))
+        return 1 if raw_cap is None else max(0, int(raw_cap))
 
     def effective_exploration_policy(self) -> ExplorationCadencePolicy:
         """Resolve active synthesis concurrency, merge spacing, and knowledge thresholds."""

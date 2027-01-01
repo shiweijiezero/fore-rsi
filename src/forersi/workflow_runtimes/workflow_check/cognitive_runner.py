@@ -6,8 +6,8 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 import shutil
-import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -17,13 +17,15 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.authentication import (
+    DEFAULT_HARNESS_DETECTION_ORDER,
     HARNESS_SUPPORTED_EFFORTS,
     default_effort_for_harness_model,
     default_harness_model,
     detect_default_harness,
 )
 from forersi.agent_runtimes.usage.pricing import estimate_call_cost
-from forersi.config import AgentConfig, CanonicalHarness, Config
+from forersi.config import CanonicalHarness, Config
+from forersi.utils.paths import agent_accessible_temp_dir
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.agent_scheduler import infer_model_family
 from forersi.workflow_runtimes.evaluation.report import resolve_existing_private_eval_directory
@@ -55,7 +57,10 @@ _REFERENCE_ARTIFACT_CANDIDATES: tuple[str, ...] = (
     "runtime/harnesses",
     "runtime/workflow/heritage",
 )
-_HARNESS_FALLBACK_ORDER: tuple[CanonicalHarness, ...] = ("pi", "antigravity", "codex", "claude")
+_TASK_HARNESS_RE = re.compile(
+    r"(?:--harness\s+|harness\s*[:=]\s*`?|`)(pi|codex|claude|agy|antigravity)\b|\b(agy|antigravity)\b",
+    re.IGNORECASE,
+)
 
 
 def _collapse_nested_directories(directories: Sequence[Path]) -> tuple[Path, ...]:
@@ -85,7 +90,7 @@ async def run_workflow_cognitive_check(
         if (effective_config.timeout and effective_config.timeout > 0)
         else DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS
     )
-    harness = await resolve_check_harness(effective_config)
+    harness = await resolve_check_harness(effective_config, task_text=task_text)
     if effective_config.workflow.entry_effort is not None:
         supported_efforts = HARNESS_SUPPORTED_EFFORTS[harness]
         if effective_config.workflow.entry_effort not in supported_efforts:
@@ -118,8 +123,8 @@ async def run_workflow_cognitive_check(
     )
     started_at = time.monotonic()
 
-    with tempfile.TemporaryDirectory(prefix="frsi-check-") as workdir:
-        workdir_path = Path(workdir).resolve()
+    with agent_accessible_temp_dir(prefix="frsi-check-") as workdir:
+        workdir_path = workdir.resolve()
         staged_source_files: dict[Path, Path] = {}
         staged_readonly_paths: list[Path] = []
         try:
@@ -248,8 +253,7 @@ async def resolve_check_harness(config: Config) -> CanonicalHarness:
         *(("pi",) if model and "/" in model else ()),
         *(family_harnesses.get(infer_model_family("", model), ()) if model else ()),
         *((detected,) if detected is not None else ()),
-        AgentConfig.harness,
-        *_HARNESS_FALLBACK_ORDER,
+        *DEFAULT_HARNESS_DETECTION_ORDER,
     )
     for candidate in dict.fromkeys(
         canonical_harness_name(raw_name.lower()) for raw_name in raw_order if raw_name

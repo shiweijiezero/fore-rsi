@@ -1860,6 +1860,11 @@ class WorkflowRunner:
                 await runtime_class.remove_workflow_storage(target_dir)
 
         def _finalize_disk_and_git_cleanup() -> None:
+            from forersi.workflow_runtimes.monitoring.budget_pacing import operator_pause_state_path
+
+            for target_dir in cleanup_targets:
+                with suppress(OSError):
+                    operator_pause_state_path(target_dir).unlink(missing_ok=True)
             cleanup_session_agent_working_directories(session_dir)
             remove_directory_tree(session_dir)
             priv_dir = private_eval_directory_for_session(session_dir)

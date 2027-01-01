@@ -45,6 +45,7 @@ _SSH_REJECTED_OPTIONS: frozenset[str] = RESUME_OVERRIDE_OPTIONS | frozenset(
     }
 )
 
+
 __all__ = [
     "RESUME_OVERRIDE_OPTIONS",
     "CliUsageError",
@@ -119,7 +120,10 @@ def validate_config(config: Config) -> None:
         if not cleaned_session:
             raise CliUsageError("--session cannot be empty.")
         expanded_session = safe_expanduser(cleaned_session)
-        leaf_session_name = expanded_session.resolve().name
+        try:
+            leaf_session_name = expanded_session.resolve().name
+        except (OSError, ValueError) as error:
+            _usage_error(f"Invalid --session path {config.session!r}: {error}")
         if not leaf_session_name:
             raise CliUsageError(f"Invalid --session path: {config.session!r}.")
         is_explicit_session_path = (
@@ -168,7 +172,15 @@ def validate_config(config: Config) -> None:
                 raise CliUsageError(str(error)) from error
         for reference_name in config.workflow.references:
             cleaned_reference = reference_name.strip()
-            if not cleaned_reference or not safe_expanduser(cleaned_reference).resolve().name:
+            if not cleaned_reference:
+                raise CliUsageError(f"Invalid --reference session target {reference_name!r}.")
+            try:
+                ref_leaf_name = safe_expanduser(cleaned_reference).resolve().name
+            except (OSError, ValueError) as error:
+                raise CliUsageError(
+                    f"Invalid --reference session target {reference_name!r}: {error}"
+                ) from error
+            if not ref_leaf_name:
                 raise CliUsageError(f"Invalid --reference session target {reference_name!r}.")
             try:
                 inspected_reference = inspect_cli_session_target(
@@ -238,6 +250,11 @@ def validate_config(config: Config) -> None:
         )
         from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
 
+        cleaned_attach_inner = (config.workflow.attach_inner or "").strip()
+        if not cleaned_attach_inner:
+            raise CliUsageError("--attach-inner cannot be empty.")
+        config.workflow.attach_inner = cleaned_attach_inner
+
         try:
             outer_cls = load_workflow_class(config.workflow.workflow_name)
         except ValueError as error:
@@ -259,8 +276,11 @@ def validate_config(config: Config) -> None:
                 explicit_output_dir=explicit_output_dir,
                 allow_new_directory=True,
             )
+        except (OSError, ValueError) as error:
+            raise CliUsageError(str(error)) from error
+        try:
             inspected_inner = inspect_cli_session_target(
-                config.workflow.attach_inner,
+                cleaned_attach_inner,
                 resolved_output_dir,
                 bindings=bindings,
                 explicit_output_dir=explicit_output_dir,
@@ -268,17 +288,17 @@ def validate_config(config: Config) -> None:
                 bind_storage=False,
                 allow_bound_fallback=True,
             )
+            inner_dir = inspected_inner.session_directory.resolve()
+            target_dir = target_inspected.session_directory.resolve()
         except (OSError, ValueError) as error:
-            raise CliUsageError(str(error)) from error
-        inner_dir = inspected_inner.session_directory.resolve()
-        if inner_dir == target_inspected.session_directory.resolve():
+            raise CliUsageError(str(error).replace("--session", "--attach-inner")) from error
+        if inner_dir == target_dir:
             raise CliUsageError(
-                f"--attach-inner cannot point to the current session "
-                f"{config.workflow.attach_inner!r}."
+                f"--attach-inner cannot point to the current session {cleaned_attach_inner!r}."
             )
         if not inspected_inner.saved_record_exists:
             raise CliUsageError(
-                f"--attach-inner target {config.workflow.attach_inner!r} has no "
+                f"--attach-inner target {cleaned_attach_inner!r} has no "
                 "saved session record (runtime/workflow.json)."
             )
         for ref_name in config.workflow.references:
@@ -292,11 +312,12 @@ def validate_config(config: Config) -> None:
                     bind_storage=False,
                     allow_bound_fallback=True,
                 )
+                ref_dir = ref_inspected.session_directory.resolve()
             except (OSError, ValueError):
                 continue
-            if ref_inspected.session_directory.resolve() == inner_dir:
+            if ref_dir == inner_dir:
                 raise CliUsageError(
-                    f"--attach-inner target {config.workflow.attach_inner!r} cannot "
+                    f"--attach-inner target {cleaned_attach_inner!r} cannot "
                     "also be passed as a read-only --reference."
                 )
         inner_rec = WorkflowRunner.read_workflow_session(inner_dir)
@@ -324,7 +345,7 @@ def validate_config(config: Config) -> None:
                 f"{bad_wf!r}; attach a Task-layer session instead."
             )
         try:
-            ensure_inner_session_attachable(inner_dir, target_inspected.session_directory.resolve())
+            ensure_inner_session_attachable(inner_dir, target_dir)
         except ValueError as error:
             raise CliUsageError(str(error)) from error
         config.workflow.attach_inner = str(inner_dir)
@@ -386,6 +407,9 @@ def validate_config(config: Config) -> None:
         or config.workflow.account_concurrency_cap < 1
     ):
         raise CliUsageError("--account-concurrency-cap must be at least 1.")
+
+    if "--account-profile" in explicit and not config.workflow.account_profiles:
+        raise CliUsageError("--account-profile requires at least one value.")
 
     if config.workflow.account_pools:
         from forersi.agent_runtimes.account_profiles import (

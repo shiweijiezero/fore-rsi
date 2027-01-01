@@ -355,7 +355,10 @@ async def dispatch_workflow_check(
         verify_workflow_contracts,
     )
 
-    setup_logging(config.logging)
+    try:
+        setup_logging(config.logging)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"forersi: {error}") from None
     reference_dirs: tuple[Path, ...] = ()
     if config.workflow.references:
         try:
@@ -441,7 +444,10 @@ async def dispatch_local_session_action(
     )
     from forersi.sessions.portability import inspect_cli_session_target
 
-    setup_logging(config.logging)
+    try:
+        setup_logging(config.logging)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"forersi: {error}") from None
     if config.session_action == "list":
         await list_sessions(config.output_dir)
         return

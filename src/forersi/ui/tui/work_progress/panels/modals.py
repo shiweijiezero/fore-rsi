@@ -24,7 +24,7 @@ class CoordinatorRefreshModal(ModalScreen[bool]):
     CSS_PATH = "../styles/coordinator_refresh_modal.tcss"
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", show=False),
-        Binding("enter,r", "confirm", show=False),
+        Binding("enter,r,R", "confirm", show=False),
     ]
 
     def __init__(
@@ -37,12 +37,12 @@ class CoordinatorRefreshModal(ModalScreen[bool]):
         self.cancel_label = cancel_label
 
     def compose(self) -> ComposeResult:
-        cleaned_cancel = self.cancel_label.strip()
-        cancel_text = (
-            cleaned_cancel
-            if (cleaned_cancel.startswith("[") and cleaned_cancel.endswith("]"))
-            else f"[{cleaned_cancel}]"
-        )
+        def _bracketed(label: str) -> str:
+            cleaned = label.strip()
+            return (
+                cleaned if (cleaned.startswith("[") and cleaned.endswith("]")) else f"[{cleaned}]"
+            )
+
         with Vertical(id="coord-refresh-dialog"):
             yield Static(self.title_text, id="coord-refresh-title")
             yield Static(self.body_text, id="coord-refresh-body")

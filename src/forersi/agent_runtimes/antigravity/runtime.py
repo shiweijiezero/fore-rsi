@@ -216,6 +216,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_runner_task: asyncio.Task[None] | None = None
         self.launched_directories: tuple[Path, ...] = ()
         self.launched_skill_directories: tuple[Path, ...] = self.skill_directories
+        self.launched_auto_compact_tokens: int = self.agent_config.auto_compact_tokens
         self.has_mounted_skills = False
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job: WindowsProcessJob | None = None
@@ -321,7 +322,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.sync_owned_conversations()
         self.expected_launch_id = self.conversation_id
         self.status_file.unlink(missing_ok=True)
-        self.prepare_member_customizations(system_prompt=self.system_prompt_text)
+        self.prepare_member_customizations(system_prompt=self.effective_system_prompt())
         self.tool_mcp_host.reset_tools_listed(self.tool_mcp)
         self.subagents.reset_watermark(self.conversation_files())
 
@@ -351,7 +352,7 @@ class AntigravityAgentRuntime(AgentRuntime):
     def on_session_credentials_updated(self) -> None:
         """Rewrite `<member>.settings.json` (`modelProvider`) when dormant credentials change."""
         if self.member_workspace.is_dir():
-            self.prepare_member_customizations(system_prompt=self.system_prompt_text)
+            self.prepare_member_customizations(system_prompt=self.effective_system_prompt())
 
     def build_launch_command(
         self,
@@ -371,6 +372,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         accessible_dirs = self.accessible_directories()
         self.launched_directories = accessible_dirs
         self.launched_skill_directories = self.skill_directories
+        self.launched_auto_compact_tokens = self.agent_config.auto_compact_tokens
         self.config_restart_pending = False
         add_dir_args: list[str] = []
         for directory in dict.fromkeys(
@@ -1612,8 +1614,12 @@ class AntigravityAgentRuntime(AgentRuntime):
         write_private_text(mcp_path, rendered)
 
     def refresh_agent_config(self) -> None:
-        """Update `.agents/skills.json` and role rule (freezing resumed prefix) and schedule restart on skill drift."""
-        if self.launched_skill_directories != self.skill_directories:
+        """Update `.agents/skills.json` and role rule (freezing resumed prefix) and schedule restart on drift."""
+        if (
+            self.launched_directories != self.accessible_directories()
+            or self.launched_skill_directories != self.skill_directories
+            or self.launched_auto_compact_tokens != self.agent_config.auto_compact_tokens
+        ):
             self.config_restart_pending = True
         self.sync_profile_reload_if_needed()
         freeze_role_rule = bool(self.native_session_id() or self.has_saved_conversation())
