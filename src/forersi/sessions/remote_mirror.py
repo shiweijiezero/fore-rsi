@@ -1402,11 +1402,8 @@ def remote_python_shell_command(
         "exec(compile(zlib.decompress(base64.b64decode(sys.stdin.buffer.readline())),"
         "'remote_responder.py','exec'),{'__name__':'__main__'})"
     )
-    quoted = (
-        f'"{python_executable}"'
-        if any(c.isspace() for c in python_executable) and not python_executable.startswith('"')
-        else python_executable
-    )
+    py = python_executable.strip().replace("\r", "").replace("\n", "") or "python3"
+    quoted = shlex.quote(py)
     return f'{quoted} -u -c "{bootstrap}" {config_b64}'
 
 
@@ -1646,14 +1643,40 @@ async def _terminate_subprocess_cleanly(process: asyncio.subprocess.Process) -> 
             await process.wait()
 
 
+def _validate_ssh_target(ssh_target: str) -> str:
+    """Validate `ssh_target` against OpenSSH option injection, whitespace, and control characters."""
+    cleaned = ssh_target.strip()
+    if not cleaned:
+        raise ValueError("SSH target must not be empty.")
+    if cleaned.startswith("-"):
+        raise ValueError(f"Invalid SSH target {cleaned!r}: must not start with '-'.")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(
+            f"Invalid SSH target {cleaned!r}: must not contain whitespace or control characters."
+        )
+    return cleaned
+
+
 def _build_ssh_invocation(ssh_target: str) -> list[str]:
+    validated = _validate_ssh_target(ssh_target)
     if override := os.environ.get("FORERSI_SSH_COMMAND", "").strip():
         parts = [
             t.strip('"') if os.name == "nt" else t
             for t in shlex.split(override, posix=(os.name != "nt"))
         ]
-        return [*parts, ssh_target]
-    return ["ssh", "-T", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", ssh_target]
+        if parts and Path(parts[0]).stem.lower() == "ssh" and "--" not in parts:
+            return [*parts, "--", validated]
+        return [*parts, validated]
+    return [
+        "ssh",
+        "-T",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "--",
+        validated,
+    ]
 
 
 def _remote_python_candidates() -> tuple[str, ...]:

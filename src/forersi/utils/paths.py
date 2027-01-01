@@ -14,12 +14,14 @@ import time
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, gettempdir
 from typing import Any, BinaryIO
 
 __all__ = [
     "AGENT_ACCESSIBLE_DIR_MODE",
+    "agent_accessible_temp_dir",
     "append_unique_lines",
+    "copy_tree_without_escaping_symlinks",
     "exclusive_file_lock",
     "is_foreign_os_path",
     "is_link_or_junction",
@@ -46,6 +48,7 @@ __all__ = [
 
 WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
 WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
+POSIX_NFS_REMOVE_RETRY_DELAYS_SECONDS = (0.05, 0.1, 0.2, 0.3, 0.5)
 
 #: Directory creation mode for agent-accessible session trees (workspaces, explorations, watchdog,
 #: knowledge drafts, skills, reports). On Windows Python 3.13+ (CVE-2024-4030 / gh-118486),
@@ -141,8 +144,14 @@ def replace_path(source: Path, destination: Path) -> None:
             time.sleep(retry_delay)
 
 
-def write_private_text(path: Path, text: str, *, newline: str | None = "\n") -> None:
-    """Atomically write UTF-8 `text` with LF (`\\n`) line endings by default inside a `0700` parent directory.
+def write_private_text(
+    path: Path,
+    text: str,
+    *,
+    newline: str | None = "\n",
+    dir_mode: int = 0o700,
+) -> None:
+    """Atomically write UTF-8 `text` with LF (`\\n`) line endings by default inside a `dir_mode` parent directory.
 
     Used across `agent_runtimes` (`.mcp-url`, `.session`, `.instructions.md`, staged helper assets),
     `workflow_runtimes` (`workflow.json`, `activity.jsonl`, task/pool/Watchdog files), `reporting`
@@ -151,7 +160,7 @@ def write_private_text(path: Path, text: str, *, newline: str | None = "\n") -> 
     or capability URLs, and writes byte-consistent LF across POSIX and Windows so incremental byte
     mirrors and `stage_runtime_asset` content checks match identically on every platform.
     """
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
         with NamedTemporaryFile(
@@ -166,9 +175,9 @@ def write_private_text(path: Path, text: str, *, newline: str | None = "\n") -> 
                 temporary_path.unlink(missing_ok=True)
 
 
-def write_private_bytes(path: Path, data: bytes) -> None:
-    """Atomically write raw `data` bytes to `path` inside a `0700` parent directory."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+def write_private_bytes(path: Path, data: bytes, *, dir_mode: int = 0o700) -> None:
+    """Atomically write raw `data` bytes to `path` inside a `dir_mode` parent directory."""
+    path.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
         with NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as temporary:
@@ -179,6 +188,32 @@ def write_private_bytes(path: Path, data: bytes) -> None:
         if temporary_path is not None:
             with suppress(OSError):
                 temporary_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def agent_accessible_temp_dir(
+    prefix: str = "forersi-",
+    *,
+    dir: Path | None = None,
+) -> Generator[Path]:
+    """Create a temporary directory with `AGENT_ACCESSIBLE_DIR_MODE` (avoiding Windows Python 3.13 `0o700` DACLs)."""
+    base_dir = Path(dir) if dir is not None else Path(gettempdir())
+    base_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+    created: Path | None = None
+    for _ in range(32):
+        candidate = base_dir / f"{prefix}{secrets.token_hex(6)}"
+        try:
+            candidate.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, exist_ok=False)
+            created = candidate
+            break
+        except FileExistsError:
+            continue
+    if created is None:
+        raise FileExistsError(f"Could not create unique staging directory under {base_dir}")
+    try:
+        yield created
+    finally:
+        remove_directory_tree(created, ignore_errors=True)
 
 
 def is_foreign_os_path(raw_path: str) -> bool:
@@ -406,7 +441,11 @@ def _merge_directory_contents(source_dir: Path, target_dir: Path) -> None:
                         if raw_target.is_absolute()
                         else (child.parent / raw_target).resolve(strict=False)
                     )
-                    dest.symlink_to(resolved_target)
+                    try:
+                        dest.symlink_to(resolved_target)
+                    except OSError as error:
+                        if os.name != "nt" or getattr(error, "winerror", None) != 1314:
+                            raise
             else:
                 link_directory(dest, child.resolve())
             unlink_link_or_junction(child)
@@ -436,6 +475,70 @@ def _merge_directory_contents(source_dir: Path, target_dir: Path) -> None:
                 else:
                     with suppress(OSError):
                         child.unlink(missing_ok=True)
+
+
+def copy_tree_without_escaping_symlinks(
+    source_root: Path,
+    dest_root: Path,
+    *,
+    ignore: Callable[[str, list[str]], Iterable[str]] | None = None,
+    dir_mode: int = AGENT_ACCESSIBLE_DIR_MODE,
+) -> None:
+    """Copy `source_root` into `dest_root`, skipping symlinks/junctions that escape or cycle."""
+    boundary_root = source_root.resolve()
+    dest_root.mkdir(mode=dir_mode, parents=True, exist_ok=True)
+
+    def _copy_subtree(
+        current_root: Path,
+        target_root: Path,
+        active_ancestors: frozenset[Path],
+    ) -> None:
+        target_root.mkdir(mode=dir_mode, parents=True, exist_ok=True)
+        try:
+            entries = list(current_root.iterdir())
+        except OSError:
+            return
+        ignored_names = (
+            set(ignore(str(current_root), [entry.name for entry in entries]))
+            if ignore is not None
+            else set()
+        )
+        for entry in entries:
+            if entry.name in ignored_names:
+                continue
+            dest_entry = target_root / entry.name
+            if is_link_or_junction(entry):
+                try:
+                    resolved_target = entry.resolve(strict=True)
+                except OSError:
+                    continue
+                if not resolved_target.is_relative_to(boundary_root):
+                    continue
+                if resolved_target.is_dir():
+                    if resolved_target in active_ancestors or current_root.is_relative_to(
+                        resolved_target
+                    ):
+                        continue
+                    _copy_subtree(
+                        resolved_target,
+                        dest_entry,
+                        active_ancestors | {resolved_target},
+                    )
+                elif resolved_target.is_file():
+                    shutil.copy2(resolved_target, dest_entry)
+            elif entry.is_dir():
+                resolved_dir = entry.resolve()
+                if resolved_dir in active_ancestors:
+                    continue
+                _copy_subtree(
+                    entry,
+                    dest_entry,
+                    active_ancestors | {resolved_dir},
+                )
+            elif entry.is_file():
+                shutil.copy2(entry, dest_entry)
+
+    _copy_subtree(boundary_root, dest_root, frozenset({boundary_root}))
 
 
 def merge_and_link_shared_subdir(profile_subdir: Path, canonical_dir: Path) -> None:
@@ -562,6 +665,15 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
         return
 
     sharing_delays = iter(WINDOWS_REPLACE_RETRY_DELAYS_SECONDS)
+    nfs_delays = iter(POSIX_NFS_REMOVE_RETRY_DELAYS_SECONDS)
+
+    def _has_nfs_silly_rename(target_path: str) -> bool:
+        if os.path.basename(target_path).startswith(".nfs"):
+            return True
+        if os.path.isdir(target_path):
+            with suppress(OSError):
+                return any(entry.name.startswith(".nfs") for entry in os.scandir(target_path))
+        return False
 
     def handle_remove_error(
         func: Callable[[str], object],
@@ -573,6 +685,24 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
         while True:
             if isinstance(current, FileNotFoundError):
                 return
+            if (
+                os.name != "nt"
+                and isinstance(current, OSError)
+                and current.errno in (errno.EBUSY, errno.ENOTEMPTY)
+                and _has_nfs_silly_rename(failed_path)
+            ):
+                delay = next(nfs_delays, None)
+                if delay is None:
+                    break
+                time.sleep(delay)
+                try:
+                    func(failed_path)
+                    return
+                except FileNotFoundError:
+                    return
+                except OSError as retry_exc:
+                    current = retry_exc
+                    continue
             if isinstance(current, PermissionError):
                 winerror = getattr(current, "winerror", None)
                 is_transient_nt_lock = (

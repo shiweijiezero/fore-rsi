@@ -1392,7 +1392,13 @@ def provision_verification_workspace(
     """Create an isolated verification checkout `<sidecar>/workspaces/<n>-verify-node-<id>/`."""
     if not source_workspace.is_dir():
         return None
-    target = (sidecar_workspaces_dir / f"{sequence_number}-verify-node-{exploration_id}").resolve()
+    workspaces_root = sidecar_workspaces_dir.resolve()
+    safe_id = _safe_node_token(exploration_id)
+    target = (workspaces_root / f"{sequence_number}-verify-node-{safe_id}").resolve()
+    if not target.is_relative_to(workspaces_root) or target == workspaces_root:
+        raise ValueError(
+            f"Refusing verification workspace outside {workspaces_root} for exploration {exploration_id!r}."
+        )
     remove_provisioned_workspace(target)
     target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     provision_workspace_checkout_readonly(source_workspace, target)

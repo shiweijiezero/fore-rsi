@@ -15,6 +15,7 @@ import re
 import sqlite3
 import threading
 import time
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
@@ -51,18 +52,21 @@ from forersi.agent_runtimes.usage.summary import (
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig, user_state_dir
 from forersi.sessions.location import (
     SESSION_CWDS_DIR_NAME,
+    current_host_name,
     ensure_isolated_session_cwd,
     is_isolated_session_cwd,
     read_session_workflow_record,
     resolve_enclosing_git_root,
 )
 from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
     prune_covered_directories,
     read_json_object,
     remove_directory_tree,
     resolve_project_path,
     write_private_text,
 )
+from forersi.utils.process import process_create_time
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes._run_settlement import (
     _RunSettlement,
@@ -352,8 +356,12 @@ class BaseWorkflow(ABC):
 
         self.subflow_tasks = asyncio.TaskGroup()
         self.tool_mcp_host: ToolMcpHost = ToolMcpHost()
+        self_ref = weakref.ref(self)
+        fallback_cwd = self.agent_working_directory
         self.playwright_mcp: SharedPlaywrightMcpServer | None = SharedPlaywrightMcpServer(
-            working_directory=lambda: self.agent_working_directory,
+            working_directory=lambda: (
+                wf.agent_working_directory if (wf := self_ref()) is not None else fallback_cwd
+            ),
         )
         self._owns_playwright_mcp: bool = True
         bind_playwright_mcp_server(self.tool_mcp_host, self.playwright_mcp)
@@ -477,10 +485,19 @@ class BaseWorkflow(ABC):
     def ensure_agent_working_directory(self) -> Path:
         """Materialize `<user_state_dir>/session-cwds/<session_uuid>` and `.owner.json` on actual launch."""
         if not self.binds_launch_repository_cwd:
+            import psutil
+
+            with suppress(OSError):
+                self.session_directory.mkdir(
+                    mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
+                )
             isolated = ensure_isolated_session_cwd(self.session_uuid)
             self.agent_working_directory = isolated
             self.context_scope_root = isolated
             owner_file = isolated / ".owner.json"
+            created_at_proc: float | None = None
+            with suppress(psutil.Error):
+                created_at_proc = process_create_time(psutil.Process())
             with suppress(OSError):
                 write_private_text(
                     owner_file,
@@ -488,7 +505,9 @@ class BaseWorkflow(ABC):
                         {
                             "session_dir": str(self.session_directory.resolve()),
                             "session_name": self.session_directory.name,
+                            "host": current_host_name(),
                             "pid": os.getpid(),
+                            "process_created_at": created_at_proc,
                             "created_at": time.time(),
                         }
                     )
@@ -502,12 +521,16 @@ class BaseWorkflow(ABC):
         active_session_uuid: str | None = None,
         *,
         stale_unowned_seconds: float = 86_400.0,
+        startup_grace_seconds: float = 120.0,
     ) -> int:
         """Prune orphaned `session-cwds/<uuid>` directories whose owning session no longer exists."""
+        import psutil
+
         cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
         if not cwds_root.is_dir():
             return 0
         now = time.time()
+        local_host = current_host_name()
         removed = 0
         entries: list[Path] = []
         with suppress(OSError):
@@ -522,7 +545,42 @@ class BaseWorkflow(ABC):
             owner_file = entry / ".owner.json"
             if owner_file.is_file():
                 payload = read_json_object(owner_file)
-                raw_session_dir = payload.get("session_dir") if isinstance(payload, dict) else None
+                if not isinstance(payload, dict):
+                    continue
+                owner_host = payload.get("host")
+                if (
+                    isinstance(owner_host, str)
+                    and owner_host.strip()
+                    and owner_host.strip() != local_host
+                ):
+                    # Never prune CWDs owned by sibling hosts sharing an NFS `$HOME`.
+                    continue
+                raw_created_at = payload.get("created_at")
+                if (
+                    isinstance(raw_created_at, int | float)
+                    and not isinstance(raw_created_at, bool)
+                    and (now - float(raw_created_at)) < startup_grace_seconds
+                ):
+                    continue
+                owner_pid = payload.get("pid")
+                owner_proc_ct = payload.get("process_created_at")
+                if isinstance(owner_pid, int) and not isinstance(owner_pid, bool) and owner_pid > 1:
+                    is_live_owner = False
+                    with suppress(psutil.Error):
+                        owner_proc = psutil.Process(owner_pid)
+                        if owner_proc.is_running() and owner_proc.status() != psutil.STATUS_ZOMBIE:
+                            if isinstance(owner_proc_ct, int | float) and not isinstance(
+                                owner_proc_ct, bool
+                            ):
+                                is_live_owner = (
+                                    abs(process_create_time(owner_proc) - float(owner_proc_ct))
+                                    <= 1.0
+                                )
+                            else:
+                                is_live_owner = True
+                    if is_live_owner:
+                        continue
+                raw_session_dir = payload.get("session_dir")
                 if (
                     isinstance(raw_session_dir, str)
                     and raw_session_dir.strip()
@@ -892,12 +950,17 @@ class BaseWorkflow(ABC):
 
     async def _close_playwright_mcp(self) -> None:
         """Deterministically reap this workflow's owned shared Playwright MCP server tree."""
+        from forersi.agent_runtimes.tools.playwright_mcp import unbind_playwright_mcp_server
+
         if not self._owns_playwright_mcp or self.playwright_mcp is None:
             return
-        close_task = asyncio.create_task(self.playwright_mcp.close())
-        caught_cancel = await drain_tasks_uncancelled((close_task,), cancel=False)
-        if caught_cancel:
-            raise asyncio.CancelledError
+        try:
+            close_task = asyncio.create_task(self.playwright_mcp.close())
+            caught_cancel = await drain_tasks_uncancelled((close_task,), cancel=False)
+            if caught_cancel:
+                raise asyncio.CancelledError
+        finally:
+            unbind_playwright_mcp_server(self.tool_mcp_host)
 
     async def run(self, workspace_id: str) -> WorkflowState:
         """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently."""
@@ -1172,11 +1235,16 @@ class BaseWorkflow(ABC):
         )
 
         pool = self._exploration_pool()
+        session_dirs = collect_target_accessible_directories(
+            self.session_directory,
+            pool=pool,
+            exclude_private_eval=True,
+        )
         candidates: list[Path] = [
-            *collect_target_accessible_directories(
-                self.session_directory,
-                pool=pool,
-                exclude_private_eval=True,
+            *(
+                session_dirs
+                if (session_dirs or self.session_directory.is_dir())
+                else (self.session_directory.resolve(),)
             ),
             self.cache_directory.expanduser().resolve(),
         ]

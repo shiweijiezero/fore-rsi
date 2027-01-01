@@ -249,8 +249,8 @@ async def call_terminal_rpc_or_stdin(
         if error.returncode == 2 and "herdr api call" not in combined:
             raise RuntimeError(
                 "The installed ForeRSI terminal executable is outdated and lacks `api call` "
-                "stdin JSON-RPC support. Reinstall ForeRSI "
-                "(`uv tool install --python 3.13 --reinstall -e .`)."
+                "stdin JSON-RPC support. Reinstall ForeRSI (`uv tool install --reinstall forersi`, "
+                "or `uv tool install --python 3.13 --reinstall -e .` from a source checkout)."
             ) from error
         raise
     parsed = json.loads(proc.stdout or "{}")

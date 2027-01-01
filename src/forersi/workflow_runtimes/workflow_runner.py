@@ -679,16 +679,66 @@ class WorkflowRunner:
         cls,
         session_directory: Path,
         record: Mapping[str, object] | None = None,
+        *,
+        allow_untrusted_code: bool = False,
     ) -> type["BaseWorkflow"]:
-        """Resolve the concrete `BaseWorkflow` subclass recorded for `session_directory`."""
+        """Resolve the concrete `BaseWorkflow` subclass recorded for `session_directory`.
+
+        When `allow_untrusted_code=False` (default for stop, delete, and read-only inspection),
+        resolves built-in or installed entry-point workflows first (falling back to built-in
+        family bases like `task-default` / `rsi-default` for evolved names) and never executes
+        untrusted `.py` files from inside `<session>`.
+        """
+        from importlib.metadata import entry_points
+
         from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-        from forersi.workflow_runtimes.loader import load_workflow_class
+        from forersi.workflow_runtimes.loader import (
+            WORKFLOW_ENTRY_POINT_GROUP,
+            discover_builtin_workflows,
+            load_workflow_class,
+        )
 
         effective_record = record
         if effective_record is None:
             with suppress(OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
                 effective_record = cls.read_workflow_session(session_directory)
         workflow_name = cls.infer_saved_workflow_name(session_directory, effective_record)
+        builtins = discover_builtin_workflows()
+        plugin_names = {item.name for item in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP)}
+        trusted_names = set(builtins) | plugin_names
+
+        if not allow_untrusted_code:
+            safe_candidates: list[str] = []
+            if workflow_name in trusted_names:
+                safe_candidates.append(workflow_name)
+            else:
+                norm_name = workflow_name.strip().lower()
+                for prefix, fallback_builtin in (
+                    ("task-", "task-default"),
+                    ("rsi-", "rsi-default"),
+                    ("forersi-maintain", "forersi-maintain"),
+                    ("sidecar-checker", "sidecar-checker"),
+                    ("sidecar-watchdog", "sidecar-watchdog"),
+                    ("sidecar-knowledge-live", "sidecar-knowledge-live"),
+                    ("sidecar-knowledge-distill", "sidecar-knowledge-distill"),
+                    ("sidecar-knowledge-survey", "sidecar-knowledge-survey"),
+                ):
+                    if norm_name.startswith(prefix) and fallback_builtin in trusted_names:
+                        safe_candidates.append(fallback_builtin)
+                        break
+            for candidate_name in dict.fromkeys(safe_candidates):
+                with suppress(
+                    ImportError,
+                    AttributeError,
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    RuntimeError,
+                    SyntaxError,
+                ):
+                    return load_workflow_class(candidate_name)
+            return BaseWorkflow
+
         raw_spec = str(
             (effective_record.get("workflow_spec") if isinstance(effective_record, Mapping) else "")
             or workflow_name
