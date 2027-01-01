@@ -830,7 +830,7 @@ pub(super) fn render_progress_shortcuts(
         hits,
         row,
         pane,
-        root_dir.as_deref(),
+        root_dir,
         state.endpoints.len() > 1,
         state.active_endpoint_id,
     );

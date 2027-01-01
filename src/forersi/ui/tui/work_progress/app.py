@@ -12,6 +12,7 @@ import subprocess
 import time
 from collections.abc import Coroutine, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -1774,10 +1775,88 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_task_stop = root_stop
         self.root_stopping_mode = root_stopping
         self.root_pause_diag = root_diag
-        self.pause_alerts = alerts
+        self.pause_alerts = replace(
+            self.pause_alerts,
+            global_alert_target=alerts.global_alert_target,
+            child_target=alerts.child_target,
+        )
         if self.is_root_view:
             self.view_state = root_vs
-        await self.sync_sidebar_resume_metadata()
+        stopping = (
+            self.stopping_mode
+            if self.stopping_mode is not None
+            else (root_stopping if root_state == WorkflowState.RUNNING else None)
+        )
+        ws = format_sidebar_workflow_status(
+            workflow_state=root_state,
+            task_stop=root_stop,
+            stopping_mode=stopping,
+            pause_diagnostic=root_diag,
+        )
+        root_live = (
+            root_state in (None, WorkflowState.RUNNING)
+            and root_stop is None
+            and self.root_ssh_disconnect_error is None
+            and stopping is None
+        )
+        attn = resolve_sidebar_budget_attention(
+            root_diag=root_diag,
+            child_diag=alerts.child_target.diagnostic if alerts.child_target is not None else None,
+            quota_notices=self.team_snapshot.quota_notices
+            if (self.is_root_view and root_live)
+            else (),
+            oauth_pools=self.team_snapshot.oauth_pools if (self.is_root_view and root_live) else (),
+        )
+        can_resume = (
+            stopping is None
+            and not self.resuming_session
+            and (
+                (
+                    root_state == WorkflowState.RUNNING
+                    and root_stop is not None
+                    and root_stop.is_budget_limit
+                )
+                or root_state
+                in {
+                    WorkflowState.STOPPED,
+                    WorkflowState.COMPLETED,
+                    WorkflowState.FAILED,
+                    WorkflowState.INTERRUPTED,
+                }
+            )
+        )
+        can_pause = stopping is None and root_state == WorkflowState.RUNNING and root_stop is None
+        can_finish = (
+            stopping is None
+            and not self.resuming_session
+            and (root_stop is None or root_stop.is_budget_limit)
+            and root_state
+            in {
+                WorkflowState.RUNNING,
+                WorkflowState.STOPPED,
+                WorkflowState.FAILED,
+                WorkflowState.INTERRUPTED,
+            }
+        )
+        viewed_inner = await asyncio.to_thread(
+            resolve_viewed_inner_session_name,
+            root_dir,
+            self.session_directory,
+            inners,
+        )
+        self.published_sidebar_digest = await sync_terminal_sidebar_model(
+            root_dir,
+            can_resume=can_resume,
+            can_pause=can_pause,
+            can_finish=can_finish,
+            workflow_status=ws,
+            budget_attention=attn,
+            alert_target=alerts.global_alert_target,
+            viewed_inner=viewed_inner,
+            inner_sessions=inners,
+            view_state=root_vs,
+            prior_digest=self.published_sidebar_digest,
+        )
 
     async def watch_sidebar_view_request(self) -> None:
         req = self.root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / ".view-request"
