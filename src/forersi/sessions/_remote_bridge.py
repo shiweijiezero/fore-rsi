@@ -59,7 +59,9 @@ __all__ = [
     "bridge_bundle_filename",
     "bridge_package_version",
     "cli_main",
+    "extract_operator_intent_appended_bytes",
     "extract_operator_intent_update",
+    "merge_operator_intent_bytes",
     "resolve_workflow_record_python",
     "run_remote_bridge",
     "sample_host_resources",
@@ -145,6 +147,7 @@ _EXCLUDED_FILES = frozenset(
         ".host-location.json",
         ".operator-pause.json",
         ".resume-request",
+        ".ssh-acked-cmd-ids.json",
         ".stop-request",
         ".viewer.lock",
         ".view-request",
@@ -337,26 +340,38 @@ def run_remote_bridge(encoded_argument: str | None = None) -> None:
         wake_delta.set()
 
     def _control_worker() -> None:
+        acked_cmd_ids_cache: set[str] = set()
         while (msg := cmd_queue.get()) is not None:
             cmd_name = str(msg.get("cmd") or "")
-            cmd_id = msg.get("cmd_id")
+            raw_cmd_id = msg.get("cmd_id")
+            cmd_id = (
+                raw_cmd_id.strip() if isinstance(raw_cmd_id, str) and raw_cmd_id.strip() else ""
+            )
             scope = str(msg.get("subworkflow") or "")
             cmd_err: str | None = None
+            deduplicated = False
             try:
-                if cmd_name == "resume_request" and scope in failed_revision_scopes:
-                    raise RuntimeError(
-                        "Halted resume_request because preceding push_task_revision failed."
-                    )
-                _handle_control_command(msg, session_dir, session_name)
-                if cmd_name == "push_task_revision":
-                    failed_revision_scopes.discard(scope)
+                if cmd_id and _is_acked_cmd_id(session_dir, cmd_id, acked_cmd_ids_cache):
+                    deduplicated = True
+                else:
+                    if cmd_name == "resume_request" and scope in failed_revision_scopes:
+                        raise RuntimeError(
+                            "Halted resume_request because preceding push_task_revision failed."
+                        )
+                    _handle_control_command(msg, session_dir, session_name)
+                    if cmd_name == "push_task_revision":
+                        failed_revision_scopes.discard(scope)
+                    if cmd_id:
+                        _record_acked_cmd_id(session_dir, cmd_id, acked_cmd_ids_cache)
             except Exception as error:
                 cmd_err = str(error) or f"Remote {cmd_name} failed."
                 if cmd_name == "push_task_revision":
                     failed_revision_scopes.add(scope)
             ack: dict[str, object] = {"type": "ack", "cmd": cmd_name}
-            if isinstance(cmd_id, str) and cmd_id:
+            if cmd_id:
                 ack["cmd_id"] = cmd_id
+            if deduplicated:
+                ack["deduplicated"] = True
             if cmd_err is not None:
                 ack["error"] = cmd_err
             _emit_frame(ack)
@@ -706,7 +721,7 @@ def _handle_control_command(
         with suppress(OSError):
             stop_file.unlink(missing_ok=True)
     elif kind == "update_workflow_preferences" and rec_file.is_file():
-        _apply_workflow_preferences(target_name, target_dir, rec_file, msg)
+        _apply_workflow_preferences(target_dir, rec_file, msg)
     elif kind == "set_operator_pause":
         op_path = _operator_pause_state_path(target_dir)
         if isinstance(raw_b64 := msg.get("content_b64"), str) and raw_b64:
@@ -716,11 +731,21 @@ def _handle_control_command(
                 op_path.unlink(missing_ok=True)
     elif kind == "set_operator_intent":
         if isinstance(raw_b64 := msg.get("content_b64"), str) and raw_b64:
+            raw_base_sha = msg.get("base_sha256")
+            base_sha = raw_base_sha if isinstance(raw_base_sha, str) else None
+            raw_appended_b64 = msg.get("appended_b64")
+            appended_bytes = (
+                base64.b64decode(raw_appended_b64)
+                if isinstance(raw_appended_b64, str) and raw_appended_b64
+                else None
+            )
             _apply_remote_operator_intent(
                 target_dir,
                 base64.b64decode(raw_b64),
                 source=str(msg.get("source") or "").strip(),
                 summary=str(msg.get("summary") or "").strip(),
+                base_sha256=base_sha,
+                appended_bytes=appended_bytes,
             )
     elif kind == "account_control" and (payload_b64 := str(msg.get("payload_b64") or "").strip()):
         with _ACCOUNT_SNAPSHOT_LOCK:
@@ -746,16 +771,13 @@ def _handle_control_command(
 
 
 def _apply_workflow_preferences(
-    session_name: str, session_dir: Path, rec_file: Path, msg: Mapping[str, object]
+    session_dir: Path, rec_file: Path, msg: Mapping[str, object]
 ) -> None:
-    _ = session_name
     raw_harness, has_model, raw_model = (
         msg.get("harness"),
         "entry_model" in msg,
         msg.get("entry_model"),
     )
-    parsed: dict[str, object] = {}
-    eff_state = ""
     with exclusive_file_lock(rec_file.with_name(".workflow.json.lock")):
         prior_stat = None
         with suppress(OSError):
@@ -787,6 +809,51 @@ def _apply_workflow_preferences(
                     with suppress(OSError):
                         os.utime(rec_file, ns=(prior_stat.st_atime_ns, prior_stat.st_mtime_ns))
 
+_MAX_ACKED_CMD_IDS = 512
+
+
+def _acked_cmd_ids_path(session_dir: Path) -> Path:
+    return session_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".ssh-acked-cmd-ids.json"
+
+
+def _load_acked_cmd_ids_unlocked(path: Path) -> list[str]:
+    if not path.is_file():
+        return []
+    raw = read_json_object(path)
+    if not isinstance(raw, Mapping):
+        return []
+    entries = raw.get("cmd_ids")
+    if not isinstance(entries, list):
+        return []
+    return [item for item in entries if isinstance(item, str) and item]
+
+
+def _is_acked_cmd_id(session_dir: Path, cmd_id: str, cache: set[str]) -> bool:
+    if cmd_id in cache:
+        return True
+    path = _acked_cmd_ids_path(session_dir)
+    if not path.is_file():
+        return False
+    with suppress(OSError, TimeoutError), exclusive_file_lock(path.with_suffix(".lock")):
+        ids = _load_acked_cmd_ids_unlocked(path)
+        cache.update(ids)
+        return cmd_id in cache
+    return False
+
+
+def _record_acked_cmd_id(session_dir: Path, cmd_id: str, cache: set[str]) -> None:
+    cache.add(cmd_id)
+    path = _acked_cmd_ids_path(session_dir)
+    with suppress(OSError, TimeoutError), exclusive_file_lock(path.with_suffix(".lock")):
+        ids = _load_acked_cmd_ids_unlocked(path)
+        if cmd_id not in ids:
+            ids.append(cmd_id)
+        if len(ids) > _MAX_ACKED_CMD_IDS:
+            ids = ids[-_MAX_ACKED_CMD_IDS:]
+        write_private_bytes(
+            path,
+            (json.dumps({"cmd_ids": ids}, separators=(",", ":")) + "\n").encode("utf-8"),
+        )
 
 # ------------------------------------------------------------------
 # Delta scanning, SQLite data_version gating, and external transcripts
@@ -1552,7 +1619,12 @@ def _read_syncable_bytes(full: Path, parts: Sequence[str], size: int) -> bytes |
     if _is_workflow_record_parts(parts):
         if (raw_rec := read_json_object(full)) is None:
             return None
-        reconciled, _, _ = _reconcile_record(raw_rec, session_directory=full.parent.parent)
+        session_dir = full.parent.parent
+        reconciled, _, _ = _reconcile_record(raw_rec, session_directory=session_dir)
+        reconciled["remote_session_directory"] = str(session_dir)
+        reconciled["remote_python_executable"] = resolve_workflow_record_python(
+            reconciled, session_directory=session_dir
+        )
         return (json.dumps(reconciled, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     if parts[-1] == "workflow.log" and size > WORKFLOW_LOG_TAIL_BYTE_CAP:
         with suppress(OSError), full.open("rb") as fh:
@@ -1947,26 +2019,145 @@ def extract_operator_intent_update(
     return "Operator intent update (TUI)", ""
 
 
+def _split_intent_raw_blocks(text: str) -> list[str]:
+    return [chunk.strip() for chunk in _INTENT_BLOCK_RE.split(text) if chunk.strip()]
+
+
+def _intent_block_signature(block: str) -> str:
+    return " ".join(block.split())
+
+
+def extract_operator_intent_appended_bytes(
+    previous_bytes: bytes | None, current_bytes: bytes
+) -> bytes | None:
+    """Return newly appended `operator_intent.md` bytes/sections relative to `previous_bytes`, if any."""
+    if not current_bytes or current_bytes == previous_bytes:
+        return None
+    if not previous_bytes:
+        return current_bytes
+    if current_bytes.startswith(previous_bytes):
+        tail = current_bytes[len(previous_bytes) :]
+        return tail if tail.strip() else None
+    prev_text = previous_bytes.decode("utf-8", errors="replace")
+    cur_text = current_bytes.decode("utf-8", errors="replace")
+    prev_sigs = {_intent_block_signature(b) for b in _split_intent_raw_blocks(prev_text)}
+    added_blocks = [
+        block
+        for block in _split_intent_raw_blocks(cur_text)
+        if _INTENT_HEADING_RE.match(block.partition("\n")[0].strip()) is not None
+        and _intent_block_signature(block) not in prev_sigs
+    ]
+    if not added_blocks:
+        return None
+    return ("\n\n".join(added_blocks) + "\n").encode("utf-8")
+
+
+def _append_missing_intent_blocks(base_bytes: bytes, addition_bytes: bytes) -> bytes:
+    """Append `addition_bytes` onto `base_bytes` without duplicating existing blocks."""
+    base_text = base_bytes.decode("utf-8", errors="replace")
+    add_text = addition_bytes.decode("utf-8", errors="replace").strip()
+    if not add_text:
+        return base_bytes
+    existing_sigs = {_intent_block_signature(b) for b in _split_intent_raw_blocks(base_text)}
+    add_blocks = _split_intent_raw_blocks(add_text)
+    if add_blocks and all(
+        _INTENT_HEADING_RE.match(b.partition("\n")[0].strip()) is not None for b in add_blocks
+    ):
+        missing = [b for b in add_blocks if _intent_block_signature(b) not in existing_sigs]
+        if not missing:
+            return base_bytes
+        merged_tail = "\n\n".join(missing)
+    else:
+        if _intent_block_signature(add_text) in _intent_block_signature(base_text):
+            return base_bytes
+        merged_tail = add_text
+    if not base_text.strip():
+        return (merged_tail + "\n").encode("utf-8")
+    return f"{base_text.rstrip()}\n\n{merged_tail}\n".encode()
+
+
+def merge_operator_intent_bytes(
+    base_bytes: bytes | None, local_bytes: bytes, remote_bytes: bytes
+) -> bytes:
+    """Merge concurrent `operator_intent.md` edits without blindly overwriting either side."""
+    if local_bytes == remote_bytes:
+        return remote_bytes
+    if base_bytes == remote_bytes:
+        return local_bytes
+    if base_bytes == local_bytes:
+        return remote_bytes
+    appended = extract_operator_intent_appended_bytes(base_bytes, local_bytes)
+    if appended:
+        return _append_missing_intent_blocks(remote_bytes, appended)
+    # Non-additive local divergence while remote also changed: preserve remote content and
+    # retain any local `## [...]` entries that remote does not yet have.
+    remote_sigs = {
+        _intent_block_signature(b)
+        for b in _split_intent_raw_blocks(remote_bytes.decode("utf-8", errors="replace"))
+    }
+    extra_local = [
+        block
+        for block in _split_intent_raw_blocks(local_bytes.decode("utf-8", errors="replace"))
+        if _INTENT_HEADING_RE.match(block.partition("\n")[0].strip()) is not None
+        and _intent_block_signature(block) not in remote_sigs
+    ]
+    if extra_local:
+        return _append_missing_intent_blocks(
+            remote_bytes, ("\n\n".join(extra_local) + "\n").encode("utf-8")
+        )
+    return remote_bytes
+
+
 def _apply_remote_operator_intent(
-    target_dir: Path, incoming: bytes, *, source: str = "", summary: str = ""
+    target_dir: Path,
+    incoming: bytes,
+    *,
+    source: str = "",
+    summary: str = "",
+    base_sha256: str | None = None,
+    appended_bytes: bytes | None = None,
 ) -> None:
-    """Persist `operator_intent.md`, bump revision state, and enqueue a remote `intent_notice`."""
+    """Persist `operator_intent.md` safely (CAS + additive merge), bump revision, and enqueue notice."""
     intent_path = target_dir / "operator_intent.md"
-    prev_bytes = intent_path.read_bytes() if intent_path.is_file() else None
-    if prev_bytes == incoming:
-        return
-    write_private_bytes(intent_path, incoming)
+    lock_path = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".operator-intent.lock"
+    with exclusive_file_lock(lock_path):
+        prev_bytes = intent_path.read_bytes() if intent_path.is_file() else None
+        if prev_bytes == incoming:
+            return
+        current_sha = hashlib.sha256(prev_bytes).hexdigest() if prev_bytes is not None else ""
+        if base_sha256 is not None and base_sha256 != current_sha and prev_bytes is not None:
+            # Remote `operator_intent.md` changed concurrently since the client's synced baseline:
+            # never blindly overwrite the newer remote file.
+            if appended_bytes:
+                merged = _append_missing_intent_blocks(prev_bytes, appended_bytes)
+            elif summary:
+                stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+                heading_source = source or "Operator intent update (TUI)"
+                block = f"## [{stamp}] {heading_source}\n\n### User request\n{summary}\n".encode()
+                merged = _append_missing_intent_blocks(prev_bytes, block)
+            else:
+                raise RuntimeError(
+                    "operator_intent.md changed on remote; refusing blind overwrite of newer version."
+                )
+            if merged == prev_bytes:
+                return
+            final_bytes = merged
+        else:
+            final_bytes = incoming
+        write_private_bytes(intent_path, final_bytes)
 
-    rev_path = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".operator-intent-revision.json"
-    raw_rev = (read_json_object(rev_path) or {}).get("revision")
-    cur_rev = (
-        raw_rev
-        if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0
-        else 0
-    )
-    write_private_bytes(rev_path, (json.dumps({"revision": cur_rev + 1}) + "\n").encode("utf-8"))
+        rev_path = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".operator-intent-revision.json"
+        raw_rev = (read_json_object(rev_path) or {}).get("revision")
+        cur_rev = (
+            raw_rev
+            if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0
+            else 0
+        )
+        write_private_bytes(
+            rev_path, (json.dumps({"revision": cur_rev + 1}) + "\n").encode("utf-8")
+        )
 
-    derived_source, derived_summary = extract_operator_intent_update(prev_bytes, incoming)
+    derived_source, derived_summary = extract_operator_intent_update(prev_bytes, final_bytes)
     queue_path = (
         target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "coordinator_events.jsonl"
     )

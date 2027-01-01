@@ -26,6 +26,8 @@ cli_params! {
     pub struct AgentSendKeysParams => AgentSendKeysProjection {
         pub target: String => Field::new(String::new()).input(bindings::target()),
         pub keys: Vec<String> => Field::new(Vec::new()).input(bindings::keys()),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub key_delay_ms: Option<u64> => Field::new(None),
     }
 }
 

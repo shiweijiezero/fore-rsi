@@ -443,6 +443,21 @@ impl TerminalRuntime {
         self.0.try_send_bytes(bytes)
     }
 
+    pub fn try_send_priority_bytes(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.0.try_send_priority_bytes(bytes)
+    }
+
+    pub fn queue_key_sequence(
+        &self,
+        steps: Vec<(Bytes, std::time::Duration)>,
+        on_complete: Option<Box<dyn FnOnce(std::io::Result<()>) + Send + 'static>>,
+    ) -> std::io::Result<Option<std::sync::mpsc::Receiver<std::io::Result<()>>>> {
+        self.0.queue_key_sequence(steps, on_complete)
+    }
+
     pub(crate) fn validate_input_submission(&self, bytes: &[u8]) -> std::io::Result<()> {
         self.0.validate_input_submission(bytes)
     }
@@ -460,6 +475,10 @@ impl TerminalRuntime {
 
     pub fn try_send_paste(&self, text: String) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         self.0.try_send_paste(text)
+    }
+
+    pub fn encode_paste_payload(&self, text: &str) -> Bytes {
+        self.0.encode_paste_payload(text)
     }
 
     pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {

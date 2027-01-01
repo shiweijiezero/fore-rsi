@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import uuid
 import zipfile
 import zlib
 from collections import OrderedDict, defaultdict
@@ -48,7 +49,9 @@ from forersi.sessions._remote_bridge import (
     REMOTE_PROTOCOL_PREFIX,
     bridge_bundle_filename,
     bridge_package_version,
+    extract_operator_intent_appended_bytes,
     extract_operator_intent_update,
+    merge_operator_intent_bytes,
 )
 from forersi.sessions.host import MAX_HYDRATED_MEMBER_PANES
 from forersi.sessions.location import (
@@ -249,10 +252,10 @@ class RemoteSessionMirror:
         self._mirrored_append_offsets: dict[str, int] = {}
         self._resync_required = False
         self._has_synced_once = False
-        self._next_cmd_seq = 1
         self._inflight_commands: OrderedDict[str, tuple[dict[str, object], Callable[[], None]]] = (
             OrderedDict()
         )
+        self._pending_cmd_ids: dict[tuple[tuple[str, object], ...], str] = {}
         self._rejected_command_fingerprints: set[tuple[tuple[str, object], ...]] = set()
         self._pending_reconnect_commands: list[tuple[dict[str, object], Callable[[], None]]] = []
         self.pane_sync_task: asyncio.Task[None] | None = None
@@ -457,6 +460,7 @@ class RemoteSessionMirror:
         initial_paths = self.pending_initial_paths
         self.pending_initial_paths = None
 
+        prior_synced_operator_intent = dict(self.synced_operator_intent)
         if completed_initial:
             if self._has_synced_once:
                 self._capture_unsent_reconnect_commands()
@@ -468,6 +472,7 @@ class RemoteSessionMirror:
             self.synced_operator_pause.clear()
             self.synced_operator_intent.clear()
 
+        merged_remote_intent_baselines: dict[str, bytes] = {}
         changed_paths: set[str] = set()
         touched_roots: set[Path] = {self.mirror_directory} if completed_initial else set()
         for rel in staged_removed:
@@ -514,8 +519,30 @@ class RemoteSessionMirror:
                         if task_fname == TASK_STOP_FILENAME
                         else None
                     )
-                write_private_bytes(target, raw_bytes)
-                self._mirrored_append_offsets[rel] = len(raw_bytes)
+                if (intent_scope := _operator_intent_scope_for_rel(rel)) is not None:
+                    cur_local = _read_local_operator_intent_bytes(target.parent)
+                    has_prior_baseline = intent_scope in prior_synced_operator_intent
+                    prior_base = prior_synced_operator_intent.get(intent_scope)
+                    if (
+                        has_prior_baseline
+                        and cur_local is not None
+                        and cur_local != raw_bytes
+                        and cur_local != prior_base
+                    ):
+                        merged_bytes = merge_operator_intent_bytes(
+                            prior_base,
+                            cur_local,
+                            raw_bytes,
+                        )
+                        write_private_bytes(target, merged_bytes)
+                        merged_remote_intent_baselines[intent_scope] = raw_bytes
+                        self._mirrored_append_offsets[rel] = len(merged_bytes)
+                    else:
+                        write_private_bytes(target, raw_bytes)
+                        self._mirrored_append_offsets[rel] = len(raw_bytes)
+                else:
+                    write_private_bytes(target, raw_bytes)
+                    self._mirrored_append_offsets[rel] = len(raw_bytes)
             changed_paths.add(rel)
 
         for rel, blob in staged_appends:
@@ -624,7 +651,13 @@ class RemoteSessionMirror:
             ):
                 self.synced_operator_pause[scope] = _read_local_operator_pause_bytes(target_root)
             intent_rel = f"{prefix}operator_intent.md"
-            if completed_initial and initial_paths is not None and intent_rel not in initial_paths:
+            if scope in merged_remote_intent_baselines:
+                # Preserve remote's actual state as the synced baseline so the locally merged
+                # edits push cleanly on the next `forward_local_controls` cycle.
+                self.synced_operator_intent[scope] = merged_remote_intent_baselines[scope]
+            elif (
+                completed_initial and initial_paths is not None and intent_rel not in initial_paths
+            ):
                 # Remote does not yet have `operator_intent.md`; keep any locally staged file
                 # and mark synced baseline as `None` so `forward_local_controls` pushes it next.
                 self.synced_operator_intent[scope] = None
@@ -749,6 +782,13 @@ class RemoteSessionMirror:
                         prev_intent,
                         cur_intent,
                     )
+                    appended_bytes = extract_operator_intent_appended_bytes(
+                        prev_intent,
+                        cur_intent,
+                    )
+                    base_sha256 = (
+                        hashlib.sha256(prev_intent).hexdigest() if prev_intent is not None else ""
+                    )
 
                     def _commit_op_intent(
                         target_scope: str = scope,
@@ -760,7 +800,12 @@ class RemoteSessionMirror:
                         "cmd": "set_operator_intent",
                         "subworkflow": scope,
                         "content_b64": base64.b64encode(cur_intent).decode("ascii"),
+                        "base_sha256": base_sha256,
                     }
+                    if appended_bytes:
+                        intent_cmd["appended_b64"] = base64.b64encode(appended_bytes).decode(
+                            "ascii"
+                        )
                     if intent_summary:
                         intent_cmd["source"] = intent_source
                         intent_cmd["summary"] = intent_summary
@@ -874,7 +919,7 @@ class RemoteSessionMirror:
         return tuple(sorted((k, v) for k, v in command.items() if k != "cmd_id"))
 
     async def forward_local_controls(self) -> None:
-        """Forward local task revisions, `stop.json` clears, and preferences with `cmd_id` ack receipts."""
+        """Forward local task revisions, `stop.json` clears, and preferences with stable UUID `cmd_id` acks."""
         if (
             self.batch_in_progress
             or self.process is None
@@ -891,8 +936,11 @@ class RemoteSessionMirror:
             if fp in inflight_fingerprints or fp in self._rejected_command_fingerprints:
                 self._pending_reconnect_commands.pop(0)
                 continue
-            cmd_id = f"c{self._next_cmd_seq}"
-            self._next_cmd_seq += 1
+            existing_id = queued_cmd.get("cmd_id")
+            if isinstance(existing_id, str) and existing_id.strip():
+                cmd_id = self._pending_cmd_ids.setdefault(fp, existing_id.strip())
+            else:
+                cmd_id = self._pending_cmd_ids.setdefault(fp, uuid.uuid4().hex)
             wire_cmd = {**queued_cmd, "cmd_id": cmd_id}
             await self.send_command(wire_cmd)
             self._inflight_commands[cmd_id] = (wire_cmd, queued_commit)
@@ -903,8 +951,7 @@ class RemoteSessionMirror:
             fp = self._command_fingerprint(command)
             if fp in inflight_fingerprints or fp in self._rejected_command_fingerprints:
                 continue
-            cmd_id = f"c{self._next_cmd_seq}"
-            self._next_cmd_seq += 1
+            cmd_id = self._pending_cmd_ids.setdefault(fp, uuid.uuid4().hex)
             wire_cmd = {**command, "cmd_id": cmd_id}
             await self.send_command(wire_cmd)
             self._inflight_commands[cmd_id] = (wire_cmd, commit)
@@ -1277,6 +1324,8 @@ class RemoteSessionMirror:
         if raw_error is not None and (error_text := str(raw_error).strip()):
             cmd_name = str(frame.get("cmd") or "control").strip() or "control"
             if entry is not None:
+                fp = self._command_fingerprint(entry[0])
+                self._pending_cmd_ids.pop(fp, None)
                 if cmd_name in (
                     "stop_request",
                     "resume_request",
@@ -1290,13 +1339,15 @@ class RemoteSessionMirror:
                 else:
                     # Suppress tight retries of rejected state-diff payloads until local state
                     # changes (producing a new fingerprint) or reconnect resets the session.
-                    self._rejected_command_fingerprints.add(self._command_fingerprint(entry[0]))
+                    self._rejected_command_fingerprints.add(fp)
             detail = f"Remote {cmd_name} failed: {error_text}"
             logger.warning("Remote SSH control command failed ({}): {}", self.ssh_target, detail)
             self._record_ssh_disconnect_notice(detail, generic=False)
         else:
             if entry is not None:
-                self._rejected_command_fingerprints.discard(self._command_fingerprint(entry[0]))
+                fp = self._command_fingerprint(entry[0])
+                self._pending_cmd_ids.pop(fp, None)
+                self._rejected_command_fingerprints.discard(fp)
                 with suppress(OSError):
                     entry[1]()
             with suppress(OSError):
@@ -1391,6 +1442,7 @@ class RemoteSessionMirror:
         """Close the persistent SSH stdio connection without stopping the remote workflow."""
         self._closing = True
         self._pending_reconnect_commands.clear()
+        self._pending_cmd_ids.clear()
         self._rejected_command_fingerprints.clear()
         self._ssh_error_marker.unlink(missing_ok=True)
         await self._reset_failed_handshake()
@@ -1913,6 +1965,33 @@ def _read_local_workflow_preferences(
                 else None
             )
     return (harness, entry_model)
+def _operator_intent_scope_for_rel(relative_string: str) -> str | None:
+    """Return workflow scope for a mirrored `operator_intent.md` key, or `None` for other files."""
+    if relative_string == "operator_intent.md":
+        return ""
+    if relative_string.startswith(INNER_MIRROR_PREFIX):
+        inner_rest = relative_string[len(INNER_MIRROR_PREFIX) :]
+        inner_name, sep, inner_rel = inner_rest.partition("/")
+        if not sep or not inner_name:
+            return None
+        if inner_rel == "operator_intent.md":
+            return f"{INNER_MIRROR_PREFIX}{inner_name}"
+        parts = Path(inner_rel).parts
+        if (
+            len(parts) == 3
+            and parts[0] == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+            and parts[2] == "operator_intent.md"
+        ):
+            return f"{INNER_MIRROR_PREFIX}{inner_name}/subworkflows/{parts[1]}"
+        return None
+    parts = Path(relative_string).parts
+    if (
+        len(parts) == 3
+        and parts[0] == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        and parts[2] == "operator_intent.md"
+    ):
+        return parts[1]
+    return None
 
 
 def _operator_pause_target_root(root_dir: Path, local_rel: str) -> Path | None:

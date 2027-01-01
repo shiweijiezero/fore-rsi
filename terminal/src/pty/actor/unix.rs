@@ -10,13 +10,15 @@ use bytes::Bytes;
 use tokio::sync::mpsc::{self, error::TryRecvError as DataTryRecvError};
 use tracing::{debug, warn};
 
+use super::{is_preempt_control_bytes, MAX_PTY_INPUT_BYTES};
 use crate::pty::fd;
 
 const ACTOR_COMMAND_BUFFER: usize = 1024;
 const MAX_TERMINAL_RESPONSES: usize = 4096;
 const MAX_TERMINAL_RESPONSE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 const MAX_PENDING_WRITES: usize = 4096;
-const MAX_PENDING_WRITE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+const MAX_PENDING_WRITE_BYTES: usize = MAX_PTY_INPUT_BYTES;
+const MAX_PRIORITY_WRITES: usize = 256;
 const SUBMISSION_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +111,7 @@ enum PtyIoDataCommand {
 }
 
 enum PtyIoControlCommand {
+    WritePriorityInput(Bytes),
     ForegroundProcessGroup(std_mpsc::Sender<Option<u32>>),
     Shutdown,
 }
@@ -134,10 +137,41 @@ impl PtyIoActorHandle {
         self.input_guard.validate(bytes)
     }
 
+    pub(crate) fn try_write_priority_user_input(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        let user_writes = self
+            .user_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !user_writes.accepting {
+            return Err(mpsc::error::TrySendError::Closed(bytes));
+        }
+        match self
+            .control_tx
+            .send(PtyIoControlCommand::WritePriorityInput(bytes))
+        {
+            Ok(()) => {
+                self.wake_actor();
+                Ok(())
+            }
+            Err(std_mpsc::SendError(PtyIoControlCommand::WritePriorityInput(bytes))) => {
+                Err(mpsc::error::TrySendError::Closed(bytes))
+            }
+            Err(std_mpsc::SendError(_)) => {
+                unreachable!("priority send returned another command")
+            }
+        }
+    }
+
     pub(crate) fn try_write_user_input(
         &self,
         bytes: Bytes,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        if is_preempt_control_bytes(&bytes) {
+            return self.try_write_priority_user_input(bytes);
+        }
         let user_writes = self
             .user_writes
             .lock()
@@ -174,6 +208,12 @@ impl PtyIoActorHandle {
         enter: Bytes,
         delay: Duration,
     ) -> std::io::Result<std_mpsc::Receiver<std::io::Result<()>>> {
+        if text.len().saturating_add(enter.len()) > MAX_PTY_INPUT_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("input submission exceeds {MAX_PTY_INPUT_BYTES}-byte PTY write limit"),
+            ));
+        }
         let user_writes = self
             .user_writes
             .lock()
@@ -379,6 +419,7 @@ struct ActiveSubmission {
 struct PendingWrite {
     bytes: Bytes,
     boundary: Option<SubmissionBoundary>,
+    priority: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +435,43 @@ enum SubmissionPhase {
 }
 
 impl PtyIoActorRunner {
+    fn enqueue_priority_write(&mut self, bytes: Bytes) {
+        if bytes.is_empty() {
+            return;
+        }
+        let queued_priority = self
+            .pending_writes
+            .iter()
+            .take_while(|write| write.priority)
+            .count();
+        if queued_priority >= MAX_PRIORITY_WRITES {
+            warn!(
+                pane = self.pane_id,
+                queued_priority,
+                incoming_bytes = bytes.len(),
+                "dropping priority PTY write: priority write queue limit reached"
+            );
+            return;
+        }
+        if queued_priority == 0 && self.current_write_offset > 0 {
+            if let Some(front) = self.pending_writes.front_mut() {
+                let offset = self.current_write_offset.min(front.bytes.len());
+                front.bytes = front.bytes.slice(offset..);
+                self.pending_write_bytes = self.pending_write_bytes.saturating_sub(offset);
+                self.current_write_offset = 0;
+            }
+        }
+        self.pending_write_bytes = self.pending_write_bytes.saturating_add(bytes.len());
+        self.pending_writes.insert(
+            queued_priority,
+            PendingWrite {
+                bytes,
+                boundary: None,
+                priority: true,
+            },
+        );
+    }
+
     fn enqueue_write(&mut self, bytes: Bytes) {
         if bytes.is_empty() {
             return;
@@ -413,6 +491,7 @@ impl PtyIoActorRunner {
         self.pending_writes.push_back(PendingWrite {
             bytes,
             boundary: None,
+            priority: false,
         });
     }
 
@@ -435,6 +514,7 @@ impl PtyIoActorRunner {
         self.pending_writes.push_back(PendingWrite {
             bytes,
             boundary: Some(boundary),
+            priority: false,
         });
         true
     }
@@ -611,6 +691,11 @@ impl PtyIoActorRunner {
 
     fn handle_control_command(&mut self, command: PtyIoControlCommand) -> bool {
         match command {
+            PtyIoControlCommand::WritePriorityInput(bytes) => {
+                if self.state == ActorState::Running {
+                    self.enqueue_priority_write(bytes);
+                }
+            }
             PtyIoControlCommand::ForegroundProcessGroup(reply) => {
                 let result =
                     crate::platform::foreground_process_group_id_for_tty_fd(self.file.as_raw_fd());

@@ -28,6 +28,7 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
 
 __all__ = [
     "DORMANT_JSON_WIRE_BYTE_CAP",
+    "MAX_AGENT_PROMPT_BYTES",
     "MAX_RPC_REQUEST_BYTES",
     "PANE_FOCUS_EVENTS",
     "PANE_FOCUS_SUBSCRIPTIONS",
@@ -71,6 +72,7 @@ _MAX_IDLE_RPC_CONNECTIONS = 8
 _MAX_UNIX_SOCKET_PATH_BYTES = 96
 _SHORT_CLIENT_SOCKET_FILENAME_LEN = 28  # "<16hex>-client.sock"
 _RPC_STREAM_READ_LIMIT_BYTES = 16 * 1024 * 1024
+MAX_AGENT_PROMPT_BYTES = 16 * 1024 * 1024
 MAX_RPC_REQUEST_BYTES = 64 * 1024 * 1024
 DORMANT_JSON_WIRE_BYTE_CAP = 48 * 1024 * 1024
 _OSC_777_FOLD_PREFIX = "\x1b]777;fold;"
@@ -281,6 +283,12 @@ async def submit_terminal_agent_prompt(
     `stdin` on Windows Named Pipes or custom/long socket paths so `text` never enters `execve` or
     `CreateProcess` `argv`.
     """
+    text_bytes = len(text.encode("utf-8", errors="replace"))
+    if text_bytes > MAX_AGENT_PROMPT_BYTES:
+        raise ValueError(
+            f"Terminal agent.prompt text ({text_bytes:,} bytes) exceeds "
+            f"{MAX_AGENT_PROMPT_BYTES:,}-byte PTY input limit."
+        )
     params: dict[str, object] = {"target": target, "text": text}
     if require_idle:
         params["require_idle"] = True
@@ -304,15 +312,19 @@ async def send_terminal_agent_keys(
     *,
     target: str,
     keys: Sequence[str],
+    key_delay_ms: int | None = None,
 ) -> None:
     """Send key sequence `keys` to interactive terminal agent `target` via RPC or CLI fallback."""
     key_list = [str(key) for key in keys]
     if not key_list:
         return
+    rpc_params: dict[str, object] = {"target": target, "keys": key_list}
+    if key_delay_ms is not None and key_delay_ms >= 0:
+        rpc_params["key_delay_ms"] = int(key_delay_ms)
     rpc_result = await call_terminal_rpc(
         session,
         "agent.send_keys",
-        {"target": target, "keys": key_list},
+        rpc_params,
     )
     if rpc_result is not None:
         return

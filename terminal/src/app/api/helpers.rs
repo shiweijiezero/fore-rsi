@@ -26,12 +26,7 @@ pub(in crate::app) fn encode_api_text(
     runtime: &crate::terminal::TerminalRuntime,
     text: &str,
 ) -> Vec<u8> {
-    let bracketed = runtime.bracketed_paste_enabled();
-    if bracketed {
-        format!("\x1b[200~{text}\x1b[201~").into_bytes()
-    } else {
-        text.as_bytes().to_vec()
-    }
+    runtime.encode_paste_payload(text).to_vec()
 }
 
 pub(in crate::app) fn encode_api_keys(

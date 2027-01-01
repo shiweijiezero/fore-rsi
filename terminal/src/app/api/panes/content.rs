@@ -606,6 +606,17 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
+        if params.text.len() > crate::pty::actor::MAX_PTY_INPUT_BYTES {
+            return encode_error(
+                id,
+                "pane_send_failed",
+                format!(
+                    "pane text ({} bytes) exceeds {}-byte PTY input limit",
+                    params.text.len(),
+                    crate::pty::actor::MAX_PTY_INPUT_BYTES
+                ),
+            );
+        }
         if let Err(err) = runtime.try_send_bytes(Bytes::from(params.text)) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }
@@ -631,6 +642,17 @@ impl App {
                     return encode_error(id, "invalid_key", format!("unsupported key {key}"))
                 }
             };
+        if bytes.len() > crate::pty::actor::MAX_PTY_INPUT_BYTES {
+            return encode_error(
+                id,
+                "pane_send_failed",
+                format!(
+                    "pane input ({} bytes) exceeds {}-byte PTY input limit",
+                    bytes.len(),
+                    crate::pty::actor::MAX_PTY_INPUT_BYTES
+                ),
+            );
+        }
         if let Err(err) = runtime.validate_input_submission(&bytes) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }

@@ -296,6 +296,80 @@ pub(crate) fn wait_client_stream_readable(
     Ok(())
 }
 
+pub(crate) fn shutdown_client_stream(stream: &crate::ipc::LocalStream) -> std::io::Result<()> {
+    use std::os::windows::io::AsHandle as _;
+    use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
+
+    let crate::ipc::LocalStream::NamedPipe(pipe) = stream;
+    let disconnected = unsafe { DisconnectNamedPipe(pipe.as_handle().as_raw_handle()) };
+    if disconnected == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) struct ClientStreamReader<'a> {
+    pub(crate) stream: &'a mut crate::ipc::LocalStream,
+    pub(crate) should_quit: &'a std::sync::atomic::AtomicBool,
+    pub(crate) writer_closed: &'a std::sync::atomic::AtomicBool,
+}
+
+impl std::io::Read for ClientStreamReader<'_> {
+    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.should_quit.load(AtomicOrdering::Acquire)
+                || self.writer_closed.load(AtomicOrdering::Acquire)
+            {
+                return Ok(0);
+            }
+            match crate::ipc::poll_local_stream_read_count(self.stream, data)? {
+                crate::ipc::LocalStreamReadCount::Data(count) => return Ok(count),
+                crate::ipc::LocalStreamReadCount::Closed => return Ok(0),
+                crate::ipc::LocalStreamReadCount::Pending => {
+                    wait_client_stream_readable(self.stream, Duration::from_millis(2))?;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn write_client_stream_with_timeout(
+    stream: &mut crate::ipc::LocalStream,
+    mut data: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    use std::io::{self, Write as _};
+
+    const WRITE_CHUNK_BYTES: usize = 512;
+    const POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+    let mut progress = Instant::now();
+    while !data.is_empty() {
+        let chunk = &data[..data.len().min(WRITE_CHUNK_BYTES)];
+        match stream.write(chunk) {
+            Ok(0) => {}
+            Ok(written) => {
+                data = &data[written..];
+                progress = Instant::now();
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+        }
+        if progress.elapsed() >= timeout {
+            let _ = shutdown_client_stream(stream);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "terminal client stopped receiving output",
+            ));
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    Ok(())
+}
+
 pub(super) fn read_terminal_grid_size() -> std::io::Result<(u16, u16)> {
     crossterm::terminal::size()
 }

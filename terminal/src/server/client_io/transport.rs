@@ -41,7 +41,6 @@ const MIN_CLIENT_ROWS: u16 = 1;
 /// and cleanup overhead.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 
-#[cfg(unix)]
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Upper bounds for the reliable control-lane queue so a stalled client cannot
@@ -903,6 +902,13 @@ pub(crate) fn handle_client_handshake(
         stream.set_send_timeout(Some(CLIENT_WRITE_TIMEOUT))?;
         stream.set_nonblocking(true)?;
     }
+    #[cfg(windows)]
+    {
+        // Nonblocking Named Pipe mode lets `herdr-client-writer` bound writes
+        // with `CLIENT_WRITE_TIMEOUT`, while `ClientStreamReader` peeks before
+        // reading so the shared handle does not busy-spin or block indefinitely.
+        stream.set_nonblocking(true)?;
+    }
 
     // Create separate channels for reliable control messages and droppable renders.
     let writer_queue = ClientWriterQueue::new();
@@ -910,12 +916,15 @@ pub(crate) fn handle_client_handshake(
         control: ClientControlWriter::queue(writer_queue.clone()),
         render: ClientRenderWriter::queue(writer_queue.clone()),
     };
+    let writer_closed = Arc::new(AtomicBool::new(false));
 
     // Spawn a writer thread that forwards messages from the channels to the stream.
     let write_stream = stream.try_clone()?;
     let writer_event_tx = server_event_tx.clone();
+    let writer_closed_flag = Arc::clone(&writer_closed);
     crate::thread_spawn::spawn_named("herdr-client-writer", move || {
         client_writer_loop(write_stream, client_id, writer_queue, writer_event_tx);
+        writer_closed_flag.store(true, Ordering::Release);
     })?;
 
     if should_quit.load(Ordering::Acquire) {
@@ -981,6 +990,7 @@ pub(crate) fn handle_client_handshake(
         server_event_tx,
         should_quit,
         endpoint_control_writer.as_ref(),
+        &writer_closed,
     )
 }
 
@@ -1021,7 +1031,7 @@ fn client_writer_loop(
         }
     }
     if disconnected || !writer_queue.is_alive() {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let _ = crate::platform::shutdown_client_stream(&stream);
         let _ = server_event_tx.blocking_send(ServerEvent::ClientDisconnected { client_id });
     }
@@ -1033,7 +1043,8 @@ fn write_framed_bytes(stream: &mut LocalStream, data: &[u8]) -> bool {
     #[cfg(unix)]
     let result = crate::platform::write_client_stream(stream, data);
     #[cfg(windows)]
-    let result = stream.write_all(data);
+    let result =
+        crate::platform::write_client_stream_with_timeout(stream, data, CLIENT_WRITE_TIMEOUT);
     if let Err(err) = result {
         debug!(err = %err, "client write failed, closing writer");
         return false;
@@ -1053,7 +1064,15 @@ fn client_read_loop(
     server_event_tx: &mpsc::Sender<ServerEvent>,
     should_quit: &Arc<AtomicBool>,
 ) -> io::Result<()> {
-    client_read_loop_with_endpoint_controls(stream, client_id, server_event_tx, should_quit, None)
+    let writer_closed = AtomicBool::new(false);
+    client_read_loop_with_endpoint_controls(
+        stream,
+        client_id,
+        server_event_tx,
+        should_quit,
+        None,
+        &writer_closed,
+    )
 }
 
 fn client_read_loop_with_endpoint_controls(
@@ -1062,6 +1081,7 @@ fn client_read_loop_with_endpoint_controls(
     server_event_tx: &mpsc::Sender<ServerEvent>,
     should_quit: &Arc<AtomicBool>,
     endpoint_control_writer: Option<&ClientControlWriter>,
+    #[cfg_attr(unix, allow(unused_variables))] writer_closed: &AtomicBool,
 ) -> io::Result<()> {
     while !should_quit.load(Ordering::Acquire) {
         #[cfg(unix)]
@@ -1070,7 +1090,14 @@ fn client_read_loop_with_endpoint_controls(
             MAX_GRAPHICS_FRAME_SIZE,
         );
         #[cfg(windows)]
-        let message = protocol::read_message(&mut stream, MAX_GRAPHICS_FRAME_SIZE);
+        let message = protocol::read_message(
+            &mut crate::platform::ClientStreamReader {
+                stream: &mut stream,
+                should_quit,
+                writer_closed,
+            },
+            MAX_GRAPHICS_FRAME_SIZE,
+        );
         let msg: ClientMessage = match message {
             Ok(msg) => msg,
             Err(protocol::FramingError::UnexpectedEof) => {

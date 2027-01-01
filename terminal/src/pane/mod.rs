@@ -52,6 +52,40 @@ pub use self::{
     terminal::{ScrollMetrics, TerminalCursorState},
 };
 
+pub(crate) const BRACKETED_PASTE_START: &str = "\x1b[200~";
+pub(crate) const BRACKETED_PASTE_END: &str = "\x1b[201~";
+
+/// Strip embedded bracketed-paste delimiter sequences until fixed point so untrusted
+/// text (including nested payloads like `\x1b[\x1b[201~201~`) cannot escape paste mode
+/// and inject raw terminal keystrokes.
+pub(crate) fn sanitize_bracketed_paste_text(text: &str) -> String {
+    if !text.contains(BRACKETED_PASTE_END) && !text.contains(BRACKETED_PASTE_START) {
+        return text.to_owned();
+    }
+    let mut sanitized = text.to_owned();
+    loop {
+        let next = sanitized
+            .replace(BRACKETED_PASTE_END, "")
+            .replace(BRACKETED_PASTE_START, "");
+        if next.len() == sanitized.len() {
+            return next;
+        }
+        sanitized = next;
+    }
+}
+
+/// Single source of truth for PTY paste encoding: normalizes platform line endings
+/// (CRLF on Windows) and sanitizes embedded delimiters when bracketed paste is active.
+pub(crate) fn encode_paste_payload(text: &str, bracketed: bool) -> String {
+    let prepared = crate::platform::prepare_paste_text_for_pty(text.to_owned());
+    if bracketed {
+        let sanitized = sanitize_bracketed_paste_text(&prepared);
+        format!("{BRACKETED_PASTE_START}{sanitized}{BRACKETED_PASTE_END}")
+    } else {
+        prepared
+    }
+}
+
 pub(crate) struct TerminalDirtyPatchSnapshot {
     pub patch: TerminalDirtyPatchOutcome,
     pub content_revision: u64,
@@ -1589,6 +1623,127 @@ impl PaneRuntimeIo {
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { sender, .. } => sender.try_send(bytes),
         }
+    }
+
+    fn try_send_priority_bytes(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        match self {
+            PaneRuntimeIo::Actor(actor) => actor.try_write_priority_user_input(bytes),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { sender, .. } => sender.try_send(bytes),
+        }
+    }
+
+    fn queue_key_sequence(
+        &self,
+        steps: Vec<(Bytes, std::time::Duration)>,
+        on_complete: Option<Box<dyn FnOnce(std::io::Result<()>) + Send + 'static>>,
+    ) -> std::io::Result<Option<std::sync::mpsc::Receiver<std::io::Result<()>>>> {
+        let mut iter = steps.into_iter().filter(|(bytes, _)| !bytes.is_empty());
+        let Some((first_bytes, first_delay)) = iter.next() else {
+            if let Some(callback) = on_complete {
+                callback(Ok(()));
+                return Ok(None);
+            }
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            let _ = reply_tx.send(Ok(()));
+            return Ok(Some(reply_rx));
+        };
+        let remaining: Vec<(Bytes, std::time::Duration)> = iter.collect();
+        if remaining.is_empty() {
+            let result = if crate::pty::actor::is_preempt_control_bytes(&first_bytes) {
+                self.try_send_priority_bytes(first_bytes)
+            } else {
+                self.try_send_bytes(first_bytes)
+            }
+            .map_err(|err| std::io::Error::other(err.to_string()));
+            if let Some(callback) = on_complete {
+                callback(result);
+                return Ok(None);
+            }
+            result?;
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            let _ = reply_tx.send(Ok(()));
+            return Ok(Some(reply_rx));
+        }
+
+        let (reply_tx, reply_rx) = if on_complete.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let (handoff_tx, handoff_rx) =
+            std::sync::mpsc::channel::<(std::time::Duration, Vec<(Bytes, std::time::Duration)>)>();
+        match self {
+            PaneRuntimeIo::Actor(actor) => {
+                let actor = actor.clone();
+                crate::thread_spawn::spawn_named("herdr-agent-keys", move || {
+                    let Ok((mut delay, rest)) = handoff_rx.recv() else {
+                        return;
+                    };
+                    let mut final_result = Ok(());
+                    for (bytes, next_delay) in rest {
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+                        let send_res = if crate::pty::actor::is_preempt_control_bytes(&bytes) {
+                            actor.try_write_priority_user_input(bytes)
+                        } else {
+                            actor.try_write_user_input(bytes)
+                        };
+                        if let Err(err) = send_res {
+                            final_result = Err(std::io::Error::other(err.to_string()));
+                            break;
+                        }
+                        delay = next_delay;
+                    }
+                    if let Some(callback) = on_complete {
+                        callback(final_result);
+                    } else if let Some(reply_tx) = reply_tx {
+                        let _ = reply_tx.send(final_result);
+                    }
+                })?;
+            }
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { sender, .. } => {
+                let sender = sender.clone();
+                crate::thread_spawn::spawn_named("herdr-agent-keys", move || {
+                    let Ok((mut delay, rest)) = handoff_rx.recv() else {
+                        return;
+                    };
+                    let mut final_result = Ok(());
+                    for (bytes, next_delay) in rest {
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+                        if let Err(err) = sender.try_send(bytes) {
+                            final_result = Err(std::io::Error::other(err.to_string()));
+                            break;
+                        }
+                        delay = next_delay;
+                    }
+                    if let Some(callback) = on_complete {
+                        callback(final_result);
+                    } else if let Some(reply_tx) = reply_tx {
+                        let _ = reply_tx.send(final_result);
+                    }
+                })?;
+            }
+        }
+        let first_res = if crate::pty::actor::is_preempt_control_bytes(&first_bytes) {
+            self.try_send_priority_bytes(first_bytes)
+        } else {
+            self.try_send_bytes(first_bytes)
+        };
+        if let Err(err) = first_res {
+            drop(handoff_tx);
+            return Err(std::io::Error::other(err.to_string()));
+        }
+        let _ = handoff_tx.send((first_delay, remaining));
+        Ok(reply_rx)
     }
 
     fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
@@ -3525,6 +3680,21 @@ impl PaneRuntime {
         self.io.try_send_bytes(bytes)
     }
 
+    pub fn try_send_priority_bytes(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.io.try_send_priority_bytes(bytes)
+    }
+
+    pub fn queue_key_sequence(
+        &self,
+        steps: Vec<(Bytes, std::time::Duration)>,
+        on_complete: Option<Box<dyn FnOnce(std::io::Result<()>) + Send + 'static>>,
+    ) -> std::io::Result<Option<std::sync::mpsc::Receiver<std::io::Result<()>>>> {
+        self.io.queue_key_sequence(steps, on_complete)
+    }
+
     /// Preflight a complete API command without changing input queue semantics.
     pub(crate) fn validate_input_submission(&self, bytes: &[u8]) -> std::io::Result<()> {
         match &self.io {
@@ -3555,15 +3725,12 @@ impl PaneRuntime {
         self.try_send_bytes(self.paste_payload(text))
     }
 
+    pub fn encode_paste_payload(&self, text: &str) -> Bytes {
+        Bytes::from(encode_paste_payload(text, self.bracketed_paste_enabled()))
+    }
+
     fn paste_payload(&self, text: String) -> Bytes {
-        let text = crate::platform::prepare_paste_text_for_pty(text);
-        let bracketed = self.bracketed_paste_enabled();
-        let payload = if bracketed {
-            format!("\x1b[200~{text}\x1b[201~")
-        } else {
-            text
-        };
-        Bytes::from(payload)
+        self.encode_paste_payload(&text)
     }
 
     pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {
