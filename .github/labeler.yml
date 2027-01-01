@@ -40,6 +40,7 @@ reporting:
   - changed-files:
       - any-glob-to-any-file:
           - "src/forersi/reporting/**"
+          - "tests/test_reporting_and_ui.py"
 
 knowledge:
   - changed-files:

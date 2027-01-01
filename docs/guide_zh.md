@@ -142,15 +142,7 @@ forersi check --workflow task-inference --task my-task.md --skill ./my-skills
 
 在 `pi`、`codex`、`claude` 与 `agy` 四个后端上，ForeRSI 均会将工作流席位与宿主机个人技能隔离，仅挂载分配给该席位的技能。在 `agy` 上，宿主机 `~/.agents` 与 `~/.gemini/config/{skills,plugins}` 始终被屏蔽（无技能无头运行附带 `--disable-slash-commands`），而已有仓库工作目录的交互窗格仍遵循 `agy` 原生的仓库内 `.agents/` 发现机制。
 
-ForeRSI 按以下五级顺序查找 `--skill` 目标（`SKILL.md` 头部写法与内置五项推理加速技能说明见[可选技能目录](../skills/README_zh.md)）：
-
-| 存放位置 | Git 跟踪策略 | 典型用途 |
-| --- | --- | --- |
-| 显式路径（`./my-skill` 或 `/abs/path/to/skills`） | 由调用方管理 | 直接挂载本地技能目录，或传入父级目录自动展开其下全部含 `SKILL.md` 的叶子技能 |
-| `local/skills/` | 已由 `.gitignore` 忽略 | 在项目工作区内放置含内部集群地址、SSH 脚本与私有硬件剖析经验的技能，避免误提交 |
-| 项目 `skills/` | 由调用方管理 | 在自有项目仓库内共享团队公共技能 |
-| `~/.config/forersi/skills/`（Windows 为 `%APPDATA%\forersi\skills`） | 仓库外部 | 在同一台机器的多个项目间复用个人或团队私有技能 |
-| 随包内置 `skills/` | 随仓库或安装包发行 | ForeRSI 随包发行的 `skills/inference/` 推理加速技能 |
+ForeRSI 按五级优先级解析 `--skill` 目标：显式路径、Git 忽略的 `local/skills/`、项目 `skills/`、用户配置目录（`~/.config/forersi/skills/` 或 Windows 下的 `%APPDATA%\forersi\skills`）以及随包内置 `skills/`。完整查找顺序、`SKILL.md` 目录结构与内置推理加速工具见[可选技能目录](../skills/README_zh.md#公共与私有技能目录)。
 
 启动时可按技能名（自动检索 `local/skills/` 或 `~/.config/forersi/skills/`）或本地目录路径同时挂载多项技能，也可在 `forersi resume` 恢复时向已有会话增量追加新技能：
 
@@ -202,15 +194,7 @@ Coordinator 也会自动发现 `local/knowledge/` 与 `knowledge/` 下的可选�
 
 各角色会从 `index.md` 深入打开 `<topic>/<slug>.md` 或 `<topic>/<slug>/<slug>.md` 正文与同目录附属文件。所有知识文章、技能、论文、第三方库与前序记录都被视为可证伪假设：借鉴前先核对环境前提并在当前源码上验证，前提变化时重新探验历史死路，推翻旧判断时记录反证交由 `knowledge-1` 审慎界定前提、原地修订或删除。
 
-ForeRSI 按以下五级顺序查找 `--knowledge` 目标（双形态零 Frontmatter 纯 Markdown `index.md` 结构说明见[知识包目录](../knowledge/README_zh.md)）：
-
-| 存放位置 | Git 跟踪策略 | 典型用途 |
-| --- | --- | --- |
-| 显式路径（`./my-kb` 或 `/abs/path/to/kb`） | 由调用方管理 | 直接挂载本地知识包目录 |
-| `local/knowledge/` | 已由 `.gitignore` 忽略 | 存放完整私有知识包（含 `index.md` 时覆盖同名公开包），或在不建 `index.md`、不分叉公开 `.md` 的前提下在 `<pkg>/<cat>/<slug>/` 叠加本地私有配套文件 |
-| 项目 `knowledge/` | 由调用方管理 | 在自有项目仓库内共享团队公共知识包 |
-| `~/.config/forersi/knowledge/`（Windows 为 `%APPDATA%\forersi\knowledge`） | 仓库外部 | 在同一台机器的多个项目间复用个人或团队私有知识包 |
-| 随包内置 `knowledge/` | 随仓库或安装包发行 | ForeRSI 内置的 `general`、`inference`、`quantum` 与 `workflows` 四套领域知识包 |
+ForeRSI 按五级优先级解析 `--knowledge` 目标：显式路径、Git 忽略的 `local/knowledge/`（支持整包覆盖与私有配套文件叠加）、项目 `knowledge/`、用户配置目录（`~/.config/forersi/knowledge/` 或 Windows 下的 `%APPDATA%\forersi\knowledge`）以及随包内置 `knowledge/`。完整查找顺序、单文件与文件夹打包双形态纯 Markdown 结构与叠加规则见[知识包目录](../knowledge/README_zh.md#公共与私有知识包查找优先级)。
 
 启动时可按包名、`<pkg>/<category>` 子专题切片或目录路径挂载多个知识目标，也可在 `forersi resume` 恢复时向已有会话增量追加：
 
@@ -495,7 +479,7 @@ forersi resume --session /data/runs/sglang-round1
 | `o` / `c` / `m` / `k` | 在下方详情区切换概览、成本与用量、消息空间与知识（选中卡片时额外展示节点方案、实验数据、巡查报告或审查报告页） |
 | `b` 或 `a` | 打开账号与预算管理面板 |
 | `d` | 当会话存在完整暂停或故障说明时，打开或关闭完整异常与暂停诊断弹窗 |
-| `r` 或 `R` | 从断点恢复已暂停或意外中断的会话；当运行中且空闲的 Coordinator 达到多次压缩换新水位时，按 `R` 可在确认后原位无损换新对话窗口 |
+| `r` 或 `R` | 从断点恢复已暂停或意外中断的会话，或在运行中且空闲的 Coordinator 达到多次压缩换新水位时确认后原位无损换新对话窗口 |
 | `Esc` 或 `Backspace` | 从子会话视图返回上一级父会话 |
 | `Ctrl+B` 松开再按 `q` | 退回当前 Shell 并保持运行中的团队继续在后台工作 |
 

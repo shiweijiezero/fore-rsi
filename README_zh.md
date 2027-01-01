@@ -17,22 +17,24 @@ ForeRSI 是一个开源命令行工具与内置终端工作区，把本机已安
 
 ## 快速开始
 
-使用 [uv](https://docs.astral.sh/uv/) 一行安装 ForeRSI（自动配置独立 Python 3.13 环境并注册 `forersi`、`fore-rsi` 与 `frsi`）：
+三步跑通第一个多 Agent 协作会话：
+
+1. 使用 [uv](https://docs.astral.sh/uv/) 一行安装 ForeRSI（自动配置独立 Python 3.13 环境并注册 `forersi`、`fore-rsi` 与 `frsi`）：
 
 ```bash
 uv tool install --python 3.13 forersi
 ```
 
-安装后可在任意目录直接运行内置 CPU [房价回归预测](tasks/kaggle/house-prices-cpu_zh.md)示例（免 GPU、免克隆、免手动下载；省略 `--workflow` 默认走双层 `rsi-default`，加 `--workflow task-default` 可跑 10 分钟单层直跑模式），或进入你的任意 Git 仓库省略 `--task` 直接对话启动：
+2. 在任意目录用单层 `task-default` 运行内置 CPU [房价回归预测](tasks/kaggle/house-prices-cpu_zh.md)示例（免 GPU、免克隆、免手动下载；多小时长跑可省略 `--workflow` 启用双层 `rsi-default`），或进入自有 Git 仓库省略 `--task` 直接对话启动：
 
 ```bash
-forersi --session house-prices --task house-prices-cpu_zh
+forersi --session house-prices --workflow task-default --task house-prices-cpu_zh
 forersi --session my-task --harness claude
 ```
 
-若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录，随后打开成员窗格与 `Work progress` 界面。省略 `--harness` 时，ForeRSI 按 `agy`、`claude`、`codex`、`pi` 的顺序自动选用首个已安装且已登录的 CLI（若均未就绪则回退到 `pi`）；通过 `--harness` 与 `--model` 可手动指定（`agy` 默认使用 `gemini-4-neon` 与 `high` 推理强度，`claude`、`codex` 与 `pi` 沿用各自 CLI 的原生默认模型与 `medium` 推理强度）。
+3. 在 `Work progress` 界面实时查看探索与评测进展；先按 `Ctrl+B` 松开再按 `q` 退回后台继续运行，或连按两次 `Ctrl+C` 安全停止并保存断点。
 
-没有内置网页抓取能力的后端（`agy` 与 `pi`）在装有 Node.js 时会自动共享一个会话级无头 `@playwright/mcp` 浏览器。ForeRSI 首次使用时会自动将其安装到本地状态缓存，并复用系统 Chrome、Chromium、Edge、Brave 或 Playwright Chromium；离线或 HPC 环境可提前运行 `npm install -g @playwright/mcp` 实现秒级启动。
+若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录；省略 `--harness` 时按 `agy`、`claude`、`codex`、`pi` 顺序选用首个已就绪 CLI（均未就绪则回退到 `pi`）。后端登录、无头网页抓取（`agy` 与 `pi` 自动复用的 `@playwright/mcp`）与模型参数覆写详见[配置 Agent 后端](docs/guide_zh.md#配置-agent-后端)。
 
 <details>
 <summary>更多安装方式（pip、源码可编辑安装、更新卸载与 HTTP 代理）</summary>

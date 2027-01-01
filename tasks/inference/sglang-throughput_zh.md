@@ -4,6 +4,18 @@
 
 在单服务最多 2 张 NVIDIA A100（`TP=2`）的部署预算内，优化 SGLang 上 BF16 `Qwen/Qwen3.5-35B-A3B` 在并发 1 与 16 下的输出吞吐与每输出 token 延迟（TPOT）。
 
+## 启动方式
+
+在本地 SGLang 代码仓目录内启动（或在对话窗指定目标代码路径）：
+
+```bash
+forersi --session sglang-throughput \
+  --workflow task-inference \
+  --task tasks/inference/sglang-throughput_zh.md
+```
+
+运行前需在评测主机预先安装 `foretoken`。若评测环境处于离线状态或未配置 Weights & Biases 凭据，启动前导出 `WANDB_MODE=offline`，或从下方评测命令的 `--output` 中去掉 `wandb`。
+
 ## 任务要求
 
 - 模型与引擎：`Qwen/Qwen3.5-35B-A3B`（保持 BF16 精度），基于 SGLang 运行，上下文窗口为 262,144。

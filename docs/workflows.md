@@ -119,8 +119,8 @@ class ReviewWorkflow(BaseWorkflow):
             workspace_id=workspace_id,
             is_entry_agent=False,
         )
-        task_text = self.config.task or "the user request"
-        prompt = f"Implement {task_text} and call submit_draft."
+        task_target = self.config.task or "the user request"
+        prompt = f"Implement {task_target} and call submit_draft."
         review_log = self.session_directory / "latest_review.md"
 
         for _ in range(self.config.max_attempts):

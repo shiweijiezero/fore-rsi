@@ -27,6 +27,7 @@ forersi check --workflow task-default --task house-prices-cpu
 
 | Role | Responsibility |
 | --- | --- |
+| `Coordinator` | Entry role that parses goals and constraints into `operator_intent.md`, adjusts team size and budgets live, and relays user directions |
 | `Explorer` | Develops candidates in isolated Git checkouts and moves freely across study, reflection, direction selection, coding, and waiting for results |
 | `Experimenter` | Owns `runtime/eval/workers/<seat>/`, runs evaluations and ablations with plain scripts, coordinates shared hardware with peers, and reports objective facts |
 | `Checker` | Reviews every promotion and retirement request blindly from raw code, logs, and artifacts before writing the official conclusion |

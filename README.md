@@ -17,22 +17,24 @@ ForeRSI is an open-source CLI and built-in terminal workspace that coordinates y
 
 ## Quick start
 
-Install ForeRSI with [uv](https://docs.astral.sh/uv/) (Python 3.13 isolated tool environment, registering `forersi`, `fore-rsi`, and `frsi`):
+Go from install to a running agent team in three steps:
+
+1. Install ForeRSI with [uv](https://docs.astral.sh/uv/) (Python 3.13 isolated tool environment, registering `forersi`, `fore-rsi`, and `frsi`):
 
 ```bash
 uv tool install --python 3.13 forersi
 ```
 
-Run the bundled CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) starter from any directory with no GPU or dataset signup (omitting `--workflow` uses default two-layer `rsi-default`; pass `--workflow task-default` for a 10-minute single-layer run), or start directly inside your own Git repository without a task file:
+2. Run the bundled CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) starter from any directory using single-layer `task-default` (no GPU or dataset signup; omit `--workflow` on multi-hour runs to enable two-layer `rsi-default`), or launch directly inside your own Git repository without a task file:
 
 ```bash
-forersi --session house-prices --task house-prices-cpu
+forersi --session house-prices --workflow task-default --task house-prices-cpu
 forersi --session my-task --harness claude
 ```
 
-ForeRSI installs missing agent CLIs, guides terminal sign-in when needed, and opens the agent panes beside `Work progress`. When `--harness` is omitted, ForeRSI auto-detects the first installed and signed-in CLI across `agy`, `claude`, `codex`, and `pi` (falling back to `pi`). Pass `--harness` and `--model` to override (`agy` defaults to `gemini-4-neon` at `high` effort; `claude`, `codex`, and `pi` use their native CLI default models at `medium` effort).
+3. Watch live progress in `Work progress`, press `Ctrl+B` then `q` to detach while the team keeps running in the background, or press `Ctrl+C` twice to stop cleanly and save checkpoints.
 
-Backends without built-in web fetch (`agy` and `pi`) automatically share one session-scoped headless browser via `@playwright/mcp` whenever Node.js is available. ForeRSI installs it once into its local state cache and reuses system Chrome, Chromium, Edge, Brave, or Playwright Chromium; pre-install `npm install -g @playwright/mcp` for instant offline or HPC startup.
+ForeRSI installs missing agent CLIs, guides terminal sign-in when needed, and auto-detects the first installed and signed-in CLI across `agy`, `claude`, `codex`, and `pi` (falling back to `pi`) when `--harness` is omitted. For backend sign-in, headless web browsing (`@playwright/mcp` on `agy` and `pi`), and custom model overrides, see [Configure agent backends](docs/guide.md#configure-agent-backends).
 
 <details>
 <summary>More install options (pip, editable source build, update, HTTP proxy)</summary>

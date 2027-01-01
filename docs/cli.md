@@ -118,6 +118,7 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--max-attempts INT` | `3` | Run / Resume | Maximum retry rounds per required tool call, proposal, review, or completion check (at least `1`) |
 | `--elastic-slots` / `--no-elastic-slots` | `False` | Run / Resume | Enable or disable opening up to 2x concurrent role slots while earlier members await downstream evaluations |
 | `--drain-on-budget` | `False` | Run / Resume | Let active in-flight worker turns finish cleanly when a time, token, or USD budget cap is reached instead of pausing immediately |
+| `--auto-resume-on-quota-reset` / `--no-auto-resume-on-quota-reset` | `False` | Run / Resume | Off by default (explicit opt-in): resume automatically from checkpoint after rolling quota resets and unexpected host process kills; pass `--no-auto-resume-on-quota-reset` on `resume` to turn it off for a session that previously enabled it |
 
 Each `--account-profile` or `--account-pool` entry writes `<session>/runtime/harnesses/<harness>/account_profiles.json` (`0600`) without modifying global `active.json`. Named pools (`--account-pool agy:primary --account-pool agy:backup`), explicit profile lists (`codex:default,acct-99a1b2c3`), per-seat pins (`<seat>=<profile>`, which stay orthogonal to pool order and leave remaining profiles enabled for other seats), `<seat>=all` to clear a seat pin, and `agy:all` to opt into all saved accounts without falling back to `default_pool` compose cleanly:
 

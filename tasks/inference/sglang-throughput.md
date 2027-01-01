@@ -4,6 +4,18 @@ English | [简体中文](sglang-throughput_zh.md)
 
 Optimize BF16 serving throughput and per-token latency for `Qwen/Qwen3.5-35B-A3B` on SGLang across request concurrency 1 and 16 within a two-GPU (`TP=2`) deployment budget.
 
+## Launch
+
+Run inside your SGLang checkout (or point to the checkout in chat):
+
+```bash
+forersi --session sglang-throughput \
+  --workflow task-inference \
+  --task tasks/inference/sglang-throughput.md
+```
+
+Install `foretoken` on the evaluation host before starting. If the host runs offline or without Weights & Biases credentials, export `WANDB_MODE=offline` or remove `wandb` from `--output` in the evaluation commands below.
+
 ## Task requirements
 
 - Model and engine: `Qwen/Qwen3.5-35B-A3B` in BF16 precision on SGLang with a 262,144-token context window.

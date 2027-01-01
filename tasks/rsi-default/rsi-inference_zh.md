@@ -6,14 +6,21 @@
 
 ## 启动方式
 
-```bash
+接管一个正在运行的底层推理会话在线共同演进，或指向已完成的本地会话做离线复盘：
+
+```text
 forersi --session rsi-inference \
   --workflow rsi-default \
-  --reference sglang-round1 \
+  --attach-inner <existing-session> \
+  --task tasks/rsi-default/rsi-inference_zh.md
+
+forersi --session rsi-inference \
+  --workflow rsi-default \
+  --reference <prior-session> \
   --task tasks/rsi-default/rsi-inference_zh.md
 ```
 
-伴随在跑推理会话同步演进时，可在任务文件或 Coordinator 窗格补充内层启动命令。
+运行前将 `<existing-session>` 或 `<prior-session>` 替换为真实的本地会话名或目录路径。如果希望由 `rsi-default` 自动拉起全新内层会话，省略上述两个参数并在本文件或 Coordinator 窗格给出内层启动说明即可。
 
 ## 任务要求
 
@@ -25,7 +32,7 @@ forersi --session rsi-inference \
 
 ## Agent 团队
 
-1 个 Supervisor（`medium`）与 1 个跨模型家族 Checker（`medium`）。
+1 个 Supervisor（`high`）、1 个跨模型家族 Checker（`high`）与 1 个 Watchdog（`high`）。
 
 ## 验证方式
 

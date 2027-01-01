@@ -4,6 +4,18 @@ English | [简体中文](sglang-single-a100_zh.md)
 
 Optimize BF16 streaming inference for `Qwen/Qwen3.5-35B-A3B` on a single NVIDIA A100 80GB GPU (`TP=1`) under the 256K-context AgentX multi-turn coding workload.
 
+## Launch
+
+Run inside your SGLang checkout (or specify the checkout path in chat):
+
+```bash
+forersi --session sglang-single-a100 \
+  --workflow task-inference \
+  --task tasks/inference/sglang-single-a100.md
+```
+
+Pre-install `agentx-harness==1.0.12` (or allow the evaluation block below to install it with `uv`) and pre-stage the model weights and dataset cache if the host runs offline.
+
 ## Task requirements
 
 - Model and engine: `Qwen/Qwen3.5-35B-A3B` (original BF16 weights) on SGLang v0.5.23 (`297e54fd105e974cdf401e5b4d20253a22c16f90`), running single-GPU `TP=1` with a 262,144-token context window.
@@ -15,7 +27,7 @@ Optimize BF16 streaming inference for `Qwen/Qwen3.5-35B-A3B` on a single NVIDIA 
 
 ## Agent team
 
-4 Explorers, up to 4 Experimenters, 1 Checker, and 1 Watchdog on `agy` (`gemini-4-neon`, `high`).
+4 Explorers, up to 4 Experimenters, 1 cross-family Checker, and 1 Watchdog.
 
 ## Candidate server
 

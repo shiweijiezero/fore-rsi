@@ -33,9 +33,9 @@ For prebuilt wheels or virtual-environment `pip install -e .` instructions, see 
 | `src/forersi/cli/`, `main.py` | Command-line flag parsing, boundary checks (`cli/validation.py`, exit code `2`), and command dispatch. |
 | `src/forersi/sessions/` | Detached host startup, standby and resume flows (`host.py`), session locks, SQLite bindings (`manager.py`), single-writer UI control mutations (`controls.py`), and `--ssh` remote mirroring. |
 | `src/forersi/workflow_runtimes/` | Workflow-neutral runtime building blocks: workflow discovery (`loader.py`), core orchestration (`base_workflow.py`, `base_agent.py`, `task_pool_workflow.py`, `coordinator_agent.py`, `lead_checker_workflow.py`, `coordinator_loop.py`, `state_graph.py`), shared `prompts/`, plus 8 domain subpackages (`exploration_pool/`, `workspaces/`, `knowledge/`, `handoffs/`, `evaluation/`, `monitoring/`, `standards/`, `workflow_check/`). |
-| `src/forersi/workflows/` | Built-in task (`task/`), RSI (`rsi/`), maintenance (`maintain/`), and sidecar (`sidecar/`) workflow packages, each with its own `README.md` and `prompts/`. See [docs/workflows.md](docs/workflows.md) for custom workflows. |
-| `knowledge/`, `skills/` | Packaged read-only domain knowledge packages (`general`, `inference`, `quantum`, `workflows`) in single-file / folder-bundle Markdown layout and optional Agent Skills, paired with Git-ignored `local/knowledge/` and `local/skills/` for private assets. |
-| `src/forersi/agent_runtimes/` | Native CLI adapters (`pi/`, `codex/`, `claude_code/`, `antigravity/` with `telemetry/`), `account_profiles/`, `lifecycle/` (2-compaction 55% window lifecycle and context sizing), `usage/` (pricing, ledgers, transcripts, heritage), and `tools/` (loopback MCP and stdio bridge). |
+| `src/forersi/workflows/` | Built-in task (`task/`), RSI (`rsi/`), and sidecar (`sidecar/`) workflow packages, each with its own `README.md` and `prompts/`. Infrastructure maintenance uses the `.agents/skills/forersi-maintain/SKILL.md` skill; see [docs/workflows.md](docs/workflows.md) for custom workflows. |
+| `knowledge/`, `skills/` | Packaged read-only domain knowledge packages (`general`, `inference`, `quantum`, `workflows`) in single-file and folder-bundle Markdown layout plus optional Agent Skills, paired with Git-ignored `local/knowledge/` and `local/skills/` for private assets. |
+| `src/forersi/agent_runtimes/` | Native CLI adapters (`pi/`, `codex/`, `claude_code/`, `antigravity/` with `telemetry/`), `account_profiles/`, `lifecycle/` (post-compaction window lifecycle and context sizing), `usage/` (pricing, ledgers, transcripts, heritage), and `tools/` (loopback MCP and stdio bridge). |
 | `src/forersi/reporting/` | Live `report.md` and `explorations/exploration_map.md` generation, comparison tables, and Matplotlib progress charts. |
 | `src/forersi/ui/tui/`, `src/forersi/ui/web/` | Terminal workspace management, the read-only Textual `Work progress` viewer (`work_progress/{graphs,panels,budget,session}/`), and the sibling read-only Web frontend package. |
 | `src/forersi/utils/` | Layered Jinja2 prompt rendering (`prompt_renderer.py`), atomic file writes, and cross-platform process utilities. |
@@ -104,7 +104,7 @@ refactor/workflow-tool-bindings
 Write pull request titles and commit messages in English using bracket tags (`[Type] [Module]... Summary`), without `type(scope):` prefixes or AI `Co-Authored-By` trailers:
 
 ```text
-[Feat] [Workflows] [TUI] Add step-by-step forersi-maintain pipeline and quota modal
+[Feat] [Workflows] [TUI] Add sidecar graphs and account quota modal
 [Feat] [Workflows] Preserve metric-leading frontier checkouts
 [Fix] [Terminal] Enable scrollback and scrollbar drag on dormant panes
 [Docs] Add pull request templates and contributor guidelines

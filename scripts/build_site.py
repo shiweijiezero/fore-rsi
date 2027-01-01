@@ -22,9 +22,16 @@ from urllib.parse import unquote
 import markdown
 
 GITHUB_BLOB_BASE = "https://github.com/shiweijiezero/fore-rsi/blob/main/"
+GITHUB_RAW_BASE = "https://raw.githubusercontent.com/shiweijiezero/fore-rsi/main/"
 MERMAID_VERSION = "11.12.0"
 MERMAID_CDN_URL = f"https://cdn.jsdelivr.net/npm/mermaid@{MERMAID_VERSION}/dist/mermaid.min.js"
+MERMAID_SHA256 = "07e37dfa97b337ccc85365d57eddf99b9706f09db3b59b260d0333b23b343c4b"
+MERMAID_SRI = "sha256-B+N9+pezN8zIU2XVft35m5cG8J2ztZsmDQMzsjs0PEs="
 _MERMAID_MIN_BYTES = 100_000
+_SHARED_DOC_TO_SITE_ASSETS: tuple[str, ...] = (
+    "forersi-light.png",
+    "wechat-group.png",
+)
 
 
 @dataclass(frozen=True)
@@ -186,15 +193,6 @@ PAGE_SPECS: tuple[PageSpec, ...] = (
         "docs/code-review_zh.md",
     ),
     PageSpec(
-        "role-expectations",
-        "Contributing",
-        "开发与贡献",
-        "Role Expectations & Blind Checks",
-        "各角色预期与盲演参考",
-        "docs/role-expectations/README.md",
-        "docs/role-expectations/README_zh.md",
-    ),
-    PageSpec(
         "ci-cd",
         "Contributing",
         "开发与贡献",
@@ -202,6 +200,69 @@ PAGE_SPECS: tuple[PageSpec, ...] = (
         "测试、CI 与 CD",
         "docs/ci-cd.md",
         "docs/ci-cd_zh.md",
+    ),
+    PageSpec(
+        "role-expectations",
+        "Role Expectations",
+        "角色预期与盲演",
+        "Role Expectations Overview",
+        "各角色预期与盲演总览",
+        "docs/role-expectations/README.md",
+        "docs/role-expectations/README_zh.md",
+    ),
+    PageSpec(
+        "role-expectations/explorer",
+        "Role Expectations",
+        "角色预期与盲演",
+        "Explorer",
+        "Explorer 探索者",
+        "docs/role-expectations/explorer.md",
+        "docs/role-expectations/explorer_zh.md",
+    ),
+    PageSpec(
+        "role-expectations/experimenter",
+        "Role Expectations",
+        "角色预期与盲演",
+        "Experimenter",
+        "Experimenter 实验员",
+        "docs/role-expectations/experimenter.md",
+        "docs/role-expectations/experimenter_zh.md",
+    ),
+    PageSpec(
+        "role-expectations/checker",
+        "Role Expectations",
+        "角色预期与盲演",
+        "Checker",
+        "Checker 独立审查",
+        "docs/role-expectations/checker.md",
+        "docs/role-expectations/checker_zh.md",
+    ),
+    PageSpec(
+        "role-expectations/watchdog",
+        "Role Expectations",
+        "角色预期与盲演",
+        "Watchdog",
+        "Watchdog 巡检",
+        "docs/role-expectations/watchdog.md",
+        "docs/role-expectations/watchdog_zh.md",
+    ),
+    PageSpec(
+        "role-expectations/knowledge",
+        "Role Expectations",
+        "角色预期与盲演",
+        "Knowledge",
+        "Knowledge 知识管理",
+        "docs/role-expectations/knowledge.md",
+        "docs/role-expectations/knowledge_zh.md",
+    ),
+    PageSpec(
+        "role-expectations/oversight",
+        "Role Expectations",
+        "角色预期与盲演",
+        "Coordinator & Supervisor",
+        "Coordinator 与 Supervisor",
+        "docs/role-expectations/oversight.md",
+        "docs/role-expectations/oversight_zh.md",
     ),
 )
 
@@ -302,9 +363,13 @@ def build_site(repo_root: Path, out_dir: Path) -> None:
 
     docs_assets_out = out_dir / "docs" / "assets"
     docs_assets_out.mkdir(parents=True, exist_ok=True)
+    site_assets_out = out_dir / "assets"
+    site_assets_out.mkdir(parents=True, exist_ok=True)
     for asset in (repo_root / "docs" / "assets").iterdir():
         if asset.is_file():
             shutil.copy2(asset, docs_assets_out / asset.name)
+            if asset.name in _SHARED_DOC_TO_SITE_ASSETS:
+                shutil.copy2(asset, site_assets_out / asset.name)
 
     mermaid_src = resolve_mermaid_script(out_dir)
 
@@ -359,13 +424,13 @@ def stamp_homepage_asset_versions(out_dir: Path) -> dict[str, str]:
 
 
 def _is_valid_mermaid_bundle(payload: bytes) -> bool:
-    """Verify downloaded or cached Mermaid bytes are a non-empty JS bundle rather than an HTML error page."""
+    """Verify downloaded or cached Mermaid bytes match the pinned SHA-256 digest."""
     if len(payload) < _MERMAID_MIN_BYTES:
         return False
     head = payload[:512].lstrip()
     if head.startswith(b"<"):
         return False
-    return b"mermaid" in payload[:65_536].lower()
+    return hashlib.sha256(payload).hexdigest() == MERMAID_SHA256
 
 
 def resolve_mermaid_script(out_dir: Path) -> str:
@@ -456,30 +521,39 @@ def render_doc_page(
     sidebar_html = build_sidebar_html(lang, spec.slug, root_prefix)
     toc_html = build_toc_html(toc_items, ui["toc"])
     pager_html = build_pager_html(lang, prev_spec, next_spec, root_prefix, ui)
-    meta_json = json.dumps(
-        {
-            "lang": lang,
-            "rootPrefix": root_prefix,
-            "searchUrl": f"{root_prefix}docs/search-{lang}.json",
-            "copyLabel": ui["copy"],
-            "copiedLabel": ui["copied"],
-            "copyMdLabel": ui["copy_md"],
-            "copiedMdLabel": ui["copied_md"],
-            "emptySearch": ui["search_empty"],
-            "rawMarkdown": raw_md,
-        },
-        ensure_ascii=False,
-    ).replace("</", "<\\/")
+    meta_json = (
+        json.dumps(
+            {
+                "lang": lang,
+                "rootPrefix": root_prefix,
+                "searchUrl": f"{root_prefix}docs/search-{lang}.json",
+                "copyLabel": ui["copy"],
+                "copiedLabel": ui["copied"],
+                "copyMdLabel": ui["copy_md"],
+                "copiedMdLabel": ui["copied_md"],
+                "emptySearch": ui["search_empty"],
+                "rawMarkdown": raw_md,
+            },
+            ensure_ascii=False,
+        )
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
 
     mermaid_script = ""
     if has_mermaid:
-        script_url = (
-            f"{root_prefix}docs-assets/mermaid.min.js"
-            if mermaid_src == "local"
-            else MERMAID_CDN_URL
-        )
+        if mermaid_src == "local":
+            mermaid_tag = (
+                f'<script src="{root_prefix}docs-assets/mermaid.min.js" '
+                f'integrity="{MERMAID_SRI}"></script>'
+            )
+        else:
+            mermaid_tag = (
+                f'<script src="{MERMAID_CDN_URL}" '
+                f'integrity="{MERMAID_SRI}" crossorigin="anonymous"></script>'
+            )
         mermaid_script = f"""
-  <script src="{script_url}"></script>
+  {mermaid_tag}
   <script>
     if (window.mermaid) {{
       window.mermaid.initialize({{
@@ -747,8 +821,14 @@ def rewrite_html_links(
         except ValueError:
             return match.group(0)
 
-        if attr == "src" and repo_rel.startswith("docs/assets/"):
-            return f'src="{root_prefix}{repo_rel}"'
+        if attr == "src":
+            if repo_rel.startswith("docs/assets/"):
+                return f'src="{root_prefix}{repo_rel}"'
+            if repo_rel.startswith("site/assets/"):
+                return f'src="{root_prefix}{repo_rel.removeprefix("site/")}"'
+            if candidate.is_file():
+                return f'src="{GITHUB_RAW_BASE}{repo_rel}"'
+            return match.group(0)
         if repo_rel in md_to_url:
             return f'href="{root_prefix}{md_to_url[repo_rel]}{fragment}"'
         if candidate.exists():

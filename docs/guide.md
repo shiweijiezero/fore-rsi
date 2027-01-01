@@ -146,15 +146,7 @@ Across all four CLI backends (`pi`, `codex`, `claude`, and `agy`), ForeRSI isola
 
 On `agy`, host `~/.agents` and `~/.gemini/config/{skills,plugins}` are blocked (zero-skill headless runs also pass `--disable-slash-commands`), while interactive checkouts on an existing repo still follow `agy`'s native repo-local `.agents/` discovery.
 
-ForeRSI resolves `--skill` targets in priority order across five locations (see [Optional Skills](../skills/README.md) for `SKILL.md` frontmatter and the five packaged inference tools):
-
-| Location | Git tracking | Typical use |
-| --- | --- | --- |
-| Explicit path (`./my-skill` or `/abs/path/to/skills`) | Caller-managed | Mount a local skill directory or expand a parent folder to all leaf `SKILL.md` directories inside it |
-| `local/skills/` | Ignored by `.gitignore` | Keep proprietary cluster runbooks, SSH endpoints, and private hardware profilers inside a checkout without committing them |
-| `skills/` (project checkout) | Caller-managed | Share team skills inside your own project repository |
-| `~/.config/forersi/skills/` (`%APPDATA%\forersi\skills` on Windows) | Outside repo | Share personal or team private skills across projects on the same machine |
-| Packaged `skills/` | Bundled with ForeRSI | ForeRSI's packaged `skills/inference/` acceleration skills |
+ForeRSI resolves `--skill` targets in five-tier priority order: explicit paths, Git-ignored `local/skills/`, project `skills/`, user config (`~/.config/forersi/skills/` or `%APPDATA%\forersi\skills`), and packaged `skills/`. See [Optional Skills](../skills/README.md#public-and-private-skill-directories) for the full lookup order, `SKILL.md` layout, and packaged inference tools.
 
 Mount multiple skills by name (from `local/skills/` or `~/.config/forersi/skills/`) or folder path at launch, or add a new skill onto an existing session during `forersi resume`:
 
@@ -208,15 +200,7 @@ Roles read full `<topic>/<slug>.md` or `<topic>/<slug>/<slug>.md` articles and c
 
 Every card, probe, skill, paper, vendor library, and prior record is treated as a falsifiable hypothesis: roles verify setup premises, test ideas with a `< 15 s` local probe on current code, re-probe dead ends when preconditions shift, and cite counter-evidence so `knowledge-1` updates or deletes disproved cards in place.
 
-ForeRSI searches five locations in priority order when resolving `--knowledge` targets (see [Knowledge Packages](../knowledge/README.md) for the single-file and folder-bundle `index.md` layout):
-
-| Location | Git tracking | Typical use |
-| --- | --- | --- |
-| Explicit path (`./my-kb` or `/abs/path/to/kb`) | Caller-managed | Mount a local knowledge package directory directly |
-| `local/knowledge/` | Ignored by `.gitignore` | Store private packages (overrides same-named public packages when `index.md` is present), or drop private companion overlays under `<pkg>/<cat>/<slug>/` onto public cards without forking `<slug>.md` |
-| `knowledge/` (project checkout) | Caller-managed | Share team knowledge packages inside your own project repository |
-| `~/.config/forersi/knowledge/` (`%APPDATA%\forersi\knowledge` on Windows) | Outside repo | Reuse personal or team private knowledge packages across projects on one machine |
-| Packaged `knowledge/` | Bundled with ForeRSI | Built-in `general`, `inference`, `quantum`, and `workflows` domain packages |
+ForeRSI resolves `--knowledge` targets in five-tier priority order: explicit paths, Git-ignored `local/knowledge/` (supporting full overrides and private companion overlays), project `knowledge/`, user config (`~/.config/forersi/knowledge/` or `%APPDATA%\forersi\knowledge`), and packaged `knowledge/`. See [Knowledge Packages](../knowledge/README.md#public-and-private-locations) for the full lookup order, single-file and folder-bundle Markdown card layout, and overlay rules.
 
 Mount whole packages or `<pkg>/<category>` subtopic slices at launch, or append new ones onto a saved session during `forersi resume`:
 

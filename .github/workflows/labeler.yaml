@@ -28,7 +28,8 @@ permissions:
 concurrency:
   group: >-
     labeler-${{ github.event.pull_request.number ||
-    format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) ||
+    (github.event.workflow_run.head_repository.full_name && github.event.workflow_run.head_branch &&
+    format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch)) ||
     github.run_id }}
   cancel-in-progress: true
 
@@ -156,7 +157,7 @@ jobs:
 
           FEAT_TOKENS = {"feat", "feature"}
           BUG_TOKENS = {"bug", "bugfix", "fix", "hotfix"}
-          NON_TYPE_FIRST_TAGS = {"chore", "docs", "refactor", "test"}
+          NON_TYPE_FIRST_TAGS = {"chore", "ci", "docs", "perf", "refactor", "test"}
 
           repo = os.environ["REPO"]
           numbers = [
@@ -192,11 +193,10 @@ jobs:
                   ]
                   for tag in raw_tags
               ]
-              all_tokens = {token for group in tag_tokens for token in group}
               first_tokens = set(tag_tokens[0]) if tag_tokens else set()
 
-              has_feat = bool(all_tokens & FEAT_TOKENS)
-              has_bug = bool(all_tokens & BUG_TOKENS)
+              has_feat = bool(first_tokens & FEAT_TOKENS)
+              has_bug = bool(first_tokens & BUG_TOKENS)
               desired: set[str] = set()
               unwanted: set[str] = set()
               if has_feat and not has_bug:

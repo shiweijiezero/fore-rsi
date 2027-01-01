@@ -55,7 +55,7 @@
       if (!code || !navigator.clipboard) return;
       navigator.clipboard.writeText(code.textContent || "").then(function () {
         flashButton(btn, meta.copiedLabel, meta.copyLabel);
-      });
+      }).catch(function () {});
     });
   });
 
@@ -65,17 +65,27 @@
       if (!navigator.clipboard) return;
       navigator.clipboard.writeText(meta.rawMarkdown).then(function () {
         flashButton(copyMdBtn, meta.copiedMdLabel, meta.copyMdLabel);
-      });
+      }).catch(function () {});
     });
   }
 
   /* 2. Mobile Navigation Drawer */
   const menuBtn = document.getElementById("mobile-menu-btn");
   const sidebar = document.getElementById("docs-sidebar");
-  if (menuBtn && sidebar) {
-    function syncMenuExpanded() {
+  function syncMenuExpanded() {
+    if (menuBtn && sidebar) {
       menuBtn.setAttribute("aria-expanded", String(sidebar.classList.contains("open")));
     }
+  }
+  function closeMobileDrawer(restoreFocus) {
+    if (!sidebar || !sidebar.classList.contains("open")) return;
+    sidebar.classList.remove("open");
+    syncMenuExpanded();
+    if (restoreFocus && menuBtn && typeof menuBtn.focus === "function") {
+      menuBtn.focus();
+    }
+  }
+  if (menuBtn && sidebar) {
     menuBtn.addEventListener("click", function () {
       sidebar.classList.toggle("open");
       syncMenuExpanded();
@@ -86,8 +96,7 @@
         !sidebar.contains(e.target) &&
         !menuBtn.contains(e.target)
       ) {
-        sidebar.classList.remove("open");
-        syncMenuExpanded();
+        closeMobileDrawer(false);
       }
     });
   }
@@ -104,12 +113,19 @@
 
     function syncToc() {
       let currentId = headings[0] ? headings[0].id : "";
-      const threshold = 110;
-      for (let i = 0; i < headings.length; i++) {
-        if (headings[i].getBoundingClientRect().top <= threshold) {
-          currentId = headings[i].id;
-        } else {
-          break;
+      const atBottom =
+        headings.length > 0 &&
+        window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
+      if (atBottom) {
+        currentId = headings[headings.length - 1].id;
+      } else {
+        const threshold = 110;
+        for (let i = 0; i < headings.length; i++) {
+          if (headings[i].getBoundingClientRect().top <= threshold) {
+            currentId = headings[i].id;
+          } else {
+            break;
+          }
         }
       }
       tocLinks.forEach(function (a) {
@@ -233,9 +249,28 @@
     input.addEventListener("keydown", function (e) {
       if (e.key === "Escape") {
         closeSearch();
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const hits = Array.prototype.slice.call(resultsBox.querySelectorAll(".search-hit"));
+        if (hits.length === 0) return;
+        e.preventDefault();
+        let curIdx = hits.findIndex(function (el) { return el.classList.contains("focused"); });
+        if (curIdx < 0) curIdx = 0;
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        const nextIdx = (curIdx + delta + hits.length) % hits.length;
+        hits.forEach(function (el, idx) {
+          el.classList.toggle("focused", idx === nextIdx);
+        });
+        hits[nextIdx].scrollIntoView({ block: "nearest" });
       } else if (e.key === "Enter") {
-        const first = resultsBox.querySelector(".search-hit");
-        if (first) window.location.href = first.getAttribute("href");
+        const target =
+          resultsBox.querySelector(".search-hit.focused") ||
+          resultsBox.querySelector(".search-hit");
+        if (target) {
+          e.preventDefault();
+          const href = target.getAttribute("href");
+          closeSearch();
+          if (href) window.location.href = href;
+        }
       }
     });
   }
@@ -253,8 +288,12 @@
     ) {
       e.preventDefault();
       openSearch();
-    } else if (e.key === "Escape" && backdrop && !backdrop.hidden) {
-      closeSearch();
+    } else if (e.key === "Escape") {
+      if (backdrop && !backdrop.hidden) {
+        closeSearch();
+      } else if (sidebar && sidebar.classList.contains("open")) {
+        closeMobileDrawer(true);
+      }
     }
   });
 })();
