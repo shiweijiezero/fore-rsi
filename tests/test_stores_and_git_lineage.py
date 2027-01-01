@@ -198,6 +198,7 @@ def test_session_stores_and_git_lineage_lifecycle(
             description="Kernel tiling optimization",
             parent_exploration_ids=[id0],
             status="mature",
+            active_work_seconds=120.0,
             target_metrics=[
                 MetricTarget(
                     condition="c16",
@@ -221,7 +222,10 @@ def test_session_stores_and_git_lineage_lifecycle(
         task_revision_number=2,
     )
     assert pool.ancestor_ids(id3) == {id0, id1, id_ref, id2}
-    assert pool.get(id3).node_duration_seconds(500.0) == 120
+    # Legacy settled rows keep their stored `active_work_seconds`, whereas active rows advance with elapsed time.
+    assert pool.get(id2).node_duration_seconds(500.0) == 120
+    assert pool.get(id3).node_duration_seconds(80.0) == 120
+    assert pool.get(id3).node_duration_seconds(500.0) == 500
 
     assert snapshot_portable_git_lineage(session_dir) is True
     assert (session_dir / "runtime" / "git_lineage" / "lineage.bundle").is_file()

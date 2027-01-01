@@ -492,7 +492,7 @@ def provisional_step_label(step: str, language: UiLanguage, *, mini: bool = Fals
     if sp := _PROVISIONAL_STEPS.get(c):
         return (sp[2] if language == "zh" else sp[1]) if mini else translate(sp[0], language)
     words = [w for w in c.replace("-", "_").split("_") if w]
-    return " ".join(words).capitalize() if words else translate("Selecting direction", language)
+    return " ".join(words).capitalize() if words else translate("Studying sources", language)
 
 
 def compact_node_owner_badge(
@@ -1529,7 +1529,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Auditing codebase & eval rules…": "摸底代码架构与评测基准…",
     "Studying framework…": "熟悉代码库与评估规范…",
     "Preparing #0 baseline…": "准备 #0 基线…",
-    "Selecting direction…": "拟定新探索方向…",
     "Reflecting…": "反思复盘中…",
     "Implementing {item}…": "代码实现 {item}…",
     "Implementing…": "代码实现中…",
@@ -1719,8 +1718,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Workflow log": "运行日志",
     "Recent workflow.log error excerpt": "workflow.log 尾部异常摘录",
     "New node": "新节点",
-    "Selecting": "选方向中",
-    "Selecting direction": "选方向中",
     "Reflecting": "反思复盘中",
     "Studying sources": "调研学习中",
     "Preparing baseline": "准备基线中",

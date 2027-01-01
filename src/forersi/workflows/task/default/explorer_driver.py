@@ -1371,7 +1371,11 @@ class ExplorerPoolDriver:
             f"{slot.state} (isolation {isolations}/{_MAX_CONSECUTIVE_SLOT_ISOLATIONS}): {error}"
         )
 
-        if eid == BASELINE_ID:
+        is_baseline_slot = (eid == BASELINE_ID) or (
+            slot.slot_index == 0 and not wf.has_baseline_item()
+        )
+        if is_baseline_slot:
+            node_tag = f"#{eid}" if eid else "pre-#0"
             if isolations >= _MAX_CONSECUTIVE_BASELINE_ISOLATIONS:
                 if agent.agent_name in agent.workgroup.agents:
                     await agent.workgroup.discard_member(
@@ -1384,7 +1388,7 @@ class ExplorerPoolDriver:
                 if slot.agent is agent:
                     slot.agent = None
                 wf.request_watchdog_review(
-                    f"explorer_baseline_fault_escalated(slot={slot.slot_index},node=#{eid},"
+                    f"explorer_baseline_fault_escalated(slot={slot.slot_index},node={node_tag},"
                     f"isolations={isolations}): {error}",
                     urgent=True,
                 )
@@ -1404,7 +1408,7 @@ class ExplorerPoolDriver:
                 if slot.agent is agent:
                     slot.agent = None
             wf.request_watchdog_review(
-                f"explorer_local_fault_isolated(slot={slot.slot_index},node=#{eid},"
+                f"explorer_local_fault_isolated(slot={slot.slot_index},node={node_tag},"
                 f"streak={streak},isolations={isolations}/{_MAX_CONSECUTIVE_BASELINE_ISOLATIONS}): "
                 f"{error}",
                 urgent=True,

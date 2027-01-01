@@ -17,6 +17,6 @@ Pause briefly for a focused root-cause and technical-selection audit before codi
 {% if active_item is defined and active_item %}   - `complete_reflection(summary=..., next_step="work")`: return to `#{{ active_item.exploration_id }}` with a clear structural fix.
    - `complete_reflection(summary=..., next_step="study")`: enter lock-free `study` first to survey alternative implementations, community discussions, and primary specs before pivoting or fixing.
    - `submit_for_check(exploration_id="{{ active_item.exploration_id }}", ...)`: settle `#{{ active_item.exploration_id }}` directly via `blind_check` without an extra `work` turn if the branch mechanism is disproved or already ready to settle.
-{% else %}   - `open_node(...)`: open the next exploring node directly into `work` (or pass `queue_experiment=true` when already ready to measure) once your reflection has locked a clear structural route.
+{% else %}   - `open_node(...)`: open the next exploring node directly into `work` once your reflection has locked a clear structural route.
    - `complete_reflection(summary=..., next_step="study")`: enter lock-free `study` first to survey multiple independent implementations, community discussions, and primary specs before opening the next node.
 {% endif %}

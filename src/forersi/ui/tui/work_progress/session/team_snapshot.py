@@ -1885,8 +1885,6 @@ def _provisional_nodes(
                 uns_seat.update(((iwg, pf.lower(), sn), ("", pf.lower(), sn)))
     cands = []
     for m in team.members:
-        if m.workgroup == "explorers" or m.role == "Explorer":
-            continue
         if (wr := aord.get(m.workgroup)) is None or any(c not in settled for c in m.item_ids):
             continue
         if any((m.workgroup, a) in uns_ag or ("", a) in uns_ag for a in (m.agent, *m.prior_agents)):

@@ -706,12 +706,13 @@ class ExplorerAgent(BaseAgent):
             )
 
         has_base_now = self.workflow.has_baseline_item()
-        if not has_base_now and slot.slot_index != 0:
-            raise ToolError(
-                "Baseline `#0` is being opened by Explorer slot 0; stay in `STUDY` until `#0` exists."
-            )
-        is_baseline = not has_base_now and slot.slot_index == 0
+        is_baseline = not has_base_now
         chosen_parent: str | None = None
+        explicit_ws = (
+            Path(code_workspace_path).expanduser().resolve()
+            if (code_workspace_path and Path(code_workspace_path).expanduser().is_dir())
+            else None
+        )
         try:
             if is_baseline:
                 parents: list[str] = []
@@ -752,8 +753,34 @@ class ExplorerAgent(BaseAgent):
                 raise ValueError(
                     "`queue_experiment=True` requires a non-empty `experiment_spec` or `target_metrics`."
                 )
+            precheck_ws: Path | None = None
+            if queue_experiment and self.workflow.has_team_experimenter():
+                precheck_ws = (
+                    explicit_ws
+                    if (is_baseline and explicit_ws is not None)
+                    else (
+                        (self.workflow.workspaces_directory / BASELINE_ID).resolve()
+                        if is_baseline
+                        else None
+                    )
+                )
+                has_runnable_code = (
+                    precheck_ws is not None
+                    and precheck_ws.is_dir()
+                    and any(entry.name != ".git" for entry in precheck_ws.iterdir())
+                )
+                if not has_runnable_code:
+                    raise ValueError(
+                        "Cannot pass `queue_experiment=True` to `open_node` before runnable code "
+                        "exists in the target workspace. Call `open_node(...)` without "
+                        "`queue_experiment=True` to enter `work`, prepare or copy code into your "
+                        "workspace, and then call `submit_experiment`."
+                    )
+            preview_data = sub.model_dump()
+            if precheck_ws is not None:
+                preview_data["code_workspace_path"] = str(precheck_ws)
             preview_item = ExplorationItem(
-                **sub.model_dump(),
+                **preview_data,
                 status="exploring",
             )
             if not is_baseline:
@@ -785,21 +812,16 @@ class ExplorerAgent(BaseAgent):
         rev = self.workflow.task.current_task
         rev_num = rev.revision_number if rev is not None else 1
 
-        explicit_ws = (
-            Path(code_workspace_path).expanduser().resolve()
-            if (code_workspace_path and Path(code_workspace_path).expanduser().is_dir())
-            else None
-        )
-
         async with self.workflow.explorers.node_allocation_lock:
             if is_baseline and self.workflow.has_baseline_item():
                 raise ToolError(
-                    "Baseline `#0` already exists; specify `parent_exploration_ids=['0']` "
-                    "for a non-baseline exploration."
+                    "Baseline `#0` was already opened by a peer; inspect `exploration_map.md` "
+                    "and open a derived branch with `parent_exploration_ids=['0']` (or `[]` for "
+                    "an independent root)."
                 )
             if not is_baseline and not self.workflow.has_baseline_item():
                 raise ToolError(
-                    "Baseline `#0` has not been opened yet; wait for slot 0 to open `#0`."
+                    "Baseline `#0` has not been opened yet; open `#0` first with `parent_exploration_ids=[]`."
                 )
             eid = self.workflow.exploration_pool.add(
                 ExplorationItem(
@@ -858,6 +880,19 @@ class ExplorerAgent(BaseAgent):
 
             restored_reclaimed_parent = await asyncio.to_thread(_maybe_restore_reclaimed_parent)
 
+        should_queue = bool(queue_experiment and self.workflow.has_team_experimenter())
+        committed_item: ExplorationItem | None = None
+        queue_updates: dict[str, Any] = {}
+        matches_verified = False
+        if should_queue:
+            committed_item = self.workflow.exploration_pool.get(eid)
+            _, matches_verified = await self._prepare_experiment_queue_updates(
+                committed_item,
+                queue_updates,
+                spec_md=committed_item.experiment_spec,
+                evaluation_mode="full",
+            )
+
         slot.active_item_id = eid
         consumed_direction = False
         if (
@@ -868,15 +903,9 @@ class ExplorerAgent(BaseAgent):
             consumed_direction = True
         slot.suggested_direction = None
         slot.feedback = None
-        if queue_experiment and self.workflow.has_team_experimenter():
-            committed_item = self.workflow.exploration_pool.get(eid)
-            queue_updates: dict[str, Any] = {}
-            _, matches_verified = await self._prepare_experiment_queue_updates(
-                committed_item,
-                queue_updates,
-                spec_md=committed_item.experiment_spec,
-                evaluation_mode="full",
-            )
+
+        if should_queue:
+            assert committed_item is not None
             self._enqueue_prepared_experiment(
                 eid,
                 item=committed_item,
@@ -898,6 +927,7 @@ class ExplorerAgent(BaseAgent):
             if restored_reclaimed_parent:
                 out_queued["restored_reclaimed_parent_workspace"] = True
             return out_queued
+
         self.step_next_state = ExplorerStep.WORK
         if consumed_direction:
             self.workflow.save_checkpoint()

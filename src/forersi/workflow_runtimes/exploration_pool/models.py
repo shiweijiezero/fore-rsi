@@ -610,22 +610,25 @@ class ExplorationItem(ExplorationSubmission):
         """Return node lifespan seconds (or legacy `active_work_seconds`), floored by experiment time.
 
         Uses creation/evaluation/settlement timestamps (`started_at_seconds`, `measured_at_seconds`,
-        `completed_at_seconds`) with zero per-turn SQLite span writes, while preserving legacy
-        `active_work_seconds` values on historical rows and keeping `total_experiment_seconds()`
-        as the physical lower bound.
+        `completed_at_seconds`) with zero per-turn SQLite span writes. Preserves legacy
+        `active_work_seconds` on settled rows (or rows without `started_at_seconds`), while
+        ensuring resumed active rows keep advancing on `node_lifespan_seconds()` so live displays
+        and spot-check timers never freeze.
         """
         experiment_seconds = self.total_experiment_seconds()
+        lifespan_secs = self.node_lifespan_seconds(current_elapsed_seconds)
         if self.active_work_seconds is not None:
             total_work = float(self.active_work_seconds)
             work_secs = max(1, round(total_work)) if total_work > 0.0 else 0
-            return max(experiment_seconds, work_secs)
+            if self.status in SETTLED_EXPLORATION_STATUSES or lifespan_secs is None:
+                return max(experiment_seconds, work_secs)
+            return max(experiment_seconds, work_secs, lifespan_secs)
         if (
             self.status in SETTLED_EXPLORATION_STATUSES
             and self.reused_from
             and self.started_at_seconds is None
         ):
             return experiment_seconds if experiment_seconds > 0 else None
-        lifespan_secs = self.node_lifespan_seconds(current_elapsed_seconds)
         if lifespan_secs is not None:
             return max(experiment_seconds, lifespan_secs)
         return experiment_seconds if experiment_seconds > 0 else None

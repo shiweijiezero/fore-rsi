@@ -1882,6 +1882,12 @@ class ExplorationPool:
             timing_patches["completed_at_seconds"] = round(
                 max(now, meas_ref, candidate.started_at_seconds or 0.0), 3
             )
+            if (
+                "active_work_seconds" not in merged_changes
+                and candidate.active_work_seconds is not None
+                and candidate.started_at_seconds is not None
+            ):
+                timing_patches["active_work_seconds"] = None
         return timing_patches
 
     # ------------------------------------------------------------------
@@ -2221,6 +2227,13 @@ class ExplorationPool:
                         database.execute(
                             f"ALTER TABLE explorations ADD COLUMN {col_name} {col_def}"
                         )
+                database.execute(
+                    "UPDATE explorations "
+                    "SET active_work_seconds = NULL "
+                    "WHERE active_work_seconds IS NOT NULL "
+                    "AND started_at_seconds IS NOT NULL "
+                    "AND status NOT IN ('mature', 'reference', 'retired', 'rejected')"
+                )
                 validate_exploration_schema(database)
                 database.execute(
                     """CREATE TABLE IF NOT EXISTS session_progress (

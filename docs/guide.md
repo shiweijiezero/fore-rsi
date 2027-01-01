@@ -487,7 +487,7 @@ Click `[Details]` or the alert headline on any terminal pane, or press `d` in `W
 
 Each exploration card places `#ID` on its top border and pairs total node runtime with phase durations across Explore, Queue, Experiment, and Review. Passive waits name what the branch is waiting on: queued for experiment, awaiting conclusion, monitoring inner run (`rsi-default`), queued for review, reviewing, awaiting closeout, awaiting quota, or sign in required.
 
-Each eligible Explorer seat starts with a real `#ID` (`Selecting`, displaying its live cognitive step across Studying sources, Reflecting, Selecting direction, or Experimenting with live minute timers) instead of a synthetic placeholder card. Double-clicking any active card, or pressing `Enter`, opens that seat's live terminal conversation.
+While an Explorer seat is researching in `STUDY` or diagnosing in `REFLECT` before opening a branch, the graph shows its live provisional card (`Studying sources` or `Reflecting` with live minute timers); once `open_node` registers the branch, it transitions directly into a real `#ID` card in `Exploring`. Double-clicking any active card, or pressing `Enter`, opens that seat's live terminal conversation.
 
 Cards align up to three metrics in `#0` condition order, leading each row with net gain over the strongest measured parent. Full `"valid"` runs appear green when improved, rose when regressed, and sky when flat; fast `"reference"` screens stay amber and turn rose on a drop.
 
