@@ -54,31 +54,150 @@ CALLING_HOST_ENV_KEYS = frozenset(
         "TERM_PROGRAM",
         "TERM_PROGRAM_VERSION",
         "TERM_SESSION_ID",
-        "ITERM_SESSION_ID",
-        "GHOSTTY_RESOURCES_DIR",
-        "GHOSTTY_BIN_DIR",
-        "KITTY_WINDOW_ID",
-        "KITTY_PID",
-        "WEZTERM_PANE",
-        "WEZTERM_EXECUTABLE",
-        "WEZTERM_UNIX_SOCKET",
+        "TERM_FEATURES",
+        "TERMINFO",
+        "TERMINFO_DIRS",
+        "TERMCAP",
+        "COLORFGBG",
+        "COLORTERM",
+        "LC_TERMINAL",
+        "LC_TERMINAL_VERSION",
+        "COLUMNS",
+        "LINES",
+        "ELECTRON_RUN_AS_NODE",
+        "__CFBundleIdentifier",
+        "__CF_USER_TEXT_ENCODING",
+        "XPC_SERVICE_NAME",
+        "XPC_FLAGS",
+        "SECURITYSESSIONID",
+        "Apple_PubSub_Socket_Render",
+        "SHLVL",
+        "PWD",
+        "OLDPWD",
+        "_",
     }
+)
+_CALLING_HOST_ENV_PREFIXES: tuple[str, ...] = (
+    "VSCODE_",
+    "GHOSTTY_",
+    "KITTY_",
+    "WEZTERM_",
+    "ITERM_",
+)
+_MACOS_FORWARDED_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "CONDA_DEFAULT_ENV",
+        "PYTHONPATH",
+        "PYTHONUTF8",
+        "SSH_AUTH_SOCK",
+        "TMPDIR",
+        "LANG",
+        "TZ",
+        "TEXTUAL_THEME",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "CURL_CA_BUNDLE",
+    }
+)
+_MACOS_FORWARDED_ENV_PREFIXES: tuple[str, ...] = (
+    "FORERSI_",
+    "FRSI_",
+    "CODEX_",
+    "CLAUDE_",
+    "PI_",
+    "ANTIGRAVITY_",
+    "AGY_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "GOOGLE_",
+    "AZURE_",
+    "AWS_",
+    "VERTEX_",
+    "DEEPSEEK_",
+    "OPENROUTER_",
+    "MISTRAL_",
+    "COHERE_",
+    "GROQ_",
+    "XAI_",
+    "TOGETHER_",
+    "FIREWORKS_",
+    "BEDROCK_",
+    "HF_",
+    "HUGGING_FACE_",
+    "MODELSCOPE_",
+    "WANDB_",
+    "LITELLM_",
+    "OLLAMA_",
+    "XDG_",
+    "UV_",
+    "LC_",
+    "SSL_",
+    "REQUESTS_",
+    "NODE_",
+    "GITHUB_",
+    "GH_",
+)
+_MACOS_FORWARDED_ENV_SUFFIXES: tuple[str, ...] = (
+    "_API_KEY",
+    "_KEY",
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASSWD",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_BASE_URL",
+    "_API_BASE",
+    "_API_URL",
+    "_ENDPOINT",
+    "_PROXY",
+    "_ORG",
+    "_ORGANIZATION",
+    "_PROJECT",
+    "_MODEL",
+    "_REGION",
+    "_AUTH",
 )
 
 
+def _is_calling_host_env_key(key: str) -> bool:
+    """Return `True` for outer terminal, IDE wrapper, LaunchServices, or transient shell vars."""
+    return key in CALLING_HOST_ENV_KEYS or key.startswith(_CALLING_HOST_ENV_PREFIXES)
+
+
+def _should_forward_macos_env_key(key: str) -> bool:
+    """Select runtime, provider, proxy, and credential env vars without copying shell bloat into argv."""
+    upper_key = key.upper()
+    return (
+        upper_key in _MACOS_FORWARDED_ENV_KEYS
+        or upper_key.startswith(_MACOS_FORWARDED_ENV_PREFIXES)
+        or upper_key.endswith(_MACOS_FORWARDED_ENV_SUFFIXES)
+        or "_AUTH_" in upper_key
+    )
+
+
 def _macos_preserved_env_assignments(child_env: Mapping[str, str]) -> list[str]:
-    """Format valid user `KEY=VALUE` assignments to forward across macOS `open -na` / `osascript`."""
+    """Format valid runtime and credential `KEY=VALUE` pairs for macOS `open -na` / `osascript`."""
     assignments: list[str] = []
     for key in sorted(child_env):
         if (
             not key
+            or key.startswith("-")
             or key == "FORERSI_HOST_TERMINAL"
-            or key in CALLING_HOST_ENV_KEYS
+            or _is_calling_host_env_key(key)
             or "=" in key
             or "\x00" in key
             or "\n" in key
             or "\r" in key
         ):
+            continue
+        if not _should_forward_macos_env_key(key):
             continue
         value = child_env[key]
         if "\x00" in value or "\n" in value or "\r" in value:
@@ -121,7 +240,7 @@ def maybe_handoff_to_gpu_terminal(
         return None
 
     cwd = str(Path.cwd().resolve())
-    child_env = {k: v for k, v in env.items() if k not in CALLING_HOST_ENV_KEYS}
+    child_env = {k: v for k, v in env.items() if not _is_calling_host_env_key(k)}
     child_env["FORERSI_HOST_TERMINAL"] = "current"
     eff_path = child_env.get("PATH") if search_path is None else search_path
 
