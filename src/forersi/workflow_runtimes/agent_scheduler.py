@@ -1171,6 +1171,7 @@ class AgentScheduler:
             prior_slots = self._slots
             self._slots = {role: dict(rs) for role, rs in updated.items()}
             self.transfer_depleted_role_quotas()
+            synced_workflows: set[int] = set()
             for member, slot in (
                 *tuple(self.active_agents.items()),
                 *tuple(self.dormant_agents.items()),
@@ -1193,6 +1194,12 @@ class AgentScheduler:
                             async with member.subagent_condition:
                                 member.subagent_condition.notify_all()
                 member.sync_delegate_subagent_tool()
+                wf = member.base_workflow
+                if id(wf) not in synced_workflows:
+                    synced_workflows.add(id(wf))
+                    sync_all = getattr(wf, "sync_delegate_subagent_tools", None)
+                    if callable(sync_all):
+                        sync_all()
             if (
                 self._slots != prior_slots
                 or companions_changed

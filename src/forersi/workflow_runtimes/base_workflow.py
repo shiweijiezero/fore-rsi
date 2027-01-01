@@ -1301,6 +1301,31 @@ class BaseWorkflow(ABC):
         parent = self._attached_parent()
         return parent is not None and parent.agent_scheduler.has_multiple_model_families()
 
+    def sync_delegate_subagent_tools(self) -> None:
+        """Synchronize `delegate_subagent` mounting across this workflow's members and attached sidecars."""
+        seen: set[BaseAgent] = set()
+        for member in (
+            *tuple(self.agent_scheduler.active_agents),
+            *tuple(self.agent_scheduler.dormant_agents),
+        ):
+            seen.add(member)
+            member.sync_delegate_subagent_tool()
+        for workgroup in tuple(self.workgroups.values()):
+            for member in tuple(workgroup.agents.values()):
+                if member not in seen:
+                    seen.add(member)
+                    member.sync_delegate_subagent_tool()
+        for child_workflow in tuple(self.active_subworkflows.values()):
+            child_workflow.sync_delegate_subagent_tools()
+
+    def on_member_model_selection_changed(self) -> None:
+        """Propagate live `/model` family changes to `delegate_subagent` tools across root and sidecars."""
+        root = self
+        while (parent := root._attached_parent()) is not None:
+            root = parent
+        root.sync_delegate_subagent_tools()
+        self.publish_agent_states()
+
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
         """Return optional workflow reference files to re-read after compaction or context rotation."""
         _ = agent

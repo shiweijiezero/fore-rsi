@@ -335,11 +335,23 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
         if self.agent_config.max_subagents == 0:
             disallowed_tools.extend(["Task", "Agent"])
+        allowed_mcp_tools = tuple(
+            dict.fromkeys(
+                (
+                    *(f"mcp__forersi__{tool.__name__}" for tool in self.tools),
+                    *(
+                        ("mcp__forersi__delegate_subagent",)
+                        if self.agent_config.max_subagents != 0
+                        else ()
+                    ),
+                )
+            )
+        )
         permission_flags = role_tool_permission_flags(
             "claude",
             writable=True,
             allow_skills=skill_plugin_dir is not None,
-            extra_allowed=tuple(f"mcp__forersi__{tool.__name__}" for tool in self.tools),
+            extra_allowed=allowed_mcp_tools,
             extra_disallowed=disallowed_tools,
         )
         self.launched_max_subagents = self.agent_config.max_subagents
@@ -2343,6 +2355,16 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         return parsed
 
 
+def _valid_claude_model_name(raw: object) -> str | None:
+    """Return a non-empty real Claude model name, filtering synthetic `<...>` placeholders."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or (cleaned.startswith("<") and cleaned.endswith(">")):
+        return None
+    return cleaned
+
+
 def parse_claude_ephemeral_json(
     stdout: str,
     *,
@@ -2360,7 +2382,8 @@ def parse_claude_ephemeral_json(
         return EphemeralSubagentResult(harness="claude", model=fallback_model, output=raw_text)
 
     detected_model = fallback_model
-    # Deduplicate streaming assistant updates by `message.id` so timeout/crash keeps exact billing.
+    # Deduplicate streaming assistant updates by `message.id` (taking per-field max so trailing
+    # zero frames never overwrite earlier non-zero counts on timeout/crash).
     usage_by_msg_id: dict[str, tuple[int, int, int, int, int]] = {}
     assistant_texts: list[str] = []
     result_event: dict[str, object] | None = None
@@ -2368,21 +2391,22 @@ def parse_claude_ephemeral_json(
 
     for idx, event in enumerate(events):
         event_type = event.get("type")
-        if event_type == "system" and isinstance(raw_model := event.get("model"), str):
-            if raw_model.strip():
-                detected_model = raw_model.strip()
+        if event_type == "system":
+            if valid_model := _valid_claude_model_name(event.get("model")):
+                detected_model = valid_model
         elif event_type == "assistant" and isinstance(msg := event.get("message"), dict):
-            if isinstance(msg_model := msg.get("model"), str) and msg_model.strip():
-                detected_model = msg_model.strip()
+            if valid_model := _valid_claude_model_name(msg.get("model")):
+                detected_model = valid_model
             msg_id = str(msg.get("id") or event.get("uuid") or f"assistant-{idx}")
             if isinstance(msg_usage := msg.get("usage"), dict):
+                prior = usage_by_msg_id.get(msg_id, (0, 0, 0, 0, 0))
                 msg_cw, msg_cw_1h = extract_claude_cache_write_tokens(msg_usage)
                 usage_by_msg_id[msg_id] = (
-                    max(0, int_field(msg_usage, "input_tokens")),
-                    max(0, int_field(msg_usage, "cache_read_input_tokens")),
-                    msg_cw,
-                    msg_cw_1h,
-                    max(0, int_field(msg_usage, "output_tokens")),
+                    max(prior[0], max(0, int_field(msg_usage, "input_tokens"))),
+                    max(prior[1], max(0, int_field(msg_usage, "cache_read_input_tokens"))),
+                    max(prior[2], msg_cw),
+                    max(prior[3], msg_cw_1h),
+                    max(prior[4], max(0, int_field(msg_usage, "output_tokens"))),
                 )
             content = msg.get("content")
             if isinstance(content, list):
@@ -2394,14 +2418,27 @@ def parse_claude_ephemeral_json(
                 joined = "\n".join(c for c in chunks if c)
                 if joined:
                     assistant_texts.append(joined)
-        elif event_type == "error":
+            if event.get("is_error") is True or bool(event.get("error")):
+                err_obj = event.get("error")
+                if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+                    last_error = str(err_obj["message"]).strip()
+                else:
+                    last_error = (
+                        str(
+                            event.get("message") if isinstance(event.get("message"), str) else ""
+                        ).strip()
+                        or str(err_obj or "Claude assistant error").strip()
+                    )
+        elif event_type == "result" or ("result" in event and "is_error" in event):
+            result_event = event
+        elif event_type == "error" or event.get("is_error") is True or bool(event.get("error")):
             err_obj = event.get("error")
             if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
                 last_error = str(err_obj["message"]).strip()
             else:
-                last_error = str(event.get("message") or err_obj or "Claude stream error").strip()
-        elif event_type == "result" or ("result" in event and "is_error" in event):
-            result_event = event
+                last_error = str(
+                    event.get("message") or event.get("result") or err_obj or "Claude stream error"
+                ).strip()
 
     stream_in = sum(row[0] for row in usage_by_msg_id.values())
     stream_cr = sum(row[1] for row in usage_by_msg_id.values())
@@ -2425,11 +2462,12 @@ def parse_claude_ephemeral_json(
     if result_event is not None:
         if isinstance(raw_mu := result_event.get("modelUsage"), dict) and raw_mu:
             model_usage = raw_mu
-            first_model = next(iter(model_usage))
-            if isinstance(first_model, str) and first_model:
-                detected_model = first_model
-        elif isinstance(result_event.get("model"), str) and result_event["model"]:
-            detected_model = str(result_event["model"])
+            for candidate_model in model_usage:
+                if valid_model := _valid_claude_model_name(candidate_model):
+                    detected_model = valid_model
+                    break
+        elif valid_model := _valid_claude_model_name(result_event.get("model")):
+            detected_model = valid_model
 
         if isinstance(res_usage := result_event.get("usage"), dict):
             res_in = max(0, int_field(res_usage, "input_tokens"))

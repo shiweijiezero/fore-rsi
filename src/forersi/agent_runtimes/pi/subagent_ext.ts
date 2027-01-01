@@ -151,10 +151,12 @@ function formatUsageStats(usage: UsageStats, model?: string): string {
 function getFinalOutput(messages: Message[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (msg.role === "assistant") {
+    if (msg.role === "assistant" && Array.isArray(msg.content)) {
       const chunks: string[] = [];
       for (const part of msg.content) {
-        if (part.type === "text" && part.text.trim()) chunks.push(part.text);
+        if (part && part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+          chunks.push(part.text);
+        }
       }
       if (chunks.length > 0) return chunks.join("\n");
     }
@@ -494,9 +496,11 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
       const outcome = await new Promise<ProcessOutcome>((resolve) => {
         const invocation = getPiInvocation(args);
         let settled = false;
-        let exited = false;
         let closed = false;
         let killTimer: ReturnType<typeof setTimeout> | undefined;
+        let exitGraceTimer: ReturnType<typeof setTimeout> | undefined;
+        let exitKillTimer: ReturnType<typeof setTimeout> | undefined;
+        let exitOutcome: ProcessOutcome | undefined;
         let buffer = "";
         let proc: ChildProcess | undefined;
 
@@ -511,22 +515,37 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
           if (event.type !== "message_end") return;
           const eventMessage = event.message;
           if (
-            eventMessage.role !== "user" &&
-            eventMessage.role !== "assistant" &&
-            eventMessage.role !== "toolResult"
+            !eventMessage ||
+            (eventMessage.role !== "user" &&
+              eventMessage.role !== "assistant" &&
+              eventMessage.role !== "toolResult")
           ) {
             return;
           }
           const message = eventMessage as Message;
           currentResult.messages.push(message);
           if (message.role === "assistant") {
+            const usage = (
+              message as {
+                usage?: {
+                  input?: number;
+                  output?: number;
+                  cacheRead?: number;
+                  cacheWrite?: number;
+                  totalTokens?: number;
+                  cost?: { total?: number };
+                };
+              }
+            ).usage;
             currentResult.usage.turns++;
-            currentResult.usage.input += message.usage.input;
-            currentResult.usage.output += message.usage.output;
-            currentResult.usage.cacheRead += message.usage.cacheRead;
-            currentResult.usage.cacheWrite += message.usage.cacheWrite;
-            currentResult.usage.cost += message.usage.cost.total;
-            currentResult.usage.contextTokens = message.usage.totalTokens;
+            currentResult.usage.input += usage?.input ?? 0;
+            currentResult.usage.output += usage?.output ?? 0;
+            currentResult.usage.cacheRead += usage?.cacheRead ?? 0;
+            currentResult.usage.cacheWrite += usage?.cacheWrite ?? 0;
+            currentResult.usage.cost += usage?.cost?.total ?? 0;
+            if (typeof usage?.totalTokens === "number") {
+              currentResult.usage.contextTokens = usage.totalTokens;
+            }
             if (message.model) {
               currentResult.model = message.provider && !message.model.includes("/")
                 ? `${message.provider}/${message.model}`
@@ -543,19 +562,41 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
           settled = true;
           closed = true;
           if (killTimer) clearTimeout(killTimer);
+          if (exitGraceTimer) clearTimeout(exitGraceTimer);
+          if (exitKillTimer) clearTimeout(exitKillTimer);
           if (proc) activeChildren.delete(proc);
           if (signal) signal.removeEventListener("abort", abortProcess);
           resolve(result);
         };
 
+        const destroyStreams = (child: ChildProcess) => {
+          try {
+            child.stdout?.destroy();
+          } catch {
+            // Ignore stream destroy errors.
+          }
+          try {
+            child.stderr?.destroy();
+          } catch {
+            // Ignore stream destroy errors.
+          }
+        };
+
         const abortProcess = () => {
-          if (!proc || closed || exited || proc.exitCode !== null || proc.signalCode !== null) return;
+          if (!proc || closed) return;
           wasAborted = true;
           killProcessTree(proc, "SIGTERM");
-          killTimer = setTimeout(() => {
-            if (proc && !closed && !exited) killProcessTree(proc, "SIGKILL");
-          }, 3000);
-          killTimer.unref();
+          if (!killTimer) {
+            killTimer = setTimeout(() => {
+              if (proc && !closed) {
+                killProcessTree(proc, "SIGKILL");
+                destroyStreams(proc);
+                if (buffer.trim()) processLine(buffer);
+                finish(exitOutcome ?? { code: null, signal: "SIGKILL" });
+              }
+            }, 3000);
+            killTimer.unref();
+          }
         };
 
         try {
@@ -586,8 +627,25 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
         proc.stderr?.on("data", (data: Buffer) => {
           currentResult.stderr += data.toString("utf8");
         });
-        proc.on("exit", () => {
-          exited = true;
+        proc.on("exit", (code, terminationSignal) => {
+          exitOutcome = { code, signal: terminationSignal };
+          if (!closed && proc) {
+            exitGraceTimer = setTimeout(() => {
+              if (!closed && proc) {
+                killProcessTree(proc, "SIGTERM");
+                exitKillTimer = setTimeout(() => {
+                  if (!closed && proc) {
+                    killProcessTree(proc, "SIGKILL");
+                    destroyStreams(proc);
+                    if (buffer.trim()) processLine(buffer);
+                    finish(exitOutcome ?? { code, signal: terminationSignal });
+                  }
+                }, 500);
+                exitKillTimer.unref();
+              }
+            }, 1500);
+            exitGraceTimer.unref();
+          }
         });
         proc.on("close", (code, terminationSignal) => {
           if (buffer.trim()) processLine(buffer);
@@ -648,6 +706,8 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent",
     label: "Subagent",
+    promptSnippet:
+      "Spawn isolated Pi subagents (single task, parallel tasks, or sequential chain) with optional model, thinking, cwd, and read_only overrides.",
     description: [
       "Spawn isolated Pi subagents with their own context windows.",
       "Supports single mode (task), parallel mode (tasks array), and sequential chain mode (chain array with {previous} placeholder).",
@@ -707,7 +767,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
           const step = params.chain[i]!;
           const itemWithPrev: SubagentItemInput = {
             ...step,
-            task: step.task.replace(/\{previous\}/g, previousOutput),
+            task: step.task.replace(/\{previous\}/g, () => previousOutput),
           };
           const chainUpdate: OnUpdateCallback | undefined = onUpdate
             ? (partial) => {

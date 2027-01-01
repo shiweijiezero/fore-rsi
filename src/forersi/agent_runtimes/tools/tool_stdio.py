@@ -4,10 +4,11 @@
 """Stdlib-only MCP stdio-to-HTTP relay bridging native CLI subprocesses to `ToolMcpHost`."""
 
 import json
+import socket
 import sys
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from http.client import BadStatusLine, HTTPConnection, HTTPException
 from pathlib import Path
@@ -70,6 +71,8 @@ class LoopbackHttpKeepAlive:
         self.port: int | None = None
         self.connection: HTTPConnection | None = None
         self.timeout = timeout
+        self._lock = threading.Lock()
+        self._aborted = False
 
     def post(
         self,
@@ -131,21 +134,46 @@ class LoopbackHttpKeepAlive:
 
     def ensure_connection(self, port: int) -> tuple[HTTPConnection, bool]:
         """Return `(connection, reused)` targeting `127.0.0.1:port`."""
-        if self.connection is not None and self.port != port:
-            self.close()
-        if self.connection is not None:
-            return self.connection, True
-        self.connection = HTTPConnection("127.0.0.1", port, timeout=self.timeout)
-        self.port = port
-        return self.connection, False
+        with self._lock:
+            if self._aborted:
+                raise _PreSendConnectError("MCP relay transport aborted.")
+            if self.connection is not None and self.port != port:
+                old = self.connection
+                self.connection = None
+                self.port = None
+                with suppress(OSError):
+                    old.close()
+            if self.connection is not None:
+                return self.connection, True
+            conn = HTTPConnection("127.0.0.1", port, timeout=self.timeout)
+            self.connection = conn
+            self.port = port
+            return conn, False
 
     def close(self) -> None:
         """Close the active socket if open."""
-        if self.connection is not None:
-            with suppress(OSError):
-                self.connection.close()
+        with self._lock:
+            conn = self.connection
             self.connection = None
             self.port = None
+        if conn is not None:
+            with suppress(OSError):
+                conn.close()
+
+    def abort(self) -> None:
+        """Interrupt any blocking socket `recv()`/`send()` immediately and close the connection."""
+        with self._lock:
+            self._aborted = True
+            conn = self.connection
+            self.connection = None
+            self.port = None
+        if conn is not None:
+            sock = conn.sock
+            if sock is not None:
+                with suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
+                conn.close()
 
 
 def _write_json_line(
@@ -202,6 +230,7 @@ def _dispatch_rpc_request(
     transport_factory: Callable[[], LoopbackHttpKeepAlive],
     stdout_lock: threading.Lock,
     broken_pipe: threading.Event,
+    on_broken_pipe: Callable[[], None] | None = None,
 ) -> str | None:
     """Relay one JSON-RPC request over a thread-local transport, returning any latched `protocolVersion`."""
     transport = transport_factory()
@@ -239,7 +268,8 @@ def _dispatch_rpc_request(
         except (OSError, HTTPException, ValueError) as error:
             last_error = error
             if (
-                _is_retryable_relay_error(error, idempotent=is_idempotent)
+                not broken_pipe.is_set()
+                and _is_retryable_relay_error(error, idempotent=is_idempotent)
                 and monotonic() < retry_deadline
             ):
                 sleep(0.1)
@@ -267,6 +297,8 @@ def _dispatch_rpc_request(
         and not _write_json_line(reply, stdout_lock=stdout_lock)
     ):
         broken_pipe.set()
+        if on_broken_pipe is not None:
+            on_broken_pipe()
     return latched_version
 
 
@@ -297,9 +329,13 @@ def relay_mcp_messages(address_file: Path) -> None:
             all_transports.append(created)
         return created
 
+    def _abort_all_transports() -> None:
+        with transports_lock:
+            snapshot = list(all_transports)
+        for conn in snapshot:
+            conn.abort()
+
     executor = ThreadPoolExecutor(max_workers=_MAX_RELAY_WORKERS, thread_name_prefix="frsi-mcp")
-    pending: set[Future[object]] = set()
-    pending_lock = threading.Lock()
     try:
         for line in sys.stdin.buffer:
             if broken_pipe.is_set():
@@ -348,6 +384,7 @@ def relay_mcp_messages(address_file: Path) -> None:
                     transport_factory=_thread_transport,
                     stdout_lock=stdout_lock,
                     broken_pipe=broken_pipe,
+                    on_broken_pipe=_abort_all_transports,
                 )
                 if latched is not None:
                     protocol_version = latched
@@ -356,7 +393,7 @@ def relay_mcp_messages(address_file: Path) -> None:
                 continue
 
             current_version = protocol_version
-            fut: Future[object] = executor.submit(
+            executor.submit(
                 _dispatch_rpc_request,
                 address_file,
                 line,
@@ -365,19 +402,14 @@ def relay_mcp_messages(address_file: Path) -> None:
                 transport_factory=_thread_transport,
                 stdout_lock=stdout_lock,
                 broken_pipe=broken_pipe,
+                on_broken_pipe=_abort_all_transports,
             )
-            with pending_lock:
-                pending.add(fut)
-
-            def _on_done(done_future: Future[object]) -> None:
-                with pending_lock:
-                    pending.discard(done_future)
-                with suppress(Exception):
-                    done_future.result()
-
-            fut.add_done_callback(_on_done)
     finally:
-        executor.shutdown(wait=not broken_pipe.is_set(), cancel_futures=broken_pipe.is_set())
+        if broken_pipe.is_set():
+            _abort_all_transports()
+            executor.shutdown(wait=False, cancel_futures=True)
+        else:
+            executor.shutdown(wait=True)
         with transports_lock:
             transports_snapshot = list(all_transports)
         for conn in transports_snapshot:

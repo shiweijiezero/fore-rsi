@@ -97,6 +97,8 @@ READ_ONLY_ALLOWED_TOOLS: frozenset[str] = frozenset(
         "find",
         "read",
         "ripgrep",
+        "update_focus",
+        "update_steps",
     }
 )
 

@@ -376,7 +376,9 @@ class BaseAgent:
         )
         self.sync_delegate_subagent_tool(initial=True)
         self.sync_extra_role_tools(workflow.extra_role_tools(self), initial=True)
-        self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
+        self.agent_runtime.on_model_selection_changed = getattr(
+            workflow, "on_member_model_selection_changed", workflow.publish_agent_states
+        )
         self.agent_runtime.on_auth_required_changed = lambda required: (
             workflow.set_harness_auth_required(self.agent_runtime.harness_name, required)
         )
