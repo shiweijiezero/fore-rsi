@@ -1453,7 +1453,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 steering = self.workflow_turn_active
                 preempt_esc = False
                 if steering:
-                    preempt_esc = self.next_steer_is_preempt()
+                    preempt_esc = self.has_preempt_steer()
                     if preempt_esc:
                         self.coalesce_steers_for_preempt()
                         self.tui_preempt_cancelled = True
@@ -1513,14 +1513,18 @@ class AntigravityAgentRuntime(AgentRuntime):
             if steering:
                 async with self.changed:
                     self.accept_prompt()
-                    # Keep `awaiting_turn_start` armed whenever the workflow turn is still active
-                    # (including while `active_turn` is transitioning from the preempted turn) so a
-                    # subsequent prompt cannot race before `PreInvocation` confirms the steered turn.
-                    self.awaiting_turn_start = self.workflow_turn_active
+                    # Arm `awaiting_turn_start` + 30s start deadline ONLY when `Esc` preempted the
+                    # active turn or no turn is currently active; non-preempt mid-turn advisory
+                    # steers do not emit a fresh `PreInvocation` and must not 30s-kill healthy turns.
+                    self.awaiting_turn_start = self.workflow_turn_active and (
+                        preempt_esc or not self.active_turn
+                    )
                     if self.awaiting_turn_start:
                         self.awaiting_start_deadline = (
                             time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
                         )
+                    else:
+                        self.awaiting_start_deadline = None
                     self.changed.notify_all()
 
     def acknowledge_turn_start(self) -> None:

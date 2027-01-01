@@ -108,7 +108,6 @@ class AttachedCheckerSidecar:
         self._spot_check_retry_after: dict[str, float] = {}
         self._spot_check_fault_streaks: dict[str, int] = {}
         self._spot_check_wake = asyncio.Event()
-        self._pending_watchdog_notes: list[tuple[str, bool, str]] = []
         self.closing = False
         self._closing_event = asyncio.Event()
 
@@ -157,15 +156,6 @@ class AttachedCheckerSidecar:
             delivery=(MessageDelivery.PREEMPT_STEER if urgent else MessageDelivery.NEXT_STEP),
         )
         return True
-
-    async def _flush_pending_watchdog_notes(self, sub_wf: SidecarCheckerWorkflow) -> None:
-        """Migrate any legacy buffered notes; durable notes already reside in `mailbox.sqlite3`."""
-        if not self._pending_watchdog_notes:
-            return
-        queued = list(self._pending_watchdog_notes)
-        self._pending_watchdog_notes.clear()
-        for msg, urgent, sender in queued:
-            await sub_wf.wake_lead_member("watchdog_guidance", msg, steer=urgent, sender=sender)
 
     def _is_stopping(self, *, allow_natural_completion: bool = False) -> bool:
         return (
@@ -891,7 +881,6 @@ class AttachedCheckerSidecar:
             ):
                 if sync_parent:
                     await self.sync_with_parent(revision)
-                await self._flush_pending_watchdog_notes(self.subworkflow)
                 return self.subworkflow
 
             submission = build_checker_sidecar_submission(self.parent, revision)
@@ -943,7 +932,6 @@ class AttachedCheckerSidecar:
             )
             self.synced_prompts_dirs = prompts_dirs
             await self.sync_with_parent(revision)
-            await self._flush_pending_watchdog_notes(started_subworkflow)
             return started_subworkflow
 
     async def sync_with_parent(self, revision: TaskRevision | None = None) -> None:

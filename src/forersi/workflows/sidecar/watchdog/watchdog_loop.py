@@ -252,6 +252,11 @@ async def _wait_for_watchdog_patrol(
         ckpt.pending_wake_reasons.clear()
         if ckpt.pending_feedback and "operator_steering" not in reasons:
             reasons.append("operator_steering")
+        if (
+            await asyncio.to_thread(workflow.mailbox.has_pending, "watchdogs/watchdog-1")
+            and "team_message_received" not in reasons
+        ):
+            reasons.append("team_message_received")
         if parent is not None:
             if callable(consume_fn := getattr(parent, "consume_watchdog_wake_reasons", None)):
                 reasons.extend(consume_fn())
@@ -314,6 +319,11 @@ async def _sleep_until_signal(
     ]
     if include_wake_signals:
         waiters.append(workflow.operator_interrupt.wait())
+        wd_seat_event = workflow.wake_bus.seat_event("watchdogs/watchdog-1")
+        wd_seat_event.clear()
+        if await asyncio.to_thread(workflow.mailbox.has_pending, "watchdogs/watchdog-1"):
+            return
+        waiters.append(wd_seat_event.wait())
     parent = workflow.attached_parent
     if parent is not None:
         waiters.append(parent.stop_requested.wait())

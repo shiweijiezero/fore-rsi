@@ -1695,7 +1695,19 @@ class TaskPoolWorkflow(BaseWorkflow):
                         return
             if not self.shutting_down:
                 if self.is_resident_coordinator_enabled():
-                    if await asyncio.to_thread(peek_coordinator_events, self.session_directory):
+                    from forersi.workflow_runtimes.coordinator_loop import (
+                        coordinator_events_path,
+                    )
+                    from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_COORDINATOR
+
+                    has_coord_cmds = await asyncio.to_thread(
+                        self.mailbox.peek_commands,
+                        CONTROL_CHANNEL_COORDINATOR,
+                    )
+                    if has_coord_cmds or (
+                        coordinator_events_path(self.session_directory).is_file()
+                        and await asyncio.to_thread(peek_coordinator_events, self.session_directory)
+                    ):
                         self.coordinator_wake_event.set()
                 else:
                     await self.drain_coordinator_events_if_non_resident()

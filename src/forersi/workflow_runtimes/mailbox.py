@@ -19,7 +19,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -31,7 +31,7 @@ from loguru import logger
 
 from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, exclusive_file_lock
 
 __all__ = [
     "CONTROL_CHANNEL_COORDINATOR",
@@ -263,9 +263,6 @@ class SeatWakeBus:
         self._lock = threading.Lock()
         self._seat_events: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._channel_events: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
-        self._any_event: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
-        self._seat_callbacks: dict[str, list[Callable[[], None]]] = {}
-        self._channel_callbacks: dict[str, list[Callable[[], None]]] = {}
 
     def seat_event(self, logical_seat: str) -> asyncio.Event:
         """Return (or bind on the current running loop) the `asyncio.Event` for `logical_seat`."""
@@ -291,36 +288,6 @@ class SeatWakeBus:
             self._channel_events[clean] = (loop, ev)
             return ev
 
-    def any_event(self) -> asyncio.Event:
-        """Return a session-wide wakeup `asyncio.Event` pulsed on any mailbox/control commit."""
-        loop = asyncio.get_running_loop()
-        with self._lock:
-            if (
-                self._any_event is not None
-                and self._any_event[0] is loop
-                and not self._any_event[0].is_closed()
-            ):
-                return self._any_event[1]
-            ev = asyncio.Event()
-            self._any_event = (loop, ev)
-            return ev
-
-    def register_seat_callback(self, logical_seat: str, callback: Callable[[], None]) -> None:
-        """Register an idempotent zero-arg wakeup hook invoked on the event loop when `logical_seat` is notified."""
-        seat = canonicalize_logical_seat(logical_seat)
-        with self._lock:
-            hooks = self._seat_callbacks.setdefault(seat, [])
-            if callback not in hooks:
-                hooks.append(callback)
-
-    def register_channel_callback(self, channel: str, callback: Callable[[], None]) -> None:
-        """Register an idempotent zero-arg wakeup hook invoked when `channel` receives a command."""
-        clean = channel.strip()
-        with self._lock:
-            hooks = self._channel_callbacks.setdefault(clean, [])
-            if callback not in hooks:
-                hooks.append(callback)
-
     def _signal_entry(self, entry: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None) -> None:
         if entry is None:
             return
@@ -337,75 +304,29 @@ class SeatWakeBus:
             with suppress(RuntimeError):
                 loop.call_soon_threadsafe(ev.set)
 
-    def _fire_callbacks(
-        self,
-        callbacks: Sequence[Callable[[], None]],
-        loop_hint: asyncio.AbstractEventLoop | None,
-    ) -> None:
-        if not callbacks:
-            return
-        try:
-            running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-        for cb in callbacks:
-            if running is not None and (loop_hint is None or running is loop_hint):
-                with suppress(Exception):
-                    cb()
-            elif loop_hint is not None and not loop_hint.is_closed():
-                with suppress(RuntimeError):
-                    loop_hint.call_soon_threadsafe(cb)
-
     def notify_seat(self, logical_seat: str) -> None:
         """Wake waiters for `logical_seat` safely from any thread or event loop."""
         seat = canonicalize_logical_seat(logical_seat)
         with self._lock:
             entry = self._seat_events.get(seat)
-            any_entry = self._any_event
-            callbacks = tuple(self._seat_callbacks.get(seat, ()))
         self._signal_entry(entry)
-        self._signal_entry(any_entry)
-        loop_hint = (
-            entry[0] if entry is not None else (any_entry[0] if any_entry is not None else None)
-        )
-        self._fire_callbacks(callbacks, loop_hint)
 
     def notify_channel(self, channel: str) -> None:
         """Wake waiters for control `channel` safely from any thread or event loop."""
         clean = channel.strip()
         with self._lock:
             entry = self._channel_events.get(clean)
-            any_entry = self._any_event
-            callbacks = tuple(self._channel_callbacks.get(clean, ()))
         self._signal_entry(entry)
-        self._signal_entry(any_entry)
-        loop_hint = (
-            entry[0] if entry is not None else (any_entry[0] if any_entry is not None else None)
-        )
-        self._fire_callbacks(callbacks, loop_hint)
 
     def notify_all(self) -> None:
-        """Wake every registered seat and channel waiter (used on cross-process `PRAGMA data_version` change)."""
+        """Wake every registered seat and channel waiter on cross-process `PRAGMA data_version` change."""
         with self._lock:
-            seat_entries = tuple(self._seat_events.items())
-            channel_entries = tuple(self._channel_events.items())
-            any_entry = self._any_event
-            seat_cbs = {k: tuple(v) for k, v in self._seat_callbacks.items()}
-            channel_cbs = {k: tuple(v) for k, v in self._channel_callbacks.items()}
-        for seat, entry in seat_entries:
+            seat_entries = tuple(self._seat_events.values())
+            channel_entries = tuple(self._channel_events.values())
+        for entry in seat_entries:
             self._signal_entry(entry)
-            self._fire_callbacks(seat_cbs.get(seat, ()), entry[0])
-        for channel, entry in channel_entries:
+        for entry in channel_entries:
             self._signal_entry(entry)
-            self._fire_callbacks(channel_cbs.get(channel, ()), entry[0])
-        self._signal_entry(any_entry)
-        any_loop = any_entry[0] if any_entry is not None else None
-        for seat, cbs in seat_cbs.items():
-            if seat not in dict(seat_entries):
-                self._fire_callbacks(cbs, any_loop)
-        for ch, cbs in channel_cbs.items():
-            if ch not in dict(channel_entries):
-                self._fire_callbacks(cbs, any_loop)
 
 
 _WAKE_BUS_LOCK = threading.Lock()
@@ -540,6 +461,38 @@ def _row_to_command(row: sqlite3.Row) -> ControlCommand:
     )
 
 
+def _connect_readonly_sqlite(db_path: Path, *, timeout_seconds: float) -> sqlite3.Connection:
+    """Open `db_path` read-only via percent-encoded URI, falling back to `immutable=1` on RO dirs."""
+    base_uri = db_path.resolve().as_uri()
+    ro_uri = f"{base_uri}?mode=ro"
+    conn = sqlite3.connect(
+        ro_uri,
+        uri=True,
+        timeout=timeout_seconds,
+        isolation_level=None,
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {int(timeout_seconds * 1000)};")
+        # Probe schema read immediately so WAL `-shm` failure on read-only directories falls back cleanly.
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;").fetchone()
+        return conn
+    except sqlite3.OperationalError:
+        with suppress(sqlite3.Error):
+            conn.close()
+        imm_uri = f"{base_uri}?mode=ro&immutable=1"
+        imm_conn = sqlite3.connect(
+            imm_uri,
+            uri=True,
+            timeout=timeout_seconds,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        imm_conn.row_factory = sqlite3.Row
+        return imm_conn
+
+
 class SessionMailbox:
     """Single-owner SQLite WAL mailbox and control-command queue for one ForeRSI session."""
 
@@ -575,17 +528,10 @@ class SessionMailbox:
         if self.read_only:
             if not self.db_path.is_file():
                 return None
-            uri = f"file:{self.db_path.as_posix()}?mode=ro"
-            conn = sqlite3.connect(
-                uri,
-                uri=True,
-                timeout=_SQLITE_BUSY_TIMEOUT_MS / 1000.0,
-                isolation_level=None,
-                check_same_thread=False,
+            conn = _connect_readonly_sqlite(
+                self.db_path,
+                timeout_seconds=_SQLITE_BUSY_TIMEOUT_MS / 1000.0,
             )
-            conn.row_factory = sqlite3.Row
-            with suppress(sqlite3.Error):
-                conn.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS};")
             self._conn = conn
             return conn
         self.db_path.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
@@ -614,6 +560,15 @@ class SessionMailbox:
             return self.exists
         with self._lock:
             return self._connect_locked() is not None
+
+    def read_data_version(self) -> int | None:
+        """Return `PRAGMA data_version` on this connection (changes ONLY on external commits)."""
+        with self._lock:
+            conn = self._connect_locked()
+            if conn is None:
+                return None
+            row = conn.execute("PRAGMA data_version;").fetchone()
+            return int(row[0]) if row is not None else None
 
     # ------------------------------------------------------------------
     # Data plane: `messages` table (two-phase PENDING -> IN_FLIGHT -> ACKED / NACK)
@@ -1080,6 +1035,16 @@ class SessionMailbox:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
+                if clean_key is not None:
+                    # Supersede any older `PENDING` row sharing the same `(logical_seat, coalesce_key)`.
+                    conn.execute(
+                        """
+                        UPDATE messages
+                        SET status = 'acked', acked_at = ?, updated_at = ?
+                        WHERE logical_seat = ? AND coalesce_key = ? AND status = 'pending'
+                        """,
+                        (now, now, clean_seat, clean_key),
+                    )
                 cur = conn.execute(
                     """
                     INSERT INTO messages (
@@ -1192,25 +1157,6 @@ class SessionMailbox:
                 with suppress(sqlite3.Error):
                     conn.execute("ROLLBACK;")
                 raise
-
-    def snapshot_pending_by_seat(self) -> dict[str, list[MailboxMessage]]:
-        """Return all currently `PENDING` or `IN_FLIGHT` messages grouped by `logical_seat`."""
-        with self._lock:
-            conn = self._connect_locked()
-            if conn is None:
-                return {}
-            rows = conn.execute(
-                """
-                SELECT * FROM messages
-                WHERE status IN ('pending', 'in_flight')
-                ORDER BY logical_seat ASC, priority DESC, id ASC
-                """
-            ).fetchall()
-        grouped: dict[str, list[MailboxMessage]] = {}
-        for row in rows:
-            msg = _row_to_message(row)
-            grouped.setdefault(msg.logical_seat, []).append(msg)
-        return grouped
 
     # ------------------------------------------------------------------
     # Control plane: `control_commands` table
@@ -1445,7 +1391,24 @@ class SessionMailbox:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                if claim_token:
+                if claim_token and ids:
+                    ph = ",".join("?" for _ in ids)
+                    ch_rows = conn.execute(
+                        f"""
+                        SELECT DISTINCT channel FROM control_commands
+                        WHERE status = 'claimed' AND (claim_token = ? OR id IN ({ph}))
+                        """,
+                        [claim_token, *ids],
+                    ).fetchall()
+                    cur = conn.execute(
+                        f"""
+                        UPDATE control_commands
+                        SET status = 'pending', claim_token = NULL
+                        WHERE status = 'claimed' AND (claim_token = ? OR id IN ({ph}))
+                        """,
+                        [claim_token, *ids],
+                    )
+                elif claim_token:
                     ch_rows = conn.execute(
                         "SELECT DISTINCT channel FROM control_commands WHERE status = 'claimed' AND claim_token = ?",
                         (claim_token,),
@@ -1670,7 +1633,7 @@ class SessionMailbox:
         )
 
     def import_legacy_control_files_once(self) -> int:
-        """One-shot import of legacy JSONL/JSON/.request files from pre-mailbox sessions."""
+        """One-shot locked import of legacy JSONL/JSON/.request files from pre-mailbox sessions."""
         if self.read_only:
             return 0
         wf_dir = (
@@ -1680,132 +1643,116 @@ class SessionMailbox:
         )
         if not wf_dir.is_dir():
             return 0
-        imported = 0
         with self._lock:
             conn = self._connect_locked()
             assert conn is not None
             if self._meta_get_locked(conn, "legacy_control_imported") == "1":
                 return 0
-        # 1. Legacy `coordinator_events.jsonl`
-        coord_file = wf_dir / "coordinator_events.jsonl"
-        if coord_file.is_file():
-            with suppress(OSError, UnicodeError):
-                for line in coord_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if not line.strip():
-                        continue
-                    with suppress(json.JSONDecodeError, TypeError):
-                        row = json.loads(line)
-                        if isinstance(row, dict) and str(row.get("summary") or "").strip():
-                            self.enqueue_command(
-                                CONTROL_CHANNEL_COORDINATOR,
-                                str(row.get("kind") or "intent_notice"),
-                                source=str(row.get("source") or "legacy"),
-                                payload=row,
-                                coalesce_key=str(row.get("coalesce_key") or "").strip() or None,
-                                notify=False,
-                            )
-                            imported += 1
-            with suppress(OSError):
-                coord_file.unlink(missing_ok=True)
-        # 2. Legacy `watchdog_inbox.jsonl`
-        wd_file = wf_dir / "watchdog_inbox.jsonl"
-        if wd_file.is_file():
-            with suppress(OSError, UnicodeError):
-                for line in wd_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if not line.strip():
-                        continue
-                    with suppress(json.JSONDecodeError, TypeError):
-                        row = json.loads(line)
-                        if isinstance(row, dict) and str(row.get("kind") or "").strip():
-                            self.enqueue_command(
-                                CONTROL_CHANNEL_WATCHDOG_INNER,
-                                str(row["kind"]),
-                                source=str(row.get("sender") or "watchdogs/watchdog"),
-                                payload=row,
-                                notify=False,
-                            )
-                            imported += 1
-            with suppress(OSError):
-                wd_file.unlink(missing_ok=True)
-        # 3. Legacy `knowledge_curation_requests.json`
-        kb_file = wf_dir / "knowledge_curation_requests.json"
-        if kb_file.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                raw = json.loads(kb_file.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
+        imported = 0
+        lock_path = wf_dir / "legacy_mailbox_import.lock"
+        with exclusive_file_lock(lock_path):
+            with self._lock:
+                conn = self._connect_locked()
+                assert conn is not None
+                if self._meta_get_locked(conn, "legacy_control_imported") == "1":
+                    return 0
+            # 1. Legacy `coordinator_events.jsonl`
+            coord_file = wf_dir / "coordinator_events.jsonl"
+            if coord_file.is_file():
+                with suppress(OSError, UnicodeError):
+                    for line in coord_file.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).splitlines():
+                        if not line.strip():
+                            continue
+                        with suppress(json.JSONDecodeError, TypeError):
+                            row = json.loads(line)
+                            if isinstance(row, dict) and str(row.get("summary") or "").strip():
+                                self.enqueue_command(
+                                    CONTROL_CHANNEL_COORDINATOR,
+                                    str(row.get("kind") or "intent_notice"),
+                                    source=str(row.get("source") or "legacy"),
+                                    payload=row,
+                                    coalesce_key=str(row.get("coalesce_key") or "").strip() or None,
+                                    notify=False,
+                                )
+                                imported += 1
+                with suppress(OSError):
+                    coord_file.unlink(missing_ok=True)
+            # 2. Legacy `watchdog_inbox.jsonl` (legacy rows use `"action"`, fallback to `"kind"`)
+            wd_file = wf_dir / "watchdog_inbox.jsonl"
+            if wd_file.is_file():
+                with suppress(OSError, UnicodeError):
+                    for line in wd_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if not line.strip():
+                            continue
+                        with suppress(json.JSONDecodeError, TypeError):
+                            row = json.loads(line)
+                            if isinstance(row, dict):
+                                wd_kind = (
+                                    str(row.get("action") or row.get("kind") or "").strip()
+                                    or "message"
+                                )
+                                self.enqueue_command(
+                                    CONTROL_CHANNEL_WATCHDOG_INNER,
+                                    wd_kind,
+                                    source=str(row.get("sender") or "watchdogs/watchdog"),
+                                    payload=row,
+                                    notify=False,
+                                )
+                                imported += 1
+                with suppress(OSError):
+                    wd_file.unlink(missing_ok=True)
+            # 3. Legacy `knowledge_curation_requests.json`
+            kb_file = wf_dir / "knowledge_curation_requests.json"
+            if kb_file.is_file():
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    raw = json.loads(kb_file.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        self.enqueue_command(
+                            CONTROL_CHANNEL_KNOWLEDGE,
+                            "curation_request",
+                            source="legacy",
+                            payload=raw,
+                            coalesce_key="knowledge_curation_request",
+                            notify=False,
+                        )
+                        imported += 1
+                with suppress(OSError):
+                    kb_file.unlink(missing_ok=True)
+            # 4. Legacy `coordinator_rotate.request`
+            rot_file = wf_dir / "coordinator_rotate.request"
+            if rot_file.is_file():
+                with suppress(OSError, UnicodeError):
+                    reason = rot_file.read_text(encoding="utf-8", errors="replace").strip()
                     self.enqueue_command(
-                        CONTROL_CHANNEL_KNOWLEDGE,
-                        "curation_request",
-                        source="legacy",
-                        payload=raw,
-                        coalesce_key="knowledge_curation_request",
+                        CONTROL_CHANNEL_SESSION,
+                        "coordinator_rotate",
+                        source="operator",
+                        payload={"reason": reason},
+                        coalesce_key="coordinator_rotate",
                         notify=False,
                     )
                     imported += 1
-            with suppress(OSError):
-                kb_file.unlink(missing_ok=True)
-        # 4. Legacy `coordinator_rotate.request`
-        rot_file = wf_dir / "coordinator_rotate.request"
-        if rot_file.is_file():
-            with suppress(OSError, UnicodeError):
-                reason = rot_file.read_text(encoding="utf-8", errors="replace").strip()
-                self.enqueue_command(
-                    CONTROL_CHANNEL_SESSION,
-                    "coordinator_rotate",
-                    source="operator",
-                    payload={"reason": reason},
-                    coalesce_key="coordinator_rotate",
-                    notify=False,
-                )
-                imported += 1
-            with suppress(OSError):
-                rot_file.unlink(missing_ok=True)
-        with self._lock:
-            conn = self._connect_locked()
-            assert conn is not None
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                self._meta_set_locked(conn, "legacy_control_imported", "1")
-                conn.execute("COMMIT;")
-            except BaseException:
-                with suppress(sqlite3.Error):
-                    conn.execute("ROLLBACK;")
-                raise
+                with suppress(OSError):
+                    rot_file.unlink(missing_ok=True)
+            with self._lock:
+                conn = self._connect_locked()
+                assert conn is not None
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    self._meta_set_locked(conn, "legacy_control_imported", "1")
+                    conn.execute("COMMIT;")
+                except BaseException:
+                    with suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK;")
+                    raise
         if imported > 0:
             logger.debug(
                 "Imported {} legacy control queue item(s) into {}",
                 imported,
                 self.db_path,
             )
-        return imported
-
-    def import_legacy_pending_feedback(
-        self,
-        logical_seat: str,
-        pending_feedback: str | None,
-        *,
-        sender: str = "operator",
-        coalesce_prefix: str = "legacy_feedback",
-    ) -> int:
-        """One-shot migration helper for legacy `checkpoint.pending_feedback` strings."""
-        if self.read_only:
-            return 0
-        cleaned = (pending_feedback or "").strip()
-        if not cleaned:
-            return 0
-        blocks = [blk.strip() for blk in cleaned.split("\n\n") if blk.strip()]
-        imported = 0
-        for idx, blk in enumerate(blocks):
-            if self.enqueue_message(
-                logical_seat,
-                sender=sender,
-                body=blk,
-                priority=classify_message_priority(sender),
-                delivery=MessageDelivery.NEXT_STEP,
-                coalesce_key=f"{coalesce_prefix}:{idx}",
-                notify=False,
-            ):
-                imported += 1
         return imported
 
 
@@ -1818,18 +1765,29 @@ def open_readonly_mailbox(session_directory: Path) -> SessionMailbox | None:
 
 
 class CrossProcessMailboxWatcher:
-    """Zero-scan cross-process change detector using SQLite `PRAGMA data_version`."""
+    """Zero-scan external-commit detector using SQLite `PRAGMA data_version`.
 
-    def __init__(self, session_directory: Path) -> None:
+    When bound to the process's `SessionMailbox`, queries `PRAGMA data_version` on that same
+    connection so local writes never trigger spurious self-wakeups while commits from any other
+    process (or separate connection) bump `data_version` immediately.
+    """
+
+    def __init__(
+        self,
+        session_directory: Path,
+        *,
+        mailbox: SessionMailbox | None = None,
+    ) -> None:
         self.session_directory = session_directory.expanduser().resolve()
         self.db_path = mailbox_db_path(self.session_directory)
+        self._mailbox = mailbox
         self.wake_bus = get_seat_wake_bus(self.session_directory)
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._last_data_version: int | None = None
 
     def close(self) -> None:
-        """Close the read-only sentinel SQLite connection."""
+        """Close any standalone read-only sentinel SQLite connection."""
         with self._lock:
             if self._conn is not None:
                 with suppress(sqlite3.Error):
@@ -1838,24 +1796,20 @@ class CrossProcessMailboxWatcher:
             self._last_data_version = None
 
     def check_changed_sync(self) -> bool:
-        """Return `True` iff another connection/process committed since the last check."""
+        """Return `True` iff an external connection/process committed since the last check."""
         if not self.db_path.is_file():
             return False
         with self._lock:
             try:
-                if self._conn is None:
-                    uri = f"file:{self.db_path.as_posix()}?mode=ro"
-                    conn = sqlite3.connect(
-                        uri,
-                        uri=True,
-                        timeout=1.0,
-                        isolation_level=None,
-                        check_same_thread=False,
-                    )
-                    conn.execute("PRAGMA busy_timeout = 1000;")
-                    self._conn = conn
-                row = self._conn.execute("PRAGMA data_version;").fetchone()
-                version = int(row[0]) if row is not None else 0
+                if self._mailbox is not None:
+                    version = self._mailbox.read_data_version()
+                    if version is None:
+                        return False
+                else:
+                    if self._conn is None:
+                        self._conn = _connect_readonly_sqlite(self.db_path, timeout_seconds=1.0)
+                    row = self._conn.execute("PRAGMA data_version;").fetchone()
+                    version = int(row[0]) if row is not None else 0
             except sqlite3.Error:
                 if self._conn is not None:
                     with suppress(sqlite3.Error):

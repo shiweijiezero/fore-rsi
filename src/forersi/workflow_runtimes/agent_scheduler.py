@@ -801,8 +801,7 @@ class AgentScheduler:
                         workgroup.saved_agent_names[agent_class.role_name] = prior_role_saved
                     else:
                         workgroup.saved_agent_names.pop(agent_class.role_name, None)
-                if unread := agent.take_inbox():
-                    workgroup.stash_saved_inbox(agent_name, unread, prepend=True)
+                agent.release_inflight_mailbox_claims()
                 target_state = (
                     AgentState.QUOTA_EXHAUSTED if startup_quota_error else AgentState.FAILED
                 )

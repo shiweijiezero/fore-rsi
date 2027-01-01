@@ -476,8 +476,9 @@ class Workgroup:
         finally:
             try:
                 still_owner = self.agents.get(agent.agent_name) is agent
-                if unread := agent.take_inbox():
-                    self.stash_saved_inbox(agent.agent_name, unread, prepend=True)
+                # Pending messages already live durably in `mailbox.sqlite3` by `logical_seat`;
+                # simply release any remaining `IN_FLIGHT` claim tokens cleanly without double-copying.
+                agent.release_inflight_mailbox_claims()
                 if record_retired:
                     key = agent.get_full_name()
                     current_files = agent.agent_runtime.conversation_files() or prior_files
@@ -642,8 +643,23 @@ class Workgroups(Mapping[str, Workgroup]):
         return snapshots
 
     def clear_pending_inboxes(self) -> None:
-        """Clear saved and live unread inbox entries in `mailbox.sqlite3` when a workflow concludes."""
-        self.workflow.mailbox.clear_pending()
+        """Clear unread inbox entries in `mailbox.sqlite3` scoped to this workflow's seats.
+
+        Root workflows clear the entire session mailbox on conclusion; attached sidecars share the
+        parent's `mailbox.sqlite3` and must clear ONLY seats owned by their own workgroups.
+        """
+        if self.workflow._attached_parent() is None:
+            self.workflow.mailbox.clear_pending()
+        else:
+            owned_seats: set[str] = set()
+            for group in tuple(self.values()):
+                for agent in tuple(group.agents.values()):
+                    owned_seats.add(agent.logical_seat_full_name)
+                for saved_name in (*group.saved_member_names, *group.saved_agent_names.values()):
+                    if saved_name:
+                        owned_seats.add(group._logical_seat_for(saved_name))
+            for seat in owned_seats:
+                self.workflow.mailbox.clear_pending(seat)
         for group in tuple(self.values()):
             group.saved_inboxes.clear()
             for agent in tuple(group.agents.values()):

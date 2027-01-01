@@ -509,7 +509,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     stdout_mode=asyncio.subprocess.PIPE,
                     stderr_mode=asyncio.subprocess.PIPE,
                 )
-                merged_steers_backup: list[dict[str, object]] = []
+                merged_steer_ids: set[int] = set()
                 async with self.changed:
                     self.headless_process = process
                     self.headless_job = job
@@ -517,7 +517,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         self.headless_preempt_requested = False
                         if self.steers:
                             if dispatched_mode == "queue":
-                                merged_steers_backup = [dict(entry) for entry in self.steers]
+                                merged_steer_ids = {id(entry) for entry in self.steers}
                                 steered_notes = "\n\n".join(
                                     entry["message"]
                                     for entry in self.steers
@@ -545,13 +545,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             _format_claude_stream_user_input(prompt),
                             timeout=self.HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS,
                         )
-                        if merged_steers_backup:
+                        if merged_steer_ids:
                             async with self.changed:
-                                # Only drop merged steers once stdin accepted the combined prompt.
+                                # Remove ONLY the exact merged entries by object identity so
+                                # newly arrived identical steers are never dropped.
                                 remaining_after_merge = [
                                     entry
                                     for entry in self.steers
-                                    if dict(entry) not in merged_steers_backup
+                                    if id(entry) not in merged_steer_ids
                                 ]
                                 self.steers.clear()
                                 self.steers.extend(remaining_after_merge)
@@ -844,8 +845,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     async def _flush_headless_advisory_steers(
         self,
         process: asyncio.subprocess.Process,
-    ) -> bool:
-        """Write any queued non-preempt mid-turn `STEER_ADVISORY` lines onto `process.stdin`."""
+    ) -> tuple[bool, bool]:
+        """Write queued non-preempt mid-turn `STEER_ADVISORY` lines onto `process.stdin`.
+
+        Returns `(flushed_any, stdin_broken)`. When writing to stdin fails, closes stdin and sets
+        `stdin_broken=True` so the caller never busy-loops against a broken pipe while preserving
+        the undelivered steer in `self.steers`.
+        """
         flushed = False
         while True:
             advisory_text: str | None = None
@@ -854,6 +860,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.closed
                     or self.headless_process is not process
                     or process.returncode is not None
+                    or process.stdin is None
+                    or process.stdin.is_closing()
                     or self.headless_preempt_requested
                     or not self.has_ready_steers
                     or self.next_steer_is_preempt()
@@ -877,12 +885,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         self.changed.notify_all()
                 flushed = True
             except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
+                _close_headless_stdin(process)
                 async with self.changed:
                     if self.pending_delivery == "steer":
                         self.pending_delivery = None
                     self.changed.notify_all()
-                break
-        return flushed
+                return flushed, True
+        return flushed, False
 
     async def _stream_headless_daemon(
         self,
@@ -903,20 +912,26 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         active_mode: MessageDeliveryMode = initial_mode
         result_error: str | None = None
         buffer = bytearray()
+        last_activity_mono = time.monotonic()
+        last_stdout_mono = last_activity_mono
+        stdin_broken = False
 
         async def _wait_for_advisory_steer() -> None:
             async with self.changed:
+                # Wake ONLY when the daemon is live, stdin is open, and a non-preempt advisory
+                # steer is ready. Never return immediately on closed/exited process (which would
+                # spin 100% CPU while stdout drains or stalls).
                 await self.changed.wait_for(
                     lambda: (
-                        self.closed
-                        or self.headless_process is not process
-                        or process.returncode is not None
-                        or (
-                            not self.headless_preempt_requested
-                            and self.pending_delivery is None
-                            and self.has_ready_steers
-                            and not self.next_steer_is_preempt()
-                        )
+                        not self.closed
+                        and self.headless_process is process
+                        and process.returncode is None
+                        and process.stdin is not None
+                        and not process.stdin.is_closing()
+                        and not self.headless_preempt_requested
+                        and self.pending_delivery is None
+                        and self.has_ready_steers
+                        and not self.next_steer_is_preempt()
                     )
                 )
 
@@ -925,24 +940,42 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         last_stdout_mono = last_activity_mono
         try:
             while True:
-                await self._flush_headless_advisory_steers(process)
+                if not stdin_broken:
+                    flushed, stdin_broken = await self._flush_headless_advisory_steers(process)
+                    if flushed:
+                        last_activity_mono = time.monotonic()
                 if read_task is None:
                     read_task = asyncio.create_task(stdout.read(16384))
-                steer_task = asyncio.create_task(_wait_for_advisory_steer())
+                can_watch_steer = (
+                    not stdin_broken
+                    and not self.closed
+                    and self.headless_process is process
+                    and process.returncode is None
+                    and process.stdin is not None
+                    and not process.stdin.is_closing()
+                )
+                steer_task = (
+                    asyncio.create_task(_wait_for_advisory_steer()) if can_watch_steer else None
+                )
+                wait_set: set[asyncio.Task[object]] = (
+                    {read_task, steer_task} if steer_task is not None else {read_task}
+                )
                 try:
                     done, _ = await asyncio.wait(
-                        {read_task, steer_task},
+                        wait_set,
                         timeout=self.HEADLESS_STREAM_POLL_INTERVAL_SECONDS,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
-                    if not steer_task.done():
-                        steer_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await steer_task
+                    if steer_task is not None:
+                        if not steer_task.done():
+                            steer_task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await steer_task
                 if read_task not in done:
-                    if steer_task in done:
-                        if await self._flush_headless_advisory_steers(process):
+                    if steer_task is not None and steer_task in done:
+                        flushed, stdin_broken = await self._flush_headless_advisory_steers(process)
+                        if flushed:
                             last_activity_mono = time.monotonic()
                         continue
                     now = time.monotonic()
@@ -1933,9 +1966,17 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             else:
                                 wire_mode = "queue"
                                 text = self.begin_prompt("queue")
-                            self.awaiting_start_deadline = (
-                                time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
-                            )
+                            # Non-preempt mid-turn `mode="steer"` appends to the active turn without
+                            # triggering a new `event="start"` callback from `register.js`: accept
+                            # immediately and NEVER arm the 30s `awaiting_start_deadline` (which
+                            # would falsely kill healthy long-running tool turns).
+                            if wire_mode == "steer" and self.active_turn is not None:
+                                self.accept_prompt()
+                                self.awaiting_start_deadline = None
+                            else:
+                                self.awaiting_start_deadline = (
+                                    time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
+                                )
                             self.changed.notify_all()
                             line = json.dumps({"mode": wire_mode, "text": text}) + "\n"
                     yield line.encode()

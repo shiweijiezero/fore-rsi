@@ -1330,24 +1330,7 @@ class BaseAgent:
         matching_preempts = [
             entry for entry in self._pending_preempt_steers if entry[0] == state.active_generation
         ]
-        if (
-            matching_preempts
-            and not self.agent_runtime.closed
-            and not is_closed_runtime_turn_race(
-                error,
-                self,
-                workflow_stopping=self.base_workflow.shutting_down,
-            )
-            and not isinstance(error, _TurnWallClockTimeoutError)
-            and not is_missing_native_session_error(error)
-            and not SESSION_AUTH_EXPIRED_RE.search(str(error))
-            and not self.base_workflow.shutting_down
-        ):
-            self._pending_preempt_steers = [
-                entry
-                for entry in self._pending_preempt_steers
-                if entry[0] != state.active_generation
-            ]
+        if matching_preempts:
             typed_preempt, _ = classify_turn_error(
                 self.get_full_name(),
                 error,
@@ -1355,7 +1338,25 @@ class BaseAgent:
                 configured_model=self.agent_runtime.agent_config.model,
                 harness=self.agent_runtime.harness_name,
             )
-            if is_preempt_interruption_error(typed_preempt):
+            can_continue_preempt = (
+                is_preempt_interruption_error(typed_preempt)
+                and not self.agent_runtime.closed
+                and not is_closed_runtime_turn_race(
+                    error,
+                    self,
+                    workflow_stopping=self.base_workflow.shutting_down,
+                )
+                and not isinstance(error, _TurnWallClockTimeoutError)
+                and not is_missing_native_session_error(error)
+                and not SESSION_AUTH_EXPIRED_RE.search(str(error))
+                and not self.base_workflow.shutting_down
+            )
+            self._pending_preempt_steers = [
+                entry
+                for entry in self._pending_preempt_steers
+                if entry[0] != state.active_generation
+            ]
+            if can_continue_preempt:
                 if (
                     state.sent_this_attempt
                     and calls is not None
@@ -1373,27 +1374,29 @@ class BaseAgent:
                     for _, steer_sender, steer_text, _ in matching_preempts
                 ]
                 steer_continuation = "\n\n".join(part for part in steer_parts if part)
-                for _, _, _, preempt_token in matching_preempts:
-                    if preempt_token and preempt_token not in self._active_mailbox_claim_tokens:
-                        self._active_mailbox_claim_tokens.append(preempt_token)
                 has_saved_after = self.agent_runtime.has_saved_conversation()
                 accepted_before_preempt = has_saved_after and (
                     state.prompt_accepted
                     or (state.sent_this_attempt and self.agent_runtime.last_prompt_accepted)
                 )
                 if accepted_before_preempt:
+                    # Keep preempt claim tokens IN_FLIGHT until the continuation turn settles cleanly.
+                    for _, _, _, preempt_token in matching_preempts:
+                        if preempt_token and preempt_token not in self._active_mailbox_claim_tokens:
+                            self._active_mailbox_claim_tokens.append(preempt_token)
                     state.dispatched_inbox_for_overflow.clear()
                     next_prompt = steer_continuation
                     next_prompt_accepted = True
                 else:
+                    # Return BOTH original inbox claims and preempt tokens to PENDING; the retry
+                    # `send_message(..., mode="queue")` will claim them once in priority order with
+                    # zero duplication (do not also splice `steer_continuation` into `next_prompt`).
                     self.restore_overflow_inbox(state.dispatched_inbox_for_overflow)
                     state.dispatched_inbox_for_overflow.clear()
-                    base_prompt = state.active_prompt if has_saved_after else state.initial_prompt
-                    next_prompt = (
-                        base_prompt
-                        if steer_continuation in base_prompt
-                        else f"{base_prompt}\n\n{steer_continuation}"
-                    )
+                    for _, _, _, preempt_token in matching_preempts:
+                        if preempt_token:
+                            self.mailbox.nack_messages(claim_token=preempt_token, notify=False)
+                    next_prompt = state.active_prompt if has_saved_after else state.initial_prompt
                     next_prompt_accepted = False
                 logger.info(
                     "{agent} turn interrupted during active preempt_and_steer ({step}); "
@@ -1406,6 +1409,11 @@ class BaseAgent:
                 state.prompt_accepted = next_prompt_accepted
                 state.active_prompt = next_prompt
                 return False
+            # Non-preempt fault (502/quota/timeout/auth/shutdown): return IN_FLIGHT preempt tokens
+            # to PENDING immediately so they are never stranded IN_FLIGHT.
+            for _, _, _, preempt_token in matching_preempts:
+                if preempt_token:
+                    self.mailbox.nack_messages(claim_token=preempt_token, notify=False)
         if await self.try_recover_missing_native_session(
             error,
             recoveries=state.missing_session_recoveries,
@@ -1544,23 +1552,27 @@ class BaseAgent:
         """Dispatch `state.active_prompt` (unless resuming a late start), await settle, and mark quota healthy."""
         self._last_attempt_dispatched = state.sent_this_attempt
         with self.track_turn_active_work():
-            if not state.sent_this_attempt:
-                self.last_unexpected_tool_error = None
-                state.turn_started_epoch = time.time()
-                prior_stamp = self.agent_runtime.launched_profile_stamp
-                await self.send_message(
-                    state.active_prompt,
-                    expected_tool_calls=state.expected,
-                    completion_check=state.is_step_complete,
-                )
-                state.dispatched_inbox_for_overflow[:] = self.last_dispatched_inbox
-                state.sent_this_attempt = True
-                self._last_attempt_dispatched = True
-                stamp = self.agent_runtime.launched_profile_stamp
-                state.turn_profile = stamp[0] if stamp is not None else None
-                if stamp != prior_stamp:
+            try:
+                if not state.sent_this_attempt:
+                    self.last_unexpected_tool_error = None
                     state.turn_started_epoch = time.time()
-            await self.wait_for_settle(timeout_seconds=turn_timeout_seconds)
+                    prior_stamp = self.agent_runtime.launched_profile_stamp
+                    await self.send_message(
+                        state.active_prompt,
+                        expected_tool_calls=state.expected,
+                        completion_check=state.is_step_complete,
+                    )
+                    state.dispatched_inbox_for_overflow[:] = self.last_dispatched_inbox
+                    state.sent_this_attempt = True
+                    self._last_attempt_dispatched = True
+                    stamp = self.agent_runtime.launched_profile_stamp
+                    state.turn_profile = stamp[0] if stamp is not None else None
+                    if stamp != prior_stamp:
+                        state.turn_started_epoch = time.time()
+                await self.wait_for_settle(timeout_seconds=turn_timeout_seconds)
+            except asyncio.CancelledError:
+                self._nack_pending_preempt_steers(generation=state.active_generation)
+                raise
         if self._pending_preempt_steers:
             settled_preempt_tokens: list[str] = []
             remaining_preempts: list[tuple[int, str, str, str | None]] = []
@@ -3011,8 +3023,8 @@ class BaseAgent:
         *,
         expected: ExpectedToolCalls | None = None,
     ) -> None:
-        """Disarm active step tools, flush member turn usage, and clear `active_step_name`."""
-        _ = active_generation
+        """Disarm active step tools, NACK any unconsumed preempt claims, flush usage, and clear step."""
+        self._nack_pending_preempt_steers(generation=active_generation)
         if (
             expected is not None
             and (calls := self.active_step_calls) is not None
@@ -3785,6 +3797,7 @@ class BaseAgent:
         )
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(self.agent_scheduler.release, self)
+            cleanup.callback(self.release_inflight_mailbox_claims)
             cleanup.callback(self.collect_undelivered_messages)
             cleanup.push_async_callback(
                 self.agent_runtime.close,
@@ -3826,6 +3839,27 @@ class BaseAgent:
         self._active_mailbox_claim_tokens.clear()
         for token in tokens:
             self.mailbox.nack_messages(claim_token=token)
+
+    def _nack_pending_preempt_steers(self, *, generation: int | None = None) -> None:
+        """Return `IN_FLIGHT` preempt steer claims back to `PENDING` (all or matching `generation`)."""
+        if not self._pending_preempt_steers:
+            return
+        tokens: list[str] = []
+        remaining: list[tuple[int, str, str, str | None]] = []
+        for gen, p_sender, p_text, p_token in self._pending_preempt_steers:
+            if generation is None or gen == generation:
+                if p_token:
+                    tokens.append(p_token)
+            else:
+                remaining.append((gen, p_sender, p_text, p_token))
+        self._pending_preempt_steers = remaining
+        for token in tokens:
+            self.mailbox.nack_messages(claim_token=token, notify=False)
+
+    def release_inflight_mailbox_claims(self) -> None:
+        """NACK all `IN_FLIGHT` inbox and preempt claims owned by this agent on close or failure."""
+        self._nack_active_mailbox_claims()
+        self._nack_pending_preempt_steers()
 
     def add_to_inbox(
         self,

@@ -995,6 +995,7 @@ class ProgressDetails(Vertical):
         tr = self.app.tr
 
         def _load() -> str:
+            import sqlite3
             from datetime import UTC, datetime
 
             from forersi.workflow_runtimes.mailbox import open_readonly_mailbox
@@ -1004,6 +1005,8 @@ class ProgressDetails(Vertical):
                 return ""
             try:
                 rows = mb.read_channel_messages(entry.audience, scope=entry.scope, limit=200)
+            except (sqlite3.Error, OSError):
+                return ""
             finally:
                 mb.close()
             if not rows:

@@ -1385,6 +1385,12 @@ async def delegate_subagent(
             try:
                 result = await subagent_task
             except asyncio.CancelledError as cancelled_error:
+                if not subagent_task.done():
+                    subagent_task.cancel()
+                await asyncio.gather(subagent_task, return_exceptions=True)
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() > 0:
+                    raise
                 raise ToolError(
                     "Ephemeral subagent was cancelled because the parent agent turn was preempted or aborted."
                 ) from cancelled_error

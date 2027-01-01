@@ -1100,26 +1100,33 @@ class SidecarCheckerWorkflow(
                 if cleaned_pending and cleaned_pending not in durable_directives:
                     feedback_parts.append(cleaned_pending)
             drained_inbox = False
-            # Drain ONLY this `checker`'s own mailbox so parallel sibling Checkers never steal
-            # targeted Watchdog messages intended for another seat.
-            pending_entries = checker.pending_inbox()
-            for entry in pending_entries:
-                msg = str(entry.get("message") or "").strip()
-                if msg and msg not in feedback_parts and msg not in durable_directives:
-                    feedback_parts.append(msg)
-                drained_inbox = True
-            if pending_entries:
-                checker.clear_pending_inbox(preserve_oversight=False)
-                drained_inbox = True
-            transient_feedback = "\n\n".join(feedback_parts) if feedback_parts else None
-            needs_save = drained_inbox
-            if self.checkpoint.pending_feedback != transient_feedback:
-                self.checkpoint.pending_feedback = transient_feedback
-                needs_save = True
-            if needs_save:
-                snapshot = self.snapshot_checkpoint_for_save()
-                if snapshot is not None:
-                    await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+            # Atomically claim ONLY this `checker`'s mailbox entries (two-phase IN_FLIGHT -> ACKED
+            # after checkpoint flush, NACK on failure) so concurrent arrivals are never wiped.
+            claim_token, claimed_msgs = checker.mailbox.claim_pending(
+                checker.logical_seat_full_name,
+                max_messages=checker.MAX_INBOX_MESSAGES,
+            )
+            try:
+                for msg_row in claimed_msgs:
+                    msg = msg_row.body.strip()
+                    if msg and msg not in feedback_parts and msg not in durable_directives:
+                        feedback_parts.append(msg)
+                    drained_inbox = True
+                transient_feedback = "\n\n".join(feedback_parts) if feedback_parts else None
+                needs_save = drained_inbox
+                if self.checkpoint.pending_feedback != transient_feedback:
+                    self.checkpoint.pending_feedback = transient_feedback
+                    needs_save = True
+                if needs_save:
+                    snapshot = self.snapshot_checkpoint_for_save()
+                    if snapshot is not None:
+                        await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+                if claimed_msgs:
+                    checker.mailbox.ack_messages(claim_token=claim_token)
+            except BaseException:
+                if claimed_msgs:
+                    checker.mailbox.nack_messages(claim_token=claim_token, notify=False)
+                raise
             combined_parts = [*durable_directives, *feedback_parts]
             merged_feedback = "\n\n".join(combined_parts) if combined_parts else None
 

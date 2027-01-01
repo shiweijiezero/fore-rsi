@@ -3361,6 +3361,23 @@ class BaseWorkflow(ABC):
         """Sync operator chat watermarks, live member tool-call step badges, and confirmed rotations."""
         if self.storage_abandoned or self.shutting_down:
             return
+        is_root_workflow = self._attached_parent() is None
+        rotate_token: str | None = None
+        ui_requested = False
+        if is_root_workflow and await asyncio.to_thread(
+            self.mailbox.peek_commands,
+            CONTROL_CHANNEL_SESSION,
+            kinds=("coordinator_rotate",),
+        ):
+            rotate_token, rotate_cmds = await asyncio.to_thread(
+                self.mailbox.claim_commands,
+                CONTROL_CHANNEL_SESSION,
+                kinds=("coordinator_rotate",),
+                limit=4,
+            )
+            ui_requested = bool(rotate_cmds)
+            if not rotate_cmds:
+                rotate_token = None
         states_dirty = False
         for group in tuple(self.workgroups.values()):
             for agent in tuple(group.agents.values()):
@@ -3394,7 +3411,25 @@ class BaseWorkflow(ABC):
                         states_dirty = True
                 execute_rot = getattr(agent, "poll_operator_confirmed_rotation", None)
                 if callable(execute_rot):
+                    if ui_requested:
+                        request_fn = getattr(agent, "request_operator_confirmed_rotation", None)
+                        if callable(request_fn):
+                            request_fn(from_ui=True)
+                        if rotate_token is not None:
+                            await asyncio.to_thread(
+                                self.mailbox.ack_commands,
+                                claim_token=rotate_token,
+                            )
+                            rotate_token = None
+                        ui_requested = False
                     await execute_rot()
+        if rotate_token is not None:
+            # No Coordinator agent consumed the rotation command yet; return it to PENDING.
+            await asyncio.to_thread(
+                self.mailbox.nack_commands,
+                claim_token=rotate_token,
+                notify=False,
+            )
         need_saved_backfill = not self._saved_tool_calls_warmed
         steps_dirty = await self.refresh_member_tool_calls(include_saved=need_saved_backfill)
         if states_dirty or steps_dirty:

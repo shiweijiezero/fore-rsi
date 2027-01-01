@@ -128,7 +128,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 stdout_mode=asyncio.subprocess.PIPE,
                 stderr_mode=asyncio.subprocess.PIPE,
             )
-            merged_steers_backup: list[dict[str, object]] = []
+            merged_steer_ids: set[int] = set()
             async with runtime.changed:
                 runtime.headless_process = process
                 runtime.headless_job = job
@@ -136,7 +136,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     runtime.headless_steer_preempted = False
                     if runtime.steers:
                         if dispatched_mode == "queue":
-                            merged_steers_backup = [dict(entry) for entry in runtime.steers]
+                            merged_steer_ids = {id(entry) for entry in runtime.steers}
                             steered_notes = "\n\n".join(
                                 entry["message"] for entry in runtime.steers if entry.get("message")
                             )
@@ -166,12 +166,12 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             try:
                 try:
                     await _write_headless_stream_line(process, stdin_payload)
-                    if merged_steers_backup:
+                    if merged_steer_ids:
                         async with runtime.changed:
                             remaining_steers = [
                                 entry
                                 for entry in runtime.steers
-                                if dict(entry) not in merged_steers_backup
+                                if id(entry) not in merged_steer_ids
                             ]
                             runtime.steers.clear()
                             runtime.steers.extend(remaining_steers)

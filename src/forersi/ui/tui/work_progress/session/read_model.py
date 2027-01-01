@@ -1709,8 +1709,11 @@ def _list_session_shared_entries(
     """Read team message channels from `mailbox.sqlite3` with read-only fallback to legacy `SharedDocs`."""
     mb = open_readonly_mailbox(session_directory)
     if mb is not None:
+        channels = ()
         try:
-            channels = mb.list_channels()
+            channels = tuple(mb.list_channels())
+        except (sqlite3.Error, OSError):
+            channels = ()
         finally:
             mb.close()
         if channels:

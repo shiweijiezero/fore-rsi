@@ -379,7 +379,10 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
         from forersi.workflow_runtimes.mailbox import CrossProcessMailboxWatcher
 
         mailbox_watcher_task = asyncio.create_task(
-            CrossProcessMailboxWatcher(workflow.session_directory).run_forever(mailbox_watcher_stop)
+            CrossProcessMailboxWatcher(
+                workflow.session_directory,
+                mailbox=workflow.mailbox,
+            ).run_forever(mailbox_watcher_stop)
         )
 
     unlatched_error: BaseException | None = None
