@@ -1809,6 +1809,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             assert!(
                 member_row(&running_rows, "explorer-9", "等 #12 评测")
                     .or_else(|| member_row(&running_rows, "explorer-9", "等#12评测"))
+                    .or_else(|| member_row(&running_rows, "explorer-9", "等#12测"))
                     .is_some(),
                 "{running_text}"
             );

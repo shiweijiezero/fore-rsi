@@ -938,7 +938,7 @@ pub struct ClientShellSnapshot {
     #[serde(default)]
     pub protected_close_targets: std::collections::BTreeSet<String>,
     /// Optional Python-authored ForeRSI sidebar domain view model pushed over `herdr.sock`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub fore_rsi_sidebar: Option<super::ForeRsiSidebarModel>,
 }
 
@@ -1044,7 +1044,7 @@ pub struct ClientShellPane {
     #[serde(default)]
     pub tokens: Vec<(String, String)>,
     /// Optional Kitty chart overlay pushed via `pane.set_graphics_overlay`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub graphics_overlay: Option<crate::api::types::PaneGraphicsOverlay>,
 }
 

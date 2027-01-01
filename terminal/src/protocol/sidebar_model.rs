@@ -75,7 +75,7 @@ impl LocalizedTiers {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForeRsiSidebarMember {
     pub pane_id: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub match_pane_ids: Vec<String>,
     pub display_name: String,
     pub icon: String,
@@ -157,7 +157,7 @@ pub struct ForeRsiSidebarControls {
     #[serde(default)]
     pub can_finish: bool,
     /// `Some(false)` = pausing, `Some(true)` = terminating.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub stopping_is_finish: Option<bool>,
 }
 
@@ -210,12 +210,12 @@ pub struct ForeRsiSidebarModel {
     pub groups: Vec<ForeRsiSidebarGroup>,
     #[serde(default)]
     pub inner_sessions: Vec<ForeRsiSidebarInnerSession>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub status: Option<ForeRsiSidebarStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub budget: Option<ForeRsiSidebarBudget>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub controls: Option<ForeRsiSidebarControls>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub global_alert: Option<ForeRsiSidebarGlobalAlert>,
 }

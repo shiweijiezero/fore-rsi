@@ -809,7 +809,7 @@ pub struct GraphicsOverlayRect {
 pub struct PaneGraphicsOverlay {
     #[serde(default)]
     pub visible: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub charts: Vec<GraphicsOverlayRect>,
 }
 
