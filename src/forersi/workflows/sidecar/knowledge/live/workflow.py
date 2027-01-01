@@ -18,6 +18,8 @@ from pydantic import Field
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
+from forersi.utils.prompt_renderer import format_single_wake_reason
+from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -38,7 +40,6 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
 from forersi.workflow_runtimes.monitoring.budget_pacing import compute_proportional_pacing
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     read_pool_items_safe,
-    summarize_external_landmarks,
 )
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -655,10 +656,12 @@ class SidecarKnowledgeLiveWorkflow(
             collect_primary_node_coordinates,
             target_session,
         )
-        external_landmark_lines, has_unbeaten_external_landmarks = await asyncio.to_thread(
-            summarize_external_landmarks,
-            target_session,
-        )
+        exploration_map_path = (
+            target_session / EXPLORATIONS_DIR_NAME / EXPLORATION_MAP_FILENAME
+        ).resolve()
+        reference_landmarks_path = resolve_session_brief_path(
+            target_session, "reference_landmarks.json"
+        ).resolve()
         teammates = self.active_teammate_names()
         clean_focuses = [foc for raw in focuses if (foc := normalize_focus_note(raw))]
 
@@ -667,13 +670,14 @@ class SidecarKnowledgeLiveWorkflow(
             agent = await self.ensure_lead_member(workspace_id)
         consumed_wake_reasons = set(self.checkpoint.pending_wake_reasons)
         prev_positive = self.checkpoint.last_positive_settled_count or 0
+        human_wake_reason = format_single_wake_reason(wake_reason) or wake_reason.replace("_", " ")
 
         register_lines = [
-            f"- Wake reason: `{wake_reason}`",
+            f"- Wake trigger: {human_wake_reason}",
             (
-                f"- Settled empirical nodes seen: `{settled_count}` "
-                f"(previous turn: `{self.checkpoint.last_seen_settled_count}`; "
-                f"positive mature/reference: `{positive_settled_count}`, previous: `{prev_positive}`)"
+                f"- Settled empirical nodes seen: {settled_count} "
+                f"(previous turn: {self.checkpoint.last_seen_settled_count}; "
+                f"positive mature/reference: {positive_settled_count}, previous: {prev_positive})"
             ),
             f"- Raw transcripts directory: `{(target_session / 'runtime' / 'harnesses').resolve()}`",
         ]
@@ -685,15 +689,15 @@ class SidecarKnowledgeLiveWorkflow(
             template_name="knowledge/curate_batch.j2",
             prompt_context={
                 "wake_reason": wake_reason,
-                "is_opening_pioneer": wake_reason == "opening_pioneer_after_baseline",
-                "is_stagnation_scouting_turn": is_stagnation_scouting_turn,
                 "focus_notes": clean_focuses,
                 "network_reachability": net_state,
                 "transcripts_dir": (target_session / "runtime" / "harnesses").resolve(),
+                "exploration_map_path": exploration_map_path,
+                "reference_landmarks_path": (
+                    reference_landmarks_path if reference_landmarks_path.is_file() else None
+                ),
                 "primary_node_lines": primary_lines,
                 "record_claim_lines": record_lines,
-                "external_landmark_lines": list(external_landmark_lines),
-                "has_unbeaten_external_landmarks": has_unbeaten_external_landmarks,
                 "active_teammates": teammates,
                 "target_profile_exists": resolve_session_brief_path(
                     target_session, TARGET_PROFILE_FILENAME

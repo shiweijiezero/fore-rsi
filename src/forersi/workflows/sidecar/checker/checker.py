@@ -582,8 +582,8 @@ class CheckerAgent(BaseAgent):
                     parts.append("artifacts: " + ", ".join(f"`{p}`" for p in rec.artifacts))
                 if rec.hidden_detail_paths:
                     parts.append(
-                        "private holdout details (Checker/Watchdog ONLY, never disclose items or "
-                        "answers in `feedback`): "
+                        "private holdout details (Checker/Watchdog ONLY, never disclose items, "
+                        "answers, or private holdout paths in `feedback` or `reason`): "
                         + ", ".join(f"`{p}`" for p in rec.hidden_detail_paths)
                     )
                 experiment_result_lines.append("; ".join(parts))
@@ -591,6 +591,8 @@ class CheckerAgent(BaseAgent):
                 {
                     "exploration_id": spec.exploration_id,
                     "name": item.name,
+                    "is_baseline": bool(spec.is_baseline),
+                    "direction_committed": bool(item.direction_committed),
                     "review_kind_label": review_kind_label,
                     "checkout_path": checkout,
                     "is_isolated_checkout": spec.verification_workspace is not None,

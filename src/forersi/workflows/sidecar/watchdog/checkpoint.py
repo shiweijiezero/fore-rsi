@@ -277,10 +277,10 @@ def reconcile_pending_interventions(
                 )
                 still_open.append(rec)
                 continue
-            delta_tools = max(0, member.tool_calls - rec.baseline_tool_calls)
+            tx_note = f", transcript `{member.transcript_path}`" if member.transcript_path else ""
             followups.append(
                 f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}: {rec.summary}): "
-                f"seat is now {member.state} on {member.step or 'idle'} (+{delta_tools} tool calls)."
+                f"seat is now {member.state} on {member.step or 'idle'}{tx_note}."
             )
         elif rec.kind == "invalidate":
             raw_target = rec.target
@@ -355,13 +355,13 @@ def format_watchdog_self_telemetry(
     avg_gap = f"{round(sum(gaps) / len(gaps))}s" if gaps else "first check-in"
 
     clean_streak_clause = (
-        f", clean_streak={checkpoint.consecutive_clean_patrols}"
+        f", {checkpoint.consecutive_clean_patrols} clean patrol(s) in a row"
         if checkpoint.consecutive_clean_patrols > 0
         else ""
     )
     return (
         f"Watchdog self-audit (check-in #{review_number}): spend {format_usd(watchdog_usage.cost_usd)} "
-        f"({format_token_count(watchdog_usage.total_tokens)} tok, {wd_share}% of session "
+        f"({format_token_count(watchdog_usage.total_tokens)} tokens, {wd_share}% of session "
         f"{format_usd(total_usage.cost_usd)}); recent {len(window)} check-in(s): avg gap {avg_gap}, "
-        f"interventions={interventions}, published reports={reports}{clean_streak_clause}."
+        f"{interventions} intervention(s), {reports} published report(s){clean_streak_clause}."
     )

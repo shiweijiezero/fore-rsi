@@ -232,18 +232,19 @@ class SeatRestart(BaseModel):
 
 
 class WatchdogRoleQuota(BaseModel):
-    """Halt a low-ROI sidecar (`quota=0`) or repair broken capacity without micromanaging formations."""
+    """Scale any role concurrency up or down (or `quota=0` to halt a low-ROI sidecar) based on firsthand evidence."""
 
     model_config = ConfigDict(extra="forbid")
 
     role: SingleLineText = Field(
         description=(
-            "Target role name (typically `Knowledge` or `Checker` to halt a low-ROI sidecar or "
-            "repair broken capacity; never shrink `Explorer` concurrency to micromanage frontline formations)."
+            "Target role name (`Explorer`, `Experimenter`, `Checker`, `Knowledge`, etc.). "
+            "Watchdog holds full authority to scale role concurrency up or down (or `0` for "
+            "optional sidecars) when firsthand session evidence warrants it."
         )
     )
     quota: NonNegativeInt | Literal["unlimited"] = Field(
-        description="Non-negative integer seat count (`0` stops a low-ROI sidecar) or `'unlimited'`."
+        description="Non-negative integer seat count (`0` stops an optional sidecar) or `'unlimited'`."
     )
     layer: _WatchdogTargetLayer | None = Field(
         default=None,
@@ -291,8 +292,8 @@ class WatchdogDecision(BaseModel):
     role_quotas: list[WatchdogRoleQuota] = Field(
         default_factory=list,
         description=(
-            "Set `quota=0` to halt a low-ROI sidecar or repair broken capacity; never shrink "
-            "Explorer concurrency to micromanage frontline formations."
+            "Scale any role's concurrency up or down (or set `quota=0` to halt an optional "
+            "low-ROI sidecar) when firsthand evidence shows capacity mismatch or waste."
         ),
     )
     max_concurrent_direction_selections: int | None = Field(

@@ -64,6 +64,7 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import build_session_overview
+from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StateGraph, StepSpec
 
 if TYPE_CHECKING:
@@ -990,6 +991,9 @@ async def _dispatch_coordinator_event_turn(
     context = {
         "step": step.value,
         "workflow_name": workflow.workflow_name,
+        "supports_task_pool_controls": bool(
+            getattr(workflow, "supports_task_pool_controls", False)
+        ),
         "session_directory": workflow.session_directory,
         "operator_intent_path": resolve_session_brief_path(
             workflow.session_directory, OPERATOR_INTENT_FILENAME
@@ -997,11 +1001,14 @@ async def _dispatch_coordinator_event_turn(
         "coordinator_register_path": _coordinator_register_path(workflow.session_directory),
         "open_watchpoints": tuple(workflow.coordinator_open_watchpoints),
         "recent_decisions": tuple(workflow.coordinator_decision_log[-6:]),
+        "total_decisions_count": len(workflow.coordinator_decision_log),
         "situation_snapshot": build_session_overview(workflow),
         "events": [ev.model_dump() for ev in events],
         "primary_summary": primary_summary,
         "candidate_id": candidate_id,
         "candidate_context": candidate_context,
+        "compaction_reanchor_due": coordinator.compaction_reanchor_due,
+        "principle_reanchor_paths": resolve_principle_paths(("oversight", "eval")),
     }
     user_hdr = workflow.render_role_prompt(
         "common/user.j2",

@@ -674,7 +674,7 @@ def _render_hot_index(
             f"{lbl}: {', '.join(f'`#{it.exploration_id}` ({it.name})' for it in group[:4])}"
             for lbl, group in (
                 (
-                    "垫脚石 `adopted=[]`" if is_zh else "stepping stones `adopted=[]`",
+                    "待合流垫脚石" if is_zh else "stepping stones",
                     resolved_unabs.stepping_stones,
                 ),
                 (
@@ -1149,9 +1149,9 @@ def _render_synthesis_lines(
             f"`#{it.exploration_id}` ({it.name})" for it in unabs_mature[:MAX_MAP_UNMERGED_LEAVES]
         )
         out.append(
-            f"- 尚未并入 `#{lead_id}` 的成熟垫脚石或正交分支：{tags}。"
+            f"- 尚未并入 `#{lead_id}` 的垫脚石或正交成熟分支：{tags}。"
             if is_zh
-            else f"- Unabsorbed mature stepping stones / orthogonal branches (outside `#{lead_id}`): {tags}."
+            else f"- Unabsorbed stepping stones / orthogonal mature branches (outside `#{lead_id}`): {tags}."
         )
     elif len(unmerged) >= 2:
         tags = ", ".join(

@@ -399,17 +399,24 @@ class ExplorerAgent(BaseAgent):
         slot = self.bound_slot
         if slot is None:
             return ()
-        lines = [
-            f"- Slot #{slot.slot_index}: step=`{slot.state}`, active_item=`{slot.active_item_id or 'none'}`"
-        ]
+        active_desc = (
+            f"working on `#{slot.active_item_id}`" if slot.active_item_id else "no active node yet"
+        )
+        lines = [f"- Explorer slot #{slot.slot_index} at step `{slot.state}` ({active_desc})."]
         if slot.active_item_id:
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(slot.active_item_id)
                 item_dir = self.workflow.exploration_pool.item_directory(slot.active_item_id)
+                parents_txt = (
+                    ", ".join(f"`#{pid}`" for pid in item.parent_exploration_ids)
+                    if item.parent_exploration_ids
+                    else "root"
+                )
                 lines.append(
-                    f"- Active node `#{slot.active_item_id}` (`{item.name}`, status=`{item.status}`, "
-                    f"parents={list(item.parent_exploration_ids)}): workspace=`{item.code_workspace_path}`, "
-                    f"record=`{item_dir / item.exploration_record_path}`, artifacts=`{item_dir / 'artifacts'}`"
+                    f"- Active node `#{slot.active_item_id}` (`{item.name}`, {item.status}, "
+                    f"parents: {parents_txt}): workspace `{item.code_workspace_path}`, "
+                    f"record `{item_dir / item.exploration_record_path}`, "
+                    f"artifacts `{item_dir / 'artifacts'}`"
                 )
         if slot.feedback:
             lines.append(f"- Step feedback: {slot.feedback}")
@@ -1851,9 +1858,12 @@ class ExperimenterAgent(BaseAgent):
         driver = self.workflow.experiments
         worker_path = driver.worker_dir(self.agent_name)
         checkin_note = driver.checkin_note(self.agent_name)
+        queued_txt = (
+            ", ".join(f"`#{cid}`" for cid in driver.fifo_queue) if driver.fifo_queue else "none"
+        )
         lines = [
-            f"- Experimenter `{self.agent_name}` working dir: `{worker_path}` "
-            f"(queued candidates: {list(driver.fifo_queue)})",
+            f"- Experimenter `{self.agent_name}` working directory: `{worker_path}` "
+            f"(queued candidates: {queued_txt})",
         ]
         if checkin_note:
             lines.append(f"- Active background check-in note: {checkin_note}")

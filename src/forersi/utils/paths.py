@@ -141,8 +141,14 @@ def replace_path(source: Path, destination: Path) -> None:
             time.sleep(retry_delay)
 
 
-def write_private_text(path: Path, text: str, *, newline: str | None = "\n") -> None:
-    """Atomically write UTF-8 `text` with LF (`\\n`) line endings by default inside a `0700` parent directory.
+def write_private_text(
+    path: Path,
+    text: str,
+    *,
+    newline: str | None = "\n",
+    dir_mode: int = 0o700,
+) -> None:
+    """Atomically write UTF-8 `text` with LF (`\\n`) line endings by default inside a `dir_mode` parent directory.
 
     Used across `agent_runtimes` (`.mcp-url`, `.session`, `.instructions.md`, staged helper assets),
     `workflow_runtimes` (`workflow.json`, `activity.jsonl`, task/pool/Watchdog files), `reporting`
@@ -151,7 +157,7 @@ def write_private_text(path: Path, text: str, *, newline: str | None = "\n") -> 
     or capability URLs, and writes byte-consistent LF across POSIX and Windows so incremental byte
     mirrors and `stage_runtime_asset` content checks match identically on every platform.
     """
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
         with NamedTemporaryFile(
@@ -166,14 +172,22 @@ def write_private_text(path: Path, text: str, *, newline: str | None = "\n") -> 
                 temporary_path.unlink(missing_ok=True)
 
 
-def write_private_bytes(path: Path, data: bytes) -> None:
-    """Atomically write raw `data` bytes to `path` inside a `0700` parent directory."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+def write_private_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    mode: int | None = None,
+    dir_mode: int = 0o700,
+) -> None:
+    """Atomically write raw `data` bytes to `path` inside a `dir_mode` parent directory."""
+    path.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
         with NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as temporary:
             temporary_path = Path(temporary.name)
             temporary.write(data)
+        if os.name != "nt" and mode is not None:
+            temporary_path.chmod(mode)
         replace_path(temporary_path, path)
     finally:
         if temporary_path is not None:
@@ -340,9 +354,6 @@ def link_or_copy_shared_file(link_path: Path, source_file: Path) -> None:
     link_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp_link: Path | None = None
     try:
-        if not link_path.exists() and not link_path.is_symlink():
-            link_path.symlink_to(resolved_source)
-            return
         temp_link = link_path.parent / f".{link_path.name}.{secrets.token_hex(6)}.tmp"
         temp_link.symlink_to(resolved_source)
         replace_path(temp_link, link_path)
@@ -457,14 +468,17 @@ def merge_and_link_shared_subdir(profile_subdir: Path, canonical_dir: Path) -> N
 def _sync_staged_file(source_file: Path, destination_file: Path) -> None:
     """Atomically mirror raw bytes from `source_file` to `destination_file` and sync POSIX `+x`."""
     payload = source_file.read_bytes()
-    if not destination_file.is_file() or destination_file.read_bytes() != payload:
-        write_private_bytes(destination_file, payload)
+    desired_mode: int | None = None
     if os.name != "nt":
         source_executable = bool(stat.S_IMODE(source_file.stat().st_mode) & 0o111)
+        desired_mode = 0o700 if source_executable else 0o600
+    if not destination_file.is_file() or destination_file.read_bytes() != payload:
+        write_private_bytes(destination_file, payload, mode=desired_mode)
+    elif desired_mode is not None:
         dest_mode = stat.S_IMODE(destination_file.stat().st_mode)
-        desired_mode = (dest_mode | stat.S_IXUSR) if source_executable else (dest_mode & ~0o111)
-        if desired_mode != dest_mode:
-            destination_file.chmod(desired_mode)
+        target_mode = (dest_mode | stat.S_IXUSR) if (desired_mode & 0o111) else (dest_mode & ~0o111)
+        if target_mode != dest_mode:
+            destination_file.chmod(target_mode)
 
 
 def stage_runtime_asset(source: Path, namespace: str) -> Path:

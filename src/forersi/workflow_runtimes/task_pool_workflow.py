@@ -515,8 +515,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                         and doc not in paths
                     ):
                         paths.append(doc)
-                        if len(paths) >= 6:
-                            break
         if self.exploration_map_path.is_file() and self.exploration_map_path not in paths:
             paths.append(self.exploration_map_path)
         return tuple(paths)

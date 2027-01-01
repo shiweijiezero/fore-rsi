@@ -50,7 +50,6 @@ __all__ = [
     "collect_peer_slot_activities",
     "compute_desired_active_explorers",
     "compute_smoothed_work_checkin_threshold",
-    "summarize_lineage_concentration",
 ]
 
 EXPLORATION_LENSES: tuple[tuple[str, str, str], ...] = (
@@ -458,15 +457,20 @@ def _format_peer_item_activity(
     suggested_direction: str | None = None,
     focus_snippet: str = "",
 ) -> str:
-    """Format one active peer node with name, hypothesis, parents, root, and focus."""
+    """Format one active peer node with untruncated description, workspace path, parents, and focus."""
     parents = ", ".join(f"#{pid}" for pid in dict.fromkeys(item.parent_exploration_ids)) or (
         "unset" if not item.direction_committed else "root"
     )
     root_part = f", root `#{root_id}`" if root_id else ""
+    workspace_part = (
+        f", workspace `{item.code_workspace_path}`"
+        if item.code_workspace_path and item.code_workspace_path.strip()
+        else ""
+    )
     raw_desc = " ".join((item.description or "").split())
-    hypothesis = raw_desc[:140] if (raw_desc and raw_desc not in _PLACEHOLDER_DESCRIPTIONS) else ""
+    hypothesis = raw_desc if (raw_desc and raw_desc not in _PLACEHOLDER_DESCRIPTIONS) else ""
     if not hypothesis and suggested_direction and not item.direction_committed:
-        hypothesis = " ".join(suggested_direction.split())[:140]
+        hypothesis = " ".join(suggested_direction.split())
     hypothesis_part = f", hypothesis: {hypothesis}" if hypothesis else ""
     focus_part = f", focus: {focus_snippet}" if focus_snippet else ""
     status_part = (
@@ -475,66 +479,9 @@ def _format_peer_item_activity(
     title_part = f"{item.name}, {status_part}" if status_part else item.name
     return (
         f"`explorers/{label}` on `#{item.exploration_id}` ({title_part}, "
-        f"parents: {parents}{root_part}, step `{step_label}`{hypothesis_part}{focus_part})"
+        f"parents: {parents}{root_part}, step `{step_label}`{workspace_part}"
+        f"{hypothesis_part}{focus_part})"
     )
-
-
-def summarize_lineage_concentration(items: Sequence[ExplorationItem]) -> str:
-    """Return a compact 1-line summary of top-level root share across active seats and recent settled nodes."""
-    root_map = resolve_top_level_root_map(items)
-    if len(root_map) < 2:
-        return ""
-    by_id = {it.exploration_id: it for it in items if it.exploration_id}
-    rooted_ids: list[str] = []
-    active_roots: list[str] = []
-    settled_roots: list[str] = []
-    for it in items:
-        eid = it.exploration_id
-        if not eid or eid not in root_map:
-            continue
-        rid = root_map[eid]
-        rooted_ids.append(eid)
-        if it.status in ACTIVE_EXPLORATION_STATUSES:
-            active_roots.append(rid)
-        elif it.status in ("mature", "reference", "retired"):
-            settled_roots.append(rid)
-    if not active_roots and not settled_roots:
-        return ""
-    recent_settled = settled_roots[-10:]
-    all_roots = sorted(set(root_map.values()))
-    top_root = max(
-        all_roots,
-        key=lambda rid: (
-            active_roots.count(rid),
-            recent_settled.count(rid),
-            settled_roots.count(rid),
-            -(int(rid) if rid.isdigit() else 10**9),
-        ),
-    )
-    root_item = by_id.get(top_root)
-    root_name = " ".join((root_item.name or "").split())[:32] if root_item else ""
-    root_tag = f"`#{top_root}` ({root_name})" if root_name else f"`#{top_root}`"
-    last_new_idx = max(
-        (idx for idx, eid in enumerate(rooted_ids) if root_map.get(eid) == eid),
-        default=len(rooted_ids) - 1,
-    )
-    last_new_root_id = rooted_ids[last_new_idx]
-    since_new = max(0, len(rooted_ids) - 1 - last_new_idx)
-    clauses: list[str] = []
-    if active_roots:
-        clauses.append(f"{active_roots.count(top_root)}/{len(active_roots)} active seats")
-    if recent_settled:
-        total_part = (
-            f" ({settled_roots.count(top_root)}/{len(settled_roots)} overall)"
-            if len(settled_roots) > len(recent_settled)
-            else ""
-        )
-        clauses.append(
-            f"{recent_settled.count(top_root)}/{len(recent_settled)} recent settled{total_part}"
-        )
-    clauses.append(f"{len(all_roots)} total root(s)")
-    clauses.append(f"{since_new} node(s) since last new root (`#{last_new_root_id}`)")
-    return f"top root {root_tag}: {', '.join(clauses)}"
 
 
 def collect_peer_slot_activities(
@@ -563,7 +510,7 @@ def collect_peer_slot_activities(
             else (peer.saved_agent_name or f"explorer-{peer.slot_index + 1}")
         )
         focus_snippet = (
-            " ".join(peer.feedback.split())[:140]
+            " ".join(peer.feedback.split())
             if (peer.feedback and peer.state in (ExplorerStep.STUDY, ExplorerStep.REFLECT))
             else ""
         )
@@ -591,7 +538,11 @@ def collect_peer_slot_activities(
         elif peer.state == ExplorerStep.SELECT_DIRECTION and (
             peer.agent or peer.suggested_direction
         ):
-            hint = f": {peer.suggested_direction[:120]}" if peer.suggested_direction else ""
+            hint = (
+                f": {' '.join(peer.suggested_direction.split())}"
+                if peer.suggested_direction
+                else ""
+            )
             activities.append(f"`explorers/{label}` selecting direction{hint}")
     for it in items:
         if (

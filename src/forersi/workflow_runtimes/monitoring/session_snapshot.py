@@ -354,7 +354,14 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         if not eid:
             continue
         metrics_list = [
-            (m.condition or m.metric or "metric", m.value, m.status) for m in it.measurements
+            (
+                f"{m.condition}:{m.metric}"
+                if m.condition and m.metric
+                else (m.metric or m.condition or "metric"),
+                m.value,
+                m.status,
+            )
+            for m in it.measurements
         ]
         if not metrics_list and it.experiment_results:
             for exp_rec in it.experiment_results:
@@ -498,11 +505,7 @@ def summarize_external_landmarks(
         if eid != BASELINE_ID and item.status not in ("mature", "reference"):
             continue
         for meas in item.measurements:
-            if (
-                meas.status not in ("valid", "reference")
-                or meas.value is None
-                or not math.isfinite(meas.value)
-            ):
+            if meas.status != "valid" or meas.value is None or not math.isfinite(meas.value):
                 continue
             key: ComparisonKey = (meas.condition, meas.metric, meas.unit, meas.direction)
             val = float(meas.value)
@@ -611,18 +614,24 @@ def _format_lineage_summary(nodes: Sequence[NodeSnapshot]) -> str:
         top_root, top_count = active_counts.most_common(1)[0]
         root_word = "root" if len(active_counts) == 1 else "roots"
         parts.append(
-            f"active={top_count}/{len(active)} on root #{top_root} ({len(active_counts)} {root_word})"
+            f"{top_count}/{len(active)} active on root #{top_root} across {len(active_counts)} {root_word}"
         )
-    recent_settled = [n for n in non_baseline if n.status in SETTLED_EXPLORATION_STATUSES][-10:]
+    all_settled = [n for n in non_baseline if n.status in SETTLED_EXPLORATION_STATUSES]
+    recent_settled = all_settled[-10:]
     if recent_settled:
         settled_counts = Counter(roots_by_id[n.exploration_id] for n in recent_settled)
         top_root, top_count = settled_counts.most_common(1)[0]
         root_word = "root" if len(settled_counts) == 1 else "roots"
-        parts.append(
-            f"recent_settled={top_count}/{len(recent_settled)} on root #{top_root} "
-            f"({len(settled_counts)} {root_word})"
+        window_note = (
+            f"latest {len(recent_settled)} of {len(all_settled)} settled"
+            if len(all_settled) > len(recent_settled)
+            else f"{len(recent_settled)} settled"
         )
-    parts.append(f"nodes_since_last_new_root={since_last_root}")
+        parts.append(
+            f"{top_count}/{len(recent_settled)} {window_note} on root #{top_root} "
+            f"across {len(settled_counts)} {root_word}"
+        )
+    parts.append(f"{since_last_root} node(s) since last new root")
     return "Lineage: " + ", ".join(parts) + "."
 
 
@@ -712,8 +721,8 @@ def _format_turn_age_clause(
         return ""
     age_seconds = max(0.0, current_elapsed - member.turn_started_at_seconds)
     if age_seconds >= 60.0:
-        return f" turn={int(age_seconds // 60)}m"
-    return f" turn={round(age_seconds)}s"
+        return f", running for {int(age_seconds // 60)}m"
+    return f", running for {round(age_seconds)}s"
 
 
 def _read_text_view_and_cached_full_stats(text_view: Path, full_raw: Path) -> tuple[str, str]:
@@ -754,42 +763,44 @@ def format_session_snapshot(
     verification_workspaces: Mapping[str, Path] | None = None,
     transcript_text_view_dir: Path | None = None,
 ) -> str:
-    """Render a compact 1-2 KB pure-fact index for Watchdog, Checker, Coordinator, and TUI."""
+    """Render a compact 1-2 KB pure-fact index in natural prose for oversight roles and TUI."""
+    baseline_note = "baseline #0 settled" if snapshot.baseline_settled else "baseline #0 pending"
     lines: list[str] = [
         f"Session `{snapshot.session_name}` (`{snapshot.session_directory}`): "
-        f"state={snapshot.state}, workflow={snapshot.workflow_spec or 'unknown'}, "
-        f"baseline_#0={'settled' if snapshot.baseline_settled else 'pending'}, "
-        f"nodes={snapshot.total_nodes} (mature={len(snapshot.mature_nodes)}, "
-        f"reference={len(snapshot.reference_nodes)}, "
-        f"active={len(snapshot.active_nodes)})."
+        f"{snapshot.state}, workflow `{snapshot.workflow_spec or 'unknown'}`, {baseline_note}, "
+        f"{snapshot.total_nodes} node(s) ({len(snapshot.mature_nodes)} mature, "
+        f"{len(snapshot.reference_nodes)} reference, {len(snapshot.active_nodes)} active)."
     ]
     if include_spend:
         total = snapshot.usage.total
         lines.append(
-            f"Spend: {format_usd(total.cost_usd)} ({format_token_count(total.total_tokens)} tok, "
-            f"active={round(snapshot.usage.active_seconds or 0.0)}s)."
+            f"Spend: {format_usd(total.cost_usd)} ({format_token_count(total.total_tokens)} tokens, "
+            f"{round(snapshot.usage.active_seconds or 0.0)}s active)."
         )
     if lineage_line := _format_lineage_summary(snapshot.nodes):
         lines.append(lineage_line)
     if snapshot.external_landmark_lines:
-        lines.append("External landmarks: " + "; ".join(snapshot.external_landmark_lines[:8]) + ".")
+        shown_lm = snapshot.external_landmark_lines[:8]
+        omitted_lm = len(snapshot.external_landmark_lines) - len(shown_lm)
+        lm_more = f" (+{omitted_lm} more in `reference_landmarks.json`)" if omitted_lm > 0 else ""
+        lines.append("External landmarks: " + "; ".join(shown_lm) + lm_more + ".")
     if fam_line := _format_model_families_summary(snapshot.members):
         lines.append(fam_line)
     if snapshot.pool_read_error:
         lines.append(f"SQLite pool warning: {snapshot.pool_read_error}")
     if snapshot.eval_workers_dir is not None:
-        lines.append(f"Eval workers dir: `{snapshot.eval_workers_dir}`")
+        lines.append(f"Eval workers directory: `{snapshot.eval_workers_dir}`")
     if include_private_eval and snapshot.private_eval_dir is not None:
-        lines.append(f"Private holdout eval dir (restricted): `{snapshot.private_eval_dir}`")
+        lines.append(f"Private holdout eval directory (restricted): `{snapshot.private_eval_dir}`")
     exploration_map_path = (
         snapshot.session_directory / "explorations" / "exploration_map.md"
     ).resolve()
     if exploration_map_path.is_file():
         lines.append(f"Global exploration map (full DAG & slice table): `{exploration_map_path}`")
     if snapshot.checker_review_history_dir is not None:
-        lines.append(f"Checker verdict history dir: `{snapshot.checker_review_history_dir}`")
+        lines.append(f"Checker verdict history directory: `{snapshot.checker_review_history_dir}`")
     if snapshot.session_knowledge_dir is not None:
-        lines.append(f"Session knowledge dir: `{snapshot.session_knowledge_dir}`")
+        lines.append(f"Session knowledge directory: `{snapshot.session_knowledge_dir}`")
 
     live_members = [m for m in snapshot.members if m.state not in ("retired", "failed")]
     if live_members:
@@ -797,12 +808,14 @@ def format_session_snapshot(
         lines.append(f"Seats (+{omitted_seats} more):" if omitted_seats > 0 else "Seats:")
         sub_elapsed_cache: dict[str, float | None] = {}
         for m in live_members[:_MAX_SNAPSHOT_SEATS]:
-            item_clause = f" items=[{','.join('#' + i for i in m.item_ids)}]" if m.item_ids else ""
-            step_clause = f" step={m.step}" if m.step else ""
+            item_clause = (
+                f", working on {', '.join('#' + i for i in m.item_ids)}" if m.item_ids else ""
+            )
+            step_clause = f", step `{m.step}`" if m.step else ""
             turn_clause = _format_turn_age_clause(
                 m, snapshot=snapshot, sub_elapsed_cache=sub_elapsed_cache
             )
-            sub_clause = f" [{m.subworkflow}]" if m.subworkflow else ""
+            sub_clause = f" ({m.subworkflow})" if m.subworkflow else ""
             tx_clause = ""
             if m.transcript_path:
                 tx_file = Path(m.transcript_path)
@@ -817,16 +830,17 @@ def format_session_snapshot(
                             text_view, full_raw
                         )
                         tx_clause = (
-                            f" text=`{text_view}` {text_stats} full=`{full_raw}` {full_stats}"
+                            f", filtered view `{text_view}` {text_stats}, "
+                            f"full transcript `{full_raw}` {full_stats}"
                         )
                     else:
                         full_stats = format_transcript_file_stats(full_raw)
-                        tx_clause = f" transcript=`{full_raw}` {full_stats}"
+                        tx_clause = f", transcript `{full_raw}` {full_stats}"
                 else:
-                    tx_clause = f" transcript=`{m.transcript_path}`"
+                    tx_clause = f", transcript `{m.transcript_path}`"
             lines.append(
-                f"  - {m.member}{sub_clause} ({m.role or 'seat'}, {m.state}{step_clause}"
-                f"{turn_clause}{item_clause}, tools={m.tool_calls}{tx_clause})"
+                f"  - `{m.member}`{sub_clause} ({m.role or 'seat'}, {m.state}{step_clause}"
+                f"{turn_clause}{item_clause}, {m.tool_calls} tool call(s){tx_clause})"
             )
 
     focus_set = {cid.strip().lstrip("#") for cid in focus_node_ids if cid.strip()}
@@ -850,29 +864,31 @@ def format_session_snapshot(
     if nodes_to_show:
         omitted = max(0, len(snapshot.nodes) - len(nodes_to_show))
         header = (
-            f"Key nodes (baseline + focus + all active + recent settled; "
-            f"{omitted} older settled in exploration_map.md):"
+            f"Key nodes (baseline, focus, all active, and recent settled; "
+            f"{omitted} earlier settled node(s) in `exploration_map.md`):"
             if omitted > 0
             else "Key nodes:"
         )
         lines.append(header)
         for node in nodes_to_show:
-            parents = ",".join(f"#{p}" for p in node.parent_ids) if node.parent_ids else "root"
+            parents = ", ".join(f"#{p}" for p in node.parent_ids) if node.parent_ids else "root"
             metric_parts = [
-                f"{k}={v:g}({st})" if v is not None else f"{k}={st}"
+                f"{k}={v:g} ({st})" if v is not None else f"{k} ({st})"
                 for k, v, st in node.metrics[:6]
             ]
-            metrics_txt = ", ".join(metric_parts) if metric_parts else "no metrics"
+            if len(node.metrics) > 6:
+                metric_parts.append(f"+{len(node.metrics) - 6} more")
+            metrics_txt = ", ".join(metric_parts) if metric_parts else "no metrics yet"
             ws = (
                 str(verification_workspaces[node.exploration_id])
                 if verification_workspaces and node.exploration_id in verification_workspaces
                 else node.code_workspace_path
             )
-            ws_clause = f" ws=`{ws}`" if ws else ""
-            chk_clause = f" checker={node.checker_name}" if node.checker_name else ""
-            stop_clause = f" note={node.branch_stop_reason[:80]}" if node.branch_stop_reason else ""
+            ws_clause = f", workspace `{ws}`" if ws else ""
+            chk_clause = f", checker `{node.checker_name}`" if node.checker_name else ""
+            stop_clause = f", note: {node.branch_stop_reason}" if node.branch_stop_reason else ""
             lines.append(
-                f"  - #{node.exploration_id} {node.name} [{node.status}] <- {parents} | "
+                f"  - `#{node.exploration_id}` {node.name} ({node.status}, from {parents}): "
                 f"{metrics_txt}{chk_clause}{stop_clause}{ws_clause}"
             )
     return "\n".join(lines)
@@ -1259,7 +1275,11 @@ def extract_dead_end_triples(
     for it in reversed(items):
         if it.status not in ("retired", "rejected") or it.exploration_id == BASELINE_ID:
             continue
-        reason = (it.branch_stop_reason or it.causal_notes or "").strip().splitlines()
+        reason = (
+            (it.branch_stop_reason or it.checker_conclusion or it.causal_notes or "")
+            .strip()
+            .splitlines()
+        )
         short_reason = reason[0][:140] if reason else "retired"
         parents = ",".join(f"#{pid}" for pid in it.parent_exploration_ids if pid in lookup) or "#0"
         out.append(f"#{it.exploration_id} ({it.name} <- {parents}): {short_reason}")

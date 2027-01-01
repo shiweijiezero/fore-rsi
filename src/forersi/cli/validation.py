@@ -262,7 +262,11 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         except ValueError as error:
             _usage_error(str(error))
 
-    if config.workflow.attach_inner is not None:
+    if "--attach-inner" in supplied_options or config.workflow.attach_inner is not None:
+        if not (config.workflow.attach_inner or "").strip():
+            _usage_error("--attach-inner cannot be empty.")
+        from contextlib import suppress
+
         from forersi.sessions.manager import read_session_bindings
         from forersi.sessions.portability import inspect_cli_session_target
         from forersi.utils.paths import resolve_project_path
@@ -271,6 +275,10 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             ensure_inner_session_attachable,
         )
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+        from forersi.workflows.rsi.default.tools import (
+            is_disallowed_inner_workflow_class,
+            is_disallowed_inner_workflow_name,
+        )
         from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
 
         try:
@@ -338,14 +346,25 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         inner_wf_name = (
             WorkflowRunner.infer_saved_workflow_name(inner_dir, inner_rec) if inner_rec else ""
         )
-        if (
-            inner_wf_name == outer_cls.workflow_name
-            or inner_wf_name.startswith("sidecar-")
-            or str((inner_rec or {}).get("workflow_spec") or "").strip() == outer_cls.workflow_name
-        ):
+        inner_spec = str((inner_rec or {}).get("workflow_spec") or "").strip()
+        disallowed_inner = (
+            is_disallowed_inner_workflow_name(inner_wf_name)
+            or is_disallowed_inner_workflow_name(inner_spec)
+            or inner_wf_name == outer_cls.workflow_name
+            or inner_spec == outer_cls.workflow_name
+        )
+        disallowed_cls_name = ""
+        if inner_rec is not None and not disallowed_inner:
+            with suppress(Exception):
+                saved_cls = WorkflowRunner.resolve_saved_workflow_class(inner_dir, inner_rec)
+                if is_disallowed_inner_workflow_class(saved_cls):
+                    disallowed_inner = True
+                    disallowed_cls_name = str(getattr(saved_cls, "workflow_name", "") or "").strip()
+        if disallowed_inner:
+            bad_wf = disallowed_cls_name or inner_wf_name or inner_spec or "rsi-default"
             _usage_error(
                 f"--attach-inner target {inner_dir.name!r} uses workflow "
-                f"{inner_wf_name or 'rsi-default'!r}; attach a Task-layer session instead."
+                f"{bad_wf!r}; attach a Task-layer session instead."
             )
         try:
             ensure_inner_session_attachable(inner_dir, target_inspected.session_directory.resolve())

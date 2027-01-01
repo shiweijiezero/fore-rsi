@@ -13,16 +13,16 @@ Distill durable 9-section knowledge from `--reference` session(s) {{ reference_s
 
 - Edit inside private draft directory: `{{ draft_knowledge_dir }}` (index: `{{ draft_index_path }}`; published atomically to `{{ target_knowledge_dir }}` on `{{ tool }}`)
 {% if draft_overlay_dir %}- Private local overlay draft: `{{ draft_overlay_dir }}` (published atomically to `{{ paired_overlay_dir }}`; never create `index.md` here)
-{% endif %}- Primary evidence coordinates (inspect FIRST):
+{% endif %}- Primary evidence coordinates (inspect first):
   - Reference session transcripts: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/harnesses/`{% if not loop.last %}, {% endif %}{% endfor %}
   - Session research & offline cache: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/research/`{% if not loop.last %}, {% endif %}{% endfor %} (fallback cache: `{{ shared_cache.root }}`)
 {% if primary_node_lines %}{% for line in primary_node_lines %}  {{ line }}
 {% endfor %}{% endif %}
-1. Inspect primary workspace modules, patches, raw `artifacts/`, transcripts, and cached repos/papers FIRST alongside `{{ operator_intent_path }}`, `{{ draft_index_path }}`, and relevant `<category>/index.md` files in `{{ draft_knowledge_dir }}/`.
-2. Apply write-time maintenance FIRST inside `{{ draft_knowledge_dir }}/` per the standalone readability, descriptive causal framing, and cleanup contract in your system prompt.
+1. Inspect primary workspace modules, patches, raw `artifacts/`, transcripts, and cached repos/papers first alongside `{{ operator_intent_path }}`, `{{ draft_index_path }}`, and relevant `<category>/index.md` files in `{{ draft_knowledge_dir }}/`.
+2. Apply write-time maintenance inside `{{ draft_knowledge_dir }}/` per your system prompt.
 3. Explain what you verified from primary sources and what you merged, rewrote, added, or removed, then call `{{ tool }}` in this same turn.
 {% if reference_knowledge_dirs or record_claim_lines %}
-Secondary narratives & session cards (unverified claims; inspect ONLY AFTER primary evidence above):
+Secondary narratives & session cards (unverified claims; inspect only after primary evidence above):
 {% if reference_knowledge_dirs %}- Reference `<ref>/knowledge/` trees: {{ reference_knowledge_dirs | human_list(code=true) }}
 {% endif %}{% for line in record_claim_lines %}{{ line }}
 {% endfor %}{% endif %}

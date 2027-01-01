@@ -118,10 +118,15 @@ class SidecarKnowledgeSurveyWorkflow(
                 "repos_cache_dir": self.research_repos_dir.resolve(),
             },
             register_lines=(
-                f"- Screened topics (`{len(self.checkpoint.screened_topics)}`): "
-                + ", ".join(self.checkpoint.screened_topics[:6]),
-                f"- Cached repos: `{len(self.checkpoint.cached_repos)}` | "
-                f"Cached literature: `{len(self.checkpoint.cached_literature)}`",
+                f"- Screened topics ({len(self.checkpoint.screened_topics)}): "
+                + ", ".join(self.checkpoint.screened_topics[:6])
+                + (
+                    f" (+{len(self.checkpoint.screened_topics) - 6} more)"
+                    if len(self.checkpoint.screened_topics) > 6
+                    else ""
+                ),
+                f"- Cached repos: {len(self.checkpoint.cached_repos)}, "
+                f"cached literature: {len(self.checkpoint.cached_literature)}",
             ),
         )
 

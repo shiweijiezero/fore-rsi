@@ -11,7 +11,7 @@ Managed inner session:
 
 {{ watchdog_self_telemetry }}
 
-Check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_session_directory %} (inner `{{ inner_session_directory }}`){% endif %}; trigger: {{ wake_reasons | join(", ") }}. Task charter: `{% if operator_intent_exists %}{{ operator_intent_path }}{% else %}{{ raw_task_declaration_path }}{% endif %}`{% if target_profile_path is defined and target_profile_path %}; target profile: `{{ target_profile_path }}`{% endif %}; principles: {{ principle_paths | join(", ") }}.
+Check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_session_directory %} (inner `{{ inner_session_directory }}`){% endif %}; woke on {{ wake_reasons | human_wake_reasons }}. Task charter: `{% if operator_intent_exists %}{{ operator_intent_path }}{% else %}{{ raw_task_declaration_path }}{% endif %}`{% if target_profile_path is defined and target_profile_path %}; target profile: `{{ target_profile_path }}`{% endif %}; principles: {{ principle_paths | human_list(code=true) }}.
 {%- if eval_workers_dir %} Eval workers dir: `{{ eval_workers_dir }}`.{% endif %}{% if private_eval_dir %} Private holdout dir: `{{ private_eval_dir }}`.{% endif %}{% if checker_review_history_dir %} Checker verdict history: `{{ checker_review_history_dir }}`.{% endif %}{% if session_knowledge_dir %} Session knowledge dir: `{{ session_knowledge_dir }}`.{% endif %}{% if reversible_invalidations %} Active reversible invalidations: {{ reversible_invalidations | join(", ") }}.{% endif %}
 {%- if intervention_followups %}
 
@@ -32,12 +32,9 @@ Follow-through on prior interventions:
 {% elif is_reflection -%}
 {% include "watchdog/owner_reflection.j2" %}
 {%- else -%}
-1. State your healthy expectation for this moment BEFORE opening files.
-2. Inspect primary originals per your system prompt: selective transcript reads, recent diffs, raw `artifacts/`, `runtime/eval/workers/`, `private_eval_dir` (if present), recent `Checker` `review_history/`, and `<session>/knowledge/` cards as a zero-context peer.
-3. Compare reality against expectation across incremental deltas and cumulative `#0` trajectory:
-   - Execution and evaluation health: confirm prior interventions landed on disk; verify heavy suites use tiered fast screening, mid-run intermediate-score early stopping, and safe shared-endpoint concurrency caps without overload retries; inspect long `WORK` stretches well past the session average with `exp=0m` firsthand (leaving genuine monotone training or deep builds undisturbed while stopping blind spinning or duplicated wheel-building); catch idle polling or duplicate probes; and verify cross-family checking (`Model families:`).
-   - Paradigm balance, reuse, and codebase health: check `Lineage:`, `External landmarks:`, and cumulative `#0 -> head` growth. Keep lineage balance two-sided (catching both root crowding with unmotivated tweaks and over-scattering seats into low-scoring `#0` rewrites instead of best-fit parents and allowed mature libraries). Challenge `<session>/knowledge/` cards claiming global impossibility against unbeaten landmarks, and flag accumulating code rot (duplicate files, dead flags, bloated monoliths, or messy `mature` promotions) so Explorers schedule clean parity-checked refactoring and Checker gates hygiene.
-   - Direct factual wake-up: synthesize cross-branch root causes early on repeated retirements, reserving `urgent=true` strictly for cases where waiting would waste real work.
+1. State your healthy expectation for this moment before opening files.
+2. Inspect primary originals across the full timeline per your system prompt: selective full-arc transcript views, `exploration_map.md`, recent diffs, raw `artifacts/`, `runtime/eval/workers/`, `private_eval_dir` (if present), recent `Checker` `review_history/`, and `<session>/knowledge/` cards as a zero-context peer.
+3. Compare reality against expectation across incremental deltas and cumulative `#0` trajectory: confirm prior interventions landed on disk, inspect any long `work` turn with zero submitted experiments firsthand, check evaluation saturation/early-stopping/concurrency caps and lineage/codebase health, and wake teammates with direct factual evidence only when real action is warranted.
 {%- endif %}
 
 Explain your findings plainly in visible prose matching the task's language, then call `submit_watchdog_audit` ({% if standalone_readonly_mode %}provide a forensic `summary` with empty action fields{% else %}leave `summary=""` when healthy and choose a calm `next_check_after_seconds`, or apply only needed interventions{% endif %}).

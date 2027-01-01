@@ -134,7 +134,7 @@ class WorkflowConfig:
         if type(self.max_attempts) is not int or self.max_attempts < 1:
             raise ValueError("--max-attempts must be at least 1.")
         if self.attach_inner is not None:
-            self.attach_inner = self.attach_inner.strip() or None
+            self.attach_inner = self.attach_inner.strip()
         normalized_refs: list[str] = []
         for entry in self.references:
             parts = (

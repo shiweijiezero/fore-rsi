@@ -695,6 +695,15 @@ def validate_workflow_check(
     for raw in decision.inspected_files:
         if not Path(raw.strip()).expanduser().exists():
             raise ToolError(f"`inspected_files` entry `{raw}` does not exist on disk.")
+    if not decision.approved and decision.rejection_kind not in (
+        "premise_or_bloat",
+        "local_defect",
+    ):
+        raise ToolError(
+            "When `approved=False`, set `rejection_kind` to `'premise_or_bloat'` (auto-rolls back "
+            "the inner workflow and retires the candidate) or `'local_defect'` (keeps the candidate "
+            "live for rework); `'none'` or omitting `rejection_kind` is not allowed."
+        )
     if decision.approved and audit_candidate_dir and audit_candidate_dir.is_dir():
         validate_candidate_workflow_directory(
             audit_candidate_dir, label="Audited workflow candidate"
@@ -1218,7 +1227,7 @@ async def stage_managed_inner_session_files(
         base_sub = resolve_coordinator_task_submission(
             inner_task_submission, submission_file, session_directory=workflow.session_directory
         )
-    elif explicit_task is None or bool(workflow.checkpoint.staged_inner_roles):
+    elif explicit_task is None:
         outer_sub = outer_rev.task_submission
         harness = canonical_harness_name(
             (fallback_cfg.harness if fallback_cfg else None)
@@ -1399,12 +1408,13 @@ async def validate_non_recursive_inner_session(
             f"Inner session `{resolved.name}` is recursive `rsi-default` and was stopped."
         )
     if raw_rec is not None:
+        saved_cls: type[object] | None = None
         with suppress(Exception):
             saved_cls = WorkflowRunner.resolve_saved_workflow_class(resolved, raw_rec)
-            if is_disallowed_inner_workflow_class(saved_cls):
-                saved_name = str(getattr(saved_cls, "workflow_name", "") or inferred or raw_spec)
-                raise ToolError(
-                    f"Inner session `{resolved.name}` uses non-Task workflow `{saved_name}`; "
-                    "attach a Task-layer session instead."
-                )
+        if saved_cls is not None and is_disallowed_inner_workflow_class(saved_cls):
+            saved_name = str(getattr(saved_cls, "workflow_name", "") or inferred or raw_spec)
+            raise ToolError(
+                f"Inner session `{resolved.name}` uses non-Task workflow `{saved_name}`; "
+                "attach a Task-layer session instead."
+            )
     return resolved, (inferred or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK)

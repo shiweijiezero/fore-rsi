@@ -345,9 +345,10 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
                 assert respawn_call["pid"] != calls[0]["pid"]
                 assert respawn_call["is_resume"] is False
                 assert (
-                    "Fresh restart after a mid-turn reset (unprobed_wrapper_bloat):"
+                    "You are starting a fresh turn after a mid-turn reset (unprobed wrapper bloat)"
                     in respawn_call["prompt"]
                 )
+                assert "unprobed_wrapper_bloat" not in respawn_call["prompt"]
                 assert "[De-poisoned Turn-1 respawn" not in respawn_call["prompt"]
                 assert "### Falsified Predecessor Dead-End Autopsy" in respawn_call["prompt"]
                 assert respawn_call["cid"] in respawn_res.answer

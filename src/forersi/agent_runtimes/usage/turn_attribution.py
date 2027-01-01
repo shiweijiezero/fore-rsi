@@ -110,21 +110,10 @@ def turn_prompt_fingerprint(raw_text: str) -> str:
 
 
 def extract_turn_step_body(raw_text: str) -> str:
-    """Strip canonical injected blocks, trailing working registers, and legacy handoff headers."""
-    from forersi.agent_runtimes.usage.transcript_heritage import strip_injected_prompt_wrappers
+    """Strip harness-native user wrappers so dispatched prompts match saved transcripts cleanly."""
+    from forersi.agent_runtimes.usage.transcript_heritage import strip_harness_user_boilerplate
 
-    body = strip_injected_prompt_wrappers(raw_text)
-    if not body:
-        return ""
-
-    if _TURN_1_VERIFICATION_MARKER in body:
-        marker_pos = body.rfind(_TURN_1_VERIFICATION_MARKER)
-        after_marker = body[marker_pos:]
-        split_parts = after_marker.split("\n\n", 1)
-        if len(split_parts) == 2 and split_parts[1].strip():
-            body = split_parts[1].strip()
-
-    return body
+    return strip_harness_user_boilerplate(raw_text)
 
 
 def init_turn_senders_ledger(
