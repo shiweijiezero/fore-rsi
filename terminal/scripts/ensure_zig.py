@@ -67,7 +67,7 @@ _KNOWN_ZIG_RELEASES: dict[tuple[str, str], tuple[str, int]] = {
     ),
 }
 LIB_VT_TOP_LEVEL_DEPENDENCIES: frozenset[str] = frozenset({"uucode", "simdutf"})
-LIB_VT_PACKAGE_SUBDIRS: tuple[str, ...] = ("pkg/simdutf",)
+LIB_VT_PACKAGE_SUBDIRS: tuple[str, ...] = ("pkg/simdutf", "pkg/highway", "pkg/wuffs", "pkg/zlib")
 _ZON_DEP_START_RE = re.compile(r"^\s*\.([A-Za-z0-9_]+)\s*=\s*\.\{")
 _ZON_URL_RE = re.compile(r'^\s*\.url\s*=\s*"([^"]+)"')
 
@@ -246,7 +246,7 @@ def archive_url(url: str) -> tuple[str, str]:
 
 
 def dependency_urls(vendor_dir: Path) -> list[str]:
-    """Collect only the `-Demit-lib-vt` whitelisted dependency URLs (`uucode` and `simdutf`)."""
+    """Collect only the `-Demit-lib-vt` whitelisted dependency URLs (`uucode`, `simdutf`, `highway`, `wuffs`, `zlib`)."""
     urls: set[str] = set()
     root_manifest = vendor_dir / "build.zig.zon"
     if root_manifest.is_file():

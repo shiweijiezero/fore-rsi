@@ -169,7 +169,7 @@ class ExplorerPoolDriver:
             )
         )
         idle = slot.active_item_id is None
-        paused_by_zero_quota = auth <= 0 and not slot.is_waiting_externally
+        paused_by_zero_quota = auth <= 0 and slot.state != ExplorerStep.AWAIT_EXPERIMENT
         over_cap = paused_by_zero_quota or (
             idle and slot.slot_index >= desired and not (has_mail and slot.slot_index < auth)
         )

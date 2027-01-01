@@ -357,7 +357,9 @@ async def dispatch_workflow_check(
 
     try:
         setup_logging(config.logging)
-    except (OSError, ValueError) as error:
+    except ValueError as error:
+        usage_error(str(error))
+    except OSError as error:
         raise SystemExit(f"forersi: {error}") from None
     reference_dirs: tuple[Path, ...] = ()
     if config.workflow.references:
@@ -400,7 +402,9 @@ async def dispatch_workflow_check(
             knowledge=config.workflow.knowledge,
             reference_workflow_specs=reference_workflow_specs,
         )
-    except (OSError, ValueError, RuntimeError) as error:
+    except ValueError as error:
+        usage_error(str(error))
+    except (OSError, RuntimeError) as error:
         raise SystemExit(f"forersi: {error}") from None
 
     static_report = bundle.format_static_report()
@@ -418,7 +422,9 @@ async def dispatch_workflow_check(
             config=config,
             reference_directories=reference_dirs,
         )
-    except (OSError, ValueError, RuntimeError) as error:
+    except ValueError as error:
+        usage_error(str(error))
+    except (OSError, RuntimeError) as error:
         raise SystemExit(f"forersi: {error}") from None
 
     print(format_walkthrough_terminal_report(cognitive))
@@ -446,7 +452,9 @@ async def dispatch_local_session_action(
 
     try:
         setup_logging(config.logging)
-    except (OSError, ValueError) as error:
+    except ValueError as error:
+        usage_error(str(error))
+    except OSError as error:
         raise SystemExit(f"forersi: {error}") from None
     if config.session_action == "list":
         await list_sessions(config.output_dir)
@@ -479,7 +487,9 @@ async def dispatch_local_session_action(
                 and inspected_action_target.stale_bound_output is not None
             ):
                 unbind_session_storage(name, inspected_action_target.stale_bound_output)
-    except (OSError, ValueError, RuntimeError) as error:
+    except ValueError as error:
+        usage_error(str(error))
+    except (OSError, RuntimeError) as error:
         raise SystemExit(f"forersi: {error}") from None
 
 

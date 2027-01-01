@@ -23,7 +23,7 @@ cargo clippy --locked --all-targets
 cargo test --locked
 ```
 
-The pinned Rust toolchain is declared in [rust-toolchain.toml](./rust-toolchain.toml). The vendored `libghostty-vt` static library is built by [crates/ghostty-vt/build.rs](./crates/ghostty-vt/build.rs), which automatically bootstraps Zig and prefetches only the required `uucode` / `simdutf` packages via [scripts/ensure_zig.py](./scripts/ensure_zig.py).
+The pinned Rust toolchain is declared in [rust-toolchain.toml](./rust-toolchain.toml). The vendored `libghostty-vt` static library is built by [crates/ghostty-vt/build.rs](./crates/ghostty-vt/build.rs), which automatically bootstraps Zig and prefetches only the required `uucode`, `simdutf`, `highway`, `wuffs`, and `zlib` packages via [scripts/ensure_zig.py](./scripts/ensure_zig.py).
 
 ## Directory layout
 

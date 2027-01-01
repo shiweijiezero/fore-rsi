@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
@@ -112,7 +113,14 @@ async def get_or_install_cli(
                 timeout_seconds=float(INSTALLER_MAX_DOWNLOAD_SECONDS + 30),
             )
         else:
-            await asyncio.to_thread(_download_installer_urllib, installer_url, installer)
+            try:
+                async with asyncio.timeout(float(INSTALLER_MAX_DOWNLOAD_SECONDS + 10)):
+                    await asyncio.to_thread(_download_installer_urllib, installer_url, installer)
+            except TimeoutError:
+                raise RuntimeError(
+                    f"Downloading {command_name} installer from {installer_url} timed out after "
+                    f"{INSTALLER_MAX_DOWNLOAD_SECONDS}s."
+                ) from None
         command = (
             [
                 shell_executable,
@@ -367,19 +375,31 @@ def resolve_cli_executable(
     return None
 
 
-def _download_installer_urllib(installer_url: str, destination: Path) -> None:
-    """Download `installer_url` to `destination` via stdlib `urllib.request` when `curl` is absent."""
+def _download_installer_urllib(
+    installer_url: str,
+    destination: Path,
+    *,
+    max_download_seconds: float = float(INSTALLER_MAX_DOWNLOAD_SECONDS),
+) -> None:
+    """Download `installer_url` to `destination` via stdlib `urllib.request` with a total deadline."""
     request = urllib.request.Request(
         installer_url,
         headers={"User-Agent": "forersi-installer"},
     )
+    deadline = time.monotonic() + max_download_seconds
     try:
         with (
             urllib.request.urlopen(request, timeout=INSTALLER_CONNECT_TIMEOUT_SECONDS) as response,
             destination.open("wb") as handle,
         ):
-            shutil.copyfileobj(response, handle)
-    except (urllib.error.URLError, OSError) as error:
+            while chunk := response.read(65536):
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f"Timed out downloading {installer_url} after {max_download_seconds:.0f}s."
+                    )
+                handle.write(chunk)
+    except (urllib.error.URLError, OSError, TimeoutError) as error:
+        destination.unlink(missing_ok=True)
         raise RuntimeError(
             f"Failed to download installer for {installer_url} (curl is not installed on PATH): {error}"
         ) from error
@@ -408,13 +428,14 @@ async def _run_installation_command(
             )
         async with asyncio.timeout(timeout_seconds):
             while output := await process.stdout.read(65536):
-                stderr_buffer = getattr(sys.stderr, "buffer", None)
-                if stderr_buffer is not None:
-                    stderr_buffer.write(output)
-                    stderr_buffer.flush()
-                else:
-                    sys.stderr.write(output.decode("utf-8", errors="replace"))
-                    sys.stderr.flush()
+                if sys.stderr is not None:
+                    stderr_buffer = getattr(sys.stderr, "buffer", None)
+                    if stderr_buffer is not None:
+                        stderr_buffer.write(output)
+                        stderr_buffer.flush()
+                    else:
+                        sys.stderr.write(output.decode("utf-8", errors="replace"))
+                        sys.stderr.flush()
             returncode = await process.wait()
     except TimeoutError:
         await terminate_process_tree(process, timeout=1.5)
