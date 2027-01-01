@@ -36,15 +36,37 @@ VALID_ROLE_ACTIVITY_KINDS: frozenset[str] = frozenset(
 
 __all__ = [
     "BASELINE_ID",
+    "OS_IO_ERROR_TEXT_RE",
     "VALID_ROLE_ACTIVITY_KINDS",
     "RequiredText",
     "RoleActivityKind",
     "SingleLineText",
+    "TurnErrorCategory",
     "WorkflowState",
+    "is_os_io_error_text",
 ]
 
 # Built-in and custom workflows register the initial unedited configuration as exploration `#0`.
 BASELINE_ID = "0"
+
+OS_IO_ERROR_TEXT_RE = re.compile(
+    r"\bdis[ck]\s+quota\s+exceeded\b"
+    r"|\bno\s+space\s+left\s+on\s+device\b"
+    r"|\b(?:edquot|enospc|erofs|emfile|enfile)\b"
+    r"|\[errno\s+(?:5|12|24|28|30|69|122)\]"
+    r"|\bread-only\s+file\s*system\b"
+    r"|\btoo\s+many\s+open\s+files\b"
+    r"|\binput/output\s+error\b"
+    r"|\bdisk\s+full\b"
+    r"|\b(?:storage|filesystem|inode)\s+quota\s+(?:exceeded|reached|exhausted)\b",
+    re.IGNORECASE,
+)
+
+
+def is_os_io_error_text(detail: str | None) -> bool:
+    """Return `True` when `detail` describes a host OS disk, quota (`EDQUOT`), or I/O failure."""
+    return bool(detail and OS_IO_ERROR_TEXT_RE.search(detail))
+
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 LINE_BREAK_WHITESPACE_RE = re.compile(r"\s*[\r\n\t\x0b\x0c\x85\u2028\u2029]+\s*")
@@ -86,3 +108,18 @@ class WorkflowState(StrEnum):
     FAILED = "failed"
     INTERRUPTED = "interrupted"
     UNKNOWN = "unknown"
+
+
+class TurnErrorCategory(StrEnum):
+    """Explicit upstream fault category replacing downstream prose string guessing."""
+
+    QUOTA_EXHAUSTED = "quota_exhausted"
+    AUTH_REQUIRED = "auth_required"
+    UPSTREAM_API = "upstream_api"
+    TERMINAL_DISCONNECT = "terminal_disconnect"
+    OS_IO = "os_io"
+    CONTEXT_OVERFLOW = "context_overflow"
+    NON_RETRYABLE = "non_retryable"
+    STEP_SUBMISSION = "step_submission"
+    LOCK_CONTENTION = "lock_contention"
+    HOST_RUNTIME = "host_runtime"

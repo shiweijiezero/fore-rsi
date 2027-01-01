@@ -35,6 +35,7 @@ from forersi.workflow_runtimes.evaluation.metrics import (
     resolve_parent_metric_anchors,
 )
 from forersi.workflow_runtimes.exploration_pool.record_markdown import resolve_item_knowledge_refs
+from forersi.workflow_runtimes.types import is_os_io_error_text
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -362,6 +363,8 @@ def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
         return "已按用户请求暂停，检查点已保存。"
     if lower.startswith("workflow paused before completion"):
         return "会话在完成前已暂停，检查点已保存，可运行 `forersi resume` 继续。"
+    if is_os_io_error_text(cleaned):
+        return f"系统磁盘 / I/O 故障：{cleaned}"
     if "per-harness budget reached" in lower or any(k in lower for k in _ROLLING_QUOTA_KEYWORDS):
         _, model_name = _parse_quota_stop_actor_and_model(cleaned)
         eta_m = QUOTA_RESET_ETA_RE.search(cleaned)

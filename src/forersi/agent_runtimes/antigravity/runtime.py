@@ -765,8 +765,14 @@ class AntigravityAgentRuntime(AgentRuntime):
         async with self.preempt_lock:
             preempt_proc: asyncio.subprocess.Process | None = None
             preempt_job: WindowsProcessJob | None = None
-            async with self.changed:
-                if self.closed or self.dormant or self.step_completed or self.failure is not None:
+            async with self.message_lock, self.changed:
+                if (
+                    self.closed
+                    or self.abort_in_progress
+                    or self.dormant
+                    or self.step_completed
+                    or self.failure is not None
+                ):
                     raise RuntimeError("Antigravity member has no active workflow turn to preempt.")
                 if self.headless_active:
                     if not self.workflow_turn_active and not self.awaiting_turn_start:
@@ -816,7 +822,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     async def abort_and_archive_turn(self) -> bool:
         """Kill any hung `agy` process tree out-of-band on turn timeout, archive `.id`, and reset pane/permits atomically."""
-        async with self.preempt_lock:
+        async with self.lifecycle, self.preempt_lock:
             had_in_flight_turn = (
                 self.turn_in_progress
                 or self.active_turn
@@ -841,13 +847,15 @@ class AntigravityAgentRuntime(AgentRuntime):
                 elif not self.dormant:
                     with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
                         await self.stop_agent_runtime(fast=True)
-                archived = self.archive_active_id_file(current_id)
-                await self.finalize_aborted_pane_and_permits()
-                finalized = True
-                return archived
+                async with self.message_lock:
+                    archived = self.archive_active_id_file(current_id)
+                    await self.finalize_aborted_pane_and_permits()
+                    finalized = True
+                    return archived
             finally:
                 if not finalized:
-                    await self.finalize_aborted_pane_and_permits()
+                    async with self.message_lock:
+                        await self.finalize_aborted_pane_and_permits()
                 async with self.changed:
                     self.abort_in_progress = False
                     self.failure = (
@@ -908,7 +916,11 @@ class AntigravityAgentRuntime(AgentRuntime):
         if mode == "queue":
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
-        async with self.changed:
+        async with self.message_lock, self.changed:
+            if self.closed or self.abort_in_progress:
+                raise RuntimeError("Antigravity member is closed or aborting.")
+            if mode == "queue" and self.dormant:
+                raise RuntimeError("Antigravity member became dormant before dispatch.")
             if mode == "steer" and (
                 self.dormant or self.step_completed or self.failure is not None
             ):
@@ -1616,6 +1628,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
+        session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `agy --print --output-format json` and clean up transient host conversations."""
         model_args = resolve_agy_model_args(model, effort)
@@ -1636,6 +1649,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 prompt=prompt,
                 model=resolved_model,
                 profile_id=profile_id,
+                session_dir=session_dir,
             )
             environment = apply_harness_profile_environment(
                 "antigravity",

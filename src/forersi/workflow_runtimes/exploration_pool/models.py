@@ -31,7 +31,6 @@ from forersi.workflow_runtimes.evaluation.report import (
     ExperimentMetricResult,
     ExperimentResultRecord,
     MetricTarget,
-    ResultVisibilityRole,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 
@@ -459,42 +458,6 @@ class ExplorationItem(ExplorationSubmission):
     def strip_causal_notes(cls, value: str) -> str:
         """Strip outer whitespace from post-run causal reconciliation and counter-evidence notes."""
         return value.strip()
-
-    def results_for_viewer(
-        self,
-        viewer: ResultVisibilityRole = "explorer",
-        *,
-        label: str | None = None,
-    ) -> list[ExperimentResultRecord]:
-        """Return objective experiment results projected for `viewer` with optional `label` filter."""
-        target_label = label.strip() if label is not None else None
-        return [
-            record.for_viewer(viewer)
-            for record in self.experiment_results
-            if target_label is None or record.label == target_label
-        ]
-
-    def latest_result_by_label(
-        self,
-        viewer: ResultVisibilityRole = "explorer",
-    ) -> dict[str, ExperimentResultRecord]:
-        """Return `{label: latest_record}` projected for `viewer` in chronological order."""
-        latest: dict[str, ExperimentResultRecord] = {}
-        for record in self.experiment_results:
-            latest[record.label] = record.for_viewer(viewer)
-        return latest
-
-    def for_viewer(self, viewer: ResultVisibilityRole = "explorer") -> ExplorationItem:
-        """Return a view of this item with `experiment_results` projected for `viewer`."""
-        if not self.experiment_results:
-            return self
-        projected = [record.for_viewer(viewer) for record in self.experiment_results]
-        if all(
-            original is view
-            for original, view in zip(self.experiment_results, projected, strict=True)
-        ):
-            return self
-        return self.model_copy(update={"experiment_results": projected})
 
     def has_clean_experiment_result(self) -> bool:
         """Return True when at least one canonical result passed all checks."""

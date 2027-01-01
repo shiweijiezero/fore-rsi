@@ -168,6 +168,7 @@ class LeadCheckerPoolWorkflow[
     checker_workgroup_name: ClassVar[str] = CHECKERS_WORKGROUP_NAME
     lead_checkpoint_field: ClassVar[str]
     session_concluded_reason: ClassVar[str] = "Workflow session concluded."
+    declares_explicit_startup_ready: ClassVar[bool] = True
     supports_progress_charts: ClassVar[bool] = False
 
     def __init__(
@@ -735,6 +736,7 @@ class LeadCheckerPoolWorkflow[
         if not self.standby and needs_operator_update:
             self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
 
+        self.mark_startup_ready()
         await self.wait_until_active()
         if self.shutting_down or self.stop_requested.is_set():
             if (

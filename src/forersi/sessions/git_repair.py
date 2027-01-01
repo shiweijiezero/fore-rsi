@@ -448,18 +448,19 @@ def _rebase_materialized_workspace_fingerprints(
                 sub_fp = str(raw_sub) if isinstance(raw_sub, str) else None
                 ver_fp = str(raw_ver) if isinstance(raw_ver, str) else None
                 if not (
-                    (sub_fp and sub_fp.startswith("git:")) or (ver_fp and ver_fp.startswith("git:"))
+                    (sub_fp and sub_fp.startswith(("git:", "git-tree:")))
+                    or (ver_fp and ver_fp.startswith(("git:", "git-tree:")))
                 ):
                     continue
                 new_fp = compute_workspace_fingerprint(ws_path)
-                if not new_fp or not new_fp.startswith("git:"):
+                if not new_fp or not new_fp.startswith(("git:", "git-tree:")):
                     continue
                 next_sub, next_ver = sub_fp, ver_fp
-                if ver_fp and ver_fp.startswith("git:"):
+                if ver_fp and ver_fp.startswith(("git:", "git-tree:")):
                     next_ver = new_fp
                     if sub_fp == ver_fp:
                         next_sub = new_fp
-                elif ver_fp is None and sub_fp and sub_fp.startswith("git:"):
+                elif ver_fp is None and sub_fp and sub_fp.startswith(("git:", "git-tree:")):
                     next_sub = new_fp
                 if next_sub != sub_fp or next_ver != ver_fp:
                     updates.append((next_sub, next_ver, str(raw_id)))

@@ -38,7 +38,10 @@ from forersi.workflow_runtimes.coordinator_agent import (
     TaskSubmissionInput,
     operator_intent_file_path,
 )
-from forersi.workflow_runtimes.evaluation.report import resolve_existing_private_eval_directory
+from forersi.workflow_runtimes.evaluation.report import (
+    read_private_eval_hidden_detail_paths,
+    resolve_existing_private_eval_directory,
+)
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -106,6 +109,7 @@ __all__ = [
     "persist_checker_verdict",
     "persist_spot_check_verdict",
     "provision_verification_workspace",
+    "verification_workspace_path",
 ]
 
 UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS = 1800.0
@@ -133,19 +137,13 @@ class PublicationCandidateSpec:
 
 
 class PublicationVerdict(BaseModel):
-    """Four-field blind verification verdict for one candidate in `submit_publication_check`."""
+    """Blind verification verdict for one candidate in `submit_publication_check`."""
 
     model_config = ConfigDict(extra="forbid")
 
     exploration_item_id: RequiredText
     next_step: CheckerNextStep = Field(
-        description=(
-            "Where the Explorer routes next: `'study'` (settled cleanly -> study primary sources "
-            "and open the next branch, or deepen study before revising), `'reflect'` (pause 1 "
-            "lock-free turn to digest expectation misses, disproved assumptions, or repeated "
-            "pitfalls before acting next), or `'work'` (revise code/fix bug, strip failed code "
-            "to salvage a verified asset, or push this branch instead of giving up)."
-        ),
+        description="'study', 'reflect', or 'work' (revise only).",
     )
 
     @field_validator("next_step", mode="before")
@@ -156,53 +154,21 @@ class PublicationVerdict(BaseModel):
         return value
 
     outcome: CheckerOutcome = Field(
-        description=(
-            "4-tier settlement or revision outcome: `'mature'` (verified trunk win, #0 baseline, "
-            "parity-checked trunk cleanup/refactor, or trunk-ready speedup/foundation), "
-            "`'reference'` (preserved settled reference anchor with workspace intact: verified "
-            "constructive reusable kernel/verifier/profiler, `fix bug` repair, clean orthogonal "
-            "sub-module win, or runnable Gen-1 paradigm foundation — never pure negative-result "
-            "disproof shells), `'retire'` (confirmed failed/broken/dead-end, cosmetic churn, or "
-            "disproof-only branch whose workspace is reclaimed), or `'revise'` (send back to fix "
-            "defects, clean messy wins, strip noisy patches around a salvageable asset, or push "
-            "further)."
-        ),
+        description="'mature', 'reference', 'retire', or 'revise' (#0: mature/revise only; pre-commit: never mature).",
     )
     feedback: RequiredText = Field(
-        description=(
-            "Actionable feedback persisted to disk for the Explorer and later Checker rounds. "
-            "Never leak raw hidden holdout items, answers, or per-item failure logs from "
-            "the isolated private holdout directory (`.private_eval/<session>/`)."
-        ),
+        description="Actionable guidance for the Explorer (zero hidden holdout or `.private_eval` paths).",
     )
     reason: RequiredText = Field(
-        description=(
-            "Sole official progress recap, objective conclusion, causal attribution, and "
-            "expectation reconciliation for this node written into `record.md` and "
-            "`exploration_map.md`: briefly summarize what the branch actually changed and how "
-            "experiments progressed from firsthand on-disk evidence (full source modules, "
-            "start-to-finish raw logs, per-slice/per-domain metrics, `#0` & parent deltas, and "
-            "aggregate holdout consistency), state plainly whether the author's original plan "
-            "expectation held up and why any discrepancy occurred, and note any reusable assets "
-            "worth carrying forward. Never leak raw hidden holdout items, answers, per-item logs, "
-            "or `.private_eval/` paths into `reason` (it is readable by Explorers)."
-        ),
+        description="Official node recap, causal evidence, and expectation reconciliation for `record.md` (zero `.private_eval` leakage).",
     )
     falsified_landmark_labels: list[str] = Field(
         default_factory=list,
-        description=(
-            "Optional external landmark label(s) from `reference_landmarks.json` that this node's "
-            "verified evidence proved miscalibrated, impossible, or incomparable, so the host "
-            "marks them `falsified_by_checker=true`."
-        ),
+        description="Disproved `reference_landmarks.json` labels verified firsthand.",
     )
     recalibration_targets: list[str] = Field(
         default_factory=list,
-        description=(
-            "Optional ancestor node ID(s) (e.g. `['3', '7']`) whose earlier metrics appear "
-            "harness-bug-inflated based on this `fix bug` verification, waking `Watchdog` "
-            "immediately for recalibration."
-        ),
+        description="Ancestor node IDs exposed as bug-inflated by a `fix bug` repair (wakes `Watchdog`).",
     )
 
     @property
@@ -535,8 +501,7 @@ class CheckerAgent(BaseAgent):
             list(rev.task_submission.constraints.stop_conditions) if rev is not None else []
         )
         standards = ", ".join(
-            f"`{p}`"
-            for p in resolve_principle_paths(("code_review", "eval", "code_style", "ui_copy"))
+            f"`{p}`" for p in resolve_principle_paths(("code_review", "code_style", "ui_copy"))
         )
         task_file_line = (
             f"Task revision file: `{rev.revision_file_path.resolve()}`"
@@ -558,7 +523,7 @@ class CheckerAgent(BaseAgent):
 
         candidate_entries: list[dict[str, object]] = []
         for spec in specs:
-            item = pool.get(spec.exploration_id, viewer="checker")
+            item = pool.get(spec.exploration_id)
             item_dir = pool.item_directory(spec.exploration_id)
             checkout = (
                 spec.verification_workspace
@@ -589,23 +554,15 @@ class CheckerAgent(BaseAgent):
                 is_baseline=spec.is_baseline,
             )
             artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
-            experiment_result_paths: list[str] = []
-            for pattern in ("experiment_results.json", "experiment_results.attempt-*.json"):
-                for match_p in sorted(item_dir.glob(pattern)):
-                    if match_p.is_file():
-                        experiment_result_paths.append(f"`{match_p.resolve()}`")
-            hidden_detail_paths: list[str] = []
-            for rec in item.results_for_viewer("checker"):
-                for hp in rec.hidden_detail_paths:
-                    formatted_hp = f"`{hp}`"
-                    if formatted_hp not in hidden_detail_paths:
-                        hidden_detail_paths.append(formatted_hp)
-            if private_eval_dir is not None:
-                priv_results = private_eval_dir / "results.jsonl"
-                if priv_results.is_file():
-                    formatted_pr = f"`{priv_results.resolve()}`"
-                    if formatted_pr not in hidden_detail_paths:
-                        hidden_detail_paths.append(formatted_pr)
+            experiment_result_paths: list[str] = [
+                f"`{match_p.resolve()}`"
+                for match_p in sorted(item_dir.glob("experiment_results.attempt-*.json"))
+                if match_p.is_file()
+            ]
+            hidden_detail_paths = [
+                f"`{hp}`"
+                for hp in read_private_eval_hidden_detail_paths(target_dir, spec.exploration_id)
+            ]
 
             candidate_entries.append(
                 {
@@ -660,20 +617,36 @@ class CheckerAgent(BaseAgent):
             exploration_id=primary_eid,
         )
 
+    def refresh_spot_check_system_prompt(self, *, exploration_id: str | None = None) -> None:
+        """Render the lightweight (~1.5 KB) spot-check system prompt without final-review rules."""
+        self.update_system_prompt(
+            self.workflow.render_role_prompt(
+                "checker/spot_check_system.j2",
+                {"role_name": self.role_name},
+                exploration_id=exploration_id,
+            )
+        )
+
     def build_spot_check_prompt(
         self,
         exploration_id: str,
         *,
         checkout_path: Path,
         active_work_seconds: float,
+        local_operator_intent_path: Path | None = None,
+        steering_feedback: str | None = None,
     ) -> str:
         """Assemble clean firsthand paths + `text=`/`full=` transcript views for a 30m spot-check."""
         target_dir = self.workflow.resolve_target_session_dir()
         pool = self.workflow.effective_target_pool() or ExplorationPool(target_dir, read_only=True)
-        item = pool.get(exploration_id, viewer="checker")
+        item = pool.get(exploration_id)
         item_dir = pool.item_directory(exploration_id)
         artifacts_dir = item_dir / "artifacts"
         artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
+        hidden_detail_paths = [
+            f"`{hp}`"
+            for hp in read_private_eval_hidden_detail_paths(target_dir, exploration_id)
+        ]
         text_views_dir = session_transcript_text_views_directory(self.workflow.session_directory)
 
         transcript_views: list[dict[str, str]] = []
@@ -710,6 +683,9 @@ class CheckerAgent(BaseAgent):
             "checker/spot_check_node.j2",
             {
                 "target_session_directory": target_dir,
+                "operator_intent_path": operator_intent_file_path(target_dir),
+                "local_operator_intent_path": local_operator_intent_path,
+                "steering_feedback": steering_feedback,
                 "exploration_id": exploration_id,
                 "node_name": item.name,
                 "node_status": item.status,
@@ -719,6 +695,7 @@ class CheckerAgent(BaseAgent):
                 "artifacts_inventory_text": (
                     ", ".join(artifacts_inventory) if artifacts_inventory else "empty"
                 ),
+                "hidden_detail_paths": hidden_detail_paths,
                 "exploration_map_path": (
                     target_dir / "explorations" / "exploration_map.md"
                 ).resolve(),
@@ -740,8 +717,13 @@ class CheckerAgent(BaseAgent):
     ) -> SpotCheckVerdict:
         """Run a fresh zero-context non-blocking mid-flight spot-check on one active node."""
         async with self._review_lock:
+            target_dir = self.workflow.resolve_target_session_dir()
+            local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
+                self,
+                target_dir,
+            )
             await self._prepare_fresh_blind_conversation()
-            self.refresh_system_prompt(exploration_id=exploration_id)
+            self.refresh_spot_check_system_prompt(exploration_id=exploration_id)
             self.sync_accessible_directories()
             request = _SpotCheckRequest(exploration_id=exploration_id)
             self._active_spot_check_request = request
@@ -753,6 +735,8 @@ class CheckerAgent(BaseAgent):
                     exploration_id,
                     checkout_path=checkout_path,
                     active_work_seconds=active_work_seconds,
+                    local_operator_intent_path=local_intent_path,
+                    steering_feedback=steering_feedback,
                 )
 
                 def _spot_retry_prompt() -> str:
@@ -778,6 +762,10 @@ class CheckerAgent(BaseAgent):
                         agent=self,
                         step=self.spot_check_tools.step,
                     )
+                await self.workflow.commit_consumed_steering_feedback(
+                    steering_feedback,
+                    checker=self,
+                )
                 return request.verdict
             finally:
                 self.temporary_bound_node_ids = prior_bound
@@ -815,6 +803,11 @@ class CheckerAgent(BaseAgent):
                 raise ToolError(
                     f"Spot-check `{field_name}` must not reference `.private_eval` or private holdout paths."
                 )
+        if active_req.exploration_id == BASELINE_ID and verdict.action == "retire_node":
+            raise ToolError(
+                "Baseline #0 cannot be retired via `retire_node`; use `action='message'` "
+                "with `urgent=true` for critical `#0` defects."
+            )
         if verdict.action == "message" and not verdict.message:
             raise ToolError("`action='message'` requires a non-empty plain-language `message`.")
 
@@ -871,7 +864,7 @@ class CheckerAgent(BaseAgent):
             for spec in specs:
                 node_name = ""
                 with suppress(FileNotFoundError, OSError):
-                    node_name = pool_for_names.get(spec.exploration_id, viewer="checker").name
+                    node_name = pool_for_names.get(spec.exploration_id).name
                 inflight_entries.append(
                     (
                         spec.exploration_id,
@@ -984,7 +977,7 @@ class CheckerAgent(BaseAgent):
                     f"Candidate #{cid} has outcome={verdict.outcome!r}; route next_step to "
                     "'study' or 'reflect' (use outcome='revise' to keep working on it)."
                 )
-            item = pool.get(cid, viewer="checker")
+            item = pool.get(cid)
             if verdict.outcome == "revise" and verdict.next_step not in (
                 "work",
                 "reflect",
@@ -1459,7 +1452,7 @@ def _write_candidate_author_claim_file(
                 achieved_by_key[m.condition.strip().lower(), m.metric.strip().lower()] = float(
                     m.value
                 )
-        for rec in item.results_for_viewer("checker"):
+        for rec in item.experiment_results:
             lbl_low = rec.label.strip().lower()
             for k, v in rec.metrics.items():
                 achieved_by_key[lbl_low, k.strip().lower()] = float(v)
@@ -1481,6 +1474,23 @@ def _write_candidate_author_claim_file(
     return claim_path
 
 
+def verification_workspace_path(
+    sidecar_workspaces_dir: Path,
+    *,
+    sequence_number: int,
+    exploration_id: str,
+) -> Path:
+    """Return the deterministic verification checkout path `<sidecar>/workspaces/<n>-verify-node-<id>`."""
+    workspaces_root = sidecar_workspaces_dir.resolve()
+    safe_id = _safe_node_token(exploration_id)
+    target = (workspaces_root / f"{sequence_number}-verify-node-{safe_id}").resolve()
+    if not target.is_relative_to(workspaces_root) or target == workspaces_root:
+        raise ValueError(
+            f"Refusing verification workspace outside {workspaces_root} for exploration {exploration_id!r}."
+        )
+    return target
+
+
 def provision_verification_workspace(
     sidecar_workspaces_dir: Path,
     source_workspace: Path,
@@ -1491,19 +1501,17 @@ def provision_verification_workspace(
     """Create an isolated verification checkout `<sidecar>/workspaces/<n>-verify-node-<id>/`."""
     if not source_workspace.is_dir():
         return None
-    workspaces_root = sidecar_workspaces_dir.resolve()
-    safe_id = _safe_node_token(exploration_id)
-    target = (workspaces_root / f"{sequence_number}-verify-node-{safe_id}").resolve()
-    if not target.is_relative_to(workspaces_root) or target == workspaces_root:
-        raise ValueError(
-            f"Refusing verification workspace outside {workspaces_root} for exploration {exploration_id!r}."
-        )
+    target = verification_workspace_path(
+        sidecar_workspaces_dir,
+        sequence_number=sequence_number,
+        exploration_id=exploration_id,
+    )
     remove_provisioned_workspace(target)
     target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     with acquire_live_clone_source(source_workspace) as pinned:
         if not pinned:
             return None
-        provision_workspace_checkout_readonly(source_workspace, target)
+        provision_workspace_checkout_readonly(source_workspace, target, allow_alternates=True)
     return target
 
 

@@ -4,15 +4,13 @@
 """Objective experiment result records, report validation, and metric comparisons."""
 
 from forersi.workflow_runtimes.evaluation.report import (
-    PRIVILEGED_RESULT_ROLES,
     ExperimentResultRecord,
-    ResultVisibilityRole,
+    read_private_eval_hidden_detail_paths,
     strip_evidence_locator,
 )
 
 __all__ = [
-    "PRIVILEGED_RESULT_ROLES",
     "ExperimentResultRecord",
-    "ResultVisibilityRole",
+    "read_private_eval_hidden_detail_paths",
     "strip_evidence_locator",
 ]

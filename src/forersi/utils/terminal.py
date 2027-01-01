@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import sysconfig
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import suppress
@@ -27,11 +28,13 @@ from forersi.config import Config, read_ui_language, ui_language_path, user_stat
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
 
 __all__ = [
+    "DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS",
     "DORMANT_JSON_WIRE_BYTE_CAP",
     "MAX_AGENT_PROMPT_BYTES",
     "MAX_RPC_REQUEST_BYTES",
     "PANE_FOCUS_EVENTS",
     "PANE_FOCUS_SUBSCRIPTIONS",
+    "TERMINAL_RPC_CONNECT_TIMEOUT_SECONDS",
     "OuterPaneView",
     "PaneLocation",
     "call_terminal_rpc",
@@ -73,6 +76,8 @@ _MAX_UNIX_SOCKET_PATH_BYTES = 96
 _SHORT_CLIENT_SOCKET_FILENAME_LEN = 28  # "<16hex>-client.sock"
 _RPC_STREAM_READ_LIMIT_BYTES = 16 * 1024 * 1024
 MAX_AGENT_PROMPT_BYTES = 16 * 1024 * 1024
+DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS = 15.0
+TERMINAL_RPC_CONNECT_TIMEOUT_SECONDS = 5.0
 MAX_RPC_REQUEST_BYTES = 64 * 1024 * 1024
 DORMANT_JSON_WIRE_BYTE_CAP = 48 * 1024 * 1024
 _OSC_777_FOLD_PREFIX = "\x1b]777;fold;"
@@ -126,17 +131,33 @@ class _TerminalRpcConnection:
         self,
         method: str,
         params: Mapping[str, object] | None = None,
+        *,
+        timeout: float | None = DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS,
     ) -> dict[str, object]:
-        """Send one JSON-RPC request line and return its `result` dictionary."""
+        """Send one JSON-RPC request line and return its `result` dictionary within monotonic `timeout`."""
         req_id = f"r{next(_REQUEST_SEQUENCE)}"
         payload = json.dumps(
             {"id": req_id, "method": method, "params": dict(params or {})},
             ensure_ascii=False,
             separators=(",", ":"),
         )
+        deadline = (time.monotonic() + max(0.05, float(timeout))) if timeout is not None else None
         self.writer.write(payload.encode("utf-8", errors="replace") + b"\n")
-        await self.writer.drain()
-        raw_line = await read_stream_line(self.reader, max_line_bytes=MAX_RPC_REQUEST_BYTES)
+        if deadline is not None:
+            drain_remaining = deadline - time.monotonic()
+            if drain_remaining <= 0.0:
+                raise TimeoutError(f"Terminal RPC {method!r} timed out before sending request.")
+            await asyncio.wait_for(self.writer.drain(), timeout=drain_remaining)
+            read_remaining = deadline - time.monotonic()
+            if read_remaining <= 0.0:
+                raise TimeoutError(f"Terminal RPC {method!r} timed out waiting for reply.")
+            raw_line = await asyncio.wait_for(
+                read_stream_line(self.reader, max_line_bytes=MAX_RPC_REQUEST_BYTES),
+                timeout=read_remaining,
+            )
+        else:
+            await self.writer.drain()
+            raw_line = await read_stream_line(self.reader, max_line_bytes=MAX_RPC_REQUEST_BYTES)
         if not raw_line:
             raise ConnectionResetError("Terminal control socket closed before replying.")
         parsed = json.loads(raw_line)
@@ -165,6 +186,8 @@ async def call_terminal_rpc(
     session: str,
     method: str,
     params: Mapping[str, object] | None = None,
+    *,
+    timeout: float | None = DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS,
 ) -> dict[str, object] | None:
     """Invoke `method` over a pooled persistent Unix-domain socket, or return `None` if unavailable.
 
@@ -184,6 +207,7 @@ async def call_terminal_rpc(
     if not _socket_path_fits_unix_limit(socket_path) or not socket_path.exists():
         return None
 
+    deadline = (time.monotonic() + max(0.05, float(timeout))) if timeout is not None else None
     loop = asyncio.get_running_loop()
     loop_pools = _RPC_POOLS.setdefault(loop, {})
     pool = loop_pools.setdefault(session, deque())
@@ -197,12 +221,39 @@ async def call_terminal_rpc(
             candidate.close()
         reused = conn is not None
         if conn is None:
+            connect_timeout = TERMINAL_RPC_CONNECT_TIMEOUT_SECONDS
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError(
+                        f"Terminal RPC {method!r} timed out after {timeout:.1f}s for session {session!r}."
+                    )
+                connect_timeout = min(connect_timeout, remaining)
             try:
-                conn = await _open_keepalive_rpc_connection(socket_path)
+                conn = await _open_keepalive_rpc_connection(socket_path, timeout=connect_timeout)
+            except TimeoutError as error:
+                raise TimeoutError(
+                    f"Terminal RPC {method!r} timed out connecting to session {session!r}."
+                ) from error
             except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
                 return None
+        req_timeout: float | None = None
+        if deadline is not None:
+            req_timeout = deadline - time.monotonic()
+            if req_timeout <= 0.0:
+                conn.close()
+                raise TimeoutError(
+                    f"Terminal RPC {method!r} timed out after {timeout:.1f}s for session {session!r}."
+                )
         try:
-            result = await conn.request(method, params)
+            result = await conn.request(method, params, timeout=req_timeout)
+        except TimeoutError as error:
+            conn.close()
+            raise TimeoutError(
+                f"Terminal RPC {method!r} timed out after {timeout:.1f}s for session {session!r}."
+                if timeout is not None
+                else f"Terminal RPC {method!r} timed out for session {session!r}."
+            ) from error
         except subprocess.CalledProcessError:
             if len(pool) < _MAX_IDLE_RPC_CONNECTIONS and conn.is_usable():
                 pool.append(conn)
@@ -229,9 +280,12 @@ async def call_terminal_rpc_or_stdin(
     session: str,
     method: str,
     params: Mapping[str, object] | None = None,
+    *,
+    timeout: float | None = DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS,
 ) -> dict[str, object]:
     """Invoke `method` over `herdr.sock`, falling back to `herdr api call` over `stdin` (zero `argv` bloat)."""
-    rpc_result = await call_terminal_rpc(session, method, params)
+    deadline = (time.monotonic() + max(0.05, float(timeout))) if timeout is not None else None
+    rpc_result = await call_terminal_rpc(session, method, params, timeout=timeout)
     if rpc_result is not None:
         return rpc_result
     req_id = f"stdin-r{next(_REQUEST_SEQUENCE)}"
@@ -240,12 +294,14 @@ async def call_terminal_rpc_or_stdin(
         ensure_ascii=False,
         separators=(",", ":"),
     )
+    cli_timeout = max(0.05, deadline - time.monotonic()) if deadline is not None else None
     try:
         proc = await run_terminal(
             ["api", "call"],
             session,
             capture_output=True,
             stdin_text=payload + "\n",
+            timeout=cli_timeout,
         )
     except subprocess.CalledProcessError as error:
         combined = f"{error.stdout or ''}\n{error.stderr or ''}"
@@ -371,7 +427,10 @@ async def wait_terminal_agent(
         params["until_stopped"] = True
     if timeout_ms is not None:
         params["timeout_ms"] = int(timeout_ms)
-    rpc_result = await call_terminal_rpc(session, "agent.wait", params)
+    rpc_timeout = (
+        max(5.0, (max(0, int(timeout_ms)) / 1000.0) + 3.5) if timeout_ms is not None else None
+    )
+    rpc_result = await call_terminal_rpc(session, "agent.wait", params, timeout=rpc_timeout)
     if rpc_result is not None:
         return rpc_result
     arguments = ["agent", "wait", target]
@@ -379,7 +438,7 @@ async def wait_terminal_agent(
         arguments.append("--until-stopped")
     if timeout_ms is not None:
         arguments.extend(["--timeout", str(int(timeout_ms))])
-    proc = await run_terminal(arguments, session, capture_output=True)
+    proc = await run_terminal(arguments, session, capture_output=True, timeout=rpc_timeout)
     parsed = json.loads(proc.stdout) if proc.stdout else {}
     result = parsed.get("result") if isinstance(parsed, Mapping) else None
     return dict(result) if isinstance(result, Mapping) else {}
@@ -401,14 +460,16 @@ async def subscribe_terminal_events(
     if sys.platform == "win32" or not can_subscribe_terminal_events(session):
         return
     socket_path = terminal_socket_path(session)
-    reader, writer = await asyncio.open_unix_connection(
-        str(socket_path), limit=_RPC_STREAM_READ_LIMIT_BYTES
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_unix_connection(str(socket_path), limit=_RPC_STREAM_READ_LIMIT_BYTES),
+        timeout=TERMINAL_RPC_CONNECT_TIMEOUT_SECONDS,
     )
     conn = _TerminalRpcConnection(reader, writer)
     try:
         await conn.request(
             "events.subscribe",
             {"subscriptions": [dict(entry) for entry in subscriptions]},
+            timeout=DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS,
         )
         while True:
             raw_line = await read_stream_line(reader, max_line_bytes=MAX_RPC_REQUEST_BYTES)
@@ -423,7 +484,10 @@ async def subscribe_terminal_events(
 
 async def list_terminal_panes(session: str) -> list[dict[str, object]] | None:
     """Return `pane.list` entries across POSIX socket RPC and Windows CLI fallback, or `None` if stopped."""
-    result = await call_terminal_rpc(session, "pane.list", {})
+    try:
+        result = await call_terminal_rpc(session, "pane.list", {})
+    except TimeoutError:
+        return None
     if result is None:
         try:
             proc = await run_terminal(["pane", "list"], session, capture_output=True)
@@ -440,7 +504,10 @@ async def list_terminal_panes(session: str) -> list[dict[str, object]] | None:
 
 async def terminal_session_snapshot(session: str) -> dict[str, object] | None:
     """Return `session.snapshot` (`attached_clients`, `viewed_pane_ids`, ...) or `None` if stopped."""
-    result = await call_terminal_rpc(session, "session.snapshot")
+    try:
+        result = await call_terminal_rpc(session, "session.snapshot")
+    except TimeoutError:
+        return None
     if result is None:
         try:
             proc = await run_terminal(["api", "snapshot"], session, capture_output=True)
@@ -516,6 +583,7 @@ async def run_terminal(
     capture_output: bool = False,
     env: Mapping[str, str] | None = None,
     stdin_text: str | None = None,
+    timeout: float | None = DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a non-interactive ForeRSI terminal control command and verify exit status `0`.
 
@@ -558,7 +626,13 @@ async def run_terminal(
         creationflags=BACKGROUND_PROCESS_FLAGS,
     )
     try:
-        stdout, stderr = await process.communicate(stdin_bytes)
+        if timeout is not None:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(stdin_bytes),
+                timeout=max(0.05, float(timeout)),
+            )
+        else:
+            stdout, stderr = await process.communicate(stdin_bytes)
     except (Exception, asyncio.CancelledError):
         # Control subcommands never own interactive TTY state; kill and drain pipes before propagating.
         if process.returncode is None:
@@ -983,16 +1057,25 @@ def clamp_dormant_text_to_json_budget(
     return "\n".join(assembled)
 
 
-async def _open_keepalive_rpc_connection(socket_path: Path) -> _TerminalRpcConnection:
+async def _open_keepalive_rpc_connection(
+    socket_path: Path,
+    *,
+    timeout: float = TERMINAL_RPC_CONNECT_TIMEOUT_SECONDS,
+) -> _TerminalRpcConnection:
     """Open `socket_path` and negotiate persistent multi-request keepalive framing via `ping`."""
     if sys.platform == "win32":
         raise OSError("Unix domain socket RPC is not available on Windows.")
-    reader, writer = await asyncio.open_unix_connection(
-        str(socket_path), limit=_RPC_STREAM_READ_LIMIT_BYTES
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_unix_connection(str(socket_path), limit=_RPC_STREAM_READ_LIMIT_BYTES),
+        timeout=max(0.05, deadline - time.monotonic()),
     )
     conn = _TerminalRpcConnection(reader, writer)
     try:
-        pong = await conn.request("ping", {"keepalive": True})
+        ping_remaining = deadline - time.monotonic()
+        if ping_remaining <= 0.0:
+            raise TimeoutError("Timed out negotiating terminal RPC keepalive handshake.")
+        pong = await conn.request("ping", {"keepalive": True}, timeout=ping_remaining)
         if pong.get("type") != "pong":
             raise ValueError(f"Unexpected terminal ping response: {pong!r}")
     except BaseException:

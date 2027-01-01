@@ -715,17 +715,21 @@ def _handle_control_command(
         _write_atomic_bytes_exclusive(dest, incoming)
     elif kind == "clear_task_stop":
         stop_file = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "stop.json"
-        exp_cause, exp_rev = msg.get("cause"), msg.get("revision_number")
-        has_cause = isinstance(exp_cause, str) and bool(exp_cause)
-        has_rev = isinstance(exp_rev, int) and not isinstance(exp_rev, bool)
-        if (has_cause or has_rev) and stop_file.is_file():
-            cur = read_json_object(stop_file) or {}
-            if (has_cause and cur.get("cause") != exp_cause) or (
-                has_rev and cur.get("revision_number") != exp_rev
-            ):
-                return
-        with suppress(OSError):
-            stop_file.unlink(missing_ok=True)
+        if stop_file.parent.is_dir():
+            exp_cause, exp_rev = msg.get("cause"), msg.get("revision_number")
+            has_cause = isinstance(exp_cause, str) and bool(exp_cause)
+            has_rev = isinstance(exp_rev, int) and not isinstance(exp_rev, bool)
+            with exclusive_file_lock(stop_file.with_name(".stop.json.lock")):
+                should_clear = True
+                if (has_cause or has_rev) and stop_file.is_file():
+                    cur = read_json_object(stop_file) or {}
+                    if (has_cause and cur.get("cause") != exp_cause) or (
+                        has_rev and cur.get("revision_number") != exp_rev
+                    ):
+                        should_clear = False
+                if should_clear:
+                    with suppress(OSError):
+                        stop_file.unlink(missing_ok=True)
     elif kind == "update_workflow_preferences" and rec_file.is_file():
         _apply_workflow_preferences(target_dir, rec_file, msg)
     elif kind == "set_operator_pause":

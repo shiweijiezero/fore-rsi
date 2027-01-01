@@ -9,8 +9,8 @@ from __future__ import annotations
 import argparse
 import sys
 from collections import defaultdict
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -281,12 +281,12 @@ def parse_triage_args(argv: Sequence[str]) -> argparse.Namespace:
 def resolve_profile_targets(
     *,
     label: str,
-    input_path: Optional[str],
-    url: Optional[str],
-    output_dir: Optional[str],
-    profile_prefix: Optional[str],
+    input_path: str | None,
+    url: str | None,
+    output_dir: str | None,
+    profile_prefix: str | None,
     args: argparse.Namespace,
-) -> Tuple[List[Path], Optional[dict], str]:
+) -> tuple[list[Path], dict | None, str]:
     if bool(input_path) == bool(url):
         raise ValueError(f"{label} trace requires exactly one of input path or URL.")
 
@@ -340,11 +340,11 @@ def build_mapping_kernel_map(trace_paths: Sequence[Path], framework: str) -> dic
     stage_site_stats = defaultdict(
         lambda: defaultdict(lambda: defaultdict(kernel_helpers.MappingSiteAggregate))
     )
-    stage_kernel_categories: Dict[str, Dict[str, str]] = defaultdict(dict)
+    stage_kernel_categories: dict[str, dict[str, str]] = defaultdict(dict)
     global_site_stats = defaultdict(
         lambda: defaultdict(kernel_helpers.MappingSiteAggregate)
     )
-    global_kernel_categories: Dict[str, str] = {}
+    global_kernel_categories: dict[str, str] = {}
 
     for trace_path in trace_paths:
         trace = load_trace_json(trace_path)
@@ -399,15 +399,15 @@ def stage_index(stage: str) -> int:
 def sample_kernels_for_mapping(
     kernels: Sequence[kernel_helpers.KernelEvent],
     per_name_limit: int = MAPPING_KERNEL_SAMPLE_LIMIT_PER_NAME,
-) -> List[kernel_helpers.KernelEvent]:
+) -> list[kernel_helpers.KernelEvent]:
     if per_name_limit <= 0:
         return list(kernels)
 
-    grouped: Dict[str, List[kernel_helpers.KernelEvent]] = defaultdict(list)
+    grouped: dict[str, list[kernel_helpers.KernelEvent]] = defaultdict(list)
     for kernel in kernels:
         grouped[kernel.canonical_name].append(kernel)
 
-    sampled: List[kernel_helpers.KernelEvent] = []
+    sampled: list[kernel_helpers.KernelEvent] = []
     for kernel_name in sorted(grouped):
         items = grouped[kernel_name]
         if len(items) <= per_name_limit:
@@ -424,7 +424,7 @@ def stage_display(stage: str) -> str:
     return kernel_helpers.stage_label(stage)
 
 
-def pick_stage_value(stage_to_value: Dict[str, object], stage: str) -> Optional[object]:
+def pick_stage_value(stage_to_value: dict[str, object], stage: str) -> object | None:
     if stage in stage_to_value:
         return stage_to_value[stage]
     if "all" in stage_to_value:
@@ -434,7 +434,7 @@ def pick_stage_value(stage_to_value: Dict[str, object], stage: str) -> Optional[
     return None
 
 
-def render_stages(stage_to_value: Dict[str, object]) -> List[str]:
+def render_stages(stage_to_value: dict[str, object]) -> list[str]:
     stages = set(stage_to_value)
     if any(stage != "all" for stage in stages):
         stages.discard("all")
@@ -445,10 +445,10 @@ def build_overlap_stage_bundle_map(
     trace_paths: Sequence[Path],
     *,
     label_prefix: str,
-    server_args: Optional[dict],
-    pid_substring: Optional[str],
-) -> Dict[str, overlap_helpers.TraceBundle]:
-    stage_bundles: Dict[str, overlap_helpers.TraceBundle] = {}
+    server_args: dict | None,
+    pid_substring: str | None,
+) -> dict[str, overlap_helpers.TraceBundle]:
+    stage_bundles: dict[str, overlap_helpers.TraceBundle] = {}
     for trace_path in sorted(
         trace_paths, key=lambda item: (stage_index(parse_stage(item)), item.name)
     ):
@@ -485,8 +485,8 @@ def build_overlap_stage_bundle_map(
     return stage_bundles
 
 
-def group_rows_by_stage(rows: Sequence[dict]) -> List[Tuple[str, List[dict]]]:
-    grouped: Dict[str, List[dict]] = defaultdict(list)
+def group_rows_by_stage(rows: Sequence[dict]) -> list[tuple[str, list[dict]]]:
+    grouped: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
         grouped[str(row.get("stage") or "all")].append(row)
     return [
@@ -494,7 +494,7 @@ def group_rows_by_stage(rows: Sequence[dict]) -> List[Tuple[str, List[dict]]]:
     ]
 
 
-def render_kernel_table_for_stage(rows: Sequence[dict]) -> List[str]:
+def render_kernel_table_for_stage(rows: Sequence[dict]) -> list[str]:
     lines = [
         "| Kernel | Category | GPU time | Share | Launches | Python location (site share) | CPU op |",
         "| --- | --- | ---: | ---: | ---: | --- | --- |",
@@ -524,14 +524,14 @@ def render_stage_section_tables(
     *,
     render_stage_fn,
     stage_label_prefix: str = "#####",
-) -> List[str]:
+) -> list[str]:
     if not rows:
         return render_stage_fn([])
     stage_groups = group_rows_by_stage(rows)
     if len(stage_groups) == 1 and stage_groups[0][0] == "all":
         return render_stage_fn(stage_groups[0][1])
 
-    lines: List[str] = []
+    lines: list[str] = []
     for index, (stage, stage_rows) in enumerate(stage_groups):
         lines.append(f"{stage_label_prefix} {stage_display(stage)}")
         lines.extend(render_stage_fn(stage_rows))
@@ -540,13 +540,13 @@ def render_stage_section_tables(
     return lines
 
 
-def render_kernel_tables(rows: Sequence[dict]) -> List[str]:
+def render_kernel_tables(rows: Sequence[dict]) -> list[str]:
     return render_stage_section_tables(
         rows, render_stage_fn=render_kernel_table_for_stage
     )
 
 
-def render_overlap_table_for_stage(rows: Sequence[dict]) -> List[str]:
+def render_overlap_table_for_stage(rows: Sequence[dict]) -> list[str]:
     lines = [
         "| Priority | Verdict | Kernel | Python scope | Formal signal | Dep risk | Recommendation |",
         "| --- | --- | --- | --- | --- | --- | --- |",
@@ -579,14 +579,14 @@ def render_overlap_table_for_stage(rows: Sequence[dict]) -> List[str]:
     return lines
 
 
-def render_overlap_tables(rows: Sequence[dict]) -> List[str]:
+def render_overlap_tables(rows: Sequence[dict]) -> list[str]:
     return render_stage_section_tables(
         rows,
         render_stage_fn=render_overlap_table_for_stage,
     )
 
 
-def render_fuse_table_for_stage(rows: Sequence[dict]) -> List[str]:
+def render_fuse_table_for_stage(rows: Sequence[dict]) -> list[str]:
     lines = [
         "| Pattern | Confidence | Related GPU time | Share | Evidence kernels | Current kernel Python location | Candidate fused Python path | Rationale |",
         "| --- | --- | ---: | ---: | --- | --- | --- | --- |",
@@ -614,7 +614,7 @@ def render_fuse_table_for_stage(rows: Sequence[dict]) -> List[str]:
     return lines
 
 
-def render_fuse_tables(rows: Sequence[dict]) -> List[str]:
+def render_fuse_tables(rows: Sequence[dict]) -> list[str]:
     return render_stage_section_tables(
         rows,
         render_stage_fn=render_fuse_table_for_stage,
@@ -657,9 +657,9 @@ def run_triage(args: argparse.Namespace) -> int:
 
     mapping_kernel_map = build_mapping_kernel_map(mapping_traces, mapping_framework)
 
-    kernel_rows_rendered: List[dict] = []
-    fuse_rows_rendered: List[dict] = []
-    formal_stage_payloads: Dict[str, dict] = {}
+    kernel_rows_rendered: list[dict] = []
+    fuse_rows_rendered: list[dict] = []
+    formal_stage_payloads: dict[str, dict] = {}
 
     for formal_trace in formal_traces:
         trace = load_trace_json(formal_trace)
@@ -754,7 +754,7 @@ def run_triage(args: argparse.Namespace) -> int:
                     }
                 )
 
-    overlap_rows_rendered: List[dict] = []
+    overlap_rows_rendered: list[dict] = []
     if not single_trace_mode:
         mapping_overlap_bundles = build_overlap_stage_bundle_map(
             mapping_traces,
@@ -818,7 +818,7 @@ def run_triage(args: argparse.Namespace) -> int:
                     }
                 )
 
-    lines: List[str] = []
+    lines: list[str] = []
     lines.append("Triage View")
     lines.append(f"Mode: {'single-trace' if single_trace_mode else 'mapping-formal'}")
     if single_trace_mode:
@@ -856,7 +856,7 @@ def run_triage(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     argv = list(argv or sys.argv[1:])
     triage_parser = build_triage_parser()
 

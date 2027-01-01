@@ -427,9 +427,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             raw_decl_path = resolve_target_task_declaration_path(target_dir) or (
                 target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
             )
-            standards = [
-                str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))
-            ]
+            standards = [str(p) for p in resolve_principle_paths(("code_style",))]
             review_body = workflow.render_role_prompt(
                 "watchdog/review.j2",
                 {
@@ -713,7 +711,7 @@ async def _apply_watchdog_decision(
                 )
                 continue
             try:
-                source_pool.get(nid, viewer="watchdog")
+                source_pool.get(nid)
             except (OSError, sqlite3.Error, ValueError) as lookup_err:
                 logger.warning(
                     "Aborting Watchdog invalidation of {}:{} because node lookup failed: {}",

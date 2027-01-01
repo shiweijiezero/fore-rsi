@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.tools.tool_mcp import AgentTool
+from forersi.agent_runtimes.tools.tool_mcp import AgentTool, register_agent_tool
 from forersi.agent_runtimes.usage.store import (
     resolve_canonical_member_target,
 )
@@ -124,6 +124,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     knowledge_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_DIR,)
     uses_resident_coordinator: ClassVar[bool] = True
     supports_task_pool_controls: ClassVar[bool] = True
+    declares_explicit_startup_ready: ClassVar[bool] = True
     explorer_quota_cap: int | None = None
     companion_role_names: ClassVar[frozenset[str]] = frozenset({"Checker", "Watchdog", "Knowledge"})
     required_team_role_names: ClassVar[tuple[str, ...]] = ("Explorer", "Checker")
@@ -253,6 +254,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         ):
             await self.activate_from_coordinator()
 
+        self.mark_startup_ready()
         await self.wait_until_active()
         if self.shutting_down or self.stop_requested.is_set():
             if (
@@ -593,10 +595,18 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return task_handle
 
     def ensure_worker_pool_capacity(self) -> None:
-        """Align `ExplorerSlot` and `Experimenter` worker coroutines with current authorized capacities."""
+        """Align `ExplorerSlot` and `Experimenter` worker coroutines and live `Explorer` extra tools with quotas."""
         self.explorers.ensure_slot_capacity(self.authorized_explorer_slots())
         if self.experiments.ensure_worker_capacity(self.authorized_experimenter_slots()):
             self.save_checkpoint()
+        for slot in tuple(self.explorers.slots):
+            live_agent = slot.agent
+            if (
+                live_agent is not None
+                and not live_agent.agent_runtime.closed
+                and not live_agent.state.is_terminal
+            ):
+                live_agent.sync_extra_role_tools(self.extra_role_tools(live_agent))
 
     def should_stop_execution(self) -> bool:
         """Return `True` when shutdown, operator pause, or a terminal `TaskStop` has latched."""
@@ -733,6 +743,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if is_closeout and self.is_resident_coordinator_enabled() and self.coordinator is not None:
             cp = self.checkpoint
             cp.pending_closeout_candidate_id, cp.pending_stop_condition = eid, cond
+            cp.pending_closeout_due = True
             cp.pending_stop_evidence = ev
             self.save_checkpoint()
             clause = f"confirmed `{cond}`" if cond else "confirmed whole-task closeout"
@@ -1224,7 +1235,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def has_pending_closeout_request(self) -> bool:
         """Return `True` when a promoted candidate is awaiting `VERIFY_CLOSEOUT` sign-off."""
         return bool(
-            self.checkpoint.pending_closeout_candidate_id and self.task.recorded_stop is None
+            (self.checkpoint.pending_closeout_due or self.checkpoint.pending_closeout_candidate_id)
+            and self.task.recorded_stop is None
         )
 
     def pending_closeout_candidate_id(self) -> str | None:
@@ -1305,6 +1317,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     )
                 )
             self.checkpoint.pending_closeout_candidate_id = None
+            self.checkpoint.pending_closeout_due = False
             self.checkpoint.pending_stop_condition = None
             self.checkpoint.pending_stop_evidence = None
             self._record_active_coordinator_event_ids()
@@ -1316,6 +1329,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
         if not preserve_newer_pending:
             self.checkpoint.pending_closeout_candidate_id = None
+            self.checkpoint.pending_closeout_due = False
             self.checkpoint.pending_stop_condition = None
             self.checkpoint.pending_stop_evidence = None
         cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()] or [summary]
@@ -1729,6 +1743,52 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         resolved_full = resolve_canonical_member_target(clean, tuple(canonical_by_full))
         return canonical_by_full.get(resolved_full) if resolved_full is not None else None
 
+    async def notify_experimenters_of_node_retirement(
+        self,
+        exploration_id: str,
+        *,
+        reason: str,
+        sender: str,
+    ) -> None:
+        """Notify any `Experimenter` holding `exploration_id` without disrupting sibling batch nodes."""
+        eid = exploration_id.strip().lstrip("#")
+        if not eid:
+            return
+        exp_group = self.workgroups.get(EXPERIMENTERS_WORKGROUP_NAME)
+        if exp_group is None:
+            return
+        for exp_agent in tuple(exp_group.agents.values()):
+            if exp_agent.agent_runtime.closed:
+                continue
+            claimed = self.experiments.claimed_candidate_ids_for_seat(exp_agent.agent_name)
+            if eid not in claimed:
+                continue
+            other_claimed = [cid for cid in claimed if cid != eid]
+            if other_claimed:
+                others_txt = ", ".join(f"#{cid}" for cid in other_claimed)
+                notice = (
+                    f"Node #{eid} was retired ({reason}). Drop #{eid} from your active batch; "
+                    f"other claimed candidates ({others_txt}) remain valid and can still be "
+                    "submitted normally via `submit_result`."
+                )
+                await self.deliver_agent_notice(
+                    exp_agent,
+                    notice,
+                    sender=sender,
+                    steer=False,
+                )
+            else:
+                notice = (
+                    f"Node #{eid} was retired ({reason}). Stop evaluating #{eid} and move on "
+                    "to any remaining queued candidates."
+                )
+                await self.deliver_agent_notice(
+                    exp_agent,
+                    notice,
+                    sender=sender,
+                    steer=True,
+                )
+
     async def execute_watchdog_pool_repair(
         self,
         *,
@@ -1749,6 +1809,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if raw_id.strip().lstrip("#") and raw_id.strip().lstrip("#") != BASELINE_ID
         }
         for eid in affected_ids:
+            await self.notify_experimenters_of_node_retirement(
+                eid,
+                reason=reason,
+                sender="watchdogs/watchdog",
+            )
             self.experiments.remove_from_queue(eid)
         if invalidated:
             inv_set = set(invalidated)
@@ -1840,7 +1905,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Return workflow-injected extra MCP tools for `agent`."""
-        return super().extra_role_tools(agent)
+        extra = list(super().extra_role_tools(agent))
+        if isinstance(agent, ExplorerAgent) and self.has_team_experimenter():
+            extra.append(register_agent_tool(agent.submit_experiment))
+        return tuple(extra)
 
     def extra_subflow_workers(
         self,
@@ -1913,6 +1981,18 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         _ = analysis_summary, conclusion_markdown
         if outcome not in ("mature", "reference"):
             return
+        if item.drifted_during_measurement() or (
+            item.verified_workspace_fingerprint
+            and item.submitted_workspace_fingerprint
+            and item.verified_workspace_fingerprint != item.submitted_workspace_fingerprint
+        ):
+            raise WorkflowValidationError(
+                f"Cannot settle `#{item.exploration_id}` as `{outcome}` because its workspace "
+                "fingerprint drifted from the measured checkout "
+                f"(`submitted={item.submitted_workspace_fingerprint}`, "
+                f"`verified={item.verified_workspace_fingerprint}`). Re-evaluate the current "
+                "checkout first."
+            )
         if outcome == "mature":
             if item.drifted_during_measurement() or (
                 item.verified_workspace_fingerprint
@@ -1988,13 +2068,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     f"Cannot settle `#{item.exploration_id}` as `{outcome}` because its checkout "
                     f"`{item.code_workspace_path}` is missing on disk."
                 )
-            check_verified = outcome == "mature" and bool(item.verified_workspace_fingerprint)
+            check_verified = bool(item.verified_workspace_fingerprint)
             check_submitted = bool(item.submitted_workspace_fingerprint)
             if check_verified or check_submitted:
                 live_fp = compute_workspace_fingerprint(ws_dir.resolve())
                 if check_verified and live_fp != item.verified_workspace_fingerprint:
                     raise WorkflowValidationError(
-                        f"Cannot promote `#{item.exploration_id}` to `mature` because live "
+                        f"Cannot settle `#{item.exploration_id}` as `{outcome}` because live "
                         f"checkout `{ws_dir}` (`{live_fp}`) was modified after measurement "
                         f"(`verified={item.verified_workspace_fingerprint}`). Re-evaluate or "
                         "revert unmeasured edits first."

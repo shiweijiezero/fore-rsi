@@ -69,6 +69,7 @@ from forersi.agent_runtimes.tools.tool_mcp import (
     create_tool_mcp,
 )
 from forersi.agent_runtimes.usage.pricing import resolve_model_pricing
+from forersi.agent_runtimes.usage.store import MemberUsage
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.sessions.location import (
     CONTEXT_SCOPE_ROOT_ENV,
@@ -82,6 +83,7 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.terminal import (
+    DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS,
     PaneLocation,
     call_terminal_rpc,
     ensure_terminal_pane,
@@ -265,6 +267,7 @@ class BudgetCapableEphemeralRuntime(Protocol):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
+        session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute a headless ephemeral subagent enforcing `max_cost_usd` mid-run."""
         ...
@@ -306,8 +309,12 @@ class AgentRuntime(ABC):
         """Bind member identity, MCP tool definitions, and storage paths without starting processes.
 
         Called by `create_agent_runtime` during `BaseAgent` initialization. Initializes independent
-        locks for lifecycle transitions (`lifecycle`), serialized prompt dispatch (`message_lock`),
-        and ordered sidebar badge updates (`pane_state_lock`).
+        locks for lifecycle transitions (`lifecycle`), preemption/abort serialization (`preempt_lock`),
+        serialized prompt dispatch (`message_lock`), and ordered sidebar badge updates
+        (`pane_state_lock`). Always acquire locks in the canonical order
+        `lifecycle -> preempt_lock -> message_lock` (and before any harness `changed` condition)
+        so teardown, archival, preemption, and prompt delivery never deadlock or leave an
+        unauthorized process running on an archived or closed conversation.
         """
         self.workgroup_name = workgroup_name
         self.agent_name = agent_name
@@ -337,6 +344,7 @@ class AgentRuntime(ABC):
         self.on_entry_pane_activated: Callable[[], None] | None = None
         self.on_compaction_completed: Callable[[], None] | None = None
         self.on_prompt_usage_observed: Callable[[int], None] | None = None
+        self.on_seal_discarded_usage: Callable[[MemberUsage | None], None] | None = None
         self.ephemeral_subagent_count: Callable[[], int] | None = None
         self.tool_mcp_host = tool_mcp_host
         self.playwright_mcp_url: str | None = None
@@ -673,7 +681,7 @@ class AgentRuntime(ABC):
             return
         if self.closed or self.turn_in_progress or self.dormant or not self.headless_active:
             return
-        async with self.lifecycle, self.message_lock:
+        async with self.lifecycle, self.preempt_lock, self.message_lock:
             if (
                 self.closed
                 or self.turn_in_progress
@@ -861,9 +869,8 @@ class AgentRuntime(ABC):
                 and (self.has_saved_conversation() or bool(self.conversation_files()))
                 and not await asyncio.to_thread(self.has_substantive_conversation_work)
             ):
-                async with self.message_lock:
-                    await self.prepare_for_conversation_reset()
-                    await self.purge_unsettled_conversation_files()
+                async with self.preempt_lock, self.message_lock:
+                    await self._purge_and_seal_unsettled_locked()
                     self.last_prompt_accepted = False
                     self._pushed_dormant_signature = None
             await self.attach_live_pane_runtime()
@@ -876,10 +883,11 @@ class AgentRuntime(ABC):
             or self.dormant
             or self.turn_in_progress
             or self.lifecycle.locked()
+            or self.preempt_lock.locked()
             or self.message_lock.locked()
         ):
             return
-        async with self.lifecycle, self.message_lock:
+        async with self.lifecycle, self.preempt_lock, self.message_lock:
             if (
                 self.closed
                 or self.is_entry_pane
@@ -993,8 +1001,29 @@ class AgentRuntime(ABC):
         """Delete an unsettled zero-progress Turn-1 session binding without recording history."""
         return False
 
+    async def _purge_and_seal_unsettled_locked(self) -> bool:
+        """Stop CLI, read quiescent Turn-1 usage, purge files, and seal via callback iff purged."""
+        await self.prepare_for_conversation_reset()
+        quiescent_member: MemberUsage | None = None
+        if self.on_seal_discarded_usage is not None:
+            from forersi.agent_runtimes.usage.summary import collect_single_member_usage
+
+            with suppress(OSError, ValueError):
+                quiescent_member = await asyncio.to_thread(
+                    collect_single_member_usage,
+                    self.workflow_directory,
+                    workgroup=self.workgroup_name,
+                    agent=self.agent_name,
+                    harness=self.harness_name,
+                )
+        purged = await self.purge_unsettled_conversation_files()
+        if purged and self.on_seal_discarded_usage is not None:
+            with suppress(OSError, ValueError):
+                await asyncio.to_thread(self.on_seal_discarded_usage, quiescent_member)
+        return purged
+
     async def discard_unsettled_conversation(self, *, rebind_entry_pane: bool = True) -> bool:
-        """Stop active CLI processes and purge a zero-progress Turn-1 stub without archiving.
+        """Stop active CLI processes, purge a zero-progress Turn-1 stub, and seal its spend iff purged.
 
         When `rebind_entry_pane=True` (the default) and this runtime was an active interactive
         entry pane (`was_live_entry`), reattaches the live entry pane on the current target
@@ -1011,9 +1040,8 @@ class AgentRuntime(ABC):
                 and not self.closed
                 and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
             )
-            async with self.message_lock:
-                await self.prepare_for_conversation_reset()
-                purged = await self.purge_unsettled_conversation_files()
+            async with self.preempt_lock, self.message_lock:
+                purged = await self._purge_and_seal_unsettled_locked()
                 self.last_prompt_accepted = False
                 self.pending_missing_session_briefing_reason = None
                 self._pushed_dormant_signature = None
@@ -1027,7 +1055,7 @@ class AgentRuntime(ABC):
         """Archive the active native conversation so the next turn starts from clean zero context.
 
         Rotation flow:
-            hold `self.lifecycle` --> check `was_live_entry` --> hold `self.message_lock`
+            hold `self.lifecycle` --> check `was_live_entry` --> hold `self.preempt_lock`, `self.message_lock`
                 --> `prepare_for_conversation_reset()` --> `archive_active_conversation()`
                 --> suspend non-dormant pane --> rebind live entry pane without stealing focus
         """
@@ -1039,7 +1067,7 @@ class AgentRuntime(ABC):
                 and not self.closed
                 and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
             )
-            async with self.message_lock:
+            async with self.preempt_lock, self.message_lock:
                 await self.prepare_for_conversation_reset()
                 archived = await self.archive_active_conversation()
                 if self.workspace_id is not None and (archived or not self.dormant):
@@ -1069,7 +1097,8 @@ class AgentRuntime(ABC):
     async def abort_and_archive_turn(self) -> bool:
         """Kill any hung CLI process tree out-of-band on wall-clock turn timeout and archive its native conversation.
 
-        Operates under `self.preempt_lock` without waiting for `wait_for_settle()` or
+        Operates under `self.lifecycle` and `self.preempt_lock` (acquiring `self.message_lock`
+        for archival and finalization) without waiting for `wait_for_settle()` or
         `foreground_turn_lock`. Moves the active session record into `.history-*` / `archive-*.jsonl`
         so token/USD billing and foldable dormant views remain 100% lossless while the next Turn 1
         opens a brand-new conversation UUID.
@@ -1376,11 +1405,11 @@ class AgentRuntime(ABC):
         """Stop the running agent process and unpublish its MCP route while keeping saved transcripts.
 
         Called by `BaseAgent.close` during workgroup teardown or session shutdown (`fast=True`).
-        Acquires both `self.lifecycle` and `self.message_lock` so no concurrent prompt dispatch or
-        `reconnect()` can race teardown, and latches `self.closed` so neither can reopen the
-        member afterwards.
+        Acquires `self.lifecycle`, `self.preempt_lock`, and `self.message_lock` in canonical order
+        so no concurrent prompt dispatch, preemption, abort, or `reconnect()` can race teardown,
+        and latches `self.closed` so none can reopen the member afterwards.
         """
-        async with self.lifecycle, self.message_lock:
+        async with self.lifecycle, self.preempt_lock, self.message_lock:
             self.closed = True
             await self._cancel_headless_preview_task()
             await self.release_runtime(
@@ -1624,7 +1653,7 @@ class AgentRuntime(ABC):
         self.notify_auth_required(False)
         if not self.dormant:
             if self.headless_active:
-                async with self.lifecycle:
+                async with self.lifecycle, self.preempt_lock, self.message_lock:
                     if self.closed:
                         return False
                     if self.headless_active and not self.dormant:
@@ -1696,7 +1725,7 @@ class AgentRuntime(ABC):
                     self.tool_mcp,
                     address_file=self.mcp_address_file(),
                 )
-                async with self.message_lock:
+                async with self.preempt_lock, self.message_lock:
                     await self.suspend_to_dormant_pane()
                 if target_dormant:
                     await asyncio.to_thread(
@@ -1707,7 +1736,7 @@ class AgentRuntime(ABC):
                 else:
                     await self.attach_live_pane_runtime()
                 return True
-            async with self.message_lock:
+            async with self.preempt_lock, self.message_lock:
                 await self.release_runtime(fast=True)
             await self.open_runtime(
                 self.workspace_id,
@@ -2096,10 +2125,10 @@ class AgentRuntime(ABC):
                 until_stopped=True,
                 timeout_ms=timeout_ms,
             )
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, TimeoutError):
             if not fast:
                 raise
-            with suppress(subprocess.CalledProcessError):
+            with suppress(OSError, subprocess.CalledProcessError):
                 await remove_terminal_pane(
                     self.terminal_session_name,
                     key=self.pane_key,
@@ -2425,10 +2454,19 @@ class AgentRuntime(ABC):
         wait_params: dict[str, object] = {"target": target, "until_ready": True}
         if not is_root_entry:
             wait_params["timeout_ms"] = self.TERMINAL_READY_TIMEOUT_MS
+        rpc_timeout = (
+            None
+            if is_root_entry
+            else max(
+                DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS,
+                (self.TERMINAL_READY_TIMEOUT_MS / 1000.0) + 5.0,
+            )
+        )
         rpc_res = await call_terminal_rpc(
             self.terminal_session_name,
             "agent.wait",
             wait_params,
+            timeout=rpc_timeout,
         )
         if rpc_res is not None:
             raw_agent = rpc_res.get("agent")
@@ -2439,6 +2477,7 @@ class AgentRuntime(ABC):
                 ["agent", "wait", target, "--until-ready", *timeout],
                 self.terminal_session_name,
                 capture_output=True,
+                timeout=rpc_timeout,
             )
             parsed_agent = json.loads(result.stdout)["result"]["agent"]
             agent = parsed_agent if isinstance(parsed_agent, dict) else {}
@@ -2598,6 +2637,7 @@ class AgentRuntime(ABC):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
+        session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions.
 
@@ -2619,6 +2659,7 @@ class AgentRuntime(ABC):
             auto_compact_tokens,
             context_scope_root,
             profile_id,
+            session_dir,
         )
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
@@ -2640,6 +2681,7 @@ class AgentRuntime(ABC):
         max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
+        session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `run_ephemeral_subagent`, preserving remaining time and USD budget across profile failover.
 
@@ -2661,8 +2703,10 @@ class AgentRuntime(ABC):
         harness_name = cls.harness_name
         harness_key = normalize_budget_harness_key(harness_name)
         supports_profiles = harness_key in ISOLATED_PROFILE_HARNESSES
-        inferred_session = infer_enclosing_session_dir(
-            (context_scope_root, cwd, *extra_directories)
+        inferred_session = (
+            session_dir.expanduser().resolve()
+            if session_dir is not None
+            else infer_enclosing_session_dir((context_scope_root, cwd, *extra_directories))
         )
         shard_seed = f"{cwd}:{prompt[:256]}"
         prior_usage: EphemeralSubagentResult | None = None
@@ -2720,6 +2764,7 @@ class AgentRuntime(ABC):
                             shard_seed=shard_seed,
                             default_model=model,
                             exclude_profile_ids=tried_profiles,
+                            session_dir=inferred_session,
                         )
                     )[0]
                 pending_next_profile = None
@@ -2826,6 +2871,7 @@ class AgentRuntime(ABC):
                         auto_compact_tokens=auto_compact_tokens,
                         context_scope_root=context_scope_root,
                         profile_id=current_profile if supports_profiles else None,
+                        session_dir=inferred_session,
                     )
                 else:
                     attempt_result = await cls.run_ephemeral_subagent(
@@ -2841,6 +2887,7 @@ class AgentRuntime(ABC):
                         auto_compact_tokens=auto_compact_tokens,
                         context_scope_root=context_scope_root,
                         profile_id=current_profile if supports_profiles else None,
+                        session_dir=inferred_session,
                     )
                 if current_profile in burst_cooled_profiles:
                     await asyncio.to_thread(
@@ -2904,6 +2951,7 @@ class AgentRuntime(ABC):
                                 exclude_profile_ids=tried_profiles,
                                 allow_unassessed_fallback=False,
                                 now=burst_now,
+                                session_dir=inferred_session,
                             )
                         )[0]
                         if (
@@ -3019,6 +3067,7 @@ class AgentRuntime(ABC):
                                 exclude_profile_ids=tried_profiles,
                                 allow_unassessed_fallback=False,
                                 now=now,
+                                session_dir=inferred_session,
                             )
                         )[0]
                         if (
@@ -3086,15 +3135,17 @@ def resolve_ephemeral_subagent_auth(
     prompt: str,
     model: str | None,
     profile_id: str | None,
+    session_dir: Path | None = None,
 ) -> tuple[SessionApiKeyEntry | None, Path | None, str | None, dict[str, str | None]]:
     """Resolve `(key_entry, session_dir, effective_profile_id, key_overrides)` for ephemeral turns."""
     shard_seed = f"{cwd}:{prompt[:256]}"
     scope_paths = (context_scope_root, cwd, *extra_directories)
-    auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
+    auth_mode, key_entry, resolved_session = select_ephemeral_session_api_key(
         harness_key,
         scope_paths,
         shard_seed=shard_seed,
         default_model=model,
+        session_dir=session_dir,
     )
     if auth_mode == "api_key" and key_entry is None:
         raise ToolError(
@@ -3115,14 +3166,15 @@ def resolve_ephemeral_subagent_auth(
                     scope_paths,
                     shard_seed=shard_seed,
                     default_model=model,
+                    session_dir=resolved_session,
                 )[0]
             )
         )
     )
     key_overrides = session_key_launch_overrides(
         harness_key,
-        session_dir,
+        resolved_session,
         entry=key_entry,
         auth_mode=auth_mode,
     )
-    return key_entry, session_dir, effective_profile, key_overrides
+    return key_entry, resolved_session, effective_profile, key_overrides

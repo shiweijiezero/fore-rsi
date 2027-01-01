@@ -6,15 +6,18 @@
 from __future__ import annotations
 
 import dataclasses
+import shutil
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.authentication import (
+    HARNESS_SUPPORTED_EFFORTS,
     default_effort_for_harness_model,
     default_harness_model,
     detect_default_harness,
@@ -83,6 +86,14 @@ async def run_workflow_cognitive_check(
         else DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS
     )
     harness = await resolve_check_harness(effective_config)
+    if effective_config.workflow.entry_effort is not None:
+        supported_efforts = HARNESS_SUPPORTED_EFFORTS[harness]
+        if effective_config.workflow.entry_effort not in supported_efforts:
+            supported_list = ", ".join(sorted(supported_efforts))
+            raise ValueError(
+                f"Harness {harness!r} does not support --effort "
+                f"{effective_config.workflow.entry_effort!r} (supported: {supported_list})."
+            )
     model = (effective_config.workflow.entry_model or "").strip() or default_harness_model(harness)
 
     runtime_cls = get_agent_runtime_class(harness)
@@ -105,42 +116,80 @@ async def run_workflow_cognitive_check(
     extra_directories = tuple(
         dict.fromkeys((*source_roots, *resolved_references, *private_eval_dirs, *task_dirs))
     )
-    prompt = build_source_walkthrough_prompt(
-        bundle, task_file=task_file, reference_directories=resolved_references
-    )
     started_at = time.monotonic()
 
     with tempfile.TemporaryDirectory(prefix="frsi-check-") as workdir:
+        workdir_path = Path(workdir).resolve()
+        staged_source_files: dict[Path, Path] = {}
+        staged_readonly_paths: list[Path] = []
         try:
-            ephemeral_result = await runtime_cls.run_ephemeral_subagent_with_failover(
-                binary,
-                prompt=prompt,
-                cwd=Path(workdir).resolve(),
-                model=model,
-                effort=(
-                    effective_config.workflow.entry_effort
-                    or default_effort_for_harness_model(harness, model)
-                ),
-                timeout_seconds=timeout_seconds,
-                extra_directories=extra_directories,
-                read_only=True,
-                max_cost_usd=effective_config.budget,
+            if bundle.source_files:
+                staged_dir = workdir_path / "workflow_sources"
+                used_names: set[str] = set()
+                for idx, raw_file in enumerate(bundle.source_files, start=1):
+                    resolved_file = raw_file.expanduser().resolve()
+                    if not resolved_file.is_file() or any(
+                        resolved_file.is_relative_to(root) for root in extra_directories
+                    ):
+                        continue
+                    staged_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    staged_name = resolved_file.name
+                    if staged_name in used_names:
+                        staged_name = f"{idx:02d}_{staged_name}"
+                    used_names.add(staged_name)
+                    staged_path = (staged_dir / staged_name).resolve()
+                    shutil.copy2(resolved_file, staged_path)
+                    with suppress(OSError):
+                        staged_path.chmod(0o444)
+                        staged_readonly_paths.append(staged_path)
+                    staged_source_files[resolved_file] = staged_path
+            prompt = build_source_walkthrough_prompt(
+                bundle,
+                task_file=task_file,
+                reference_directories=resolved_references,
+                staged_source_files=staged_source_files,
             )
-        except ToolError as error:
-            raise RuntimeError(str(error)) from error
+            try:
+                ephemeral_result = await runtime_cls.run_ephemeral_subagent_with_failover(
+                    binary,
+                    prompt=prompt,
+                    cwd=workdir_path,
+                    model=model,
+                    effort=(
+                        effective_config.workflow.entry_effort
+                        or default_effort_for_harness_model(harness, model)
+                    ),
+                    timeout_seconds=timeout_seconds,
+                    extra_directories=extra_directories,
+                    read_only=True,
+                    max_cost_usd=effective_config.budget,
+                )
+            except ToolError as error:
+                raise RuntimeError(str(error)) from error
+        finally:
+            for staged_path in staged_readonly_paths:
+                with suppress(OSError):
+                    staged_path.chmod(0o600)
 
     resolved_harness = ephemeral_result.harness or harness
     resolved_model = ephemeral_result.model or model
-    if ephemeral_result.accumulated_cost_usd is not None:
-        cost_usd = ephemeral_result.accumulated_cost_usd
-        is_priced = ephemeral_result.is_priced
+    has_provider_cost = (
+        ephemeral_result.provider_cost_usd is not None and ephemeral_result.provider_cost_usd > 0.0
+    )
+    if has_provider_cost:
+        assert ephemeral_result.provider_cost_usd is not None
+        cost_usd, is_priced = float(ephemeral_result.provider_cost_usd), True
+    elif ephemeral_result.accumulated_cost_usd is not None and ephemeral_result.is_priced:
+        cost_usd, is_priced = float(ephemeral_result.accumulated_cost_usd), True
     else:
         cost_usd, is_priced = estimate_call_cost(
             resolved_model,
             input_tokens=ephemeral_result.input_tokens,
             cache_read_tokens=ephemeral_result.cache_read_tokens,
             cache_write_tokens=ephemeral_result.cache_write_tokens,
+            cache_write_1h_tokens=ephemeral_result.cache_write_1h_tokens,
             output_tokens=ephemeral_result.output_tokens,
+            peak_input_tokens=ephemeral_result.peak_input_tokens,
             provider_cost_usd=ephemeral_result.provider_cost_usd,
         )
     budget_stopped = ephemeral_result.budget_exceeded or (
@@ -231,16 +280,38 @@ def build_source_walkthrough_prompt(
     *,
     task_file: Path | None = None,
     reference_directories: Sequence[Path] = (),
+    staged_source_files: Mapping[Path, Path] | None = None,
 ) -> str:
     """Build a read-only walkthrough prompt pointing directly to real `.py` and `.j2` files."""
     runtime_root = Path(__file__).resolve().parents[1]
+    staged_map = {
+        orig.expanduser().resolve(): staged.expanduser().resolve()
+        for orig, staged in (staged_source_files or {}).items()
+    }
+    staged_python_files: list[dict[str, str]] = []
+    direct_source_files: list[Path] = []
+    for file_path in bundle.source_files:
+        resolved_file = file_path.expanduser().resolve()
+        if not resolved_file.is_file():
+            continue
+        if (staged_copy := staged_map.get(resolved_file)) is not None:
+            staged_python_files.append(
+                {"path": str(staged_copy), "original": str(resolved_file)}
+            )
+        else:
+            direct_source_files.append(resolved_file)
     python_files = list(
         dict.fromkeys(
-            file_path.resolve()
-            for source_dir in bundle.source_dirs
-            if source_dir.name not in ("prompts", "standards")
-            for file_path in sorted(source_dir.rglob("*.py"))
-            if "__pycache__" not in file_path.parts
+            (
+                *direct_source_files,
+                *(
+                    file_path.resolve()
+                    for source_dir in bundle.source_dirs
+                    if source_dir.name not in ("prompts", "standards")
+                    for file_path in sorted(source_dir.rglob("*.py"))
+                    if "__pycache__" not in file_path.parts
+                ),
+            )
         )
     )
     template_files = list(
@@ -278,6 +349,7 @@ def build_source_walkthrough_prompt(
             "workflow_spec": bundle.workflow_spec,
             "source_dirs": [str(directory) for directory in bundle.source_dirs],
             "runtime_root": str(runtime_root),
+            "staged_python_files": staged_python_files,
             "python_files": [str(file_path) for file_path in python_files],
             "template_files": [str(file_path) for file_path in template_files],
             "task_file": resolved_task,

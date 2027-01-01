@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
 Your working directory: `{{ eval_worker_dir }}`.
-{% if peer_experimenters %}- Peer Experimenters (coordinate via `send_team_message(scope="member", target="experimenters/<seat>")`): {% for p in peer_experimenters %}`{{ p.seat }}` (`{{ p.dir }}`){% if not loop.last %}, {% endif %}{% endfor %}.
+{% if peer_experimenters %}- Peer Experimenters (coordinate via `send_team_message(target="experimenters/<seat>", message=...)`): {% for p in peer_experimenters %}`{{ p.seat }}` (`{{ p.dir }}`){% if not loop.last %}, {% endif %}{% endfor %}.
 {% endif %}- Private holdout dir (Experimenter/Checker/Watchdog only): `{{ private_eval_dir }}`.
 {% if checkin_note %}- Check-in timer fired: {{ checkin_note }}
 {% endif %}{% if experiment_resources is defined and experiment_resources %}{% set exp_units = experiment_resources.units if (experiment_resources.units is defined and experiment_resources.units) else (experiment_resources if (experiment_resources is mapping and 'units' not in experiment_resources) else {}) %}{% if exp_units %}- Active evaluation units (`experiment_resources`): {% for uid, desc in exp_units.items() %}`{{ uid }}`{% if desc %} ({{ desc }}){% endif %}{% if not loop.last %}; {% endif %}{% endfor %}.

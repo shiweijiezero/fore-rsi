@@ -732,6 +732,9 @@ class SessionReadModel:
             language=language,
             ssh_disconnect_error=ssh_error,
             operator_pause_state=viewed_op_pause,
+            error_category=str(workflow_record.get("stop_error_category") or "")
+            if isinstance(workflow_record, Mapping)
+            else "",
         )
         root_pause_diag = (
             pause_diag
@@ -745,6 +748,9 @@ class SessionReadModel:
                 language=language,
                 ssh_disconnect_error=root_ssh_error,
                 operator_pause_state=root_op_pause,
+                error_category=str(root_workflow.get("stop_error_category") or "")
+                if isinstance(root_workflow, Mapping)
+                else "",
             )
         )
         viewed_live = (
@@ -1312,6 +1318,7 @@ def load_off_view_budget_context(target_dir: Path, *, language: UiLanguage) -> O
         workflow_signature=sig,
         language=language,
         ssh_disconnect_error=_ssh_err(target_dir),
+        error_category=str(wf.get("stop_error_category") or ""),
     )
     return OffViewBudgetContext(usage, wf_st, pdiag)
 

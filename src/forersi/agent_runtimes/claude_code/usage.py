@@ -339,13 +339,14 @@ def apply_claude_record(ledger: IncrementalFileLedger, parsed: dict[str, object]
     model_str = str(msg["model"]) if isinstance(msg.get("model"), str) else None
     input_tokens = int_field(usage, "input_tokens")
     cache_read = int_field(usage, "cache_read_input_tokens")
-    cache_write = int_field(usage, "cache_creation_input_tokens")
+    cache_write, cache_write_1h = extract_claude_cache_write_tokens(usage)
     ledger.upsert_call(
         msg_id,
         model_str,
         input_tokens=input_tokens,
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
+        cache_write_1h_tokens=cache_write_1h,
         output_tokens=int_field(usage, "output_tokens"),
         provider_cost_usd=raw_cost,
         prompt_tokens=0 if is_sidechain else (input_tokens + cache_read + cache_write),
@@ -354,3 +355,17 @@ def apply_claude_record(ledger: IncrementalFileLedger, parsed: dict[str, object]
             None if is_sidechain else parse_usage_timestamp_seconds(parsed.get("timestamp"))
         ),
     )
+
+
+def extract_claude_cache_write_tokens(usage: Mapping[str, object]) -> tuple[int, int]:
+    """Return `(total_cache_write_tokens, ephemeral_1h_cache_write_tokens)` from a Claude `usage` dict."""
+    total_cw = max(0, int_field(usage, "cache_creation_input_tokens"))
+    cache_creation = usage.get("cache_creation")
+    cw_1h = 0
+    if isinstance(cache_creation, Mapping):
+        raw_1h = max(0, int_field(cache_creation, "ephemeral_1h_input_tokens"))
+        raw_5m = max(0, int_field(cache_creation, "ephemeral_5m_input_tokens"))
+        if total_cw <= 0 and (raw_1h > 0 or raw_5m > 0):
+            total_cw = raw_1h + raw_5m
+        cw_1h = min(raw_1h, total_cw) if total_cw > 0 else raw_1h
+    return (total_cw, cw_1h)

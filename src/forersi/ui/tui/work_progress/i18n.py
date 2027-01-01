@@ -18,6 +18,7 @@ from rich.text import Text
 
 from forersi import reporting as _rep
 from forersi.agent_runtimes import account_profiles as _ap
+from forersi.agent_runtimes.model_catalog import MODEL_BADGE_ALIASES
 from forersi.agent_runtimes.usage import store as _store
 from forersi.agent_runtimes.usage.saved_transcript import normalize_model_and_effort
 from forersi.config import UiLanguage
@@ -25,6 +26,7 @@ from forersi.utils.math_text import contains_cjk
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationItemStatus
 from forersi.workflow_runtimes.monitoring import budget_pacing as _bp
+from forersi.workflow_runtimes.types import TurnErrorCategory, is_os_io_error_text
 
 __all__ = [
     "ACTIVE_STATUSES",
@@ -230,18 +232,6 @@ _PROVISIONAL_STEPS: dict[str, tuple[str, str, str]] = {
     "supervise": ("Supervising inner run", "Supervising", "督导演进"),
     "author_knowledge": ("Authoring knowledge", "Authoring", "撰写知识"),
 }
-MODEL_BADGE_ALIASES = {
-    "gemini-4-neon": "neon",
-    "gemini-4-hydrogen": "hydrogen",
-    "gemini-4-carbon": "carbon",
-    "claude-opus-4-6": "opus-4.6",
-    "claude-4.6-opus": "opus-4.6",
-    "claude-sonnet-4-6": "sonnet-4.6",
-    "claude-4.6-sonnet": "sonnet-4.6",
-    "claude-haiku-4-5": "haiku-4.5",
-    "gemini-3.1-pro-preview": "gemini-3.1-pro",
-    "gemini-3-flash-preview": "gemini-3-flash",
-}
 _AUTHOR_STEMS = {
     "explorer": "exp",
     "experimenter": "eval",
@@ -267,8 +257,9 @@ _ACTOR_RE = re.compile(
 )
 _DISCONN_KW = (
     "server_not_running",
-    "turn interrupted",
-    "failed to submit",
+    "terminal control socket closed",
+    "herdr.sock",
+    "terminal connection lost",
     "connection reset",
     "broken pipe",
 )
@@ -783,6 +774,7 @@ def summarize_pause_reason(
     ssh_disconnect_error: str | None = None,
     spend_checkpoint_pause: tuple[float, float] | None = None,
     exhausted_harnesses: Sequence[str] = (),
+    error_category: str | None = None,
 ) -> PauseDiagnostic | None:
     _ = paused_at_epoch
     zh = language == "zh"
@@ -915,6 +907,112 @@ def summarize_pause_reason(
             dt,
             trivial=not (raw_ml and not is_op and ("\n" in raw_ml or len(clean_raw) > 52)),
         )
+
+    def _mk_fault(
+        title_zh: str, title_en: str, *, default_note_zh: str, default_note_en: str
+    ) -> PauseDiagnostic:
+        tok = (
+            "failed"
+            if state_value == "failed"
+            else ("interrupted" if state_value == "interrupted" else "paused_fault")
+        )
+        t = title_zh if zh else title_en
+        fl = (
+            strip_raw_json_diagnostics(raw_ml.splitlines()[0]) if raw_ml else clean_raw
+        ) or clean_raw
+        ex = max(0, len(raw_ml.splitlines()) - 1) if raw_ml else 0
+        sfx = (f" (+{ex} 项)" if zh else f" (+{ex} more)") if ex else ""
+        cap = max(28, 56 - len(sfx))
+        sh_r = fl if len(fl) <= cap else f"{fl[: cap - 3]}..."
+        sh = f"{t}{'：' if zh else ': '}{sh_r}{sfx}" if sh_r else t
+        dt = (
+            (
+                f"{'' if (not clean_raw or contains_cjk(clean_raw)) else '异常原因：'}{fl}（检查点已保存）。"
+                if clean_raw
+                else default_note_zh
+            )
+            if zh
+            else (f"{fl} (checkpoint saved)." if clean_raw else default_note_en)
+        )
+        note = (
+            "检查点已保存，排查 workflow.log 并修复后可直接恢复运行。"
+            if zh
+            else "Checkpoint saved; inspect workflow.log and resume once resolved."
+        )
+        return PauseDiagnostic(
+            "fault",
+            tok,
+            sh,
+            t,
+            dt,
+            dt,
+            full_detail=(f"{raw_ml}\n\n{note}" if raw_ml else dt).strip(),
+            actor_member=actor,
+            has_more_detail=True,
+        )
+
+    cat = (error_category or "").strip().lower()
+    is_os_io = cat == TurnErrorCategory.OS_IO or is_os_io_error_text(raw_ml or raw)
+    if state_value == "failed":
+        if is_os_io:
+            return _mk_fault(
+                "系统磁盘 / I/O 故障",
+                "OS disk / I/O failure",
+                default_note_zh="系统磁盘空间、磁盘配额或 I/O 写入失败，请查看 workflow.log。",
+                default_note_en="Host OS disk space, disk quota, or I/O failure; inspect workflow.log.",
+            )
+        return _mk_fault(
+            "运行异常失败",
+            "Workflow failed",
+            default_note_zh="工作流遇到系统级异常而终止，请查看 workflow.log。",
+            default_note_en="Workflow failed on a system/runtime error; inspect workflow.log.",
+        )
+    if is_os_io:
+        return _mk_fault(
+            "系统磁盘 / I/O 故障",
+            "OS disk / I/O failure",
+            default_note_zh="系统磁盘空间、磁盘配额或 I/O 写入失败，请查看 workflow.log。",
+            default_note_en="Host OS disk space, disk quota, or I/O failure; inspect workflow.log.",
+        )
+    if cat == TurnErrorCategory.QUOTA_EXHAUSTED:
+        return _diagnose_quota(
+            raw, low, zh, now_epoch, quota_inspection, actor, exhausted_harnesses, _mk
+        )
+    if cat == TurnErrorCategory.AUTH_REQUIRED:
+        t = "需要完成账号登录" if zh else "Sign-in required"
+        return _mk(
+            "auth",
+            "paused_auth",
+            t,
+            t,
+            "当前运行后端需要登录授权。" if zh else "The active backend requires authentication.",
+        )
+    if cat == TurnErrorCategory.TERMINAL_DISCONNECT:
+        t = "终端连接曾中断" if zh else "Workspace connection interrupted"
+        dt = (
+            "终端重连期间中断了当前轮次，已完成节点与检查点均完好保留。"
+            if zh
+            else "An in-flight agent turn was interrupted on terminal disconnect; checkpoints are intact."
+        )
+        return _mk(
+            "fault", "interrupted" if state_value == "interrupted" else "paused_fault", t, t, dt
+        )
+    if cat == TurnErrorCategory.UPSTREAM_API:
+        return _mk_fault(
+            "上游接口异常或超时",
+            "Upstream API error or timeout",
+            default_note_zh="上游模型接口返回错误或请求超时，检查点已保存。",
+            default_note_en="Upstream model API returned an error or timed out; checkpoint saved.",
+        )
+    if cat:
+        return _mk_fault(
+            "运行异常暂停",
+            "Paused on runtime error",
+            default_note_zh="运行过程中遇到临时异常，检查点已保存。",
+            default_note_en="Paused on runtime error.",
+        )
+
+    # Legacy fallback for sessions persisted before structured `stop_error_category` existed.
     if branches and all(
         "per-harness budget reached" in b or any(k in b for k in _bp.ROLLING_QUOTA_KEYWORDS)
         for b in branches
@@ -949,42 +1047,11 @@ def summarize_pause_reason(
             "fault", "interrupted" if state_value == "interrupted" else "paused_fault", t, t, dt
         )
 
-    tok = (
-        "failed"
-        if state_value == "failed"
-        else ("interrupted" if state_value == "interrupted" else "paused_fault")
-    )
-    t = "运行异常暂停" if zh else "Paused on runtime error"
-    fl = (strip_raw_json_diagnostics(raw_ml.splitlines()[0]) if raw_ml else clean_raw) or clean_raw
-    ex = max(0, len(raw_ml.splitlines()) - 1) if raw_ml else 0
-    sfx = (f" (+{ex} 项)" if zh else f" (+{ex} more)") if ex else ""
-    cap = max(28, 56 - len(sfx))
-    sh_r = fl if len(fl) <= cap else f"{fl[: cap - 3]}..."
-    sh = f"{t}{'：' if zh else ': '}{sh_r}{sfx}" if sh_r else t
-    dt = (
-        (
-            f"{'' if (not clean_raw or contains_cjk(clean_raw)) else '异常原因：'}{fl}（检查点已保存）。"
-            if clean_raw
-            else "运行过程中遇到临时异常，检查点已保存。"
-        )
-        if zh
-        else (f"{fl} (checkpoint saved)." if clean_raw else "Paused on runtime error.")
-    )
-    note = (
-        "检查点已保存，修复或确认后可直接恢复运行。"
-        if zh
-        else "Checkpoint saved; ready to resume once inspected."
-    )
-    return PauseDiagnostic(
-        "fault",
-        tok,
-        sh,
-        t,
-        dt,
-        dt,
-        full_detail=(f"{raw_ml}\n\n{note}" if raw_ml else dt).strip(),
-        actor_member=actor,
-        has_more_detail=True,
+    return _mk_fault(
+        "运行异常暂停",
+        "Paused on runtime error",
+        default_note_zh="运行过程中遇到临时异常，检查点已保存。",
+        default_note_en="Paused on runtime error.",
     )
 
 

@@ -1308,9 +1308,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         """Interrupt Claude's active headless turn via `control_request`/tree-kill (or TUI preempt) and inject `message`."""
         async with self.preempt_lock:
             if not self.headless_active:
-                async with self.changed:
+                async with self.message_lock, self.changed:
                     if (
-                        self.dormant
+                        self.closed
+                        or self.abort_in_progress
+                        or self.dormant
                         or self.step_completed
                         or self.failure is not None
                         or not self.connected
@@ -1327,9 +1329,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             job = None
             target_turn_id: str | None = None
             target_result_seq = 0
-            async with self.changed:
+            async with self.message_lock, self.changed:
                 if (
                     self.closed
+                    or self.abort_in_progress
                     or self.dormant
                     or self.step_completed
                     or self.failure is not None
@@ -1369,7 +1372,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     async def abort_and_archive_turn(self) -> bool:
         """Kill any hung Claude process tree out-of-band on turn timeout and archive `.session` to history."""
-        async with self.preempt_lock:
+        async with self.lifecycle, self.preempt_lock:
             had_in_flight_turn = (
                 self.turn_in_progress
                 or self.active_turn is not None
@@ -1397,13 +1400,15 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 else:
                     with suppress(OSError):
                         await asyncio.to_thread(self.snapshot_active_transcript, profile_dir)
-                had_session = self.archive_active_session_file()
-                await self.finalize_aborted_pane_and_permits()
-                finalized = True
-                return had_session
+                async with self.message_lock:
+                    had_session = self.archive_active_session_file()
+                    await self.finalize_aborted_pane_and_permits()
+                    finalized = True
+                    return had_session
             finally:
                 if not finalized:
-                    await self.finalize_aborted_pane_and_permits()
+                    async with self.message_lock:
+                        await self.finalize_aborted_pane_and_permits()
                 async with self.changed:
                     self.failure = (
                         "Claude Code workflow turn terminated by wall-clock turn timeout abort."
@@ -1495,7 +1500,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if mode == "queue":
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
-        async with self.changed:
+        async with self.message_lock, self.changed:
+            if self.closed or self.abort_in_progress:
+                raise RuntimeError("Claude Code member is closed or aborting.")
+            if mode == "queue" and self.dormant:
+                raise RuntimeError("Claude Code member became dormant before dispatch.")
             if mode == "steer" and (
                 self.dormant
                 or self.step_completed
@@ -1990,6 +1999,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
+        session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `claude -p --output-format json --no-session-persistence`."""
         resolved_cwd = cwd.resolve()
@@ -2002,6 +2012,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             prompt=prompt,
             model=model,
             profile_id=profile_id,
+            session_dir=session_dir,
         )
         profile = resolve_profile_config_dir("claude", effective_profile).resolve()
         selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
@@ -2118,6 +2129,11 @@ def parse_claude_ephemeral_json(
     fallback_model: str | None = None,
 ) -> EphemeralSubagentResult:
     """Extract final result text, model, tokens, and USD cost from `claude -p --output-format json`."""
+    import math
+
+    from forersi.agent_runtimes.claude_code.usage import extract_claude_cache_write_tokens
+    from forersi.agent_runtimes.usage.pricing import estimate_call_cost
+
     raw_text = stdout.strip()
     parsed: dict[str, object] | None = None
     for candidate in (raw_text, *(reversed(raw_text.splitlines()))):
@@ -2135,7 +2151,8 @@ def parse_claude_ephemeral_json(
         return EphemeralSubagentResult(harness="claude", model=fallback_model, output=raw_text)
 
     detected_model = fallback_model
-    if isinstance(model_usage := parsed.get("modelUsage"), dict) and model_usage:
+    model_usage = parsed.get("modelUsage") if isinstance(parsed.get("modelUsage"), dict) else None
+    if model_usage:
         first_model = next(iter(model_usage))
         if isinstance(first_model, str) and first_model:
             detected_model = first_model
@@ -2149,16 +2166,90 @@ def parse_claude_ephemeral_json(
         if isinstance(parsed.get("total_cost_usd"), (int, float))
         else None
     )
+    provider_cost = raw_cost if raw_cost and raw_cost > 0.0 else None
+    input_tokens = max(0, int_field(usage, "input_tokens"))
+    cache_read_tokens = max(0, int_field(usage, "cache_read_input_tokens"))
+    cache_write_tokens, cache_write_1h_tokens = extract_claude_cache_write_tokens(usage)
+    output_tokens = max(0, int_field(usage, "output_tokens"))
+    num_turns = max(1, int_field(parsed, "num_turns", 1))
+    total_input = input_tokens + cache_read_tokens + cache_write_tokens
+    peak_input = (
+        math.ceil(total_input / num_turns)
+        if (num_turns > 1 and total_input > 0)
+        else (total_input if total_input > 0 else None)
+    )
+
+    accumulated_cost: float | None = None
+    is_priced = True
+    if provider_cost is None and (total_input + output_tokens) > 0:
+        if model_usage:
+            cost_sum = 0.0
+            all_priced = True
+            has_any = False
+            for m_name, m_entry in model_usage.items():
+                if not isinstance(m_name, str) or not isinstance(m_entry, dict):
+                    continue
+                m_cost = float_field(m_entry, "costUSD")
+                m_in = max(0, int_field(m_entry, "inputTokens"))
+                m_cr = max(0, int_field(m_entry, "cacheReadInputTokens"))
+                m_cw = max(0, int_field(m_entry, "cacheCreationInputTokens"))
+                m_out = max(0, int_field(m_entry, "outputTokens"))
+                m_total_in = m_in + m_cr + m_cw
+                if m_total_in + m_out <= 0 and m_cost <= 0.0:
+                    continue
+                has_any = True
+                if m_cost > 0.0:
+                    cost_sum += m_cost
+                    continue
+                m_cw_1h = (
+                    round(cache_write_1h_tokens * (m_cw / cache_write_tokens))
+                    if (cache_write_tokens > 0 and cache_write_1h_tokens > 0)
+                    else 0
+                )
+                m_peak = math.ceil(m_total_in / num_turns) if num_turns > 1 else m_total_in
+                est_c, est_ok = estimate_call_cost(
+                    m_name,
+                    input_tokens=m_in,
+                    cache_read_tokens=m_cr,
+                    cache_write_tokens=m_cw,
+                    cache_write_1h_tokens=m_cw_1h,
+                    output_tokens=m_out,
+                    peak_input_tokens=m_peak,
+                )
+                cost_sum += est_c
+                if not est_ok:
+                    all_priced = False
+            if has_any:
+                accumulated_cost = cost_sum
+                is_priced = all_priced
+        if accumulated_cost is None:
+            est_c, est_ok = estimate_call_cost(
+                detected_model,
+                input_tokens=input_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                cache_write_1h_tokens=cache_write_1h_tokens,
+                output_tokens=output_tokens,
+                peak_input_tokens=peak_input,
+            )
+            accumulated_cost = est_c
+            is_priced = est_ok
+
     result_text = str(parsed.get("result") or "").strip()
     result = EphemeralSubagentResult(
         harness="claude",
         model=detected_model,
         output=result_text,
-        input_tokens=int_field(usage, "input_tokens"),
-        cache_read_tokens=int_field(usage, "cache_read_input_tokens"),
-        cache_write_tokens=int_field(usage, "cache_creation_input_tokens"),
-        output_tokens=int_field(usage, "output_tokens"),
-        provider_cost_usd=raw_cost if raw_cost and raw_cost > 0.0 else None,
+        input_tokens=input_tokens,
+        cache_read_tokens=cache_read_tokens,
+        cache_write_tokens=cache_write_tokens,
+        cache_write_1h_tokens=cache_write_1h_tokens,
+        output_tokens=output_tokens,
+        provider_cost_usd=provider_cost,
+        completed_rounds=num_turns,
+        accumulated_cost_usd=accumulated_cost,
+        is_priced=is_priced,
+        peak_input_tokens=peak_input,
     )
     if parsed.get("is_error") is True:
         raise EphemeralSubagentError(

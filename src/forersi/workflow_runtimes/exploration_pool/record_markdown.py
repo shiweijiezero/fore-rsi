@@ -475,7 +475,7 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
         plan_parts.append(f"Expected runtime: {format_seconds(item.expected_duration_seconds)}")
     blocks.append("\n\n".join(plan_parts))
 
-    explorer_results = item.results_for_viewer("explorer")
+    explorer_results = item.experiment_results
     has_progress = bool(
         item.probe_command
         or item.probe_summary

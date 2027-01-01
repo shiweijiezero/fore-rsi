@@ -574,7 +574,12 @@ class PiAgentRuntime(AgentRuntime):
         """Abort Pi's active mid-turn stream/tool in place (or restart RPC on same `.jsonl`) and steer."""
         _ = sender
         async with self.preempt_lock:
-            if self.closed or self.dormant or self.pending_settled_seq is None:
+            if (
+                self.closed
+                or self.abort_in_progress
+                or self.dormant
+                or self.pending_settled_seq is None
+            ):
                 raise RuntimeError("Pi member has no active workflow turn to preempt.")
             if self.ipc_endpoint is not None:
                 try:
@@ -587,7 +592,12 @@ class PiAgentRuntime(AgentRuntime):
                         after = payload.get("after")
                         preempted = payload.get("preempted")
                         async with self.message_lock:
-                            if isinstance(after, int) and self.pending_settled_seq is not None:
+                            if (
+                                not self.closed
+                                and not self.abort_in_progress
+                                and isinstance(after, int)
+                                and self.pending_settled_seq is not None
+                            ):
                                 self.pending_settled_seq = (
                                     after
                                     if preempted is False
@@ -595,24 +605,34 @@ class PiAgentRuntime(AgentRuntime):
                                 )
                         return
                 except (OSError, TimeoutError, httpx2.HTTPError):
-                    if self.closed:
+                    if self.closed or self.abort_in_progress:
                         raise RuntimeError("Pi member closed during preemption.") from None
                     if not self.headless_active:
                         raise
-
-            if self.closed:
-                raise RuntimeError("Pi member closed during preemption.")
             if not self.headless_active:
                 raise RuntimeError("Pi TUI IPC endpoint is unavailable for preemption.")
+
+        # Fallback headless restart must acquire `lifecycle -> preempt_lock -> message_lock`
+        # in canonical order so `close()`, `reset_conversation()`, and `abort_and_archive_turn()`
+        # can never race `open_headless_turn()` and leave a live process on an archived session.
+        async with self.lifecycle, self.preempt_lock:
+            if (
+                self.closed
+                or self.abort_in_progress
+                or self.dormant
+                or not self.headless_active
+                or self.pending_settled_seq is None
+            ):
+                raise RuntimeError("Pi member closed or inactive during preemption.")
             restart_gate = asyncio.Event()
             self.preempt_restart_event = restart_gate
             try:
                 await self.stop_headless_process()
                 self.cleanup_ipc_endpoint()
-                if self.closed or not self.headless_active:
+                if self.closed or self.abort_in_progress or not self.headless_active:
                     raise RuntimeError("Pi member closed during preemption.")
                 await self.open_headless_turn()
-                if self.closed or not self.headless_active:
+                if self.closed or self.abort_in_progress or not self.headless_active:
                     await self.stop_headless_process()
                     self.cleanup_ipc_endpoint()
                     raise RuntimeError("Pi member closed during preemption.")
@@ -624,7 +644,7 @@ class PiAgentRuntime(AgentRuntime):
                     )
                     response.raise_for_status()
                     after = int(response.json()["after"])
-                if self.closed or not self.headless_active:
+                if self.closed or self.abort_in_progress or not self.headless_active:
                     await self.stop_headless_process()
                     self.cleanup_ipc_endpoint()
                     raise RuntimeError("Pi member closed during preemption.")
@@ -636,11 +656,12 @@ class PiAgentRuntime(AgentRuntime):
 
     async def abort_and_archive_turn(self) -> bool:
         """Kill any hung Pi process tree out-of-band on turn timeout and archive `session.jsonl`."""
-        async with self.preempt_lock:
+        async with self.lifecycle, self.preempt_lock:
             self.abort_in_progress = True
             self.abort_done_event.clear()
             self.aborted_in_flight = self.turn_in_progress or self.pending_settled_seq is not None
             self.pending_settled_seq = None
+            finalized = False
             try:
                 if self.headless_active or self.headless_process is not None:
                     await self.stop_headless_process()
@@ -649,10 +670,16 @@ class PiAgentRuntime(AgentRuntime):
                     await self.stop_agent_runtime(fast=True)
                 else:
                     self.cleanup_ipc_endpoint()
-                return await self.archive_active_conversation()
+                async with self.message_lock:
+                    archived = await self.archive_active_conversation()
+                    await self.finalize_aborted_pane_and_permits()
+                    finalized = True
+                    return archived
             finally:
                 try:
-                    await self.finalize_aborted_pane_and_permits()
+                    if not finalized:
+                        async with self.message_lock:
+                            await self.finalize_aborted_pane_and_permits()
                 finally:
                     self.abort_in_progress = False
                     self.abort_done_event.set()
@@ -817,6 +844,8 @@ class PiAgentRuntime(AgentRuntime):
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.message_lock:
+            if self.closed or self.abort_in_progress or self.dormant:
+                raise RuntimeError("Pi member is closed, aborting, or dormant.")
             if mode == "steer" and self.pending_settled_seq is None:
                 raise RuntimeError("Pi member has no active workflow turn to steer.")
             if self.headless_active:
@@ -1454,6 +1483,7 @@ class PiAgentRuntime(AgentRuntime):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
+        session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
         excluded = [
@@ -1513,6 +1543,7 @@ class PiAgentRuntime(AgentRuntime):
             prompt=prompt,
             model=model,
             profile_id=profile_id,
+            session_dir=session_dir,
         )
         environment = build_isolated_harness_env(
             "pi",

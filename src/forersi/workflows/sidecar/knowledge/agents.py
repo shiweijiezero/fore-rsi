@@ -1171,8 +1171,7 @@ class KnowledgeWorkflowBase[
             else None
         )
         standards = [
-            str(p)
-            for p in resolve_principle_paths(("ui_copy", "code_style", "eval", "code_review"))
+            str(p) for p in resolve_principle_paths(("ui_copy", "code_style", "code_review"))
         ]
         return {
             **inherited,
@@ -1383,7 +1382,7 @@ class KnowledgeWorkflowBase[
                         )
                     if not failed_over:
                         raise
-                    ws_id = getattr(self, "active_workspace_id", "") or str(target_dir)
+                    ws_id = getattr(self, "active_workspace_id", "")
                     current_agent = await self.ensure_lead_member(ws_id)
                     _bind_turn_state(current_agent)
                     active_gate = expected_tools or current_agent.curation_tools

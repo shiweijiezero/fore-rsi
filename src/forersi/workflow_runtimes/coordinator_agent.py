@@ -67,7 +67,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 )
 from forersi.workflow_runtimes.handoffs.briefing import write_pending_turn1_briefing
 from forersi.workflow_runtimes.handoffs.turn_errors import (
-    TURN_RUNTIME_EXCEPTIONS,
     AgentStepSubmissionError,
     extract_quota_errors,
     first_recoverable_fault,
@@ -655,16 +654,7 @@ class BaseCoordinatorAgent(BaseAgent):
                     continue
                 if first_recoverable_fault(error) is not None:
                     if not await asyncio.to_thread(self.has_substantive_work_history):
-                        try:
-                            await self.agent_runtime.discard_unsettled_conversation(
-                                rebind_entry_pane=False
-                            )
-                        except TURN_RUNTIME_EXCEPTIONS as exc:
-                            logger.debug(
-                                "Failed to discard unsettled Coordinator conversation on recoverable fault for {}: {}",
-                                self.get_full_name(),
-                                exc,
-                            )
+                        await self.discard_unsettled_conversation(rebind_entry_pane=False)
                     self.workflow.shutting_down = True
                 raise
         if not submitted:
@@ -1368,12 +1358,35 @@ async def commit_coordinator_task_submission(
         revision,
         task_file=workflow.config.task,
     )
-    if task_submission.reference_benchmarks:
+    if previous is None:
+        added_or_changed_benchmarks = list(task_submission.reference_benchmarks)
+        removed_benchmark_labels: list[str] = []
+    else:
+        prior_by_key = {
+            (b.condition, b.metric, b.label): b
+            for b in previous.task_submission.reference_benchmarks
+        }
+        current_by_key = {
+            (b.condition, b.metric, b.label): b for b in task_submission.reference_benchmarks
+        }
+        added_or_changed_benchmarks = [
+            b for key, b in current_by_key.items() if prior_by_key.get(key) != b
+        ]
+        surviving_cond_labels = {(b.condition, b.label) for b in current_by_key.values()}
+        removed_benchmark_labels = list(
+            dict.fromkeys(
+                f"{b.condition}/{b.label}" if b.condition else b.label
+                for key, b in prior_by_key.items()
+                if key not in current_by_key and (b.condition, b.label) not in surviving_cond_labels
+            )
+        )
+    if added_or_changed_benchmarks or removed_benchmark_labels:
         try:
             await asyncio.to_thread(
                 write_discovered_landmarks,
                 workflow.session_directory,
-                task_submission.reference_benchmarks,
+                added_or_changed_benchmarks,
+                removed_benchmark_labels,
             )
         except OSError as error:
             logger.warning(

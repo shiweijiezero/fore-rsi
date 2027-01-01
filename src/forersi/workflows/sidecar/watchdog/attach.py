@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     read_parent_outer_session_dir,
 )
 from forersi.workflow_runtimes.subworkflows import (
+    clear_local_budget_constraints,
     is_attached_parent_stopping,
     reclaim_disabled_subworkflow_if_empty,
     stop_attached_subworkflow_task,
@@ -55,6 +56,7 @@ __all__ = [
 
 ATTACHED_WATCHDOG_SIDECAR_NAME = "sidecar-watchdog"
 _OUTER_WATCHDOG_INBOX_POLL_SECONDS = 1.5
+_OUTER_SUPERVISION_RECHECK_SECONDS = 3.0
 _MUTATING_EXTRA_TOOL_PREFIXES: tuple[str, ...] = (
     "submit_",
     "commit_",
@@ -160,11 +162,15 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                         timeout=_OUTER_WATCHDOG_INBOX_POLL_SECONDS,
                     )
             else:
-                await parent.wait_for_first_signal(
-                    parent.agent_scheduler.quota_changed.wait(),
-                    parent.stop_requested.wait(),
-                    parent.task.wait_for_stop(),
-                )
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        parent.wait_for_first_signal(
+                            parent.agent_scheduler.quota_changed.wait(),
+                            parent.stop_requested.wait(),
+                            parent.task.wait_for_stop(),
+                        ),
+                        timeout=_OUTER_SUPERVISION_RECHECK_SECONDS,
+                    )
             continue
 
         active_prompts_fn = getattr(parent, "active_prompts_dirs", None)
@@ -264,11 +270,17 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                     )
                     continue
                 if not is_attached_parent_stopping(parent):
-                    await parent.wait_for_first_signal(
-                        parent.agent_scheduler.quota_changed.wait(),
-                        parent.stop_requested.wait(),
-                        parent.task.wait_for_stop(),
-                    )
+                    if _is_supervised_by_outer_watchdog(parent):
+                        continue
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            parent.wait_for_first_signal(
+                                parent.agent_scheduler.quota_changed.wait(),
+                                parent.stop_requested.wait(),
+                                parent.task.wait_for_stop(),
+                            ),
+                            timeout=_OUTER_SUPERVISION_RECHECK_SECONDS,
+                        )
         except asyncio.CancelledError:
             await stop_attached_subworkflow_task(
                 mounted[0] if mounted else None,
@@ -449,9 +461,7 @@ def build_watchdog_sidecar_submission(
             },
         }
     )
-    sidecar_constraints = parent_sub.constraints.model_copy(
-        update={"time_budget": None, "token_budget": None, "cost_budget": None}
-    )
+    sidecar_constraints = clear_local_budget_constraints(parent_sub.constraints)
     return parent_sub.model_copy(
         update={"agent_team": sidecar_team, "constraints": sidecar_constraints}
     )

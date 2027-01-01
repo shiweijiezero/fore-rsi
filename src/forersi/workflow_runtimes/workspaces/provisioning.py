@@ -10,10 +10,10 @@ workspace file enumeration, and deterministic content fingerprinting.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -65,7 +65,6 @@ __all__ = [
     "safe_checkout_entry",
     "safe_regular_checkout_file",
     "same_directory",
-    "settled_trunk_exploration_ids",
 ]
 
 IGNORED_OVERLAY_PARTS = frozenset(
@@ -77,9 +76,6 @@ IGNORED_OVERLAY_PARTS = frozenset(
         ".ruff_cache",
     }
 )
-MAX_FINGERPRINT_FILE_BYTES = 16 * 1024 * 1024
-LARGE_FILE_SAMPLE_BYTES = 64 * 1024
-MAX_FINGERPRINT_FILES = 10_000
 FINGERPRINT_IGNORED_SUFFIXES = (
     ".pyc",
     ".pyo",
@@ -154,16 +150,19 @@ def provision_workspace_checkout_readonly(
     dest_workspace: Path,
     *,
     overwrite_non_empty: bool = False,
+    allow_alternates: bool = False,
 ) -> bool:
     """Materialize a standalone checkout at `dest_workspace` without mutating `source_workspace` or its `.git`.
 
-    Called by `--reference` adoption and read-only `sidecar-checker` verification checkouts.
+    Called by `--reference` adoption (self-contained `allow_alternates=False`) and ephemeral
+    read-only `sidecar-checker` verification checkouts (`allow_alternates=True`).
     """
     return materialize_workspace_checkout(
         source_workspace,
         dest_workspace,
         overwrite_non_empty=overwrite_non_empty,
         standalone_git=True,
+        allow_alternates=allow_alternates,
     )
 
 
@@ -298,6 +297,7 @@ def init_standalone_git_from_fetch(
     target_ref: str = "FETCH_HEAD",
     fallback_fetch_head: bool = False,
     overwrite_non_empty: bool = False,
+    shallow: bool = False,
 ) -> str | None:
     """Initialize a standalone Git repo at `dest`, fetch `refspec` from `source`, and detach onto `target_ref`.
 
@@ -312,12 +312,21 @@ def init_standalone_git_from_fetch(
         run_git(dest, ["config", "core.autocrlf", "false"], timeout=15, check=True)
         if os.name == "nt":
             run_git(dest, ["config", "core.longpaths", "true"], timeout=15, check=True)
-        run_git(
-            dest,
-            ["fetch", "--no-tags", "--quiet", str(source), refspec],
-            timeout=60,
-            check=True,
-        )
+        fetched = False
+        if shallow:
+            shallow_proc = run_git(
+                dest,
+                ["fetch", "--depth=1", "--no-tags", "--quiet", source.resolve().as_uri(), refspec],
+                timeout=60,
+            )
+            fetched = shallow_proc.returncode == 0
+        if not fetched:
+            run_git(
+                dest,
+                ["fetch", "--no-tags", "--quiet", str(source), refspec],
+                timeout=60,
+                check=True,
+            )
         candidate_refs = (
             (target_ref, "FETCH_HEAD")
             if fallback_fetch_head and target_ref != "FETCH_HEAD"
@@ -783,24 +792,6 @@ def is_imported_code_snapshot(pool: ExplorationPool, item: ExplorationItem) -> b
     return resolve_node_snapshot_ref(pool, item.exploration_id) is not None
 
 
-def settled_trunk_exploration_ids(
-    pool: ExplorationPool,
-    items_by_id: Mapping[str, ExplorationItem],
-) -> set[str]:
-    """Return baseline `#0`, `mature` and `reference` nodes, and imported `--reference` code snapshots."""
-    return {
-        exploration_id
-        for exploration_id, existing_item in items_by_id.items()
-        if exploration_id == BASELINE_ID
-        or existing_item.status in ("mature", "reference")
-        or (
-            existing_item.status == "retired"
-            and not existing_item.cleanup_pending
-            and is_imported_code_snapshot(pool, existing_item)
-        )
-    }
-
-
 def is_populated_checkout_directory(raw_path: str | Path | None) -> bool:
     """Return True if `raw_path` is a non-symlink directory containing at least one non-`.git` entry."""
     if not raw_path:
@@ -985,20 +976,151 @@ def list_non_ignored_workspace_files(
 
 
 def compute_workspace_fingerprint(checkout: Path) -> str | None:
-    """Return a deterministic content fingerprint for `checkout` (`git:<head>[+<sha>]` or `tree:<sha>`).
+    """Return the native Git tree OID (`git-tree:<oid>`) for `checkout` without mutating it.
 
-    Called via `asyncio.to_thread` from Explorer, Experimenter, and Checker boundaries to
-    verify that a delivered checkout matches its submitted or measured code state while ignoring
-    compiled/cache artifacts and `.gitignore`d outputs.
+    For Git checkouts, copies the live index into a temporary `GIT_INDEX_FILE` with an isolated
+    `GIT_OBJECT_DIRECTORY` (and read-only `GIT_ALTERNATE_OBJECT_DIRECTORIES`), stages tracked
+    updates (`git add -u`) plus non-ignored untracked files (`git ls-files --others --exclude-standard -z`
+    filtered by `is_ignored_fingerprint_rel_path`), and runs `git write-tree` — zero source repo
+    mutation, zero dangling objects, and exact parity with `commit_workspace_snapshot_ref`.
+    For plain non-Git directories, runs the same native `git write-tree` against a temporary bare
+    `GIT_DIR` with `GIT_WORK_TREE=checkout`, never touching the source directory.
     """
     if checkout.is_symlink() or not checkout.is_dir():
         return None
     resolved = checkout.resolve()
-    if (resolved / ".git").exists():
-        head_rev = resolve_git_head(resolved)
-        if head_rev is not None:
-            return compute_git_workspace_fingerprint(resolved, head_rev)
-    return compute_tree_workspace_fingerprint(resolved)
+    base_env = clean_git_subprocess_env()
+    try:
+        if (resolved / ".git").exists():
+            return _compute_git_tree_oid(resolved, base_env=base_env)
+        return _compute_non_git_tree_oid(resolved, base_env=base_env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _compute_git_tree_oid(resolved: Path, *, base_env: Mapping[str, str]) -> str | None:
+    """Compute `git-tree:<oid>` over tracked, staged, and non-ignored untracked files read-only."""
+    common_dir = resolve_git_common_dir(resolved)
+    index_proc = run_git(resolved, ["rev-parse", "--git-path", "index"], env=base_env, timeout=15)
+    raw_index = index_proc.stdout.strip() if index_proc.returncode == 0 else ""
+    source_index = (
+        (Path(raw_index) if Path(raw_index).is_absolute() else (resolved / raw_index)).resolve()
+        if raw_index
+        else None
+    )
+    untracked_proc = run_git(
+        resolved,
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+        env=base_env,
+        timeout=30,
+        check=True,
+        binary=True,
+    )
+    untracked_paths: list[str] = []
+    for raw_entry in untracked_proc.stdout.split(b"\x00"):
+        if not raw_entry:
+            continue
+        decoded = raw_entry.decode("utf-8", errors="surrogateescape")
+        if decoded.endswith("/"):
+            continue
+        rel_posix = Path(decoded).as_posix()
+        if is_ignored_fingerprint_rel_path(rel_posix, untracked=True):
+            continue
+        entry = safe_checkout_entry(resolved, rel_posix)
+        if entry is not None and (entry.is_file() or entry.is_symlink()):
+            untracked_paths.append(rel_posix)
+
+    with tempfile.TemporaryDirectory(prefix="forersi-git-tree-") as temp_dir:
+        temp_root = Path(temp_dir)
+        temp_index = temp_root / "index"
+        temp_objects = temp_root / "objects"
+        temp_objects.mkdir(mode=0o700, exist_ok=True)
+        index_env = {
+            **base_env,
+            "GIT_INDEX_FILE": str(temp_index),
+            "GIT_OBJECT_DIRECTORY": str(temp_objects),
+        }
+        if common_dir is not None:
+            index_env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str((common_dir / "objects").resolve())
+        if source_index is not None and source_index.is_file():
+            shutil.copy2(source_index, temp_index)
+        else:
+            head_rev = resolve_git_head(resolved)
+            if head_rev is not None:
+                run_git(resolved, ["read-tree", head_rev], env=index_env, timeout=30, check=True)
+            else:
+                run_git(resolved, ["read-tree", "--empty"], env=index_env, timeout=15, check=True)
+        run_git(
+            resolved,
+            ["add", "-u"],
+            git_flags=("-c", "core.autocrlf=false"),
+            env=index_env,
+            timeout=60,
+            check=True,
+        )
+        if untracked_paths:
+            encoded_paths = b"\x00".join(
+                rel_path.encode("utf-8", errors="surrogateescape") for rel_path in untracked_paths
+            )
+            run_git(
+                resolved,
+                ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                git_flags=("-c", "core.autocrlf=false", "--literal-pathspecs"),
+                input_bytes=encoded_paths,
+                env=index_env,
+                timeout=60,
+                check=True,
+                binary=True,
+            )
+        tree_proc = run_git(resolved, ["write-tree"], env=index_env, timeout=30, check=True)
+        tree_oid = tree_proc.stdout.strip()
+        return f"git-tree:{tree_oid}" if tree_oid else None
+
+
+def _compute_non_git_tree_oid(resolved: Path, *, base_env: Mapping[str, str]) -> str | None:
+    """Compute `git-tree:<oid>` for a plain non-Git directory using a temporary bare Git repo."""
+    rel_paths = list_non_ignored_workspace_files(
+        resolved,
+        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+        use_git_ls_files=False,
+        skip_egg_info=True,
+    )
+    with tempfile.TemporaryDirectory(prefix="forersi-git-tree-") as temp_dir:
+        temp_root = Path(temp_dir)
+        bare_git_dir = temp_root / "repo.git"
+        run_git(
+            None,
+            ["init", "--bare", "--quiet", str(bare_git_dir)],
+            env=base_env,
+            timeout=15,
+            check=True,
+        )
+        tree_env = {
+            **base_env,
+            "GIT_DIR": str(bare_git_dir),
+            "GIT_WORK_TREE": str(resolved),
+            "GIT_INDEX_FILE": str(temp_root / "index"),
+        }
+        if rel_paths:
+            encoded_paths = b"\x00".join(
+                rel_path.encode("utf-8", errors="surrogateescape") for rel_path in rel_paths
+            )
+            run_git(
+                resolved,
+                ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                git_flags=("-c", "core.autocrlf=false", "--literal-pathspecs"),
+                input_bytes=encoded_paths,
+                env=tree_env,
+                timeout=60,
+                check=True,
+                binary=True,
+            )
+        else:
+            run_git(resolved, ["read-tree", "--empty"], env=tree_env, timeout=15, check=True)
+        tree_proc = run_git(resolved, ["write-tree"], env=tree_env, timeout=30, check=True)
+        tree_oid = tree_proc.stdout.strip()
+        return f"git-tree:{tree_oid}" if tree_oid else None
 
 
 def is_ignored_fingerprint_rel_path(rel_str: str, *, untracked: bool = True) -> bool:
@@ -1022,18 +1144,51 @@ def is_ignored_fingerprint_rel_path(rel_str: str, *, untracked: bool = True) -> 
 # ------------------------------------------------------------------
 
 
+def _try_cow_copy_tree(src: Path, dest: Path) -> bool:
+    """Attempt an OS copy-on-write directory clone (`cp -cR` on macOS APFS, `cp -a --reflink=always` on Linux)."""
+    if sys.platform == "darwin":
+        cmd = ["cp", "-cR", str(src), str(dest)]
+    elif sys.platform.startswith("linux"):
+        cmd = ["cp", "-a", "--reflink=always", str(src), str(dest)]
+    else:
+        return False
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        remove_directory_tree(dest, ignore_errors=True)
+        return False
+    if proc.returncode != 0:
+        remove_directory_tree(dest, ignore_errors=True)
+        return False
+    for ignored_name in IGNORED_OVERLAY_PARTS:
+        ignored_path = dest / ignored_name
+        if ignored_path.is_symlink() or ignored_path.is_file():
+            ignored_path.unlink(missing_ok=True)
+        elif ignored_path.is_dir():
+            remove_directory_tree(ignored_path, ignore_errors=True)
+    return True
+
+
 def materialize_workspace_checkout(
     source_workspace: Path,
     dest_workspace: Path,
     *,
     overwrite_non_empty: bool,
     standalone_git: bool,
+    allow_alternates: bool = False,
 ) -> bool:
     """Provision a native Git worktree or standalone Git checkout at `dest_workspace`.
 
-    When `source_workspace` is a plain non-Git directory, copies its tree (preserving lightweight
-    symlinks for external datasets/read-only directories) into `dest_workspace` and initializes a
-    clean native Git repository at `dest_workspace` without mutating `source_workspace`.
+    When `source_workspace` is a plain non-Git directory, copies its tree via OS CoW clone when
+    supported (falling back to `shutil.copytree` preserving symlinks) into `dest_workspace` and
+    initializes a clean native Git repository at `dest_workspace` without mutating `source_workspace`.
     """
     if (
         not source_workspace.is_dir()
@@ -1052,10 +1207,10 @@ def materialize_workspace_checkout(
             return False
 
     if (src / ".git").exists():
-        git_cloner = (
-            clone_standalone_git_with_overlay if standalone_git else clone_git_worktree_with_overlay
-        )
-        if git_cloner(src, dest):
+        if standalone_git:
+            if clone_standalone_git_with_overlay(src, dest, allow_alternates=allow_alternates):
+                return True
+        elif clone_git_worktree_with_overlay(src, dest):
             return True
 
     if dest.exists():
@@ -1126,11 +1281,63 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
         return False
 
 
-def clone_standalone_git_with_overlay(src: Path, dest: Path) -> bool:
-    """Clone `src` into a standalone Git repo at `dest` via read-only `git fetch`, replaying dirty files."""
-    if resolve_git_head(src) is None:
+def _init_standalone_git_with_alternates(dest: Path, src: Path, head_rev: str) -> bool:
+    """Fast-path ephemeral read-only Git checkout sharing `src`'s object store via `alternates`."""
+    common_dir = resolve_git_common_dir(src)
+    if common_dir is None:
         return False
-    if init_standalone_git_from_fetch(dest, src, "HEAD", overwrite_non_empty=True) is None:
+    objects_dir = (common_dir / "objects").resolve()
+    if not objects_dir.is_dir():
+        return False
+    objects_line = objects_dir.as_posix()
+    if "\n" in objects_line or "\r" in objects_line or objects_line.startswith(("#", '"')):
+        return False
+    if not prepare_clean_destination(dest, overwrite_non_empty=True):
+        return False
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        run_git(dest, ["init", "--quiet"], timeout=30, check=True)
+        run_git(dest, ["config", "core.autocrlf", "false"], timeout=15, check=True)
+        alternates = dest / ".git" / "objects" / "info" / "alternates"
+        alternates.parent.mkdir(parents=True, exist_ok=True)
+        write_private_text(alternates, f"{objects_line}\n", newline="\n")
+        run_git(
+            dest,
+            ["checkout", "--detach", "--force", "-q", head_rev],
+            timeout=60,
+            check=True,
+        )
+        return True
+    except (OSError, subprocess.SubprocessError):
+        remove_directory_tree(dest, ignore_errors=True)
+        return False
+
+
+def clone_standalone_git_with_overlay(
+    src: Path,
+    dest: Path,
+    *,
+    allow_alternates: bool = False,
+) -> bool:
+    """Clone `src` into a standalone Git repo at `dest` via shallow fetch (or alternates when opted in), replaying dirty files."""
+    head_rev = resolve_git_head(src)
+    if head_rev is None:
+        return False
+    initialized = (
+        _init_standalone_git_with_alternates(dest, src, head_rev) if allow_alternates else False
+    )
+    if not initialized:
+        initialized = (
+            init_standalone_git_from_fetch(
+                dest,
+                src,
+                "HEAD",
+                overwrite_non_empty=True,
+                shallow=True,
+            )
+            is not None
+        )
+    if not initialized:
         return False
     try:
         copy_git_dirty_overlay(src, dest)
@@ -1206,115 +1413,3 @@ def has_nested_git_marker(root: Path) -> bool:
                 return True
             dirnames[:] = [d for d in dirnames if d not in skip_dirs]
     return False
-
-
-def compute_git_workspace_fingerprint(resolved: Path, head_rev: str) -> str | None:
-    """Combine native Git `HEAD` OID with a digest of non-ignored dirty/untracked paths (zero `.git/objects` bloat)."""
-    try:
-        status_proc = run_git(
-            resolved,
-            ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-            timeout=30,
-            check=True,
-            binary=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-    dirty_paths: set[str] = set()
-    tokens = status_proc.stdout.split(b"\x00")
-    idx = 0
-    while idx < len(tokens):
-        entry = tokens[idx]
-        idx += 1
-        if len(entry) < 4:
-            continue
-        xy = entry[:2].decode("ascii", errors="replace")
-        is_untracked = xy == "??"
-        rel_posix = Path(entry[3:].decode("utf-8", errors="surrogateescape")).as_posix()
-        if not is_ignored_fingerprint_rel_path(rel_posix, untracked=is_untracked):
-            dirty_paths.add(rel_posix)
-        if ("R" in xy or "C" in xy) and idx < len(tokens):
-            orig_posix = Path(tokens[idx].decode("utf-8", errors="surrogateescape")).as_posix()
-            idx += 1
-            if not is_ignored_fingerprint_rel_path(orig_posix, untracked=False):
-                dirty_paths.add(orig_posix)
-
-    if not dirty_paths:
-        return f"git:{head_rev[:12]}"
-    if len(dirty_paths) > MAX_FINGERPRINT_FILES:
-        logger.warning(
-            "Workspace fingerprint skipped for {}: {} dirty/untracked files exceed MAX_FINGERPRINT_FILES ({}); "
-            "add generated outputs or caches to `.gitignore`.",
-            resolved,
-            len(dirty_paths),
-            MAX_FINGERPRINT_FILES,
-        )
-        return None
-    digest = _digest_workspace_paths(resolved, sorted(dirty_paths), seed=head_rev.encode("ascii"))
-    return f"git:{head_rev[:12]}+{digest[:16]}"
-
-
-def compute_tree_workspace_fingerprint(resolved: Path) -> str | None:
-    """Digest non-ignored regular files under a non-Git workspace directory `resolved`."""
-    rel_paths = list_non_ignored_workspace_files(
-        resolved,
-        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
-        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
-        max_files=MAX_FINGERPRINT_FILES + 1,
-        use_git_ls_files=False,
-        skip_egg_info=True,
-    )
-    if len(rel_paths) > MAX_FINGERPRINT_FILES:
-        logger.warning(
-            "Workspace fingerprint skipped for {}: more than MAX_FINGERPRINT_FILES ({}) files found.",
-            resolved,
-            MAX_FINGERPRINT_FILES,
-        )
-        return None
-    return f"tree:{_digest_workspace_paths(resolved, rel_paths)[:16]}"
-
-
-def _digest_workspace_paths(
-    root: Path,
-    rel_paths: Sequence[str],
-    *,
-    seed: bytes = b"",
-) -> str:
-    """Compute a deterministic SHA-256 digest over `rel_paths` using C-accelerated `hashlib.file_digest`."""
-    hasher = hashlib.sha256(seed)
-    if seed:
-        hasher.update(b"\x00")
-    for rel_posix in rel_paths:
-        hasher.update(rel_posix.encode("utf-8", errors="surrogateescape"))
-        hasher.update(b"\x00")
-        entry = safe_checkout_entry(root, rel_posix)
-        if entry is None or (not entry.exists() and not entry.is_symlink()):
-            hasher.update(b"D\x00")
-            continue
-        if entry.is_symlink():
-            hasher.update(b"L\x00")
-            with suppress(OSError):
-                hasher.update(os.readlink(entry).encode("utf-8", errors="surrogateescape"))
-            hasher.update(b"\x00")
-            continue
-        if not entry.is_file():
-            hasher.update(b"O\x00")
-            continue
-        try:
-            st = entry.stat()
-            executable = b"1" if (os.name != "nt" and bool(st.st_mode & 0o111)) else b"0"
-            with entry.open("rb") as stream:
-                if st.st_size > MAX_FINGERPRINT_FILE_BYTES:
-                    hasher.update(b"B" + executable + f":{st.st_size}\x00".encode("ascii"))
-                    hasher.update(stream.read(LARGE_FILE_SAMPLE_BYTES))
-                    hasher.update(b"\x00")
-                    stream.seek(-LARGE_FILE_SAMPLE_BYTES, os.SEEK_END)
-                    hasher.update(stream.read(LARGE_FILE_SAMPLE_BYTES))
-                else:
-                    hasher.update(b"F" + executable + b"\x00")
-                    hashlib.file_digest(stream, lambda: hasher)
-            hasher.update(b"\x00")
-        except OSError:
-            hasher.update(b"E\x00")
-    return hasher.hexdigest()

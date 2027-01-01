@@ -84,7 +84,12 @@ from forersi.utils.terminal import (
     subscribe_terminal_events,
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, TASK_STOP_FILENAME
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    TASK_DIR_NAME,
+    TASK_STOP_FILENAME,
+    TASK_STOP_LOCK_FILENAME,
+    read_task_stop,
+)
 from forersi.workflow_runtimes.handoffs.roster import resolve_external_session_member_roster
 from forersi.workflow_runtimes.monitoring.budget_pacing import operator_pause_state_path
 from forersi.workflow_runtimes.types import WorkflowState
@@ -486,8 +491,15 @@ class RemoteSessionMirror:
                     operator_pause_state_path(op_root).unlink(missing_ok=True)
                 changed_paths.add(rel)
             elif target.is_file():
-                with suppress(OSError):
-                    target.unlink(missing_ok=True)
+                if _mirrored_task_filename(local_rel) == TASK_STOP_FILENAME:
+                    with (
+                        suppress(OSError, TimeoutError),
+                        exclusive_file_lock(target.with_name(TASK_STOP_LOCK_FILENAME)),
+                    ):
+                        target.unlink(missing_ok=True)
+                else:
+                    with suppress(OSError):
+                        target.unlink(missing_ok=True)
                 changed_paths.add(rel)
 
         for rel, blob in staged_updates.items():
@@ -540,6 +552,10 @@ class RemoteSessionMirror:
                     else:
                         write_private_bytes(target, raw_bytes)
                         self._mirrored_append_offsets[rel] = len(raw_bytes)
+                elif task_fname == TASK_STOP_FILENAME:
+                    with exclusive_file_lock(target.with_name(TASK_STOP_LOCK_FILENAME)):
+                        write_private_bytes(target, raw_bytes)
+                    self._mirrored_append_offsets[rel] = len(raw_bytes)
                 else:
                     write_private_bytes(target, raw_bytes)
                     self._mirrored_append_offsets[rel] = len(raw_bytes)
@@ -719,16 +735,26 @@ class RemoteSessionMirror:
             stop_key = (
                 f"{prefix}{WorkflowConfig.RUNTIME_DIR_NAME}/{TASK_DIR_NAME}/{TASK_STOP_FILENAME}"
             )
-            if stop_key in self.synced_task_files and not (task_dir / TASK_STOP_FILENAME).is_file():
-                stop_summary = self.synced_task_files[stop_key]
-                clear_cmd: dict[str, object] = {"cmd": "clear_task_stop", "subworkflow": scope}
-                if stop_summary is not None:
-                    clear_cmd["cause"], clear_cmd["revision_number"] = stop_summary
+            if stop_key in self.synced_task_files:
+                local_stop_present = True
+                try:
+                    local_stop_present = read_task_stop(target_root) is not None
+                except (OSError, ValueError, TimeoutError):
+                    local_stop_present = (task_dir / TASK_STOP_FILENAME).is_file()
+                if not local_stop_present:
+                    stop_summary = self.synced_task_files[stop_key]
+                    clear_cmd: dict[str, object] = {"cmd": "clear_task_stop", "subworkflow": scope}
+                    if stop_summary is not None:
+                        clear_cmd["cause"], clear_cmd["revision_number"] = stop_summary
 
-                def _commit_clear_stop(key: str = stop_key) -> None:
-                    self.synced_task_files.pop(key, None)
+                    def _commit_clear_stop(
+                        key: str = stop_key,
+                        expected_summary: tuple[str, int] | None = stop_summary,
+                    ) -> None:
+                        if self.synced_task_files.get(key) == expected_summary:
+                            self.synced_task_files.pop(key, None)
 
-                commands.append((clear_cmd, _commit_clear_stop))
+                    commands.append((clear_cmd, _commit_clear_stop))
 
             cur_prefs = _read_local_workflow_preferences(target_root)
             prev_prefs = self.synced_preferences.get(scope)
@@ -1970,6 +1996,8 @@ def _read_local_workflow_preferences(
                 else None
             )
     return (harness, entry_model)
+
+
 def _operator_intent_scope_for_rel(relative_string: str) -> str | None:
     """Return workflow scope for a mirrored `operator_intent.md` key, or `None` for other files."""
     if relative_string == "operator_intent.md":

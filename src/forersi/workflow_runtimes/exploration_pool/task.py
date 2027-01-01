@@ -18,10 +18,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from subprocess import CalledProcessError
 from time import monotonic, time
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt, model_validator
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.usage.pricing import (
@@ -59,6 +59,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     ReferenceLandmarkKind,
     TaskBudgets,
     TaskStop,
+    clear_task_stop,
     compute_cost_budget_remaining,
     merge_harness_budget_spec,
     normalize_budget_harness_key,
@@ -68,6 +69,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_task_stop,
     resolve_exploration_cadence_policy,
     write_discovered_landmarks,
+    write_task_stop,
 )
 from forersi.workflow_runtimes.types import RequiredText
 
@@ -127,28 +129,40 @@ class ActiveClockWindow:
     wall_end: float
 
 
+_LOW_LEVEL_CONSTRAINT_SCHEMA_KEYS: tuple[str, ...] = (
+    "max_inflight_syntheses",
+    "min_non_merge_nodes_between_syntheses",
+    "max_concurrent_direction_selections",
+    "knowledge_curation_interval",
+    "watchdog_reflection_interval",
+    "checker_spot_check_interval_seconds",
+    "work_checkin_interval_seconds",
+)
+
+
+def _prune_low_level_constraint_schema(schema: dict[str, Any]) -> None:
+    """Keep internal cadence knobs out of LLM MCP schemas while preserving disk/TUI validation."""
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        for key in _LOW_LEVEL_CONSTRAINT_SCHEMA_KEYS:
+            properties.pop(key, None)
+
+
 class ExperimentResources(BaseModel):
     """Total measurement budget and independently assignable resource units shared by Experimenters."""
 
     model_config = ConfigDict(extra="allow", strict=True)
     units: dict[RequiredText, RequiredText] = Field(
         default_factory=dict,
-        description=(
-            "Map each independently assignable evaluation unit to a concise, objective physical or "
-            "logical topology description (host, device SKU/slot IDs, CPU/RAM limits, or concurrency "
-            "permit scope), using one stable ID per unit across the team. Derive units from authorized "
-            "capacity rather than team size, and never embed transient exploration node IDs, current "
-            "frontier scores, or live run statuses that go stale as the session advances. If no "
-            "independent units are known, the team shares one exclusive allocation."
-        ),
+        description="Stable unit ID -> hardware/concurrency topology (omit transient scores or node IDs).",
     )
 
 
 class Resource(BaseModel):
-    """Declared resource budgets for deployment and the complete experiment set."""
+    """Declared resource budgets for deployment and experiments."""
 
-    deployment_resources: dict[str, object]
-    experiment_resources: ExperimentResources
+    deployment_resources: dict[str, object] = Field(default_factory=dict)
+    experiment_resources: ExperimentResources = Field(default_factory=ExperimentResources)
 
 
 class HarnessBudget(BaseModel):
@@ -158,96 +172,64 @@ class HarnessBudget(BaseModel):
 
     token_budget: PositiveInt | None = Field(
         default=None,
-        description="Optional cumulative token limit for this harness; hitting it fails over to remaining healthy harnesses.",
+        description="Cumulative token cap for this harness.",
     )
     cost_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(
         default=None,
-        description="Optional cumulative USD limit for this harness; hitting it fails over to remaining healthy harnesses.",
+        description="Cumulative USD cap for this harness.",
     )
 
 
 class TaskConstraints(BaseModel):
     """Task constraints, resource budgets, whole-task stop conditions, and time/token/cost budgets."""
 
-    common_constraints: dict[str, object]
-    resources: Resource
+    model_config = ConfigDict(json_schema_extra=_prune_low_level_constraint_schema)
+
+    common_constraints: dict[str, object] = Field(default_factory=dict)
+    resources: Resource = Field(default_factory=Resource)
     stop_conditions: list[RequiredText] = Field(
-        description=(
-            "User-declared conditions that end the whole task once confirmed with evidence. "
-            "Do not include branch-local finish criteria or time, token, or cost budgets."
-        )
+        default_factory=list,
+        description="Whole-task stop conditions (exclude branch-local goals or time/token/cost caps).",
     )
     time_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(
         default=None,
-        description=(
-            "Total elapsed seconds from the first accepted task. Revisions do not restart the clock. "
-            "Use null for no deadline."
-        ),
+        description="Total active runtime limit in seconds (null for none).",
     )
     token_budget: PositiveInt | None = Field(
         default=None,
-        description=(
-            "Maximum cumulative LLM tokens (input + output across all roles, deduplicated across forks) "
-            "for the entire session. Revisions do not reset prior usage. Use null for no token limit."
-        ),
+        description="Cumulative session token cap across all roles (null for none).",
     )
     cost_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(
         default=None,
-        description=(
-            "Maximum cumulative estimated LLM cost in USD across all roles for the entire session "
-            "(use 80.0 as the default single-session USD budget when the user did not specify a "
-            "different figure and active models are priced; use null when models are unpriced or "
-            "the user requested no USD cap). Revisions do not reset prior spend."
-        ),
+        description="Cumulative session USD cap across all roles (default 80.0 on priced models; null for none).",
     )
     harness_budgets: dict[RequiredText, HarnessBudget] = Field(
         default_factory=dict,
-        description=(
-            "Optional per-harness token/cost caps keyed by harness name "
-            "('agy' / 'antigravity', 'codex', 'claude', 'pi')."
-        ),
+        description="Per-harness token/cost caps keyed by 'agy', 'codex', 'claude', or 'pi'.",
     )
     max_inflight_syntheses: Annotated[int, Field(strict=True, ge=0)] = Field(
         default=DEFAULT_MAX_INFLIGHT_SYNTHESES,
-        description=(
-            "Maximum concurrent in-flight multi-parent synthesis nodes across the exploration tree "
-            "(defaults to `2`; set to `0` to temporarily pause multi-parent merges while concentrating "
-            "slots on single-anchor structural breakthroughs, or raise to `3`-`4` when multiple "
-            "orthogonal `mature` wins land together or during a final synthesis sprint)."
-        ),
     )
     min_non_merge_nodes_between_syntheses: Annotated[int, Field(strict=True, ge=0)] = Field(
         default=DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
-        description=(
-            "Minimum non-merge exploration nodes required between consecutive multi-parent synthesis "
-            "nodes (defaults to `3`, i.e., `> 2` non-merge nodes; lower to `0` or `1` when banking "
-            "orthogonal breakthroughs rapidly, or raise after a trunk merge to keep fresh mechanism "
-            "injection ahead of patchwork re-merging)."
-        ),
     )
     knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] | None = Field(
         default=None,
-        description=(
-            "Optional live knowledge curation setting for `sidecar-knowledge-live`. Omit (`null`) "
-            "for the default 3-way semantic wakes (`#0` opening pioneer, direct messages, and calm "
-            "periodic digests), or set to `0` only when the user explicitly requests disabling "
-            "automatic live knowledge curation."
-        ),
     )
     checker_spot_check_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
         default=DEFAULT_CHECKER_SPOT_CHECK_INTERVAL_SECONDS,
-        description=(
-            "Active node work seconds between independent cross-family `Checker` mid-flight "
-            "spot-checks (defaults to `1800` = 30m; set to `0` to disable)."
-        ),
     )
-    work_checkin_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
-        default=DEFAULT_CHECKER_SPOT_CHECK_INTERVAL_SECONDS,
-        description=(
-            "Legacy alias for `checker_spot_check_interval_seconds` retained for saved revisions "
-            "(defaults to `1800` = 30m; set to `0` to disable)."
-        ),
-    )
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_spot_check_alias(cls, data: object) -> object:
+        """Fold retired `work_checkin_interval_seconds` into `checker_spot_check_interval_seconds` once."""
+        if not isinstance(data, Mapping) or "work_checkin_interval_seconds" not in data:
+            return data
+        updated = dict(data)
+        legacy_val = updated.pop("work_checkin_interval_seconds")
+        if "checker_spot_check_interval_seconds" not in updated and legacy_val is not None:
+            updated["checker_spot_check_interval_seconds"] = legacy_val
+        return updated
 
     def normalized_harness_budgets(self) -> dict[str, HarnessBudgetSpec]:
         """Return `{canonical_harness: HarnessBudgetSpec}`, conservatively merging colliding aliases."""
@@ -267,26 +249,18 @@ class TaskConstraints(BaseModel):
 
 
 class AgentTeam(BaseModel):
-    """Role model/quota allocations, auto-compaction trigger policy, Watchdog cadence, and team guidance."""
+    """Role model/quota allocations and team guidance."""
 
-    roles: dict[RequiredText, list[AgentAllocation]]
+    roles: dict[RequiredText, list[AgentAllocation]] = Field(default_factory=dict)
     auto_compact_tokens: Annotated[int, Field(strict=True, ge=100_000)] | None = Field(
         default=None,
-        description=(
-            "Context-usage token threshold at which earlier conversation history begins "
-            "auto-compacting per team member (defaults to 512000 when omitted or null; models "
-            "with smaller physical windows compact near their own physical limit)."
-        ),
+        description="Context-usage compaction threshold in tokens (default 512000).",
     )
     watchdog_interval_seconds: PositiveInt | None = Field(
         default=DEFAULT_WATCHDOG_INTERVAL_SECONDS,
-        description=(
-            "Default patrol interval in seconds when Watchdog omits `next_check_after_seconds` "
-            "(defaults to 1800, or `min(1800, max(60, int(time_budget / 3)))` when `time_budget` "
-            "is set; set null when Watchdog is disabled with quota 0)."
-        ),
+        description="Baseline Watchdog check-in interval in seconds (omit for default pacing).",
     )
-    team_comments: list[str]
+    team_comments: list[str] = Field(default_factory=list)
 
     @property
     def effective_auto_compact_tokens(self) -> int:
@@ -299,46 +273,26 @@ class AgentTeam(BaseModel):
 
 
 class ReferenceBenchmark(BaseModel):
-    """External reference system, competing baseline, leaderboard target, or theoretical bound."""
+    """External reference baseline, leaderboard target, or theoretical bound."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     condition: RequiredText = Field(
-        default="default",
-        description="Evaluation condition matching `ExperimentMetricResult.condition` (e.g., 'kaggle_full', 'c16').",
+        default="default", description="Evaluation condition matching `#0`."
     )
-    metric: RequiredText = Field(
-        description="Metric name matching `ExperimentMetricResult.metric` (e.g., 'overall_score', 'throughput')."
-    )
-    label: RequiredText = Field(
-        description="Concise display label for the external system or landmark (e.g., 'vLLM', 'o1-0912', '1st Place')."
-    )
-    value: FiniteFloat = Field(
-        description="Published or measured external reference value in the same unit as `#0` (never a stop cap)."
-    )
-    unit: str = Field(
-        default="",
-        description="Optional measurement unit matching `ExperimentMetricResult.unit`.",
-    )
-    direction: MetricDirection | None = Field(
-        default=None,
-        description="Optional optimization direction ('higher' or 'lower') when known.",
-    )
+    metric: RequiredText = Field(description="Metric name matching `#0`.")
+    label: RequiredText = Field(description="Short system or landmark label.")
+    value: FiniteFloat = Field(description="External value in `#0`'s unit (never a stop cap).")
+    unit: str = Field(default="", description="Optional measurement unit.")
+    direction: MetricDirection | None = Field(default=None, description="'higher' or 'lower'.")
     kind: ReferenceLandmarkKind = Field(
         default="leaderboard_target",
-        description=(
-            "Reference anchor tier: 'oss_floor' (reproducible or adaptable open-source baseline), "
-            "'official_reference' (official starter or golden reference), 'leaderboard_target' "
-            "(external record, SOTA, or delivery target), or 'theoretical_bound' (physical/math bound)."
-        ),
+        description="'oss_floor', 'official_reference', 'leaderboard_target', or 'theoretical_bound'.",
     )
-    source_ref: str = Field(
-        default="",
-        description="Optional primary source path, cloned repo directory (e.g. 'research/repos/...'), or citation.",
-    )
+    source_ref: str = Field(default="", description="Primary source URL, repo path, or citation.")
     reproducible_in_env: bool | None = Field(
         default=None,
-        description="Whether this anchor is directly reproducible or adaptable in the current session environment.",
+        description="Whether directly reproducible in this environment.",
     )
 
 
@@ -349,27 +303,21 @@ class TaskSubmission(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     goal: RequiredText = Field(description="What the task should achieve.")
-    constraints: TaskConstraints
-    agent_team: AgentTeam
+    constraints: TaskConstraints = Field(default_factory=TaskConstraints)
+    agent_team: AgentTeam = Field(default_factory=AgentTeam)
     environment_variables: dict[RequiredText, str] = Field(
-        description="Environment variable names and values required by the task."
+        default_factory=dict,
+        description="Required environment variable names and values.",
     )
     reference_benchmarks: list[ReferenceBenchmark] = Field(
         default_factory=list,
-        description=(
-            "Optional external reference systems, competing baselines, or leaderboard landmarks "
-            "plotted on progress charts for comparison context (never treated as a stop cap)."
-        ),
+        description="External reference systems or landmarks for chart context (never a stop cap).",
     )
     extra_knowledge: list[str] = Field(
         default_factory=list,
-        description=(
-            "Optional additional knowledge package names, `<pkg>/<category>` subtopic slices, "
-            "or paths from `local/knowledge/`, `knowledge/`, or `~/.config/forersi/knowledge/` "
-            "to snapshot and mount dynamically onto the session."
-        ),
+        description="Additional knowledge packages, `<pkg>/<category>` slices, or paths to mount.",
     )
-    task_comments: list[str]
+    task_comments: list[str] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -796,9 +744,8 @@ class Task:
             loaded = TaskRevision(next_num, path, submission)
             self.task_revisions.append(loaded)
             next_num += 1
-        stop_cleared = (
-            self.recorded_stop is not None and not (self.directory / TASK_STOP_FILENAME).is_file()
-        )
+        disk_stop = read_task_stop(self.session_directory)
+        stop_cleared = self.recorded_stop is not None and disk_stop is None
         if stop_cleared:
             self.recorded_stop = None
         if loaded is None:
@@ -907,7 +854,7 @@ class Task:
     def clear_stop(self) -> None:
         """Clear a latched `TaskStop` and remove `runtime/task/stop.json` when resuming with an updated task."""
         self.recorded_stop = None
-        (self.directory / TASK_STOP_FILENAME).unlink(missing_ok=True)
+        clear_task_stop(self.session_directory)
 
     # ------------------------------------------------------------------
     # Current revision and deadline/stop inspection properties
@@ -1186,9 +1133,7 @@ class Task:
         self.notify_observers()
         if not self.session_directory.is_dir():
             return
-        write_private_text(
-            self.directory / TASK_STOP_FILENAME, json.dumps(asdict(stop), indent=2) + "\n"
-        )
+        write_task_stop(self.session_directory, stop)
 
     def notify_observers(self) -> None:
         """Signal all coroutines awaiting `self.changed` and replace the event for future transitions."""

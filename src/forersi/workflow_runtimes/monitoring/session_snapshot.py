@@ -47,6 +47,7 @@ from forersi.workflow_runtimes.evaluation.metrics import (
 )
 from forersi.workflow_runtimes.evaluation.report import (
     PRIVATE_EVAL_CONTAINER_NAME,
+    read_private_eval_hidden_detail_paths,
     resolve_existing_private_eval_directory,
 )
 from forersi.workflow_runtimes.exploration_pool import (
@@ -817,6 +818,18 @@ def format_session_snapshot(
         lines.append(f"Eval workers directory: `{snapshot.eval_workers_dir}`")
     if include_private_eval and snapshot.private_eval_dir is not None:
         lines.append(f"Private holdout eval directory (restricted): `{snapshot.private_eval_dir}`")
+        node_private_bits: list[str] = []
+        for node in snapshot.nodes[-8:]:
+            if hidden_paths := read_private_eval_hidden_detail_paths(
+                snapshot.session_directory, node.exploration_id
+            ):
+                formatted_hidden = ", ".join(f"`{hp}`" for hp in hidden_paths[:3])
+                more = f" (+{len(hidden_paths) - 3} more)" if len(hidden_paths) > 3 else ""
+                node_private_bits.append(f"#{node.exploration_id}: {formatted_hidden}{more}")
+        if node_private_bits:
+            lines.append(
+                "Private holdout detail files by node (restricted): " + "; ".join(node_private_bits)
+            )
     exploration_map_path = (
         snapshot.session_directory / "explorations" / "exploration_map.md"
     ).resolve()
@@ -911,8 +924,21 @@ def format_session_snapshot(
                     else node.code_workspace_path
                 )
                 ws_clause = f", workspace `{ws}`" if ws else ""
+                priv_clause = ""
+                if (
+                    include_private_eval
+                    and snapshot.private_eval_dir is not None
+                    and (
+                        hidden_paths := read_private_eval_hidden_detail_paths(
+                            snapshot.session_directory, node.exploration_id
+                        )
+                    )
+                ):
+                    priv_clause = ", private details: " + ", ".join(
+                        f"`{hp}`" for hp in hidden_paths
+                    )
                 lines.append(
-                    f"  - `#{node.exploration_id}` {node.name} ({node.status}, from {parents}){ws_clause}"
+                    f"  - `#{node.exploration_id}` {node.name} ({node.status}, from {parents}){ws_clause}{priv_clause}"
                 )
     return "\n".join(lines)
 

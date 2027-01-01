@@ -502,7 +502,7 @@ class ExperimenterDriver:
     ) -> dict[str, object]:
         """Persist pure objective `ExperimentResultRecord` in SQLite and optionally wake Explorer."""
         cid = record.candidate_id.strip().lstrip("#")
-        item = self.workflow.exploration_pool.get(cid, viewer="experimenter")
+        item = self.workflow.exploration_pool.get(cid)
         (self.workflow.exploration_pool.item_directory(cid) / "artifacts").mkdir(
             parents=True, exist_ok=True
         )
@@ -1464,7 +1464,7 @@ class ExperimenterDriver:
                             "summary": rec.summary,
                             "submitted_by": rec.submitted_by,
                         }
-                        for rec in item.results_for_viewer("experimenter")
+                        for rec in item.experiment_results
                     ],
                 }
             )

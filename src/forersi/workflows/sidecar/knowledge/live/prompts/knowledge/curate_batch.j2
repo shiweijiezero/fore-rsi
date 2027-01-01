@@ -14,7 +14,7 @@ Live wiki turn #{{ curation_turn_number }} (woke on {{ (wake_reason | default("p
 {% endif %}- Task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}
 {% if focus_notes %}- Requested focus:
 {% for foc in focus_notes %}  - {{ foc }}
-{% endfor %}{% endif %}{% if active_teammates %}- Active teammates (1-to-1 `send_team_message(scope="member", target=...)` for real leads or shared pitfalls): {{ active_teammates | human_list(code=true) }}
+{% endfor %}{% endif %}{% if active_teammates %}- Active teammates (1-to-1 `send_team_message(target=..., message=...)` for real leads or shared pitfalls): {{ active_teammates | human_list(code=true) }}
 {% endif %}
 Primary evidence coordinates (inspect first before reading author summaries):
 - Transcripts: `{{ transcripts_dir }}` | Session research scratch (already-covered map to push beyond): repos `{{ repos_cache_dir }}`, literature `{{ literature_cache_dir }}`
@@ -27,7 +27,7 @@ Primary evidence coordinates (inspect first before reading author summaries):
    - Repair any disproved or narrowed card first (checking the citing node's verified `Checker` conclusion, raw `artifacts/`, and code firsthand before editing or overriding).
    - Curate newly verified mechanisms and reconcile teammate/`Checker` messages cleanly inside `{{ target_knowledge_dir }}/` per your system prompt.
    - Whenever bottlenecks, consecutive retirements, or unbeaten external landmarks in `reference_landmarks.json` leave headroom, {% if (network_reachability | default("open")) == "open" %}run three-source primary research outside already-covered files into `{{ repos_cache_dir }}` and `{{ literature_cache_dir }}`{% else %}mine local sources and caches while `{{ network_reachability }}`{% endif %} (marking unbenchmarked leads plainly in Sections 5 and 6).
-3. Send a brief one-way 1-to-1 tip via `send_team_message(scope="member", target="<workgroup>/<member>")` only after confirming in `exploration_map.md` or active workspaces that the specific teammate is touching the affected subsystem.
+3. Send a brief one-way 1-to-1 tip via `send_team_message(target="<workgroup>/<member>", message=...)` only after confirming in `exploration_map.md` or active workspaces that the specific teammate is touching the affected subsystem.
 4. Explain what you verified from primary sources and what you changed, then call `{{ tool }}` in this same turn.
 {% if record_claim_lines %}
 Author `record.md` summaries (unverified claims; inspect only after checking primary code and `artifacts/` above):

@@ -61,6 +61,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     has_substantive_saved_member_work,
     list_saved_member_transcript_files,
 )
+from forersi.agent_runtimes.usage.store import MemberUsage
 from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.agent_runtimes.usage.turn_attribution import (
     init_turn_senders_ledger,
@@ -113,6 +114,7 @@ from forersi.workflow_runtimes.state_graph import (
     coalesce_inbox_messages,
     format_bounded_inbox_notes,
     format_direct_speaker_note,
+    send_direct_team_message,
     send_team_message,
     step_model_tool_name,
 )
@@ -308,7 +310,17 @@ class BaseAgent:
         if self.allows_team_messaging and not any(
             tool.__name__ == send_team_message.__name__ for tool in bound_tools
         ):
-            bound_tools.append(register_agent_tool(send_team_message, caller=self))
+            is_oversight_sender = (
+                self.operator_chat_owned
+                or self.role_name == "Coordinator"
+                or self.activity_kind in ("coordinating", "supervising", "oversight")
+            )
+            if is_oversight_sender:
+                bound_tools.append(register_agent_tool(send_team_message, caller=self))
+            else:
+                direct_tool = register_agent_tool(send_direct_team_message, caller=self)
+                direct_tool.__name__ = send_team_message.__name__
+                bound_tools.append(direct_tool)
         if (
             self.enables_knowledge_search
             and self.mounts_session_knowledge
@@ -318,7 +330,11 @@ class BaseAgent:
             from forersi.workflow_runtimes.knowledge.search import search_agent_knowledge
 
             bound_tools.append(register_agent_tool(search_agent_knowledge, caller=self))
-        if not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools):
+        if (
+            self.role_name != "Checker"
+            and agent_config.max_subagents != 0
+            and not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools)
+        ):
             bound_tools.append(register_agent_tool(delegate_subagent, caller=self))
         self.core_tools: tuple[AgentTool, ...] = tuple(bound_tools)
         self.core_observed_tools: tuple[AgentTool, ...] = tuple(
@@ -358,6 +374,7 @@ class BaseAgent:
         self.agent_runtime.on_entry_pane_activated = self.promote_paused_entry_state
         self.agent_runtime.on_compaction_completed = self._on_runtime_compaction_completed
         self.agent_runtime.on_prompt_usage_observed = self._on_runtime_prompt_usage_observed
+        self.agent_runtime.on_seal_discarded_usage = self._seal_discarded_usage_snapshot
         self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
         if not workflow.storage_abandoned:
             init_turn_senders_ledger(
@@ -891,6 +908,7 @@ class BaseAgent:
         max_attempts: int | None = None,
         retry_prompt: str | Callable[[], str | None] | None = None,
         is_step_complete: Callable[[], bool] | None = None,
+        should_abort: Callable[[], bool] | None = None,
         post_turn_check: Callable[[], Awaitable[None]] | None = None,
         turn_timeout_seconds: float | None = None,
     ) -> bool:
@@ -924,6 +942,7 @@ class BaseAgent:
                 limit=limit,
                 retry_prompt=retry_prompt,
                 is_step_complete=is_step_complete,
+                should_abort=should_abort,
                 post_turn_check=post_turn_check,
                 turn_timeout_seconds=turn_timeout_seconds,
             )
@@ -937,6 +956,7 @@ class BaseAgent:
         limit: int = 1,
         retry_prompt: str | Callable[[], str | None] | None = None,
         is_step_complete: Callable[[], bool] | None = None,
+        should_abort: Callable[[], bool] | None = None,
         post_turn_check: Callable[[], Awaitable[None]] | None = None,
         turn_timeout_seconds: float | None = None,
     ) -> bool:
@@ -952,6 +972,7 @@ class BaseAgent:
         started = time.monotonic()
         self.active_step_name = step_label
         self.turn_attempt_generation += 1
+        self.last_unexpected_tool_error = None
         loop_state = _SubmissionLoopState(
             initial_prompt=prompt,
             active_prompt=prompt,
@@ -967,6 +988,8 @@ class BaseAgent:
         try:
             with self.track_step_active_work():
                 while loop_state.status == "not_submitted":
+                    if should_abort is not None and should_abort():
+                        return False
                     loop_state.loop_iterations += 1
                     if loop_state.loop_iterations > self.MAX_SUBMISSION_LOOP_ITERATIONS:
                         raise AgentNonRetryableTurnError(
@@ -987,6 +1010,14 @@ class BaseAgent:
                         loop_state.sent_this_attempt = (
                             loop_state.sent_this_attempt or self._last_attempt_dispatched
                         )
+                        if should_abort is not None and should_abort():
+                            with suppress(OSError, ValueError, sqlite3.Error):
+                                await self.base_workflow.record_member_turn_usage_async(
+                                    self,
+                                    node_ids=self.active_usage_node_ids()
+                                    or self.temporary_bound_node_ids,
+                                )
+                            return False
                         already_completed = await self.handle_submission_turn_error(
                             error,
                             loop_state,
@@ -999,8 +1030,7 @@ class BaseAgent:
                     loop_state.transient_failures = 0
                     loop_state.sent_this_attempt = False
                     with suppress(OSError, ValueError, sqlite3.Error):
-                        await asyncio.to_thread(
-                            self.base_workflow.record_member_turn_usage,
+                        await self.base_workflow.record_member_turn_usage_async(
                             self,
                             node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                         )
@@ -1016,6 +1046,12 @@ class BaseAgent:
                         attempt_elapsed=time.monotonic() - attempt_started,
                         total_elapsed=time.monotonic() - started,
                     )
+                    if (
+                        loop_state.status != "submitted"
+                        and should_abort is not None
+                        and should_abort()
+                    ):
+                        return False
                     if loop_state.status == "not_submitted":
                         if retry_prompt is None:
                             resolved_retry: str | None = None
@@ -1078,8 +1114,7 @@ class BaseAgent:
         """
         # Flush partial-turn token/cost accounting before recovery or purge so tail-turn 429s never leak billing.
         with suppress(OSError, ValueError, sqlite3.Error):
-            await asyncio.to_thread(
-                self.base_workflow.record_member_turn_usage,
+            await self.base_workflow.record_member_turn_usage_async(
                 self,
                 node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
             )
@@ -1381,6 +1416,7 @@ class BaseAgent:
         self._last_attempt_dispatched = state.sent_this_attempt
         with self.track_turn_active_work():
             if not state.sent_this_attempt:
+                self.last_unexpected_tool_error = None
                 state.turn_started_epoch = time.time()
                 prior_stamp = self.agent_runtime.launched_profile_stamp
                 await self.send_message(
@@ -1404,6 +1440,7 @@ class BaseAgent:
         state.dispatched_inbox_for_overflow.clear()
         self.model_verified = True
         self.post_submission_quota_error = None
+        self.last_unexpected_tool_error = None
         self._turns_settled_in_window += 1
         await self.agent_scheduler.record_turn_quota_healthy(
             self,
@@ -1448,9 +1485,12 @@ class BaseAgent:
             )
         turn_permit_acquired = False
         if mode == "queue":
+            self.last_unexpected_tool_error = None
             if self.post_submission_quota_error is not None:
                 pending_quota_error = self.post_submission_quota_error
                 self.post_submission_quota_error = None
+                if self.agent_scheduler.has_depleted_quota_shift:
+                    await self.agent_scheduler.reconcile_quota_recovery()
                 pair_still_exhausted = self.agent_scheduler.is_pair_exhausted(
                     canonical_harness_name(self.agent_runtime.harness_name),
                     self.agent_runtime.agent_config.model,
@@ -2021,8 +2061,7 @@ class BaseAgent:
                         archived = await rt.abort_and_archive_turn()
                 finally:
                     with suppress(OSError, ValueError, sqlite3.Error):
-                        await asyncio.to_thread(
-                            self.base_workflow.record_member_turn_usage,
+                        await self.base_workflow.record_member_turn_usage_async(
                             self,
                             node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                         )
@@ -2126,8 +2165,7 @@ class BaseAgent:
             except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
                 steer_error = error
             with suppress(OSError, ValueError, sqlite3.Error):
-                await asyncio.to_thread(
-                    self.base_workflow.record_member_turn_usage,
+                await self.base_workflow.record_member_turn_usage_async(
                     self,
                     node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                 )
@@ -2309,13 +2347,12 @@ class BaseAgent:
                                 reloaded_burst = False
                                 if not had_work:
                                     with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                                        await rt.discard_unsettled_conversation(
-                                            rebind_entry_pane=True
+                                        await self.discard_unsettled_conversation(
+                                            rebind_entry_pane=True,
+                                            suppress_errors=False,
                                         )
                                         rt.profile_reload_pending = True
                                         reloaded_burst = await rt.try_reload_mid_turn_credentials()
-                                    if reloaded_burst:
-                                        self.clear_prompt_observation_state()
                                 else:
                                     rt.profile_reload_pending = True
                                     with suppress(*TURN_RUNTIME_EXCEPTIONS):
@@ -2448,7 +2485,10 @@ class BaseAgent:
         rt = self.agent_runtime
         if not had_substantive_work:
             try:
-                await rt.discard_unsettled_conversation(rebind_entry_pane=True)
+                await self.discard_unsettled_conversation(
+                    rebind_entry_pane=True,
+                    suppress_errors=False,
+                )
             except TURN_RUNTIME_EXCEPTIONS:
                 return False
             if rt.dormant or rt.has_pending_credential_reload():
@@ -2459,7 +2499,6 @@ class BaseAgent:
                     return False
                 if not reloaded:
                     return False
-            self.clear_prompt_observation_state()
         else:
             rt.profile_reload_pending = True
             try:
@@ -2552,7 +2591,10 @@ class BaseAgent:
         rt = self.agent_runtime
         if not had_substantive_work:
             try:
-                await rt.discard_unsettled_conversation(rebind_entry_pane=True)
+                await self.discard_unsettled_conversation(
+                    rebind_entry_pane=True,
+                    suppress_errors=False,
+                )
             except TURN_RUNTIME_EXCEPTIONS:
                 return False
             if rt.dormant or rt.has_pending_credential_reload():
@@ -2626,8 +2668,9 @@ class BaseAgent:
             if had_substantive_work:
                 reset_ok = await self.reset_conversation()
             else:
-                reset_ok = await self.agent_runtime.discard_unsettled_conversation(
-                    rebind_entry_pane=True
+                reset_ok = await self.discard_unsettled_conversation(
+                    rebind_entry_pane=True,
+                    suppress_errors=False,
                 )
         except TURN_RUNTIME_EXCEPTIONS as exc:
             logger.debug(
@@ -2702,8 +2745,9 @@ class BaseAgent:
             if had_substantive_work:
                 reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
             else:
-                reset_ok = await self.agent_runtime.discard_unsettled_conversation(
-                    rebind_entry_pane=True
+                reset_ok = await self.discard_unsettled_conversation(
+                    rebind_entry_pane=True,
+                    suppress_errors=False,
                 )
         except TURN_RUNTIME_EXCEPTIONS as exc:
             logger.debug(
@@ -3303,27 +3347,38 @@ class BaseAgent:
                 self.base_workflow.publish_agent_states()
         return reset
 
-    async def discard_unsettled_conversation(self, *, rebind_entry_pane: bool = True) -> bool:
-        """Flush partial-turn usage, then purge a zero-step Turn-1 synthetic API error shell."""
-        with suppress(OSError, ValueError, sqlite3.Error):
-            await asyncio.to_thread(
-                self.base_workflow.record_member_turn_usage,
-                self,
-                node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
-            )
+    def _seal_discarded_usage_snapshot(self, live_member: MemberUsage | None) -> None:
+        """Seal quiescent Turn-1 spend into `UsageLedger` strictly after unsettled files are purged."""
+        bound_nodes = self.active_usage_node_ids() or self.temporary_bound_node_ids
+        self.base_workflow.seal_discarded_member_usage(
+            self,
+            live_member=live_member,
+            node_ids=bound_nodes,
+        )
+
+    async def discard_unsettled_conversation(
+        self,
+        *,
+        rebind_entry_pane: bool = True,
+        suppress_errors: bool = True,
+    ) -> bool:
+        """Stop CLI, read quiescent Turn-1 usage, purge unsettled files, and seal iff purged."""
         discarded = False
         try:
             discarded = await self.agent_runtime.discard_unsettled_conversation(
                 rebind_entry_pane=rebind_entry_pane
             )
         except TURN_RUNTIME_EXCEPTIONS as exc:
+            if not suppress_errors:
+                raise
             logger.debug(
                 "Failed to discard unsettled conversation for {}: {}",
                 self.get_full_name(),
                 exc,
             )
-        self.clear_prompt_observation_state()
-        self.agent_runtime.live_model_selection = None
+        finally:
+            self.clear_prompt_observation_state()
+            self.agent_runtime.live_model_selection = None
         return discarded
 
     def _commit_delivered_operator_intent(self) -> None:
@@ -3468,10 +3523,14 @@ class BaseAgent:
                 self.base_workflow.workflow_runtime_directory,
                 self.get_full_name(),
             )
-            self.clear_prompt_observation_state()
             if runtime.has_saved_conversation() or bool(runtime.conversation_files()):
-                await runtime.discard_unsettled_conversation(rebind_entry_pane=True)
+                await self.discard_unsettled_conversation(
+                    rebind_entry_pane=True,
+                    suppress_errors=False,
+                )
                 purged_stub = True
+            else:
+                self.clear_prompt_observation_state()
         changed = runtime.sync_profile_reload_if_needed() or pending_pin or purged_stub
         if runtime.profile_reload_pending:
             await self.refresh_tools_if_needed()

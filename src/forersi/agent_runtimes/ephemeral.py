@@ -64,6 +64,8 @@ class EphemeralSubagentResult:
     budget_exceeded: bool = False
     accumulated_cost_usd: float | None = None
     is_priced: bool = True
+    cache_write_1h_tokens: int = 0
+    peak_input_tokens: int | None = None
 
 
 class EphemeralSubagentError(ToolError):
@@ -116,7 +118,9 @@ def _resolve_attempt_cost(result: EphemeralSubagentResult) -> tuple[float, bool]
         input_tokens=result.input_tokens,
         cache_read_tokens=result.cache_read_tokens,
         cache_write_tokens=result.cache_write_tokens,
+        cache_write_1h_tokens=result.cache_write_1h_tokens,
         output_tokens=result.output_tokens,
+        peak_input_tokens=result.peak_input_tokens,
     )
 
 
@@ -160,6 +164,15 @@ def merge_ephemeral_results(
         )
         else None
     )
+    merged_peak: int | None
+    if prior.peak_input_tokens is not None and current.peak_input_tokens is not None:
+        merged_peak = max(prior.peak_input_tokens, current.peak_input_tokens)
+    else:
+        merged_peak = (
+            current.peak_input_tokens
+            if current.peak_input_tokens is not None
+            else prior.peak_input_tokens
+        )
     return EphemeralSubagentResult(
         harness=current.harness,
         model=current.model or prior.model,
@@ -174,6 +187,8 @@ def merge_ephemeral_results(
         budget_exceeded=prior.budget_exceeded or current.budget_exceeded,
         accumulated_cost_usd=combined_acc,
         is_priced=combined_is_priced,
+        cache_write_1h_tokens=prior.cache_write_1h_tokens + current.cache_write_1h_tokens,
+        peak_input_tokens=merged_peak,
     )
 
 

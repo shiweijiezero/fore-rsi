@@ -664,9 +664,9 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
     config.cache_dir = resolve_project_path(config.cache_dir)
     session_dir = WorkflowRunner.session_directory(config.output_dir, config.session)
     record = WorkflowRunner.session_record_path(config.output_dir, config.session)
+    setup_logging(config.logging, interactive_log=WorkflowRunner.host_log_path(session_dir))
     with suppress(OSError), open(os.devnull, "wb") as null_stream:
         os.dup2(null_stream.fileno(), 2)
-    setup_logging(config.logging, interactive_log=WorkflowRunner.host_log_path(session_dir))
     supplied = config.explicit_fields
     explicit_elastic_slots = bool({"--elastic-slots", "--no-elastic-slots"} & supplied)
     explicit_drain_on_budget = bool({"--drain-on-budget", "--no-drain-on-budget"} & supplied)
@@ -1197,34 +1197,19 @@ def validate_saved_session_budget_limits(config: Config, session_dir: Path) -> N
 
 
 def _apply_saved_session_budget_and_pause_state(config: Config, session_dir: Path) -> None:
-    """Validate and apply `--budget`, `--timeout`, and `--pause-after-cost` under `session_startup`."""
-    from forersi.workflow_runtimes.monitoring.budget_pacing import (
-        arm_operator_pause_after_cost,
-        clear_triggered_operator_pause_state,
-    )
+    """Validate and apply `--budget`, `--timeout`, and `--pause-after-cost` via shared `sessions.controls`."""
+    from forersi.sessions.controls import apply_session_budget_and_pause_overrides
 
-    validate_saved_session_budget_limits(config, session_dir)
-    if config.budget is not None or config.timeout is not None:
-        from forersi.workflow_runtimes.exploration_pool.task import Task
-
-        task_store = Task(session_dir, auto_start_clock=False)
-        if (current_rev := task_store.current_task) is not None and (
-            task_store.recorded_stop is None or task_store.recorded_stop.is_budget_limit
-        ):
-            updates = {
-                **({"cost_budget": config.budget} if config.budget is not None else {}),
-                **({"time_budget": config.timeout} if config.timeout is not None else {}),
-            }
-            sub = current_rev.task_submission
-            task_store.publish_task(
-                sub.model_copy(update={"constraints": sub.constraints.model_copy(update=updates)}),
-                allow_clear_stop=True,
-            )
-
-    if config.pause_after_cost is not None:
-        arm_operator_pause_after_cost(session_dir, config.pause_after_cost)
-    elif config.session_action == "resume":
-        clear_triggered_operator_pause_state(session_dir)
+    try:
+        apply_session_budget_and_pause_overrides(
+            session_dir,
+            budget=config.budget,
+            timeout=config.timeout,
+            pause_after_cost=config.pause_after_cost,
+            clear_triggered_pause=(config.session_action == "resume"),
+        )
+    except ValueError as error:
+        raise CliUsageError(str(error)) from error
 
 
 async def _stop_unattached_terminal_on_host_exit(session_name: str, session_dir: Path) -> None:

@@ -484,8 +484,6 @@ def item_from_row(
         fields["probe_summary"] = ""
     if fields.get("causal_notes") is None:
         fields["causal_notes"] = ""
-    if fields.get("profile_paths") is None:
-        fields["profile_paths"] = []
     if fields.get("reusable_contributions") is None:
         fields["reusable_contributions"] = []
     if fields.get("experiment_results") is None:

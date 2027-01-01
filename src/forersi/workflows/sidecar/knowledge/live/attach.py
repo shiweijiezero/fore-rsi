@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reacha
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import (
     await_attached_subworkflow_startup,
+    clear_local_budget_constraints,
     is_attached_parent_stopping,
     publish_attached_sidecar_submission,
     stop_and_reclaim_attached_sidecar,
@@ -691,8 +692,6 @@ def build_knowledge_live_sidecar_submission(
             "agent_team": parent_sub.agent_team.model_copy(
                 update={"roles": {KnowledgeAgent.role_name: knowledge_allocs}}
             ),
-            "constraints": parent_sub.constraints.model_copy(
-                update={"time_budget": None, "token_budget": None, "cost_budget": None}
-            ),
+            "constraints": clear_local_budget_constraints(parent_sub.constraints),
         }
     )

@@ -32,6 +32,7 @@ from forersi.agent_runtimes.account_profiles import (
 )
 from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import UiLanguage, WorkflowConfig
+from forersi.sessions.location import read_session_workflow_record
 from forersi.ui.tui.work_progress import i18n as _i18n
 from forersi.ui.tui.work_progress.panels import detail_widgets as _dw
 from forersi.ui.tui.work_progress.session.subworkflows import (
@@ -52,6 +53,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 from forersi.workflow_runtimes.monitoring import budget_pacing as _bp
 from forersi.workflow_runtimes.monitoring.member_snapshot import read_preserved_pause_member_states
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
+from forersi.workflow_runtimes.types import TurnErrorCategory, is_os_io_error_text
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 _ACTIONABLE = ("quota", "auth", "budget", "deadline", "spend_pause", "fault")
@@ -119,6 +121,7 @@ def diagnose_session_pause(
     language: UiLanguage,
     ssh_disconnect_error: str | None = None,
     operator_pause_state: _bp.OperatorPauseState | None = None,
+    error_category: str | None = None,
 ) -> _i18n.PauseDiagnostic | None:
     if (
         not (ssh_disconnect_error and ssh_disconnect_error.strip())
@@ -126,6 +129,16 @@ def diagnose_session_pause(
         and state_value in (None, "running", "unknown")
     ):
         return None
+    resolved_category = error_category
+    if (
+        resolved_category is None
+        and session_directory is not None
+        and state_value not in (None, "running", "unknown", "completed")
+    ):
+        rec = read_session_workflow_record(session_directory)
+        raw_cat = rec.get("stop_error_category") if rec is not None else None
+        resolved_category = raw_cat.strip() if isinstance(raw_cat, str) and raw_cat.strip() else ""
+    cat = (resolved_category or "").strip().lower()
     paused_at = _bp.read_saved_paused_at_epoch(session_directory) if session_directory else None
     if paused_at is None and workflow_signature is not None:
         paused_at = workflow_signature[0] / 1_000_000_000.0
@@ -137,8 +150,17 @@ def diagnose_session_pause(
     exhausted_harnesses: tuple[str, ...] = ()
     is_op = _bp.is_controlled_operator_stop_reason(compact)
     is_per_harness_cap = "per-harness budget reached" in low
-    is_quota_reason = is_per_harness_cap or any(kw in low for kw in _bp.ROLLING_QUOTA_KEYWORDS)
-    if session_directory and not is_op and is_quota_reason:
+    is_quota_candidate = (
+        state_value != "failed"
+        and not is_op
+        and not is_os_io_error_text(compact)
+        and (
+            is_per_harness_cap
+            or cat == TurnErrorCategory.QUOTA_EXHAUSTED
+            or (not cat and any(kw in low for kw in _bp.ROLLING_QUOTA_KEYWORDS))
+        )
+    )
+    if session_directory and is_quota_candidate:
         if paused_at and paused_at > 0.0 and not is_per_harness_cap:
             blocked, det, sw = inspect_paused_session_quota_state(
                 session_directory, stop_reason=compact, paused_at=paused_at
@@ -169,6 +191,7 @@ def diagnose_session_pause(
         ssh_disconnect_error=ssh_disconnect_error,
         spend_checkpoint_pause=spend,
         exhausted_harnesses=exhausted_harnesses,
+        error_category=cat or None,
     )
 
 
@@ -332,6 +355,7 @@ def _child_pause(
             task_stop=cstop,
             workflow_signature=sig,
             language=lang,
+            error_category=str(cwf.get("stop_error_category") or ""),
         )
         if diag and diag.kind in _ACTIONABLE:
             return (cdir, diag)

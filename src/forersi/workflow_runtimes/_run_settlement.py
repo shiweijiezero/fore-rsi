@@ -31,10 +31,13 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
 
-from forersi.workflow_runtimes.handoffs.turn_errors import extract_turn_faults
+from forersi.workflow_runtimes.handoffs.turn_errors import (
+    classify_exception_category,
+    extract_turn_faults,
+)
 from forersi.workflow_runtimes.monitoring.budget_pacing import is_controlled_operator_stop_reason
 from forersi.workflow_runtimes.monitoring.member_snapshot import read_preserved_pause_member_states
-from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.types import TurnErrorCategory, WorkflowState
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -56,6 +59,7 @@ class _PrimarySettlement:
     kind: Literal["completed", "paused", "failed"]
     state: WorkflowState
     stop_reason: str | None = None
+    stop_error_category: TurnErrorCategory | None = None
     report_outcome: str | None = None
     exception: BaseException | None = None
 
@@ -125,15 +129,18 @@ class _RunSettlement:
 
         turn_faults = extract_turn_faults(exc)
         formatted = format_unhandled_workflow_failure(workflow, exc)
-        if turn_faults:
+        error_category = classify_exception_category(exc)
+        if turn_faults and error_category != TurnErrorCategory.OS_IO:
             reason = formatted or str(turn_faults[0])
             workflow.stop_reason = reason
-            logger.error("Workflow paused on runtime/quota fault: {}", reason)
+            workflow.stop_error_category = error_category
+            logger.error("Workflow paused on runtime/quota fault ({}): {}", error_category, reason)
             workflow.on_turn_fault_pause(reason)
             self.settlement = _PrimarySettlement(
                 kind="paused",
                 state=WorkflowState.STOPPED,
                 stop_reason=reason,
+                stop_error_category=error_category,
                 report_outcome=workflow.report_outcome or reason,
             )
             workflow.pausing_on_shutdown = True
@@ -141,10 +148,12 @@ class _RunSettlement:
 
         reason = formatted or type(exc).__name__
         workflow.stop_reason = reason
+        workflow.stop_error_category = error_category
         self.settlement = _PrimarySettlement(
             kind="failed",
             state=WorkflowState.FAILED,
             stop_reason=reason,
+            stop_error_category=error_category,
             report_outcome=workflow.report_outcome,
             exception=exc,
         )
@@ -173,10 +182,12 @@ class _RunSettlement:
             workflow.report_outcome = report_outcome
         if completed:
             workflow.stop_reason = None
+            workflow.stop_error_category = None
             self.settlement = _PrimarySettlement(
                 kind="completed",
                 state=WorkflowState.COMPLETED,
                 stop_reason=None,
+                stop_error_category=None,
                 report_outcome=workflow.report_outcome,
             )
             return self.settlement
@@ -185,6 +196,7 @@ class _RunSettlement:
             kind="paused",
             state=WorkflowState.STOPPED,
             stop_reason=workflow.stop_reason,
+            stop_error_category=workflow.stop_error_category,
             report_outcome=workflow.report_outcome,
         )
         workflow.pausing_on_shutdown = True
@@ -206,6 +218,7 @@ class _RunSettlement:
             return workflow.prior_state
         if self.settlement is not None:
             workflow.stop_reason = self.settlement.stop_reason
+            workflow.stop_error_category = self.settlement.stop_error_category
             if self.settlement.report_outcome is not None:
                 workflow.report_outcome = self.settlement.report_outcome
             return self.settlement.state
@@ -247,6 +260,7 @@ class _RunSettlement:
 
         if self.settlement is not None:
             workflow.stop_reason = self.settlement.stop_reason
+            workflow.stop_error_category = self.settlement.stop_error_category
             if self.settlement.report_outcome is not None:
                 workflow.report_outcome = self.settlement.report_outcome
             if self.settlement.kind == "failed":
@@ -265,6 +279,8 @@ class _RunSettlement:
 
         if not workflow.stop_reason:
             workflow.stop_reason = format_unhandled_workflow_failure(workflow, error)
+        if workflow.stop_error_category is None:
+            workflow.stop_error_category = classify_exception_category(error)
         return WorkflowState.FAILED, False
 
 
@@ -366,6 +382,8 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
     try:
         async with workflow.subflow_tasks:
             try:
+                if not workflow.declares_explicit_startup_ready:
+                    workflow.mark_startup_ready()
                 raw_outcome = await workflow.run_workflow(workspace_id)
             except BaseException as exc:
                 settlement_ctl.latch_exception(workflow, exc)
@@ -600,6 +618,7 @@ def _clear_collateral_host_stop_state(workflow: BaseWorkflow) -> None:
         return
     if workflow.stop_reason and not is_controlled_operator_stop_reason(workflow.stop_reason):
         workflow.stop_reason = None
+        workflow.stop_error_category = None
     raw_outcome = workflow.report_outcome
     if (
         raw_outcome

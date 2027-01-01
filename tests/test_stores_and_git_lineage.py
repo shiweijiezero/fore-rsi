@@ -147,6 +147,7 @@ def test_session_stores_and_git_lineage_lifecycle(
     write_private_text(ws1 / "engine.py", "THROUGHPUT = 180\n")
     write_private_text(ws1 / "new_probe.py", "PROBE = True\n")
     fp_before = compute_workspace_fingerprint(ws1)
+    assert fp_before is not None and fp_before.startswith("git-tree:")
 
     id0 = pool.add(
         ExplorationItem(

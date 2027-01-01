@@ -22,6 +22,13 @@ from forersi.agent_runtimes.account_profiles import (
 )
 from forersi.agent_runtimes.base_runtime import LOOPBACK_MCP_TIMEOUT_SECONDS
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
+from forersi.agent_runtimes.model_catalog import (
+    AGY_DISPLAY_NAME_ALIASES as _AGY_DISPLAY_NAME_ALIASES,
+)
+from forersi.agent_runtimes.model_catalog import (
+    AGY_STANDALONE_BUILTIN_MODELS,
+    AGY_SUFFIXED_EFFORT_FAMILIES,
+)
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import is_isolated_session_cwd
 from forersi.utils.paths import remove_directory_tree, write_private_text
@@ -53,53 +60,7 @@ __all__ = [
 
 AGY_MCP_SERVER_NAME_RE = re.compile(r"^frsi_[0-9a-f]{6,16}$")
 
-AGY_SUFFIXED_EFFORT_FAMILIES: dict[str, frozenset[str]] = {
-    "gemini-4-neon": frozenset({"low", "medium", "high", "xhigh"}),
-    "gemini-4-hydrogen": frozenset({"low", "medium", "high", "xhigh"}),
-    "gemini-4-carbon": frozenset({"low", "medium", "high"}),
-    "gemini-helium": frozenset({"low", "medium", "high", "xhigh"}),
-    "claude-opus-5-5": frozenset({"low", "medium", "high"}),
-    "claude-sonnet-5-5": frozenset({"low", "medium", "high"}),
-}
 AGY_EFFORT_SUFFIXES: tuple[str, ...] = ("-low", "-medium", "-high", "-xhigh")
-AGY_STANDALONE_BUILTIN_MODELS: frozenset[str] = frozenset(
-    {
-        "gemini-pro-orchestrator",
-        "gemini-pro-orchestrator-neon",
-        "gemini-3.5-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-pro",
-        "gemini-3.1-flash-lite",
-        "gemini-3-pro",
-        "gemini-3-flash",
-        "gemini-2.5-pro",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-    }
-)
-_AGY_DISPLAY_NAME_ALIASES: dict[str, str] = {
-    "gemini neon": "gemini-4-neon",
-    "gemini 4 neon": "gemini-4-neon",
-    "gemini carbon": "gemini-4-carbon",
-    "gemini 4 carbon": "gemini-4-carbon",
-    "gemini helium": "gemini-helium",
-    "gemini 4 helium": "gemini-helium",
-    "gemini hydrogen": "gemini-4-hydrogen",
-    "gemini 4 hydrogen": "gemini-4-hydrogen",
-    "orchestrator neon": "gemini-pro-orchestrator-neon",
-    "orchestrator (neon)": "gemini-pro-orchestrator-neon",
-    "gemini pro orchestrator neon": "gemini-pro-orchestrator-neon",
-    "orchestrator carbon": "gemini-pro-orchestrator",
-    "orchestrator (carbon)": "gemini-pro-orchestrator",
-    "orchestrator": "gemini-pro-orchestrator",
-    "gemini pro orchestrator": "gemini-pro-orchestrator",
-    "claude sonnet 5.5": "claude-sonnet-5-5",
-    "claude sonnet 5-5": "claude-sonnet-5-5",
-    "claude-sonnet-5.5": "claude-sonnet-5-5",
-    "claude opus 5.5": "claude-opus-5-5",
-    "claude opus 5-5": "claude-opus-5-5",
-    "claude-opus-5.5": "claude-opus-5-5",
-}
 _AGY_EMBEDDED_EFFORT_PAREN_RE = re.compile(
     r"\s*\(\s*(low|medium|high|xhigh)\s*\)\s*$",
     re.IGNORECASE,

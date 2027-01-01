@@ -29,7 +29,6 @@ from forersi.sessions.location import rebase_workspace_path_string
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.evaluation.report import (
     ExperimentResultRecord,
-    ResultVisibilityRole,
     format_explorer_result_block,
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
@@ -282,10 +281,8 @@ class ExplorationPool:
     def get(
         self,
         exploration_id: str,
-        *,
-        viewer: ResultVisibilityRole = "explorer",
     ) -> ExplorationItem:
-        """Fetch one registered `ExplorationItem` projected for `viewer`, raising `FileNotFoundError` if absent."""
+        """Fetch one registered `ExplorationItem`, raising `FileNotFoundError` if absent."""
         with self.cache_lock:
             self.refresh_snapshot_cache(require_db=True)
             cached = self.cached_items_by_id.get(exploration_id)
@@ -293,38 +290,30 @@ class ExplorationPool:
                 raise FileNotFoundError(
                     f"Exploration {exploration_id!r} not found in {self.directory}"
                 )
-            return cached.model_copy(deep=True).for_viewer(viewer)
+            return cached.model_copy(deep=True)
 
-    def snapshot_items(
-        self,
-        *,
-        viewer: ResultVisibilityRole = "explorer",
-    ) -> tuple[ExplorationItem, ...]:
+    def snapshot_items(self) -> tuple[ExplorationItem, ...]:
         """Return a zero-copy tuple snapshot of cached items (read-only callers must not mutate)."""
         with self.cache_lock:
             try:
-                items = self.refresh_snapshot_cache(require_db=False)
+                return self.refresh_snapshot_cache(require_db=False)
             except FileNotFoundError:
                 return ()
-            if viewer == "experimenter":
-                return items
-            return tuple(item.for_viewer(viewer) for item in items)
 
     def list(
         self,
         task_revision_number: int | None = None,
         *,
         statuses: Collection[ExplorationItemStatus] | None = None,
-        viewer: ResultVisibilityRole = "explorer",
     ) -> builtins.list[ExplorationItem]:
-        """Return matching exploration items projected for `viewer` in ID order, or `[]` if no DB exists."""
+        """Return matching exploration items in ID order, or `[]` if no DB exists."""
         with self.cache_lock:
             try:
                 items = self.refresh_snapshot_cache(require_db=False)
             except FileNotFoundError:
                 return []
             return [
-                item.model_copy(deep=True).for_viewer(viewer)
+                item.model_copy(deep=True)
                 for item in items
                 if (
                     task_revision_number is None
@@ -336,7 +325,6 @@ class ExplorationPool:
     def list_experiment_queue(
         self,
         *,
-        viewer: ResultVisibilityRole = "experimenter",
         include_in_progress: bool = True,
     ) -> builtins.list[ExplorationItem]:
         """Return all queued (and optionally in-progress) candidates across the pool, `#0` first."""
@@ -345,7 +333,7 @@ class ExplorationPool:
             if include_in_progress
             else frozenset({"queued_for_experiment"})
         )
-        queued = self.list(statuses=target_statuses, viewer=viewer)
+        queued = self.list(statuses=target_statuses)
         queued.sort(key=lambda item: 0 if item.exploration_id == BASELINE_ID else 1)
         return queued
 
@@ -398,12 +386,8 @@ class ExplorationPool:
                 self.cached_catalog_landmarks = resolved_landmarks
             return [dict(row) for row in self.cached_catalog]
 
-    def read_progress(
-        self,
-        *,
-        viewer: ResultVisibilityRole = "explorer",
-    ) -> tuple[builtins.list[ExplorationItem], SessionProgress]:
-        """Read a single transactional snapshot of all items (deep-copied and viewer-projected) and progress."""
+    def read_progress(self) -> tuple[builtins.list[ExplorationItem], SessionProgress]:
+        """Read a single transactional snapshot of all items (deep-copied) and progress."""
         with self.cache_lock:
             token = database_commit_token(self.database_path)
             if token is None and not self.database_path.exists():
@@ -418,10 +402,7 @@ class ExplorationPool:
                 and token == self._cached_progress_token
             ):
                 return (
-                    [
-                        item.model_copy(deep=True).for_viewer(viewer)
-                        for item in self.cached_all_items
-                    ],
+                    [item.model_copy(deep=True) for item in self.cached_all_items],
                     self._cached_session_progress,
                 )
             try:
@@ -468,7 +449,7 @@ class ExplorationPool:
             self._cached_progress_token = valid_token
             self._cached_session_progress = progress
             return (
-                [item.model_copy(deep=True).for_viewer(viewer) for item in items_tuple],
+                [item.model_copy(deep=True) for item in items_tuple],
                 progress,
             )
 
@@ -867,7 +848,11 @@ class ExplorationPool:
             changes["checker_model"] = None
             if item.experiment_results:
                 safe_payload = [
-                    rec.for_viewer("explorer").model_dump(mode="json")
+                    (
+                        rec.model_copy(update={"hidden_detail_paths": []})
+                        if rec.hidden_detail_paths
+                        else rec
+                    ).model_dump(mode="json")
                     for rec in item.experiment_results
                 ]
                 pending_retry_archive = (1, safe_payload)
@@ -1475,14 +1460,13 @@ class ExplorationPool:
             ]
             if removed_results:
                 archived_blocks = [
-                    f"- `[{safe.label}]`: "
+                    f"- `[{rec.label}]`: "
                     + (
-                        safe.summary
-                        or ", ".join(f"{k}={v:g}" for k, v in safe.metrics.items())
+                        rec.summary
+                        or ", ".join(f"{k}={v:g}" for k, v in rec.metrics.items())
                         or "recorded"
                     )
                     for rec in removed_results
-                    for safe in (rec.for_viewer("explorer"),)
                 ]
                 note_sections.append(
                     "Invalidated experiment results:\n" + "\n".join(archived_blocks)
@@ -1980,7 +1964,7 @@ class ExplorationPool:
         """Serialize `<id>/record.md` updates per node, re-reading the latest committed SQLite row."""
         directory = self.item_directory(exploration_id)
         with self._record_lock_for(exploration_id), suppress(OSError, FileNotFoundError):
-            latest_item = self.get(exploration_id, viewer="experimenter")
+            latest_item = self.get(exploration_id)
             if create_dir:
                 directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, exist_ok=True)
             if not directory.is_dir():

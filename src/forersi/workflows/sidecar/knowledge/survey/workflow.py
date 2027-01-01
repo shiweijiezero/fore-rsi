@@ -13,7 +13,10 @@ from typing import ClassVar
 from pydantic import Field
 
 from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
+from forersi.workflow_runtimes.handoffs.turn_errors import (
+    AgentQuotaExhaustedError,
+    AgentStepSubmissionError,
+)
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 
 from ..agents import (
@@ -99,10 +102,10 @@ class SidecarKnowledgeSurveyWorkflow(
         target_kb_dir = self.resolve_target_knowledge_dir()
 
         if not self.checkpoint.screening_completed:
-            await self._execute_screening_step(agent, target_kb_dir)
+            agent = await self._execute_screening_step(agent, target_kb_dir)
             if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
                 return
-        if await self.rotate_lead_if_needed(agent):
+        if await self.rotate_lead_if_needed(agent, allow_active_worktree_relay=True):
             agent = await self.ensure_lead_member(workspace_id)
         if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
             return
@@ -125,35 +128,59 @@ class SidecarKnowledgeSurveyWorkflow(
         self,
         agent: SurveyKnowledgeAgent,
         target_kb_dir: Path,
-    ) -> None:
+    ) -> SurveyKnowledgeAgent:
         """Run Phase 1 (`SURVEY_AND_SCREEN`) pulling multi-source evidence into session research."""
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb_dir)
         lit_dir = self.research_literature_dir.resolve()
         repos_dir = self.research_repos_dir.resolve()
-        outbound, feedback = await self._build_knowledge_step_prompt(
-            agent,
-            template_name="knowledge/survey_and_screen.j2",
-            tool_name="complete_survey_screening",
-            target_dir=target_kb_dir,
-            paired_overlay_dir=paired_overlay_dir,
-            prompt_context={"literature_cache_dir": lit_dir, "repos_cache_dir": repos_dir},
-        )
-        agent.pending_screening = None
-        ok = await agent.request_submission(
-            outbound,
-            agent.screening_tools,
-            retry_prompt=(
-                "Your multi-source screening notes are already in context: call "
-                "`complete_survey_screening` directly now."
-            ),
-        )
-        if not ok or agent.pending_screening is None:
+        async def _build_prompt(
+            target_agent: SurveyKnowledgeAgent,
+        ) -> tuple[str, str | None]:
+            return await self._build_knowledge_step_prompt(
+                target_agent,
+                template_name="knowledge/survey_and_screen.j2",
+                tool_name="complete_survey_screening",
+                target_dir=target_kb_dir,
+                paired_overlay_dir=paired_overlay_dir,
+                prompt_context={"literature_cache_dir": lit_dir, "repos_cache_dir": repos_dir},
+            )
+
+        current_agent = agent
+        outbound, feedback = await _build_prompt(current_agent)
+        current_agent.pending_screening = None
+        while True:
+            try:
+                ok = await current_agent.request_submission(
+                    outbound,
+                    current_agent.screening_tools,
+                    retry_prompt=(
+                        "Your multi-source screening notes are already in context: call "
+                        "`complete_survey_screening` directly now."
+                    ),
+                )
+                break
+            except AgentQuotaExhaustedError as quota_error:
+                failed_over = await self.failover_exhausted_agent(
+                    quota_error,
+                    required_roles=(type(current_agent),),
+                )
+                if self.attached_parent is not None:
+                    await self.attached_parent.agent_scheduler.sync_exhaustion_from(
+                        self.agent_scheduler
+                    )
+                if not failed_over:
+                    raise
+                ws_id = getattr(self, "active_workspace_id", "")
+                current_agent = await self.ensure_lead_member(ws_id)
+                current_agent.pending_screening = None
+                outbound, feedback = await _build_prompt(current_agent)
+        if not ok or current_agent.pending_screening is None:
             raise AgentStepSubmissionError(
-                f"{agent.get_full_name()} did not call `complete_survey_screening`.",
-                agent=agent,
+                f"{current_agent.get_full_name()} did not call `complete_survey_screening`.",
+                agent=current_agent,
                 step=SurveyStep.SURVEY_AND_SCREEN.value,
             )
-        sc = agent.pending_screening
+        sc = current_agent.pending_screening
         async with self._steering_lock:
             self.consume_pending_feedback_blocks(feedback)
             self.checkpoint.screening_completed = True
@@ -162,4 +189,4 @@ class SidecarKnowledgeSurveyWorkflow(
             self.checkpoint.cached_literature = list(sc.cached_literature)
             self.checkpoint.credibility_plan = sc.credibility_plan
             self.save_checkpoint()
-        await self.rotate_lead_if_needed(agent, allow_active_worktree_relay=True)
+        return current_agent

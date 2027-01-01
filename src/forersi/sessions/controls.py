@@ -39,6 +39,7 @@ from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
+    "apply_session_budget_and_pause_overrides",
     "extend_paused_session_budget",
     "persist_session_budget_revision",
     "resume_child_session",
@@ -269,6 +270,78 @@ def sync_task_store_usage(task_store: Task, usage: SessionUsageSummary) -> None:
     )
 
 
+def _clear_managed_inner_budget_stops(
+    eff: _bp.EffectiveSessionBudgetSnapshot,
+    *,
+    exclude_dir: Path,
+) -> None:
+    """Clear budget/deadline `stop.json` on coupled managed inner sessions after outer cap relief."""
+    candidates: list[Path] = list(eff.managed_inner_directories)
+    if eff.session_directory != exclude_dir and eff.session_directory not in candidates:
+        candidates.append(eff.session_directory)
+    for inner_dir in candidates:
+        if inner_dir != exclude_dir and inner_dir.is_dir():
+            inner_task = Task(inner_dir, auto_start_clock=False)
+            if inner_task.recorded_stop and inner_task.recorded_stop.is_budget_limit:
+                inner_task.clear_stop()
+
+
+def apply_session_budget_and_pause_overrides(
+    session_directory: Path,
+    *,
+    budget: float | None = None,
+    timeout: float | None = None,
+    pause_after_cost: float | None = None,
+    clear_triggered_pause: bool = False,
+) -> None:
+    """Apply CLI/UI `--budget`, `--timeout`, and `--pause-after-cost` overrides consistently.
+
+    Writes updated global budget/time caps to the authoritative session (outer `rsi-default`
+    session when coupled), syncs combined usage before publishing, and clears budget `stop.json`
+    files across managed inner sessions so `forersi resume --budget` matches UI `controls.py`.
+    """
+    resolved_session = session_directory.resolve()
+    if budget is not None or timeout is not None:
+        eff = _bp.resolve_effective_session_budget_and_usage(resolved_session)
+        authoritative_dir = eff.authoritative_session_directory
+        auth_task = Task(authoritative_dir, auto_start_clock=False)
+        if auth_task.current_task is None and authoritative_dir != resolved_session:
+            authoritative_dir = resolved_session
+            auth_task = Task(resolved_session, auto_start_clock=False)
+
+        used_cost = max(auth_task.used_cost_usd, eff.combined_usage.total.cost_usd)
+        used_elapsed = max(auth_task.elapsed_seconds, eff.effective_elapsed_seconds)
+        if budget is not None and budget <= used_cost:
+            raise ValueError(
+                f"--budget (${budget:g}) must exceed current session spend (${used_cost:.2f})."
+            )
+        if timeout is not None and timeout <= used_elapsed:
+            raise ValueError(
+                f"--timeout ({timeout:g}s) must exceed active runtime ({used_elapsed:.1f}s)."
+            )
+        sync_task_store_usage(auth_task, eff.combined_usage)
+        if (current_rev := auth_task.current_task) is not None and (
+            auth_task.recorded_stop is None or auth_task.recorded_stop.is_budget_limit
+        ):
+            updates: dict[str, object] = {}
+            if budget is not None:
+                updates["cost_budget"] = budget
+            if timeout is not None:
+                updates["time_budget"] = timeout
+            sub = current_rev.task_submission
+            auth_task.publish_task(
+                sub.model_copy(update={"constraints": sub.constraints.model_copy(update=updates)}),
+                allow_clear_stop=True,
+            )
+            if auth_task.recorded_stop is None:
+                _clear_managed_inner_budget_stops(eff, exclude_dir=authoritative_dir)
+
+    if pause_after_cost is not None:
+        _bp.arm_operator_pause_after_cost(resolved_session, pause_after_cost)
+    elif clear_triggered_pause:
+        _bp.clear_triggered_operator_pause_state(resolved_session)
+
+
 def _extend_budget_sync(
     target_dir: Path,
     diagnostic_kind: str,
@@ -352,11 +425,8 @@ def _extend_budget_sync(
         )
     except ValueError as err:
         return str(err)
-    for inner_dir in eff.managed_inner_directories:
-        if inner_dir != authoritative_dir and inner_dir.is_dir():
-            inner_task = Task(inner_dir, auto_start_clock=False)
-            if inner_task.recorded_stop and inner_task.recorded_stop.is_budget_limit:
-                inner_task.clear_stop()
+    if store.recorded_stop is None:
+        _clear_managed_inner_budget_stops(eff, exclude_dir=authoritative_dir)
     return None
 
 
@@ -441,11 +511,7 @@ def persist_session_budget_revision(
             )
     revision = fresh_task.publish_task(target_submission, allow_clear_stop=allow_clear_stop)
     if auth_stop_cleared and fresh_task.recorded_stop is None:
-        for inner_dir in eff.managed_inner_directories:
-            if inner_dir != resolved_session and inner_dir.is_dir():
-                inner_task = Task(inner_dir, auto_start_clock=False)
-                if inner_task.recorded_stop and inner_task.recorded_stop.is_budget_limit:
-                    inner_task.clear_stop()
+        _clear_managed_inner_budget_stops(eff, exclude_dir=resolved_session)
     WorkflowRunner.update_session_record_fields(
         session_directory, record_updates, output_dir=output_dir
     )

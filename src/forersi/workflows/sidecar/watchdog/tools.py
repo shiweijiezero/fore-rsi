@@ -95,36 +95,23 @@ def _parse_layered_ref(
 
 
 class WatchdogMessage(BaseModel):
-    """Direct natural human message to any seat (queued at step boundary unless `urgent=True`)."""
+    """Direct human message to any seat (queued at step boundary unless `urgent=True`)."""
 
     model_config = ConfigDict(extra="forbid")
 
     target: SingleLineText = Field(
-        description=(
-            "Target seat across any role (`explorers/explorer-1`, `experimenters/experimenter-1`, "
-            "`checkers/checker-1`, `global/coordinator`, `knowledge/knowledge-1`, "
-            "`supervisors/supervisor-1`, or unambiguous short name; optionally prefixed with "
-            "`inner:` or `outer:` on two-layer `rsi-default` runs)."
-        ),
+        description="Target seat (`<workgroup>/<member>` or short name; optional `inner:`/`outer:` prefix).",
     )
     message: RequiredText = Field(
-        description=(
-            "Direct, plain human guidance stating goals, principles, and firsthand facts "
-            "(never machine prefixes like `[Watchdog]` and never line-by-line code patch recipes)."
-        ),
+        description="Plain human guidance stating goals, principles, and firsthand facts.",
     )
     urgent: bool = Field(
         default=False,
-        description=(
-            "Keep `False` for routine step-boundary queueing. Set `True` immediately whenever "
-            "waiting for the next step boundary would waste real work (cheating, infinite loops, "
-            "runaway resource/hardware blowup, active peer duplication, `STUDY` pileups starving "
-            "experiments, or Explorers looping `schedule` timers inside `REFLECT`/`STUDY`)."
-        ),
+        description="False queues cleanly; True preempts active turn strictly for emergencies.",
     )
     layer: _WatchdogTargetLayer | None = Field(
         default=None,
-        description="Optional layer scope (`'inner'` or `'outer'`) on two-layer `rsi-default` runs.",
+        description="Optional `'inner'` or `'outer'` layer on two-layer `rsi-default` runs.",
     )
 
     @field_validator("target", mode="before")
@@ -153,16 +140,14 @@ class NodeInvalidation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     node_id: SingleLineText = Field(
-        description=(
-            "Target node ID (e.g. `152`, `#152`, or `inner:#2` / `outer:#2` on two-layer runs)."
-        )
+        description="Target node ID (never `#0`; optional `inner:`/`outer:` prefix)."
     )
     evidence: RequiredText = Field(
-        description="Firsthand on-disk evidence proving why this node is invalid (recorded for audit & undo)."
+        description="Firsthand on-disk evidence proving why this node is invalid."
     )
     layer: _WatchdogTargetLayer | None = Field(
         default=None,
-        description="Target pool layer (`'inner'` for task node, `'outer'` for workflow candidate) on two-layer `rsi-default` runs.",
+        description="Optional `'inner'` or `'outer'` layer on two-layer `rsi-default` runs.",
     )
 
     @field_validator("node_id", mode="before")
@@ -186,23 +171,19 @@ class NodeInvalidation(BaseModel):
 
 
 class WatchdogRoleQuota(BaseModel):
-    """Scale any role concurrency up or down (or `quota=0` to halt a low-ROI sidecar) based on firsthand evidence."""
+    """Scale any role concurrency up or down (`0` halts a role/sidecar)."""
 
     model_config = ConfigDict(extra="forbid")
 
     role: SingleLineText = Field(
-        description=(
-            "Target role name (`Explorer`, `Experimenter`, `Checker`, `Knowledge`, etc.). "
-            "Watchdog holds full authority to scale role concurrency up or down (or `0` to halt "
-            "a role/sidecar) when firsthand session evidence warrants it."
-        )
+        description="Role name (`Explorer`, `Experimenter`, `Checker`, `Knowledge`, etc.)."
     )
     quota: NonNegativeInt | Literal["unlimited"] = Field(
-        description="Non-negative integer seat count (`0` stops a role/sidecar) or `'unlimited'`."
+        description="Seat count (`0` stops) or `'unlimited'`."
     )
     layer: _WatchdogTargetLayer | None = Field(
         default=None,
-        description="Target layer (`'inner'` or `'outer'`) on two-layer `rsi-default` runs (required for `Checker`).",
+        description="Optional `'inner'` or `'outer'` layer (required for `Checker` on two-layer runs).",
     )
 
 
@@ -213,46 +194,35 @@ class WatchdogDecision(BaseModel):
 
     inspected_paths: list[RequiredText] = Field(
         min_length=1,
-        description=(
-            "Firsthand primary files inspected on disk during this check-in (source files, raw "
-            "`artifacts/`, `transcript.jsonl`, `runtime/eval/workers/`, or the isolated holdout "
-            "directory `.private_eval/<session>/`)."
-        ),
+        description="Firsthand primary files inspected on disk (source, raw `artifacts/`, transcripts, or eval scripts).",
     )
     summary: str = Field(
         default="",
-        description=(
-            "Leave empty (`''`) on healthy routine patrols so no peace-day report file is written "
-            "to `watchdog/`. Populate on interventions, severe anomalies, major milestones, or "
-            "standalone `--reference` forensic audits."
-        ),
+        description="Leave empty (`''`) when healthy; populate on interventions, anomalies, milestones, or standalone audits.",
     )
     messages: list[WatchdogMessage] = Field(
         default_factory=list,
-        description="Direct human messages to any seat (queued by default; `urgent=True` only for emergencies).",
+        description="Direct human messages to any seat.",
     )
     invalidate_nodes: list[NodeInvalidation] = Field(
         default_factory=list,
-        description="Cheating, fake-artifact, or bug-inflated nodes to invalidate with firsthand evidence (reversible).",
+        description="Nodes to invalidate reversibly with firsthand evidence (never `#0`).",
     )
     restore_node_ids: list[SingleLineText] = Field(
         default_factory=list,
-        description="Node IDs previously invalidated by Watchdog to restore if proved a false positive.",
+        description="Previously invalidated node IDs to restore.",
     )
     role_quotas: list[WatchdogRoleQuota] = Field(
         default_factory=list,
-        description=(
-            "Scale any role's concurrency up or down (or set `quota=0` to halt a low-ROI sidecar) "
-            "when firsthand evidence shows capacity mismatch or waste."
-        ),
+        description="Scale any role concurrency up/down (`0` halts a sidecar).",
     )
     upstream_graduation_note: str | None = Field(
         default=None,
-        description="Verified ForeRSI platform/runtime bug or gap to record into `upstream_issues.md`.",
+        description="Verified ForeRSI platform/runtime bug to log in `upstream_issues.md`.",
     )
     pause_session_reason: str | None = Field(
         default=None,
-        description="Severe anomaly requiring human operator intervention: pauses the session cleanly.",
+        description="Severe anomaly requiring human review; pauses the session cleanly.",
     )
     next_check_after_seconds: int | None = Field(
         default=None,
@@ -331,6 +301,7 @@ class WatchdogAgent(BaseAgent):
     role_name = "Watchdog"
     activity_kind = "oversight"
     writable = False
+    allows_team_messaging = False
     enables_knowledge_search = True
     system_template_dir = "watchdog"
     audit_tools = ExpectedToolCalls(

@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import socket
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import (
     asynccontextmanager,
@@ -22,6 +23,8 @@ from pathlib import Path
 from secrets import token_urlsafe
 from typing import TYPE_CHECKING, Any, Protocol, cast, get_type_hints
 
+from loguru import logger
+
 from forersi.config import user_state_dir
 from forersi.sessions.location import MCP_ADDRESS_DIR_NAME
 from forersi.utils.paths import write_private_text
@@ -30,7 +33,7 @@ if TYPE_CHECKING:
     import anyio
     from anyio.abc import TaskGroup, TaskStatus
     from mcp.server import MCPServer
-    from starlette.routing import Router
+    from starlette.routing import Mount, Router
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
@@ -45,11 +48,14 @@ class AgentTool(Protocol):
 
 
 __all__ = [
+    "UNPUBLISH_TIMEOUT_SECONDS",
     "AgentTool",
     "ToolMcpHost",
     "create_tool_mcp",
     "register_agent_tool",
 ]
+
+UNPUBLISH_TIMEOUT_SECONDS = 10.0
 
 
 @dataclass
@@ -59,6 +65,7 @@ class ToolServerEndpoint:
     url: str
     stop_event: anyio.Event
     closed_event: anyio.Event
+    route: Mount | None = None
     tools_listed: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -143,21 +150,62 @@ class ToolMcpHost:
                     )
             await dying_endpoint.closed_event.wait()
 
-    async def unpublish(self, server: MCPServer) -> None:
-        """Unmount `server`'s route and wait for its MCP session manager to close cleanly.
+    async def unpublish(
+        self,
+        server: MCPServer,
+        *,
+        timeout: float = UNPUBLISH_TIMEOUT_SECONDS,
+    ) -> None:
+        """Unmount `server`'s route and wait up to `timeout` monotonic seconds for clean close.
 
         Called by `AgentRuntime.close()` and `rollback_failed_start()`. Shielded from outer task
-        cancellation so route removal and `.mcp-url` cleanup complete deterministically.
+        cancellation so route removal and `.mcp-url` cleanup complete deterministically, yet
+        strictly bounded by a monotonic deadline so a wedged MCP stream can never deadlock shutdown.
         """
         import anyio
 
+        effective_timeout = max(0.1, float(timeout))
+        deadline = time.monotonic() + effective_timeout
+        endpoint: ToolServerEndpoint | None = None
         with anyio.CancelScope(shield=True):
-            async with self.host_lock:
+            lock_remaining = max(0.05, deadline - time.monotonic())
+            try:
+                await asyncio.wait_for(self.host_lock.acquire(), timeout=lock_remaining)
+            except TimeoutError:
+                logger.warning(
+                    "Timed out after {:.1f}s waiting for MCP host lock during unpublish; detaching route.",
+                    effective_timeout,
+                )
+                endpoint = self.tool_endpoints.pop(server, None)
+                if endpoint is not None:
+                    endpoint.stop_event.set()
+                    if endpoint.route is not None and endpoint.route in self.mcp_router.routes:
+                        with suppress(ValueError):
+                            self.mcp_router.routes.remove(endpoint.route)
+                    endpoint.closed_event.set()
+                return
+            try:
                 endpoint = self.tool_endpoints.get(server)
                 if endpoint is not None:
                     endpoint.stop_event.set()
+            finally:
+                self.host_lock.release()
             if endpoint is not None:
-                await endpoint.closed_event.wait()
+                wait_remaining = max(0.05, deadline - time.monotonic())
+                with anyio.move_on_after(wait_remaining) as scope:
+                    await endpoint.closed_event.wait()
+                if scope.cancelled_caught:
+                    logger.warning(
+                        "Timed out after {:.1f}s waiting for MCP route {} to close; forcing detach.",
+                        effective_timeout,
+                        endpoint.url,
+                    )
+                    if endpoint.route is not None and endpoint.route in self.mcp_router.routes:
+                        with suppress(ValueError):
+                            self.mcp_router.routes.remove(endpoint.route)
+                    if self.tool_endpoints.get(server) is endpoint:
+                        self.tool_endpoints.pop(server, None)
+                    endpoint.closed_event.set()
 
     def has_listed_tools(self, server: MCPServer) -> bool:
         """Return whether a native MCP client has completed `tools/list` on `server`."""
@@ -207,6 +255,7 @@ class ToolMcpHost:
                 endpoint,
             ),
         )
+        endpoint.route = route
         try:
             with anyio.CancelScope() as session_scope:
                 async with server.session_manager.run():
@@ -249,7 +298,7 @@ def register_agent_tool(
     async def registered_tool(*args: Any, **kwargs: Any) -> Any:
         try:
             return await bound_tool(*args, **kwargs)
-        except (ValueError, LookupError, OSError) as err:
+        except ValueError as err:
             from mcp.server.mcpserver.exceptions import ToolError
 
             if isinstance(err, ToolError):
@@ -432,7 +481,8 @@ def local_mcp_server_class() -> type:
                 except asyncio.CancelledError:
                     if self.started:
                         with anyio.CancelScope(shield=True):
-                            await self.shutdown(sockets=[listener])
+                            with anyio.move_on_after(5.0):
+                                await self.shutdown(sockets=[listener])
                     raise
 
         async def startup(self, sockets: list[socket.socket] | None = None) -> None:

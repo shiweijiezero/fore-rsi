@@ -35,6 +35,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import (
     await_attached_subworkflow_startup,
+    clear_local_budget_constraints,
     is_attached_parent_stopping,
     publish_attached_sidecar_submission,
     stop_and_reclaim_attached_sidecar,
@@ -55,6 +56,7 @@ from .checker import (
     find_persisted_checker_verdict,
     is_verified_zero_code_diff_candidate,
     provision_verification_workspace,
+    verification_workspace_path,
 )
 from .workflow import SidecarCheckerWorkflow
 
@@ -192,7 +194,8 @@ class AttachedCheckerSidecar:
                 +-- [AgentQuotaExhaustedError / AgentTurnError] --> propagate directly so caller
                 |   handles quota failover and `_checker_fault_streaks`
                 +-- [sidecar infra fault] --> reset sidecar only when no sibling reviews are active
-                |   (else retire only the faulted seat) and retry once
+                |   (else retire only the faulted seat) and retry once; if the retry still fails,
+                |   notify Watchdog and propagate the infrastructure error (never fabricating `revise`)
                 +-> record_review_duration() --> remove temporary checkout(s) in finally
         """
         # Cancel any in-flight spot-check on these nodes immediately before acquiring a final seat.
@@ -233,29 +236,16 @@ class AttachedCheckerSidecar:
                     with suppress(Exception):
                         await sub_wf.retire_faulted_checker_seat(acquired_checkers[-1])
 
-        # Only non-turn sidecar infrastructure failures reach here; wake Watchdog to inspect.
+        # Only non-turn sidecar infrastructure failures reach here; wake Watchdog and propagate
+        # the real infrastructure fault instead of fabricating a fake `revise` verdict.
+        assert last_error is not None
         notify_fn = getattr(self.parent, "request_watchdog_review", None)
         if callable(notify_fn):
             notify_fn(
-                f"Checker sidecar failed twice ({last_error}); isolated without interrupting parent workers.",
+                f"Checker sidecar failed twice ({last_error}); surfacing infrastructure fault.",
                 urgent=True,
             )
-        fallback = PublicationCheck(
-            verdicts=[
-                PublicationVerdict(
-                    exploration_item_id=spec.exploration_id,
-                    next_step="work",
-                    outcome="revise",
-                    feedback=(
-                        "Blind review encountered a temporary checker sidecar fault and did not "
-                        "complete. Re-submit once ready without changing verified work."
-                    ),
-                    reason=f"Isolated sidecar-checker fault: {last_error}",
-                )
-                for spec in specs
-            ]
-        )
-        return fallback, "checkers/checker-fallback", None
+        raise last_error
 
     def _review_history_directory(self) -> Path:
         """Resolve `<sidecar-checker>/runtime/workflow/review_history` even before sidecar startup."""
@@ -344,15 +334,28 @@ class AttachedCheckerSidecar:
                             and Path(item.code_workspace_path).is_dir()
                         ):
                             self.verification_seq += 1
-                            verify_ws = await asyncio.to_thread(
-                                provision_verification_workspace,
+                            seq_num = self.verification_seq
+                            planned_ws = verification_workspace_path(
                                 sub_wf.workspaces_directory,
-                                Path(item.code_workspace_path),
-                                sequence_number=self.verification_seq,
+                                sequence_number=seq_num,
                                 exploration_id=spec.exploration_id,
                             )
-                            if verify_ws is not None:
-                                provisioned_dirs.append(verify_ws)
+                            provisioned_dirs.append(planned_ws)
+                            provision_task = asyncio.create_task(
+                                asyncio.to_thread(
+                                    provision_verification_workspace,
+                                    sub_wf.workspaces_directory,
+                                    Path(item.code_workspace_path),
+                                    sequence_number=seq_num,
+                                    exploration_id=spec.exploration_id,
+                                )
+                            )
+                            try:
+                                verify_ws = await asyncio.shield(provision_task)
+                            except asyncio.CancelledError:
+                                with suppress(Exception):
+                                    await provision_task
+                                raise
                         prepared.append(
                             replace(
                                 spec,
@@ -391,7 +394,9 @@ class AttachedCheckerSidecar:
         finally:
             for verify_dir in provisioned_dirs:
                 with suppress(OSError, subprocess.SubprocessError):
-                    await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
+                    await asyncio.shield(
+                        asyncio.to_thread(remove_provisioned_workspace, verify_dir)
+                    )
 
     async def _reset_faulted_sidecar(self, *, reason: str) -> bool:
         """Tear down a faulted `SidecarCheckerWorkflow` only when no sibling reviews are in flight."""
@@ -455,13 +460,7 @@ class AttachedCheckerSidecar:
         rev = self.parent.task.current_task
         if rev is None:
             return 1800
-        constraints = rev.task_submission.constraints
-        fields_set = getattr(constraints, "model_fields_set", set())
-        if "checker_spot_check_interval_seconds" in fields_set:
-            return max(0, int(constraints.checker_spot_check_interval_seconds))
-        if "work_checkin_interval_seconds" in fields_set:
-            return max(0, int(constraints.work_checkin_interval_seconds))
-        return max(0, int(constraints.checker_spot_check_interval_seconds))
+        return max(0, int(rev.task_submission.constraints.checker_spot_check_interval_seconds))
 
     async def run_spot_check_scheduler(self) -> None:
         """Event-driven background loop triggering non-blocking per-node 30m Checker spot-checks."""
@@ -497,6 +496,9 @@ class AttachedCheckerSidecar:
                 if item.status not in ("exploring", "queued_for_experiment", "experimenting"):
                     continue
                 active_eids.add(eid)
+                # Never spot-check nodes sleeping in Experimenter queues/runs.
+                if item.status != "exploring":
+                    continue
                 if eid in self._active_review_ids or eid in self._inflight_spot_checks:
                     continue
                 retry_at = self._spot_check_retry_after.get(eid)
@@ -540,8 +542,8 @@ class AttachedCheckerSidecar:
         *,
         active_work_seconds: float,
     ) -> None:
-        """Run one isolated read-only spot-check on `exploration_id` and apply its 3-choice verdict."""
-        verify_ws: Path | None = None
+        """Run one zero-clone read-only spot-check on `exploration_id` and apply its 3-choice verdict."""
+        retired_node = False
         try:
             if self._is_stopping() or exploration_id in self._active_review_ids:
                 return
@@ -550,7 +552,7 @@ class AttachedCheckerSidecar:
                 item = pool.get(exploration_id)
             except FileNotFoundError:
                 return
-            if item.status not in ("exploring", "queued_for_experiment", "experimenting"):
+            if item.status != "exploring":
                 return
             sub_wf = await self.ensure_started()
             author_agent = self._resolve_active_explorer_for_node(exploration_id)
@@ -572,10 +574,7 @@ class AttachedCheckerSidecar:
             )
             try:
                 live_item = pool.get(exploration_id)
-                if (
-                    live_item.status not in ("exploring", "queued_for_experiment", "experimenting")
-                    or exploration_id in self._active_review_ids
-                ):
+                if live_item.status != "exploring" or exploration_id in self._active_review_ids:
                     return
                 source_ws = (
                     Path(live_item.code_workspace_path)
@@ -583,22 +582,12 @@ class AttachedCheckerSidecar:
                     and Path(live_item.code_workspace_path).is_dir()
                     else pool.item_directory(exploration_id)
                 )
-                if live_item.code_workspace_path and Path(live_item.code_workspace_path).is_dir():
-                    self.verification_seq += 1
-                    verify_ws = await asyncio.to_thread(
-                        provision_verification_workspace,
-                        sub_wf.workspaces_directory,
-                        Path(live_item.code_workspace_path),
-                        sequence_number=self.verification_seq,
-                        exploration_id=f"spot-{exploration_id}",
-                    )
-                checkout = verify_ws if verify_ws is not None else source_ws
                 verdict = await checker.spot_check_node(
                     exploration_id,
-                    checkout_path=checkout,
+                    checkout_path=source_ws,
                     active_work_seconds=active_work_seconds,
                 )
-                await self._apply_spot_check_verdict(
+                retired_node = await self._apply_spot_check_verdict(
                     exploration_id,
                     verdict,
                     checker_name=checker.get_full_name(),
@@ -636,12 +625,11 @@ class AttachedCheckerSidecar:
                 error,
             )
         finally:
-            if verify_ws is not None:
-                with suppress(OSError, subprocess.SubprocessError):
-                    await asyncio.to_thread(remove_provisioned_workspace, verify_ws)
             cur_task = asyncio.current_task()
             if self._inflight_spot_checks.get(exploration_id) is cur_task:
                 self._inflight_spot_checks.pop(exploration_id, None)
+            if retired_node:
+                self.parent.request_workspace_reclamation()
 
     def _resolve_active_explorer_for_node(self, exploration_id: str) -> BaseAgent | None:
         explorers = getattr(self.parent, "explorers", None)
@@ -657,10 +645,10 @@ class AttachedCheckerSidecar:
         verdict: SpotCheckVerdict,
         *,
         checker_name: str,
-    ) -> None:
+    ) -> bool:
         """Apply the 3-choice spot-check verdict (`continue` | `message` | `retire_node`) with ZERO kick_and_respawn."""
         if verdict.action == "continue":
-            return
+            return False
         if verdict.action == "message":
             target_agent = self._resolve_active_explorer_for_node(exploration_id)
             if target_agent is not None and not target_agent.agent_runtime.closed:
@@ -670,7 +658,7 @@ class AttachedCheckerSidecar:
                     sender=checker_name,
                     steer=verdict.urgent,
                 )
-            return
+            return False
         if verdict.action == "retire_node":
             if exploration_id == BASELINE_ID:
                 target_agent = self._resolve_active_explorer_for_node(exploration_id)
@@ -681,26 +669,29 @@ class AttachedCheckerSidecar:
                         sender=checker_name,
                         steer=True,
                     )
-                return
+                return False
             retire_fn = getattr(self.parent, "retire_active_node", None)
             if callable(retire_fn):
-                await retire_fn(
-                    exploration_id,
-                    reason=verdict.reason,
-                    sender=checker_name,
+                return bool(
+                    await retire_fn(
+                        exploration_id,
+                        reason=verdict.reason,
+                        sender=checker_name,
+                    )
                 )
-                return
             explorers = getattr(self.parent, "explorers", None)
             driver_retire_fn = (
                 getattr(explorers, "retire_active_node", None) if explorers is not None else None
             )
             if callable(driver_retire_fn):
-                await driver_retire_fn(
-                    exploration_id,
-                    reason=verdict.reason,
-                    sender=checker_name,
+                return bool(
+                    await driver_retire_fn(
+                        exploration_id,
+                        reason=verdict.reason,
+                        sender=checker_name,
+                    )
                 )
-                return
+            retired = False
             pool = self.parent.exploration_pool
             with suppress(FileNotFoundError):
                 live_item = pool.get(exploration_id)
@@ -712,9 +703,35 @@ class AttachedCheckerSidecar:
                         checker_conclusion=f"Spot-check retired: {verdict.reason}",
                         checker_name=checker_name,
                     )
+                    retired = True
+                    notify_exp = getattr(
+                        self.parent, "notify_experimenters_of_node_retirement", None
+                    )
+                    if callable(notify_exp):
+                        await notify_exp(
+                            exploration_id,
+                            reason=verdict.reason,
+                            sender=checker_name,
+                        )
+                    experiments = getattr(self.parent, "experiments", None)
+                    if experiments is not None:
+                        experiments.remove_from_queue(exploration_id)
+                    notice = (
+                        f"Node #{exploration_id} was retired by independent Checker spot-check: "
+                        f"{verdict.reason}. Move on to a fresh direction."
+                    )
+                    target_agent = self._resolve_active_explorer_for_node(exploration_id)
+                    if target_agent is not None and not target_agent.agent_runtime.closed:
+                        await self.parent.deliver_agent_notice(
+                            target_agent,
+                            notice,
+                            sender=checker_name,
+                            steer=True,
+                        )
                     self.parent.notify_knowledge_curation_progress()
-                    self.parent.request_workspace_reclamation()
                     self.parent.request_report_refresh()
+            return retired
+        return False
 
     async def close(self, *, completed: bool = False) -> None:
         """Shut down the resident `SidecarCheckerWorkflow` and any in-flight spot-checks cleanly."""
@@ -1101,9 +1118,7 @@ def build_checker_sidecar_submission(
     sidecar_team = parent_sub.agent_team.model_copy(
         update={"roles": {CheckerAgent.role_name: checker_allocs}}
     )
-    sidecar_constraints = parent_sub.constraints.model_copy(
-        update={"time_budget": None, "token_budget": None, "cost_budget": None}
-    )
+    sidecar_constraints = clear_local_budget_constraints(parent_sub.constraints)
     return parent_sub.model_copy(
         update={"agent_team": sidecar_team, "constraints": sidecar_constraints}
     )

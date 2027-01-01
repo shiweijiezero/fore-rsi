@@ -66,6 +66,7 @@ class WorkflowCheckBundle:
     workflow_name: str
     package_dir: Path | None
     source_dirs: tuple[Path, ...] = ()
+    source_files: tuple[Path, ...] = ()
     templates_checked: int = 0
     mcp_schemas: Mapping[str, Mapping[str, Mapping[str, Any]]] = field(default_factory=dict)
     state_graphs: tuple[StateGraphSummary, ...] = ()
@@ -79,9 +80,14 @@ class WorkflowCheckBundle:
     def format_static_report(self) -> str:
         """Format the Layer-1 zero-token static check summary for CLI output."""
         status = "FAILED" if self.violations else "PASSED"
+        location = (
+            str(self.package_dir)
+            if self.package_dir is not None
+            else (str(self.source_files[0]) if len(self.source_files) == 1 else "(dynamic)")
+        )
         lines = [
             f"Workflow static check {status}: {self.workflow_name} ({self.workflow_spec})",
-            f"Package: {self.package_dir or '(dynamic)'} | Templates: {self.templates_checked}"
+            f"Package: {location} | Templates: {self.templates_checked}"
             f" | Graphs: {len(self.state_graphs)} | MCP tools: {self.mcp_tools_checked}",
         ]
         lines.extend(f"  {index}. {item}" for index, item in enumerate(self.violations, start=1))

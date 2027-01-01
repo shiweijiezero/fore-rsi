@@ -320,9 +320,12 @@ def build_saved_member_state_entry(
     )
     if not own_harnesses:
         usage_harnesses = [
-            canonical_harness_name(h_key)
-            for (wg_k, ag_k, h_key), u_entry in tuple(workflow.cached_member_usages.items())
-            if wg_k == workgroup and ag_k == agent_name and u_entry.usage.turns > 0
+            canonical_harness_name(u_entry.harness)
+            for u_entry in workflow.usage_ledger.iter_member_usages()
+            if u_entry.workgroup == workgroup
+            and u_entry.agent == agent_name
+            and not u_entry.harness.startswith("ephemeral:")
+            and u_entry.usage.turns > 0
         ]
         own_harnesses = tuple(dict.fromkeys(usage_harnesses))
     if own_harnesses:
@@ -333,7 +336,7 @@ def build_saved_member_state_entry(
             agent_name,
             preferred_harness=raw_harness,
         )
-        recorded_usage = workflow.cached_member_usages.get((workgroup, agent_name, harness_name))
+        recorded_usage = workflow.usage_ledger.member_usage(workgroup, agent_name, harness_name)
         if recorded_usage is not None and recorded_usage.models:
             resolved_model, resolved_effort = normalize_model_and_effort(
                 recorded_usage.models[-1],
@@ -580,6 +583,41 @@ def publish_workflow_agent_states(
     completed_all: bool = False,
 ) -> None:
     """Persist `<session>/runtime/agent_states.json` and reconcile drifted resting worker badges."""
+    resolve_loop = getattr(workflow, "_resolve_event_loop", None)
+    if callable(resolve_loop):
+        loop, on_loop = resolve_loop()
+        if loop is not None and not on_loop:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(
+                    publish_workflow_agent_states,
+                    workflow,
+                    paused_all=paused_all,
+                    completed_all=completed_all,
+                )
+            return
+    lock = getattr(workflow, "_agent_states_lock", None)
+    if lock is not None:
+        with lock:
+            _publish_workflow_agent_states_locked(
+                workflow,
+                paused_all=paused_all,
+                completed_all=completed_all,
+            )
+        return
+    _publish_workflow_agent_states_locked(
+        workflow,
+        paused_all=paused_all,
+        completed_all=completed_all,
+    )
+
+
+def _publish_workflow_agent_states_locked(
+    workflow: BaseWorkflow,
+    *,
+    paused_all: bool = False,
+    completed_all: bool = False,
+) -> None:
+    """Serialized inner body of `publish_workflow_agent_states` (event-loop & lock held)."""
     shutdown_inactive = paused_all or completed_all
     is_completed_standby = (
         workflow.standby

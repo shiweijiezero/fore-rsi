@@ -351,7 +351,11 @@ class ExplorerPoolDriver:
             prior_bound, eid = agent.temporary_bound_node_ids, slot.active_item_id
             agent.temporary_bound_node_ids = (eid,) if (eid and eid != BASELINE_ID) else ()
             try:
-                submitted = await agent.request_submission(prompt, spec.expected_tool_calls())
+                submitted = await agent.request_submission(
+                    prompt,
+                    spec.expected_tool_calls(),
+                    should_abort=_slot_invalidated_externally,
+                )
             finally:
                 agent.temporary_bound_node_ids = prior_bound
             if _slot_invalidated_externally():
@@ -1093,7 +1097,7 @@ class ExplorerPoolDriver:
                 active_item=active,
                 active_workspace_path=str(ws) if ws else None,
                 artifacts_directory=(active_item_dir / "artifacts") if active_item_dir else None,
-                experiment_results=active.results_for_viewer("explorer") if active else [],
+                experiment_results=active.experiment_results if active else [],
             )
         elif slot.state == ExplorerStep.REFLECT:
             ctx.update(
@@ -1101,6 +1105,7 @@ class ExplorerPoolDriver:
                 active_item=active,
                 active_workspace_path=str(ws) if ws else None,
                 artifacts_directory=(active_item_dir / "artifacts") if active_item_dir else None,
+                experiment_results=active.experiment_results if active else [],
             )
         elif slot.state == ExplorerStep.WORK and active and slot.active_item_id:
             assert active_item_dir is not None
@@ -1118,7 +1123,7 @@ class ExplorerPoolDriver:
                 artifacts_directory=active_item_dir / "artifacts",
                 parent_workspaces=p_ws,
                 provisioned_from_parent_id=active.provisioned_from_parent_id,
-                experiment_results=active.results_for_viewer("explorer"),
+                experiment_results=active.experiment_results,
             )
         body = wf.render_role_prompt(template, ctx, exploration_id=slot.active_item_id)
         return merge_prompts([user_hdr, body])

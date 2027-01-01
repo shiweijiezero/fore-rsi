@@ -30,6 +30,7 @@ from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.coordinator_agent import (
     bump_operator_intent_revision,
+    is_task_charter_intent_source,
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
@@ -38,6 +39,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     UPSTREAM_ISSUES_FILENAME,
     resolve_session_brief_path,
+    split_operator_intent_document,
 )
 from forersi.workflow_runtimes.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
@@ -631,6 +633,22 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         with suppress(OSError):
             if not (outer_text := outer_intent.read_text(encoding="utf-8").strip()):
                 return
+            outer_preamble, outer_blocks = split_operator_intent_document(outer_text)
+            outer_directives: list[tuple[str, str]] = []
+            seen_outer_bodies: set[str] = set()
+            for full_block, source_title, body in outer_blocks:
+                norm_body = " ".join(body.split())
+                if (
+                    is_task_charter_intent_source(source_title)
+                    or source_title == "Coordinator closeout follow-up"
+                    or not norm_body
+                    or norm_body in seen_outer_bodies
+                ):
+                    continue
+                seen_outer_bodies.add(norm_body)
+                outer_directives.append((full_block, norm_body))
+            if outer_blocks and not outer_directives:
+                return
             for target in (
                 (inner_dir.resolve(),)
                 if inner_dir
@@ -643,12 +661,41 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 if inner_intent.is_file():
                     with suppress(OSError):
                         existing_text = inner_intent.read_text(encoding="utf-8").strip()
-                if existing_text == outer_text:
-                    continue
+                if not existing_text:
+                    if outer_blocks:
+                        seed_parts = [
+                            *([outer_preamble] if outer_preamble else []),
+                            *(full_block for full_block, _ in outer_directives),
+                        ]
+                        updated_text = "\n\n".join(seed_parts).rstrip() + "\n"
+                    else:
+                        updated_text = outer_text + "\n"
+                else:
+                    if not outer_directives:
+                        continue
+                    _, inner_blocks = split_operator_intent_document(existing_text)
+                    seen_bodies = {
+                        " ".join(body.split())
+                        for _, _, body in inner_blocks
+                        if " ".join(body.split())
+                    }
+                    if not seen_bodies:
+                        seen_bodies.add(" ".join(existing_text.split()))
+                    appended_blocks: list[str] = []
+                    for full_block, norm_body in outer_directives:
+                        if norm_body in seen_bodies:
+                            continue
+                        seen_bodies.add(norm_body)
+                        appended_blocks.append(full_block)
+                    if not appended_blocks:
+                        continue
+                    updated_text = (
+                        existing_text.rstrip() + "\n\n" + "\n\n".join(appended_blocks) + "\n"
+                    )
                 inner_intent.parent.mkdir(
                     mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
                 )
-                write_private_text(inner_intent, outer_text + "\n")
+                write_private_text(inner_intent, updated_text)
                 bump_operator_intent_revision(target)
                 if (
                     WorkflowRunner.runtime_directory(target) / WorkflowConfig.SESSION_RECORD_NAME
@@ -748,10 +795,31 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         role_quotas: Mapping[str, int | Literal["unlimited"]],
         reason: str,
     ) -> dict[str, object]:
-        return await self._execute_lead_watchdog_pool_repair(
+        from .supervision_loop import _rollback_observing_candidate_if_active
+
+        rollback_notes: list[str] = []
+        target_ids = list(
+            dict.fromkeys(
+                cleaned
+                for raw_id in (*invalidate_node_ids, *demote_mature_node_ids)
+                if (cleaned := raw_id.strip().lstrip("#")) and cleaned != BASELINE_ID
+            )
+        )
+        for nid in target_ids:
+            note = await _rollback_observing_candidate_if_active(self, nid)
+            if note:
+                rollback_notes.append(note)
+        result = await self._execute_lead_watchdog_pool_repair(
             invalidate_node_ids=invalidate_node_ids,
             demote_mature_node_ids=demote_mature_node_ids,
             role_quotas=role_quotas,
             reason=reason,
             active_id_attr="observing_candidate_id",
         )
+        if rollback_notes:
+            if "watchdog_invalidated_rolled_back" not in self.checkpoint.pending_wake_reasons:
+                self.checkpoint.pending_wake_reasons.append("watchdog_invalidated_rolled_back")
+            await self.save_checkpoint_async()
+            self.operator_interrupt.set()
+            result["rollback_notes"] = rollback_notes
+        return result

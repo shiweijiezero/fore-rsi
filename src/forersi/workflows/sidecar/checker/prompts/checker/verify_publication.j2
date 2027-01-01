@@ -40,7 +40,7 @@ Call `{{ tool }}` directly (1-2 brief lead-in lines max; do not duplicate the fu
 ### Step 1: Healthy Expectation & Primary Evidence (Inspect Completely Before Step 2)
 
 - In Turn 1, state your 2-3 line healthy expectation alongside your initial batched read-only tool calls.
-- Run `git diff` yourself against parent and `#0` coordinates, read complete post-edit modules and call chains outside the diff, inspect raw `artifacts/` and experiment JSON logs start to finish, and verify declared `parent_exploration_ids` match actual code origin. Note: diagnostic / `fast_screen` / early-stop runs may only settle as `reference` (never `mature`); `mature` requires at least one canonical non-diagnostic passing evaluation.
+- Run `git diff` yourself against parent and `#0` coordinates, read complete post-edit modules and call chains outside the diff, inspect raw `artifacts/` and experiment JSON logs start to finish, and verify declared `parent_exploration_ids` match actual code origin. Note: diagnostic / `fast_screen` / early-stop runs may only settle as `reference` (never `mature`); `mature` requires a passing canonical non-diagnostic evaluation and native `git write-tree` parity across the candidate workspace (keep any temporary probe files in the OS temp dir, never writing into the candidate checkout).
 
 - Exploration map (scan the full tree and timeline, not just the tail): `{{ exploration_map_path }}`
 {% if reference_landmarks_path %}- External landmarks: `{{ reference_landmarks_path }}`
