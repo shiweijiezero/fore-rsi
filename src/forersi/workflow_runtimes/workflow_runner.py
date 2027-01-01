@@ -76,7 +76,7 @@ from forersi.workflow_runtimes.subworkflows import (
     resolve_enclosing_parent_session_dir,
     resolve_session_sibling_root,
 )
-from forersi.workflow_runtimes.types import TurnErrorCategory, WorkflowState
+from forersi.workflow_runtimes.types import WorkflowState
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.tools.tool_mcp import ToolMcpHost
@@ -251,6 +251,7 @@ class WorkflowRunner:
                     task_store.update_runtime_preferences(elastic_slots=sync_elastic)
         self.workflow.prior_state = self.prior_state
         self.host_process: psutil.Process | None = None
+
     async def run(
         self,
         workspace_id: str,
@@ -369,7 +370,6 @@ class WorkflowRunner:
                     self.workflow.session_uuid,
                 )
             )
-            self.workflow.coordinator_rotate_request_path(self.session_dir).unlink(missing_ok=True)
             await asyncio.to_thread(
                 snapshot_portable_session_assets,
                 self.session_dir,

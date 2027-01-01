@@ -26,20 +26,18 @@ from typing import Any, ClassVar, Literal, TypeVar
 
 from loguru import logger
 
-from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.authentication import (
     default_effort_for_harness_model,
     default_harness_allocation_model,
 )
-from forersi.agent_runtimes.base_runtime import member_pane_key
 from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     collect_live_session_components,
     format_token_count,
     format_usd,
-    normalize_short_harness,
 )
-from forersi.config import Config, WorkflowConfig
+from forersi.config import WorkflowConfig
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, read_json_object, write_private_text
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.utils.terminal import run_terminal
@@ -1876,8 +1874,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                 if child.shutting_down or child.storage_abandoned:
                     continue
                 if await child.agent_scheduler.sync_exhaustion_from(self.agent_scheduler):
-                    child.publish_agent_states(paused_all=child.standby)
-            self.publish_agent_states(paused_all=self.standby)
+                    child.publish_agent_states(paused_all=False)
+            self.publish_agent_states(paused_all=False)
         finally:
             self._pending_exhausted_harnesses.discard(norm_hk)
         if not has_fallback and not self.shutting_down and not self._run_settlement.is_latched:
@@ -2207,7 +2205,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 "state": WorkflowState.STOPPED.value,
                 "stop_reason": stop_reason,
             },
-            preserve_mtime_when_not_running=False,
         )
         with suppress(OSError):
             clear_coordinator_events(session_directory)

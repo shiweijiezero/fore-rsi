@@ -55,7 +55,9 @@ def verify_safetensors_shards(model_path: Path) -> dict[str, Any]:
 
     incomplete = sorted(p.name for p in resolved.rglob("*.incomplete") if p.is_file())
     index_files = sorted(resolved.glob("*.safetensors.index.json"))
-    present_safetensors = {p.name: p.stat().st_size for p in sorted(resolved.glob("*.safetensors")) if p.is_file()}
+    present_safetensors = {
+        p.name: p.stat().st_size for p in sorted(resolved.glob("*.safetensors")) if p.is_file()
+    }
 
     if index_files:
         idx_fp = index_files[0]
@@ -66,10 +68,14 @@ def verify_safetensors_shards(model_path: Path) -> dict[str, Any]:
         expected_shards = sorted({str(v) for v in weight_map.values() if v})
         missing = [name for name in expected_shards if not (resolved / name).is_file()]
         zero_byte = [
-            name for name in expected_shards if (resolved / name).is_file() and (resolved / name).stat().st_size == 0
+            name
+            for name in expected_shards
+            if (resolved / name).is_file() and (resolved / name).stat().st_size == 0
         ]
         total_bytes = sum(
-            (resolved / name).stat().st_size for name in expected_shards if (resolved / name).is_file()
+            (resolved / name).stat().st_size
+            for name in expected_shards
+            if (resolved / name).is_file()
         )
         ok = not missing and not zero_byte and not incomplete
         return {
@@ -101,7 +107,11 @@ def verify_safetensors_shards(model_path: Path) -> dict[str, Any]:
         "total_gib": round(total_bytes / (1024**3), 3),
         "zero_byte_shards": zero_byte,
         "in_flight_incomplete": incomplete,
-        **({} if unique else {"reason": f"No weight files matching {CHECKPOINT_PATTERNS} in {resolved}"}),
+        **(
+            {}
+            if unique
+            else {"reason": f"No weight files matching {CHECKPOINT_PATTERNS} in {resolved}"}
+        ),
     }
 
 
@@ -638,9 +648,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_vs.add_argument("--model-path", type=Path, required=True)
 
-    p_pw = sub.add_parser(
-        "prewarm-pagecache", help="Fault model shards into Host-RAM PageCache"
-    )
+    p_pw = sub.add_parser("prewarm-pagecache", help="Fault model shards into Host-RAM PageCache")
     p_pw.add_argument("--model-path", type=Path, required=True)
     p_pw.add_argument("--threads", type=int, default=12)
     p_pw.add_argument("--min-headroom-ratio", type=float, default=1.30)

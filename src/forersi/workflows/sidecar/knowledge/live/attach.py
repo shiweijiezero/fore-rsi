@@ -388,20 +388,10 @@ class AttachedKnowledgeLiveSidecar:
                 not allow_proactive_scouting and explicit_flush and wake_eval.settled_delta > 0
             )
 
-            if not (
-                has_message
-                or explicit_flush
-                or opening_due
-                or periodic_due
-                or closeout_due
-            ):
+            if not (has_message or explicit_flush or opening_due or periodic_due or closeout_due):
                 self._periodic_wait_interval_seconds = wake_eval.wait_interval_seconds
                 return False
-            if (
-                not allow_proactive_scouting
-                and not closeout_due
-                and not has_message
-            ):
+            if not allow_proactive_scouting and not closeout_due and not has_message:
                 self._periodic_wait_interval_seconds = None
                 return False
 

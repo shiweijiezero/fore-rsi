@@ -75,16 +75,17 @@ from forersi.utils.paths import (
 )
 from forersi.utils.process import read_stream_line
 from forersi.utils.terminal import (
+    can_subscribe_terminal_events,
     ensure_terminal_pane,
     query_outer_pane_views,
     remove_terminal_pane,
+    subscribe_terminal_events,
 )
 from forersi.utils.terminal_focus import (
     TerminalFocusEvent,
     TerminalFocusSubscription,
     get_terminal_focus_hub,
 )
-from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     TASK_DIR_NAME,
     TASK_STOP_FILENAME,
@@ -252,6 +253,7 @@ class RemoteSessionMirror:
         self._inflight_commands: OrderedDict[str, tuple[dict[str, object], Callable[[], None]]] = (
             OrderedDict()
         )
+        self._next_cmd_seq = 1
         self._pending_cmd_ids: dict[tuple[tuple[str, object], ...], str] = {}
         self._rejected_command_fingerprints: set[tuple[tuple[str, object], ...]] = set()
         self._pending_reconnect_commands: list[tuple[dict[str, object], Callable[[], None]]] = []

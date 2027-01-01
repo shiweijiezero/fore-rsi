@@ -600,7 +600,6 @@ def _publish_workflow_agent_states_locked(
     completed_all: bool = False,
 ) -> None:
     """Serialized inner body of `publish_workflow_agent_states` (event-loop & lock held)."""
-    shutdown_inactive = paused_all or completed_all
     effective_completed = completed_all
     effective_paused = paused_all and not effective_completed
     workers_paused = (

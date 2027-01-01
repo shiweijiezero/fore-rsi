@@ -317,9 +317,6 @@ async def _cleanup_detached_idle_terminal(name: str, output_dir: Path) -> None:
 
     from forersi.sessions.manager import resolve_session_storage
     from forersi.utils.terminal import run_terminal, terminal_attached_clients
-    from forersi.workflow_runtimes.handoffs.quota_recovery import (
-        spawn_detached_quota_resume_watcher,
-    )
     from forersi.workflow_runtimes.types import WorkflowState
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -331,7 +328,6 @@ async def _cleanup_detached_idle_terminal(name: str, output_dir: Path) -> None:
     if await terminal_attached_clients(name) == 0:
         with suppress(OSError, subprocess.CalledProcessError):
             await run_terminal(["session", "stop", "--", name], capture_output=True)
-    await asyncio.to_thread(spawn_detached_quota_resume_watcher, name, session_dir)
 
 
 async def dispatch_workflow_check(

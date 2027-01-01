@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sqlite3
+import subprocess
 import time
 from collections.abc import Coroutine, Sequence
 from contextlib import suppress
@@ -72,11 +75,11 @@ from forersi.ui.tui.work_progress.panels.sidebar_controls import (
     focus_exploration_item_pane,
     focus_team_member_pane,
     format_sidebar_workflow_status,
-    query_terminal_client_state,
     render_masthead_cost_badge,
     render_masthead_session_status,
     render_pause_action_bar,
     resolve_inner_target_directory,
+    resolve_viewed_inner_session_name,
     sync_masthead_tab_labels,
     sync_terminal_sidebar_model,
 )
@@ -138,6 +141,7 @@ from forersi.workflow_runtimes.monitoring.view_state import ViewStateSnapshot
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .i18n import (
     COLOR_BLUE,
@@ -266,6 +270,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.language_path = ui_language_path()
         self.language_mtime_ns: int | None = None
         self.graph_tabs_ready = False
+        self._last_masthead_tab_sig: MastheadTabLabelsSig | None = None
         self.split_ratio, self.charts_split_ratio = 0.42, 0.68
         self.applied_split_key: tuple[int, bool, int] | None = None
         self.resizing_split = self.initial_redraw_done = False
@@ -932,7 +937,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             changed = True
         if toast := self.controller.should_notify_pause_toast(
             pause_diagnostic=pd,
-            prev_state=prev_state,
+            prev_state=None,
             prev_workflow_sig=prev_wf,
             snap=snap,
         ):
@@ -954,13 +959,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if self.is_root_view:
                 changed = True
 
-        if self.controller.schedule_due_auto_resumes(
-            root_pause_diag=self.root_pause_diagnostic(),
-            snap=snap,
-            can_resume_root=self.can_resume_session,
-            effective_stopping_mode=self.effective_stopping_mode,
-        ):
-            self.call_later(lambda: self.controller.spawn(self.action_resume_session()))
         charts_shown = self.charts_tab.display and not self.charts_tab.has_class("-hidden")
         if self.charts_view.charts_tab_available() != charts_shown or (
             self.active_graph_mode == "charts"
@@ -1598,13 +1596,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Refresh root workflow/alert state and push `sidebar.model.set` without Textual DOM work."""
         from forersi.ui.tui.work_progress.session.pause_recovery import (
             diagnose_session_pause,
+            read_pause_identity,
             resolve_pause_alert_targets,
         )
-        from forersi.ui.tui.work_progress.session.subworkflows import file_stat_signature
         from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
-        from forersi.workflow_runtimes.handoffs.quota_recovery import (
-            effective_quota_auto_resume_enabled,
-        )
         from forersi.workflow_runtimes.monitoring.budget_pacing import read_operator_pause_state
         from forersi.workflow_runtimes.monitoring.view_state import read_view_state_snapshot
 
@@ -1637,10 +1632,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 )
             )
             stop = read_task_stop(root_dir)
-            wf_sig = file_stat_signature(
-                WorkflowRunner.runtime_directory(root_dir) / WorkflowConfig.SESSION_RECORD_NAME
-            )
-            root_auto = effective_quota_auto_resume_enabled(root_dir)
+            wf_sig = read_pause_identity(root_dir, raw_record=wf)
             diag = diagnose_session_pause(
                 root_dir,
                 state_value=wf_state.value if wf_state else None,
@@ -1648,7 +1640,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 task_stop=stop,
                 workflow_signature=wf_sig,
                 language=lang,
-                auto_resume_enabled=root_auto,
                 ssh_disconnect_error=self.root_ssh_disconnect_error,
                 operator_pause_state=read_operator_pause_state(root_dir),
             )
@@ -1668,8 +1659,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 root_diagnostic=diag,
                 inner_sessions=inners,
                 language=lang,
-                viewed_auto_resume=root_auto,
-                root_auto_resume=root_auto,
             )
             return (
                 wf_state,
@@ -1775,9 +1764,16 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             prior_digest=self.published_sidebar_digest,
         )
 
+    @property
+    def stopping_mode(self) -> Literal["pause", "finish"] | None:
+        return self.controller.stopping_mode
+
+    @property
+    def resuming_session(self) -> bool:
+        return self.controller.resuming_session
+
     def _set_optimistic_stopping_mode(self, mode: Literal["pause", "finish"] | None) -> None:
-        self.stopping_mode = mode
-        self._stopping_mode_set_at = time.monotonic() if mode is not None else 0.0
+        self.controller.set_optimistic_stopping_mode(mode)
 
     def _matches_root_session_dir(self, raw_session_dir: object) -> bool:
         if not isinstance(raw_session_dir, str) or not raw_session_dir.strip():
@@ -2119,19 +2115,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     async def handle_pause_bar_primary(self) -> None:
         await self.execute_pause_recovery(self.pause_alerts.active_bar_target)
 
-    @on(Button.Pressed, "#pause-btn-autoresume")
-    async def handle_pause_bar_autoresume(self) -> None:
-        tdir, en, self.pause_alerts = await self.controller.toggle_autoresume(
-            self.pause_alerts,
-            viewed_directory=self.session_directory,
-            viewed_auto_resume=self.viewed_auto_resume,
-        )
-        if tdir == self.session_directory:
-            self.viewed_auto_resume = en
-        if tdir == self.root_session_directory:
-            self.root_auto_resume = en
-        self.show_session_status()
-        self._schedule_refresh(0.05)
     @on(Button.Pressed, "#pause-btn-settings")
     async def handle_pause_bar_settings(self) -> None:
         t = self.pause_alerts.active_bar_target
@@ -2333,13 +2316,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             and self.charts_tab.display
             and not self.charts_tab.has_class("-hidden")
         )
-        sync_masthead_tab_labels(
+        self._last_masthead_tab_sig = sync_masthead_tab_labels(
             self,
             language=self.language,
             base_graph_label=bgl,
             is_sidecar_view=(self.sidecar_projection is not None),
             is_checker_report=self.is_checker_report_view,
             charts_shown=charts_shown,
+            prior_sig=self._last_masthead_tab_sig,
         )
         with suppress(NoMatches, WrongType):
             btn = self.query_one("#toggle-details", Button)

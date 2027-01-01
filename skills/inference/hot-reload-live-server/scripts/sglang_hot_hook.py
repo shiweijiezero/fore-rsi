@@ -947,7 +947,7 @@ def send_sglang_command(
             elif err.code == 403:
                 hint = (
                     "HTTP 403 Forbidden on /set_internal_state: SGLang classifies /set_internal_state "
-                    "as admin_force; launch sglang.launch_server with --admin-api-key \"$SGLANG_ADMIN_API_KEY\" "
+                    'as admin_force; launch sglang.launch_server with --admin-api-key "$SGLANG_ADMIN_API_KEY" '
                     "and export SGLANG_ADMIN_API_KEY for sglang_hot_hook.py."
                 )
             else:

@@ -17,7 +17,7 @@ from rich.style import Style
 from rich.text import Text
 from textual.containers import Horizontal
 from textual.css.query import NoMatches, WrongType
-from textual.widgets import Button, Static, Tab, Tabs
+from textual.widgets import Button, Static, Tab, TabbedContent, Tabs
 
 from forersi.agent_runtimes.base_runtime import PAUSED_PANE_STATES, TERMINAL_PANE_STATES
 from forersi.agent_runtimes.usage.store import localize_role_noun, split_member_reference
@@ -631,12 +631,23 @@ def sync_masthead_tab_labels(
         ("experiment", "Experiments", "Results"),
         ("watchdog-tab", rep_lbl, "Report"),
     )
+    changed = False
     for tid, lbl in zip(_GRAPH_TAB_IDS, (gl, tl, cl), strict=True):
-        app.query_one(f"#{tid}", Tab).label = translate(lbl, language)
-    for tid, full, short in lower_pairs:
-        app.query_one(f"#{tid}", Tab).label = translate(short if narrow_l else full, language)
+        tab = app.query_one(f"#{tid}", Tab)
+        translated = translate(lbl, language)
+        if str(tab.label) != translated:
+            tab.label = translated
+            changed = True
     with suppress(NoMatches, WrongType):
-        app.query_one("#graph-tabs", Tabs).refresh(layout=True)
+        tc = app.query_one("#detail-tabs-content", TabbedContent)
+        for tid, full, short in lower_pairs:
+            tab = tc.get_tab(tid)
+            translated = translate(short if narrow_l else full, language)
+            if str(tab.label) != translated:
+                tab.label = translated
+    if changed:
+        with suppress(NoMatches, WrongType):
+            app.query_one("#graph-tabs", Tabs).refresh(layout=True)
     return sig
 
 

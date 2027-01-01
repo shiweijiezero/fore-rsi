@@ -343,9 +343,7 @@ class FusionOpportunity:
     current_locations: str
     candidate_path: str
     rationale: str
-    covered_row_keys: tuple[tuple[str, str, str], ...] = field(
-        default_factory=tuple, repr=False
-    )
+    covered_row_keys: tuple[tuple[str, str, str], ...] = field(default_factory=tuple, repr=False)
     pattern_span: int = field(default=1, repr=False)
     has_active_match: bool = field(default=False, repr=False)
     priority: int = field(default=0, repr=False)
@@ -384,8 +382,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             "add_rmsnorm_bias",
         ),
         rationale_hint=(
-            "Residual add plus RMSNorm already has fused implementations across"
-            " several backends."
+            "Residual add plus RMSNorm already has fused implementations across several backends."
         ),
         min_share=0.1,
         likely_share=1.0,
@@ -411,9 +408,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ),
             ("rmsnorm", "layernorm", "fused_add_rmsnorm", "layernorm.py"),
         ),
-        rationale_hint=(
-            "FlashInfer has a TP all-reduce plus residual/RMSNorm fusion path."
-        ),
+        rationale_hint=("FlashInfer has a TP all-reduce plus residual/RMSNorm fusion path."),
         require_tp=True,
         min_tp_size=2,
         min_share=0.5,
@@ -435,9 +430,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("allreduce", "all_reduce", "cross_device_reduce"),
             ("rmsnorm", "layernorm"),
         ),
-        rationale_hint=(
-            "ROCm already has an AITER fused all-reduce plus RMSNorm family."
-        ),
+        rationale_hint=("ROCm already has an AITER fused all-reduce plus RMSNorm family."),
         require_tp=True,
         min_tp_size=2,
         min_share=0.5,
@@ -447,23 +440,19 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
         pattern="Fused activation-and-mul (SwiGLU / GeGLU)",
         candidate_path="python/sglang/srt/layers/activation.py",
         active_keywords=("silu_and_mul", "gelu_and_mul", "npu_swiglu"),
-        rationale_hint=(
-            "Packed MLP activation and multiply already has dedicated fused ops."
-        ),
+        rationale_hint=("Packed MLP activation and multiply already has dedicated fused ops."),
         min_share=0.1,
         likely_share=1.0,
     ),
     FusionPatternSpec(
         pattern="In-place QK RMSNorm",
         candidate_path=(
-            "python/sglang/srt/models/utils.py"
-            "<br>python/sglang/kernels/ops/layernorm/norm.py"
+            "python/sglang/srt/models/utils.py<br>python/sglang/kernels/ops/layernorm/norm.py"
         ),
         active_keywords=("fused_inplace_qknorm", "minimaxm2rmsnormtp"),
         split_groups=(("apply_qk_norm", "q_norm", "k_norm", "qknorm"),),
         rationale_hint=(
-            "Q/K normalization already has in-place or model-specific fused"
-            " implementations."
+            "Q/K normalization already has in-place or model-specific fused implementations."
         ),
         min_share=0.3,
         likely_share=2.0,
@@ -486,17 +475,14 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
     ),
     FusionPatternSpec(
         pattern="Fused QK RoPE reshape + KV cache write",
-        candidate_path=(
-            "python/sglang/kernels/ops/attention/fused_qk_rope_reshape_and_cache.py"
-        ),
+        candidate_path=("python/sglang/kernels/ops/attention/fused_qk_rope_reshape_and_cache.py"),
         active_keywords=("fused_qk_rope_reshape_and_cache",),
         split_groups=(
             ("rotary", "rope", "mrope"),
             ("reshape", "set_kv", "kv_cache", "cache write", "paged kv"),
         ),
         rationale_hint=(
-            "Attention prep already has a fused RoPE plus reshape plus cache"
-            " write path."
+            "Attention prep already has a fused RoPE plus reshape plus cache write path."
         ),
         min_share=0.4,
         likely_share=2.0,
@@ -506,8 +492,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
     FusionPatternSpec(
         pattern="Fused RoPE + KV cache store",
         candidate_path=(
-            "python/sglang/kernels/ops/attention/rope.py"
-            "<br>python/sglang/srt/models/utils.py"
+            "python/sglang/kernels/ops/attention/rope.py<br>python/sglang/srt/models/utils.py"
         ),
         active_keywords=("fused_set_kv_buffer",),
         split_groups=(
@@ -515,8 +500,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("set_kv_buffer", "kv cache write", "paged kv", "cache write"),
         ),
         rationale_hint=(
-            "RoPE application and KV cache storage already have fused fast"
-            " paths in several models."
+            "RoPE application and KV cache storage already have fused fast paths in several models."
         ),
         min_share=0.3,
         likely_share=1.5,
@@ -531,9 +515,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             "cu_seqlens_k",
             "swa_page_table",
         ),
-        rationale_hint=(
-            "Decode metadata setup already has a fused Triton preparation path."
-        ),
+        rationale_hint=("Decode metadata setup already has a fused Triton preparation path."),
         min_share=0.05,
         likely_share=0.5,
     ),
@@ -546,9 +528,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             "fused_nsa_cache_seqlens",
             "fused_flashmla_metadata",
         ),
-        rationale_hint=(
-            "NSA replay metadata copies are already fused into one-kernel families."
-        ),
+        rationale_hint=("NSA replay metadata copies are already fused into one-kernel families."),
         min_share=0.02,
         likely_share=0.2,
     ),
@@ -571,8 +551,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("rope", "rotary"),
         ),
         rationale_hint=(
-            "DeepSeek MLA has backend-specific fused projection, norm, and"
-            " RoPE prep paths."
+            "DeepSeek MLA has backend-specific fused projection, norm, and RoPE prep paths."
         ),
         model_include=("deepseek", "glm"),
         min_share=0.4,
@@ -592,9 +571,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("mla", "rope", "rotary"),
             ("cache", "kv_buffer", "concat"),
         ),
-        rationale_hint=(
-            "MLA RoPE packing and cache write already have fused backend paths."
-        ),
+        rationale_hint=("MLA RoPE packing and cache write already have fused backend paths."),
         model_include=("deepseek", "glm"),
         min_share=0.3,
         likely_share=1.5,
@@ -611,8 +588,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("cache", "kv_buffer", "paged kv", "cache write"),
         ),
         rationale_hint=(
-            "Qwen3-style decode already has a fused QK-norm plus 3D mRoPE plus"
-            " cache-write path."
+            "Qwen3-style decode already has a fused QK-norm plus 3D mRoPE plus cache-write path."
         ),
         model_include=("qwen3",),
         model_exclude=("qwen3.5", "qwen3_5"),
@@ -633,9 +609,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("router", "gate", "router logits"),
             ("topk", "softmax", "softcap", "tanh"),
         ),
-        rationale_hint=(
-            "MoE routing already has fused router, softcap, and top-k kernels."
-        ),
+        rationale_hint=("MoE routing already has fused router, softcap, and top-k kernels."),
         min_share=0.3,
         likely_share=1.5,
         priority=30,
@@ -654,8 +628,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("gate", "router", "renorm", "routed scaling"),
         ),
         rationale_hint=(
-            "Grouped-topk, bias handling, and routed scaling already have fused"
-            " gate kernels."
+            "Grouped-topk, bias handling, and routed scaling already have fused gate kernels."
         ),
         min_share=0.3,
         likely_share=1.5,
@@ -694,9 +667,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("fused_moe", "expert", "moe"),
             ("allreduce", "all_reduce", "cross_device_reduce"),
         ),
-        rationale_hint=(
-            "The second MoE GEMM already has a fused sum-plus-all-reduce path."
-        ),
+        rationale_hint=("The second MoE GEMM already has a fused sum-plus-all-reduce path."),
         require_tp=True,
         min_tp_size=2,
         min_share=0.4,
@@ -718,9 +689,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("silu", "gelu", "act_and_mul"),
             ("quant", "fp8", "mxfp", "nvfp4", "dequant"),
         ),
-        rationale_hint=(
-            "Quantized MoE backends already fuse activation with re-quantization."
-        ),
+        rationale_hint=("Quantized MoE backends already fuse activation with re-quantization."),
         min_share=0.3,
         likely_share=1.5,
     ),
@@ -744,8 +713,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("fp8", "mxfp4", "quant"),
         ),
         rationale_hint=(
-            "DeepSeek comm preparation already fuses norm or flatten work with"
-            " quantization."
+            "DeepSeek comm preparation already fuses norm or flatten work with quantization."
         ),
         model_include=("deepseek", "glm"),
         min_share=0.3,
@@ -758,9 +726,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             "fast_topk_transform_fused",
             "fast_topk_transform_ragged_fused",
         ),
-        rationale_hint=(
-            "NSA top-k metadata preparation already has fused transform kernels."
-        ),
+        rationale_hint=("NSA top-k metadata preparation already has fused transform kernels."),
         min_share=0.05,
         likely_share=0.3,
     ),
@@ -775,26 +741,21 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("act_quant", "quant", "scale_buffer"),
             ("index_k", "cache", "store"),
         ),
-        rationale_hint=(
-            "NSA already has a fused quantize-and-indexed-store kernel family."
-        ),
+        rationale_hint=("NSA already has a fused quantize-and-indexed-store kernel family."),
         min_share=0.2,
         likely_share=1.0,
     ),
     FusionPatternSpec(
         pattern="Fused sampling temperature + softmax",
         candidate_path=(
-            "python/sglang/srt/layers/fused_sampling.py"
-            "<br>python/sglang/srt/layers/sampler.py"
+            "python/sglang/srt/layers/fused_sampling.py<br>python/sglang/srt/layers/sampler.py"
         ),
         active_keywords=("fused_temperature_softmax",),
         split_groups=(
             ("temperature", "temp_scale"),
             ("softmax", "sampling"),
         ),
-        rationale_hint=(
-            "Decode-time sampling already has fused temperature and softmax kernels."
-        ),
+        rationale_hint=("Decode-time sampling already has fused temperature and softmax kernels."),
         min_share=0.05,
         likely_share=0.5,
     ),
@@ -805,18 +766,14 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             "<br>python/sglang/srt/layers/logits_processor.py"
         ),
         active_keywords=("fused_softcap", "final_logit_softcapping"),
-        rationale_hint=(
-            "Logit softcap math already has dedicated fused elementwise kernels."
-        ),
+        rationale_hint=("Logit softcap math already has dedicated fused elementwise kernels."),
         min_share=0.02,
         likely_share=0.2,
     ),
     FusionPatternSpec(
         pattern="PR #20667 Qwen3.5 fused QK norm + RoPE + KV cache write",
         candidate_path=(
-            "PR #20667"
-            "<br>python/sglang/srt/models/qwen3_5.py"
-            "<br>python/sglang/srt/models/utils.py"
+            "PR #20667<br>python/sglang/srt/models/qwen3_5.py<br>python/sglang/srt/models/utils.py"
         ),
         active_keywords=(
             "fused_qk_norm_rope_cache_pts_quant_shuffle",
@@ -828,8 +785,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("cache", "kv_buffer", "cache write"),
         ),
         rationale_hint=(
-            "Open SGLang ROCm PR wires a fused QK-norm plus RoPE plus KV-cache"
-            " family for Qwen3.5."
+            "Open SGLang ROCm PR wires a fused QK-norm plus RoPE plus KV-cache family for Qwen3.5."
         ),
         origin="inflight",
         model_include=("qwen3.5", "qwen3_5"),
@@ -988,8 +944,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("sampling", "renorm", "softmax"),
         ),
         rationale_hint=(
-            "TokenSpeed has a fused top-k/top-p renormalization path for"
-            " decode sampling."
+            "TokenSpeed has a fused top-k/top-p renormalization path for decode sampling."
         ),
         origin="upstream",
         min_share=0.1,
@@ -1055,9 +1010,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("attention", "flash_attn", "flashattention", "mla"),
             ("quant", "fp8", "nvfp4", "group_scale"),
         ),
-        rationale_hint=(
-            "vLLM combines attention merge with attention-epilogue quantization."
-        ),
+        rationale_hint=("vLLM combines attention merge with attention-epilogue quantization."),
         origin="upstream",
         min_share=0.3,
         likely_share=1.5,
@@ -1084,8 +1037,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
     FusionPatternSpec(
         pattern="vLLM-origin RMSNorm + Quantization",
         candidate_path=(
-            "vllm/compilation/passes/fusion/rms_quant_fusion.py"
-            "<br>vllm/docs/design/fusions.md"
+            "vllm/compilation/passes/fusion/rms_quant_fusion.py<br>vllm/docs/design/fusions.md"
         ),
         active_keywords=(
             "fused_add_rms_norm_static_fp8_quant",
@@ -1096,9 +1048,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("rmsnorm", "layernorm", "fused_add_rms_norm"),
             ("quant", "fp8", "fp4", "per-group"),
         ),
-        rationale_hint=(
-            "vLLM already has a compile-time norm-plus-quant fusion family."
-        ),
+        rationale_hint=("vLLM already has a compile-time norm-plus-quant fusion family."),
         origin="upstream",
         min_share=0.3,
         likely_share=1.5,
@@ -1106,8 +1056,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
     FusionPatternSpec(
         pattern="vLLM-origin SiLU+Mul + Quantization",
         candidate_path=(
-            "vllm/compilation/passes/fusion/act_quant_fusion.py"
-            "<br>vllm/docs/design/fusions.md"
+            "vllm/compilation/passes/fusion/act_quant_fusion.py<br>vllm/docs/design/fusions.md"
         ),
         active_keywords=(
             "silu_mul_quant_fp4",
@@ -1135,8 +1084,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("gemm", "matmul", "cublas", "cutlass"),
         ),
         rationale_hint=(
-            "vLLM has a specialized DeepSeek router GEMM family for small"
-            " decode batches."
+            "vLLM has a specialized DeepSeek router GEMM family for small decode batches."
         ),
         origin="upstream",
         min_share=0.3,
@@ -1163,8 +1111,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
     FusionPatternSpec(
         pattern="vLLM-origin DeepSeek min-latency fused QKV-A projection",
         candidate_path=(
-            "vllm/model_executor/models/deepseek_v2.py"
-            "<br>vllm/csrc/dsv3_fused_a_gemm.cu"
+            "vllm/model_executor/models/deepseek_v2.py<br>vllm/csrc/dsv3_fused_a_gemm.cu"
         ),
         active_keywords=("dsv3_fused_a_gemm", "fused_qkv_a_proj"),
         split_groups=(
@@ -1172,8 +1119,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("gemm", "matmul", "cutlass", "cublas"),
         ),
         rationale_hint=(
-            "vLLM has a fused DeepSeek QKV-A projection family for decode"
-            " latency reduction."
+            "vLLM has a fused DeepSeek QKV-A projection family for decode latency reduction."
         ),
         origin="upstream",
         model_include=("deepseek", "glm"),
@@ -1195,8 +1141,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("quant", "fp8", "nvfp4"),
         ),
         rationale_hint=(
-            "Open vLLM PR covers QK-norm plus RoPE plus cache plus quant as"
-            " one fusion family."
+            "Open vLLM PR covers QK-norm plus RoPE plus cache plus quant as one fusion family."
         ),
         origin="inflight",
         min_share=0.4,
@@ -1213,8 +1158,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             ("allreduce", "all_reduce", "cross_device_reduce"),
         ),
         rationale_hint=(
-            "vLLM includes the TRTLLM-derived MiniMax allreduce-plus-RMSNorm"
-            " kernel family."
+            "vLLM includes the TRTLLM-derived MiniMax allreduce-plus-RMSNorm kernel family."
         ),
         origin="upstream",
         model_include=("minimax",),
@@ -1231,8 +1175,7 @@ FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
             "fused_add_rms_norm_static_fp8_quant",
         ),
         rationale_hint=(
-            "vLLM exposes fused residual-add-plus-RMSNorm kernels and matching"
-            " compile-time hooks."
+            "vLLM exposes fused residual-add-plus-RMSNorm kernels and matching compile-time hooks."
         ),
         origin="upstream",
         min_share=0.1,
@@ -1386,10 +1329,7 @@ def classify_kernel(name: str) -> str:
     for category, keywords in CATEGORY_PATTERNS:
         if contains_any_keyword(lowered, keywords):
             return category
-    if (
-        contains_any_keyword(lowered, COMMUNICATION_WEAK_KEYWORDS)
-        and not looks_compute_like
-    ):
+    if contains_any_keyword(lowered, COMMUNICATION_WEAK_KEYWORDS) and not looks_compute_like:
         return "communication"
     return "other"
 
@@ -1432,8 +1372,16 @@ def source_location_priority(location: str) -> int:
 
 def is_preferred_source_location(location: str) -> bool:
     text = str(location).strip()
-    return (
-        text.startswith(("python/sglang/", "sglang/", "vllm/", "python/tokenspeed/", "tokenspeed/", "tensorrt_llm/", "sgl_kernel/"))
+    return text.startswith(
+        (
+            "python/sglang/",
+            "sglang/",
+            "vllm/",
+            "python/tokenspeed/",
+            "tokenspeed/",
+            "tensorrt_llm/",
+            "sgl_kernel/",
+        )
     )
 
 
@@ -1456,9 +1404,7 @@ def extract_preferred_stack_location(stack: str | None) -> str | None:
 
 def site_display_location(site: dict) -> str:
     location = str(site.get("location") or "unresolved").strip()
-    if is_preferred_source_location(location) and not is_low_signal_source_location(
-        location
-    ):
+    if is_preferred_source_location(location) and not is_low_signal_source_location(location):
         return location
     stack_location = extract_preferred_stack_location(site.get("stack"))
     if stack_location:
@@ -1518,13 +1464,9 @@ def frame_priority(frame_name: str) -> int:
         return 110
     if ".py(" in raw_text and "/vllm/" in raw_text:
         return 108
-    if ".py(" in raw_text and (
-        "/tokenspeed/" in raw_text or "/TokenSpeed/" in raw_text
-    ):
+    if ".py(" in raw_text and ("/tokenspeed/" in raw_text or "/TokenSpeed/" in raw_text):
         return 107
-    if ".py(" in raw_text and (
-        "/TensorRT-LLM/" in raw_text or "/tensorrt_llm/" in raw_text
-    ):
+    if ".py(" in raw_text and ("/TensorRT-LLM/" in raw_text or "/tensorrt_llm/" in raw_text):
         return 106
     if ".py:" in normalized_text and (
         "site-packages" in raw_text or normalized_text.startswith("torch/")
@@ -1649,9 +1591,7 @@ def build_stage_annotations(
             stage=stage,
             ts=float(event.get("ts", 0.0)),
             end_ts=float(event.get("ts", 0.0)) + float(event.get("dur", 0.0)),
-            external_id=coerce_optional_int(
-                (event.get("args") or {}).get("External id")
-            ),
+            external_id=coerce_optional_int((event.get("args") or {}).get("External id")),
             is_gpu=(category == "gpu_user_annotation"),
         )
         if annotation.external_id is not None:
@@ -1731,16 +1671,10 @@ def resolve_kernel_stage(
         stage, gap = resolve_stage_from_windows(probe_ts, windows)
         if gap == 0.0 and stage is not None:
             return stage
-        if stage is not None and (
-            nearest_gap is None or (gap is not None and gap < nearest_gap)
-        ):
+        if stage is not None and (nearest_gap is None or (gap is not None and gap < nearest_gap)):
             nearest_stage = stage
             nearest_gap = gap
-    if (
-        nearest_stage is not None
-        and nearest_gap is not None
-        and nearest_gap <= 20_000.0
-    ):
+    if nearest_stage is not None and nearest_gap is not None and nearest_gap <= 20_000.0:
         return nearest_stage
     return "all"
 
@@ -1890,10 +1824,7 @@ def build_cpu_op_index(cpu_ops: Sequence[CpuOpEvent]) -> dict[int, TimedEventInd
     output: defaultdict[int, list[CpuOpEvent]] = defaultdict(list)
     for cpu_op in cpu_ops:
         output[cpu_op.external_id].append(cpu_op)
-    return {
-        external_id: build_timed_event_index(items)
-        for external_id, items in output.items()
-    }
+    return {external_id: build_timed_event_index(items) for external_id, items in output.items()}
 
 
 def match_cpu_op(
@@ -1901,9 +1832,7 @@ def match_cpu_op(
 ) -> CpuOpEvent | None:
     if kernel.external_id is None:
         return None
-    return match_timed_event(
-        cpu_ops_by_external_id.get(kernel.external_id, []), kernel.ts
-    )
+    return match_timed_event(cpu_ops_by_external_id.get(kernel.external_id, []), kernel.ts)
 
 
 def build_launch_index(
@@ -1912,10 +1841,7 @@ def build_launch_index(
     output: defaultdict[int, list[LaunchEvent]] = defaultdict(list)
     for launch in launch_events:
         output[launch.correlation].append(launch)
-    return {
-        correlation: build_timed_event_index(items)
-        for correlation, items in output.items()
-    }
+    return {correlation: build_timed_event_index(items) for correlation, items in output.items()}
 
 
 def match_launch_event(
@@ -1923,9 +1849,7 @@ def match_launch_event(
 ) -> LaunchEvent | None:
     if kernel.correlation is None:
         return None
-    return match_timed_event(
-        launches_by_correlation.get(kernel.correlation, []), kernel.ts
-    )
+    return match_timed_event(launches_by_correlation.get(kernel.correlation, []), kernel.ts)
 
 
 def match_timed_event(index: object, probe_ts: float):
@@ -2007,9 +1931,7 @@ def resolve_thread_query_times(
             active_frames.append(ordered_frames[frame_idx])
             frame_idx += 1
         if active_frames:
-            active_frames = [
-                frame for frame in active_frames if frame.end_ts >= ts - 1e-3
-            ]
+            active_frames = [frame for frame in active_frames if frame.end_ts >= ts - 1e-3]
         results[ts] = render_frame_resolution(active_frames)
     return results
 
@@ -2063,7 +1985,8 @@ def resolve_kernel_site_context(
     cpu_ops_by_external_id: dict[int, TimedEventIndex],
     python_frames: dict[tuple[str, str], list[PythonFrame]],
     launches_by_correlation: dict[int, TimedEventIndex],
-    frame_resolution_index: dict[tuple[str, str], dict[float, FrameResolution | None]] | None = None,
+    frame_resolution_index: dict[tuple[str, str], dict[float, FrameResolution | None]]
+    | None = None,
 ) -> tuple[str, str, str]:
     # Prefer the normal External-id path first. If the kernel dropped that link,
     # fall back to the correlated CUDA launch and reuse the Python frames that
@@ -2072,9 +1995,7 @@ def resolve_kernel_site_context(
     if cpu_op is not None:
         probe_ts = cpu_op.ts + min(cpu_op.dur * 0.5, 1.0)
         if frame_resolution_index is not None:
-            resolved = frame_resolution_index.get((cpu_op.pid, cpu_op.tid), {}).get(
-                probe_ts
-            )
+            resolved = frame_resolution_index.get((cpu_op.pid, cpu_op.tid), {}).get(probe_ts)
             if resolved is not None:
                 return resolved.location, resolved.stack, cpu_op.name
         active_frames = find_active_python_frames(cpu_op, python_frames)
@@ -2084,9 +2005,9 @@ def resolve_kernel_site_context(
     launch_event = match_launch_event(kernel, launches_by_correlation)
     if launch_event is not None:
         if frame_resolution_index is not None:
-            resolved = frame_resolution_index.get(
-                (launch_event.pid, launch_event.tid), {}
-            ).get(launch_event.ts)
+            resolved = frame_resolution_index.get((launch_event.pid, launch_event.tid), {}).get(
+                launch_event.ts
+            )
             if resolved is not None:
                 cpu_op_name = cpu_op.name if cpu_op is not None else launch_event.name
                 return resolved.location, resolved.stack, cpu_op_name
@@ -2153,7 +2074,8 @@ def aggregate_kernel_sites(
     cpu_ops_by_external_id: dict[int, TimedEventIndex],
     python_frames: dict[tuple[str, str], list[PythonFrame]],
     launches_by_correlation: dict[int, TimedEventIndex] | None = None,
-    site_context_cache: dict[tuple[str, str, float, int | None, int | None], tuple[str, str, str]] | None = None,
+    site_context_cache: dict[tuple[str, str, float, int | None, int | None], tuple[str, str, str]]
+    | None = None,
 ) -> dict[str, dict[str, MappingSiteAggregate]]:
     # Each kernel is mapped independently so the fallback behavior stays easy to
     # reason about and easy to regression-test.
@@ -2170,12 +2092,8 @@ def aggregate_kernel_sites(
             )
         launch_event = match_launch_event(kernel, launch_index)
         if launch_event is not None:
-            query_times_by_thread[(launch_event.pid, launch_event.tid)].append(
-                launch_event.ts
-            )
-    frame_resolution_index = build_frame_resolution_index(
-        python_frames, query_times_by_thread
-    )
+            query_times_by_thread[(launch_event.pid, launch_event.tid)].append(launch_event.ts)
+    frame_resolution_index = build_frame_resolution_index(python_frames, query_times_by_thread)
     resolved_cache = site_context_cache if site_context_cache is not None else {}
     for kernel in kernels:
         cache_key = (
@@ -2244,9 +2162,7 @@ def build_stage_payload(
                     or location,
                     "launches": aggregate_item.count,
                     "total_us": round(aggregate_item.total_us, 3),
-                    "share_pct_within_kernel": round(
-                        pct(aggregate_item.total_us, total_us), 3
-                    ),
+                    "share_pct_within_kernel": round(pct(aggregate_item.total_us, total_us), 3),
                     "top_cpu_op": (
                         aggregate_item.cpu_ops.most_common(1)[0][0]
                         if aggregate_item.cpu_ops
@@ -2271,9 +2187,7 @@ def build_stage_payload(
             "category": kernel_categories.get(kernel_name, "other"),
             "sites": sites,
             "best_location": (
-                site_display_location(sites[0])
-                if sites
-                else choose_best_location(locations)
+                site_display_location(sites[0]) if sites else choose_best_location(locations)
             ),
         }
     return {"kernels": kernels_payload}
@@ -2284,9 +2198,7 @@ def load_kernel_map(path: Path) -> dict:
         return json.load(handle)
 
 
-def relaxed_kernel_entry_lookup(
-    kernels: dict[str, dict], kernel_name: str
-) -> dict | None:
+def relaxed_kernel_entry_lookup(kernels: dict[str, dict], kernel_name: str) -> dict | None:
     if kernel_name in kernels:
         return kernels[kernel_name]
     lowered = kernel_name.lower()
@@ -2294,9 +2206,7 @@ def relaxed_kernel_entry_lookup(
     best_score = -1
     for candidate_key in kernels:
         candidate_lowered = candidate_key.lower()
-        if candidate_lowered.startswith(lowered) or lowered.startswith(
-            candidate_lowered
-        ):
+        if candidate_lowered.startswith(lowered) or lowered.startswith(candidate_lowered):
             score = min(len(candidate_lowered), len(lowered))
         elif candidate_lowered in lowered or lowered in candidate_lowered:
             score = min(len(candidate_lowered), len(lowered)) // 2
@@ -2347,9 +2257,7 @@ def relaxed_kernel_entry_lookup(
     return alias_kernel_entry_lookup(kernels, kernel_name)
 
 
-def lookup_kernel_map_entry(
-    kernel_map: dict, stage: str, kernel_name: str
-) -> dict | None:
+def lookup_kernel_map_entry(kernel_map: dict, stage: str, kernel_name: str) -> dict | None:
     stage_map = kernel_map.get("stages", {})
     for candidate_stage in stage_aliases(stage):
         entry = relaxed_kernel_entry_lookup(
@@ -2358,9 +2266,7 @@ def lookup_kernel_map_entry(
         )
         if entry:
             return entry
-    return relaxed_kernel_entry_lookup(
-        kernel_map.get("global", {}).get("kernels", {}), kernel_name
-    )
+    return relaxed_kernel_entry_lookup(kernel_map.get("global", {}).get("kernels", {}), kernel_name)
 
 
 def best_site_summary(kernel_entry: dict | None) -> tuple[str, str]:
@@ -2370,9 +2276,7 @@ def best_site_summary(kernel_entry: dict | None) -> tuple[str, str]:
     if not sites:
         return kernel_entry.get("best_location", "unresolved"), "-"
     preferred_sites = [
-        site
-        for site in sites
-        if is_preferred_source_location(site_display_location(site))
+        site for site in sites if is_preferred_source_location(site_display_location(site))
     ]
     candidate_sites = preferred_sites or sites
     rendered_locations = []
@@ -2402,9 +2306,7 @@ def resolve_kernel_entry(
         kernel_entry = lookup_kernel_map_entry(external_kernel_map, stage, kernel_name)
         if kernel_entry:
             return kernel_entry
-    return relaxed_kernel_entry_lookup(
-        local_stage_payload.get("kernels", {}), kernel_name
-    )
+    return relaxed_kernel_entry_lookup(local_stage_payload.get("kernels", {}), kernel_name)
 
 
 def build_kernel_rows(
@@ -2534,9 +2436,7 @@ def kernel_alias_token_groups(kernel_name: str) -> list[tuple[str, ...]]:
     return groups
 
 
-def alias_kernel_entry_lookup(
-    kernels: dict[str, dict], kernel_name: str
-) -> dict | None:
+def alias_kernel_entry_lookup(kernels: dict[str, dict], kernel_name: str) -> dict | None:
     alias_groups = kernel_alias_token_groups(kernel_name)
     if not alias_groups:
         return None
@@ -2629,9 +2529,7 @@ def fusion_framework_hints(spec: FusionPatternSpec) -> set[str]:
     return hints
 
 
-def pattern_supports_framework(
-    spec: FusionPatternSpec, framework: str | None
-) -> bool:
+def pattern_supports_framework(spec: FusionPatternSpec, framework: str | None) -> bool:
     normalized = normalize_text(framework).lower()
     if not normalized or normalized == "auto":
         return True
@@ -2668,9 +2566,7 @@ def merge_kernel_rows(*groups: Sequence[KernelRow]) -> list[KernelRow]:
 
 
 def pattern_model_matches(spec: FusionPatternSpec, model_path: str) -> bool:
-    if spec.model_include and not any(
-        token in model_path for token in spec.model_include
-    ):
+    if spec.model_include and not any(token in model_path for token in spec.model_include):
         return False
     return not (spec.model_exclude and any(token in model_path for token in spec.model_exclude))
 
@@ -2701,14 +2597,8 @@ def build_pattern_rationale(
             f"This tree already has a matching path. {spec.rationale_hint}"
         )
     if spec.origin == "upstream":
-        return (
-            f"Matches an upstream path ({share:.1f}% related GPU time). "
-            f"{spec.rationale_hint}"
-        )
-    return (
-        f"Matches an open upstream path ({share:.1f}% related GPU time). "
-        f"{spec.rationale_hint}"
-    )
+        return f"Matches an upstream path ({share:.1f}% related GPU time). {spec.rationale_hint}"
+    return f"Matches an open upstream path ({share:.1f}% related GPU time). {spec.rationale_hint}"
 
 
 def pattern_span(spec: FusionPatternSpec) -> int:
@@ -2743,8 +2633,7 @@ def detect_pattern_match(
 
     active_rows = matching_rows_for_keywords(kernel_rows, spec.active_keywords)
     split_groups = [
-        matching_rows_for_keywords(kernel_rows, keywords)
-        for keywords in spec.split_groups
+        matching_rows_for_keywords(kernel_rows, keywords) for keywords in spec.split_groups
     ]
     has_active_match = bool(active_rows)
     has_split_match = bool(split_groups) and all(split_groups)
@@ -2820,9 +2709,7 @@ def detect_fusion_opportunities(
     for opportunity in raw_matches:
         if opportunity.pattern in blocked_patterns:
             continue
-        if any(
-            row_key in consumed_row_keys for row_key in opportunity.covered_row_keys
-        ):
+        if any(row_key in consumed_row_keys for row_key in opportunity.covered_row_keys):
             continue
         opportunities.append(opportunity)
         consumed_row_keys.update(opportunity.covered_row_keys)

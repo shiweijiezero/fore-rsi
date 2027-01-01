@@ -1601,7 +1601,6 @@ class BaseWorkflow(ABC):
                     "state": WorkflowState.STOPPED.value,
                     "stop_reason": stop_reason,
                 },
-                preserve_mtime_when_not_running=False,
             )
 
         await asyncio.to_thread(_update_record_on_disk)
@@ -3468,6 +3467,7 @@ class BaseWorkflow(ABC):
                 sub_dir,
                 fallback_reason=runner.workflow.stop_reason or "",
             )
+
             async def _flush_subworkflow_usage() -> None:
                 if not runner.workflow.storage_abandoned:
                     with suppress(OSError, ValueError):

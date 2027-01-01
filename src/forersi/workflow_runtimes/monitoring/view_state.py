@@ -624,7 +624,7 @@ def _resolve_published_workflow_state(
     disk_state = str(wf_rec.get("state") or "").strip()
     if completed_all:
         return disk_state if disk_state in _COMPLETED_WORKFLOW_STATES else "completed"
-    if paused_all or workflow.standby or workflow.workers_paused_awaiting_resume:
+    if paused_all or workflow.workers_paused_awaiting_resume:
         return disk_state if disk_state in _PAUSED_WORKFLOW_STATES else "paused"
     if disk_state in ("running", "pausing", "stopping"):
         return disk_state

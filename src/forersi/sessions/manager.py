@@ -145,7 +145,6 @@ async def stop_session(name: str, output_dir: Path, *, honor_binding: bool = Tru
     print(f"stopped session {name}")
 
 
-
 def _resolve_delete_target(
     name: str, output_dir: Path, *, honor_binding: bool
 ) -> tuple[Path, Path, Path | None, bool, bool, bool]:

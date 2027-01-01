@@ -60,8 +60,6 @@ def normalize_watchdog_member_key(raw_key: str) -> str:
     return cleaned.strip("'\"` \t\r\n")
 
 
-
-
 class WatchdogCheckinSample(BaseModel):
     """Compact telemetry sample for one completed Watchdog check-in."""
 

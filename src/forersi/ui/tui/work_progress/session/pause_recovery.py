@@ -6,13 +6,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import os
 import re
 import shutil
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -55,6 +57,55 @@ from forersi.workflow_runtimes.monitoring.member_snapshot import read_preserved_
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.types import TurnErrorCategory, is_os_io_error_text
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+
+def read_pause_identity(
+    session_directory: Path,
+    *,
+    raw_record: Mapping[str, object] | None = None,
+    record_stat: os.stat_result | None = None,
+) -> tuple[int, int] | None:
+    """Return immutable `(pause_seq, paused_at_us)` pause identity independent of `workflow.json` `mtime`."""
+    record_path = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    parsed = raw_record
+    stat_obj = record_stat
+    if parsed is None:
+        try:
+            if stat_obj is None:
+                stat_obj = record_path.stat()
+            loaded = json.loads(record_path.read_text(encoding="utf-8"))
+            parsed = loaded if isinstance(loaded, dict) else None
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+    if isinstance(parsed, Mapping):
+        raw_seq = parsed.get("pause_seq")
+        raw_paused_at = parsed.get("paused_at")
+        seq = (
+            int(raw_seq)
+            if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0
+            else 0
+        )
+        paused_at_us = (
+            round(float(raw_paused_at) * 1_000_000)
+            if (
+                isinstance(raw_paused_at, int | float)
+                and not isinstance(raw_paused_at, bool)
+                and math.isfinite(float(raw_paused_at))
+                and float(raw_paused_at) > 0.0
+            )
+            else 0
+        )
+        if seq > 0 or paused_at_us > 0:
+            return (seq, paused_at_us)
+    if stat_obj is None:
+        with suppress(OSError):
+            stat_obj = record_path.stat()
+    if stat_obj is not None:
+        return (stat_obj.st_mtime_ns, stat_obj.st_size)
+    return None
+
 
 _ACTIONABLE = ("quota", "auth", "budget", "deadline", "spend_pause", "fault")
 _LOG_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} [^|]+\|\s*([A-Z]+)\s*\|")
@@ -359,7 +410,6 @@ def format_global_alert_bilingual(
             task_stop=stop,
             workflow_signature=sig,
             language=lang,
-            auto_resume_enabled=target.auto_resume_enabled,
         )
         localized_target = (
             replace(target, diagnostic=lang_diag) if lang_diag is not None else target

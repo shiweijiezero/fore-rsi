@@ -1742,7 +1742,6 @@ def sync_live_session_record_flags(workflow: TaskPoolWorkflow) -> None:
     )
 
 
-
 def format_task_comments(raw_comments: Sequence[str] | str | None) -> str:
     """Normalize `TaskSubmission.task_comments` (`list[str]`) into clean Markdown bullet lines."""
     if isinstance(raw_comments, str):

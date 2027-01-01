@@ -21,6 +21,7 @@ from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     normalize_harness_usage_map,
 )
+from forersi.sessions.host import spawn_detached_session_resume
 from forersi.ui.tui.tui_runner import active_terminal_session_name
 from forersi.utils.terminal import send_forersi_command
 from forersi.workflow_runtimes.coordinator_agent import record_operator_intent
@@ -522,6 +523,5 @@ if __name__ == "__main__":
         asyncio.run(
             workflow_class.finalize_paused_session_stop(target_directory, "Stopped from UI")
         )
-        WorkflowRunner.stop_request_path(target_directory).unlink(missing_ok=True)
         raise SystemExit(0)
     raise SystemExit(2)

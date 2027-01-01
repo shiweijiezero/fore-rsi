@@ -1157,7 +1157,7 @@ def _build_remote_tar_unpack_script(remote_workspace: str) -> str:
         f"exec 9>{quoted_lock}; "
         "flock -x 9; "
         f'stage_dir={quoted_ws}".staging.$$"; '
-        'trap \'rm -rf "$stage_dir"\' EXIT INT TERM HUP; '
+        "trap 'rm -rf \"$stage_dir\"' EXIT INT TERM HUP; "
         f'mkdir -p {quoted_ws} "$stage_dir"; '
         f'FORERSI_REMOTE_WS={quoted_ws} FORERSI_REMOTE_STAGE="$stage_dir" '
         f"python3 -c {shlex.quote(unpack_py)}"
@@ -1362,9 +1362,7 @@ def run_remote_verification(
     """
     slug = compute_worktree_slug(resolved_root)
     mux_ctx = (
-        nullcontext(control_path)
-        if control_path is not None
-        else _ssh_control_session(target.host)
+        nullcontext(control_path) if control_path is not None else _ssh_control_session(target.host)
     )
     with mux_ctx as active_control_path:
         normalized_root = resolve_and_prepare_remote_root(

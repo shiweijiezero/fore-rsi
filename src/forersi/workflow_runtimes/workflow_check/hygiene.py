@@ -375,7 +375,11 @@ def _check_dunder_all_exports(
                 if _is_type_checking_expr(node.test):
                     if node.orelse:
                         statement_stack.append(node.orelse)
-                elif isinstance(node.test, ast.UnaryOp) and isinstance(node.test.op, ast.Not) and _is_type_checking_expr(node.test.operand):
+                elif (
+                    isinstance(node.test, ast.UnaryOp)
+                    and isinstance(node.test.op, ast.Not)
+                    and _is_type_checking_expr(node.test.operand)
+                ):
                     if node.body:
                         statement_stack.append(node.body)
                 else:

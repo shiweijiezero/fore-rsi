@@ -268,11 +268,7 @@ class KernelSourceStats:
 
     @property
     def best_launch_op(self) -> str | None:
-        return (
-            self.launch_op_counter.most_common(1)[0][0]
-            if self.launch_op_counter
-            else None
-        )
+        return self.launch_op_counter.most_common(1)[0][0] if self.launch_op_counter else None
 
 
 @dataclass
@@ -363,10 +359,7 @@ def classify_kernel(name: str) -> str:
         return "elementwise"
     if contains_any_keyword(lowered, MEMORY_WEAK_KEYWORDS) and not looks_compute_like:
         return "memory"
-    if (
-        contains_any_keyword(lowered, COMMUNICATION_WEAK_KEYWORDS)
-        and not looks_compute_like
-    ):
+    if contains_any_keyword(lowered, COMMUNICATION_WEAK_KEYWORDS) and not looks_compute_like:
         return "communication"
     if lowered.startswith("void "):
         return "other"
@@ -393,7 +386,13 @@ def is_kernel_event(event: dict) -> bool:
     lowered = name.lower()
     if looks_like_python_scope_name(name):
         return False
-    return bool(has_stream_marker(args) and (lowered.startswith(("void ", "ampere_", "sm80_", "sm90_")) or contains_any_keyword(lowered, KERNEL_NAME_HINTS)))
+    return bool(
+        has_stream_marker(args)
+        and (
+            lowered.startswith(("void ", "ampere_", "sm80_", "sm90_"))
+            or contains_any_keyword(lowered, KERNEL_NAME_HINTS)
+        )
+    )
 
 
 def is_meaningful_python_scope(name: str) -> bool:
@@ -423,9 +422,7 @@ def is_meaningful_python_scope(name: str) -> bool:
 
 def is_fallback_python_scope(name: str) -> bool:
     normalized = canonicalize_python_scope_name(name)
-    if (
-        not normalized or normalized.startswith(("<built-in method", "nn.Module:"))
-    ):
+    if not normalized or normalized.startswith(("<built-in method", "nn.Module:")):
         return False
     if normalized.startswith("threading.py("):
         return False
@@ -538,13 +535,9 @@ def group_events_by_stage(
     return dict(grouped)
 
 
-def dominant_overlap_name(
-    event: KernelEvent, active_events: Iterable[KernelEvent]
-) -> str | None:
+def dominant_overlap_name(event: KernelEvent, active_events: Iterable[KernelEvent]) -> str | None:
     candidates = [
-        other
-        for other in active_events
-        if other.idx != event.idx and other.stream != event.stream
+        other for other in active_events if other.idx != event.idx and other.stream != event.stream
     ]
     if not candidates:
         return None
@@ -617,9 +610,7 @@ def aggregate_events(
     for event in events:
         key = (event.canonical_name, event.category)
         if key not in aggregates:
-            aggregates[key] = AggregateStats(
-                name=event.canonical_name, category=event.category
-            )
+            aggregates[key] = AggregateStats(name=event.canonical_name, category=event.category)
         stats = aggregates[key]
         stats.count += 1
         stats.total_us += event.dur
@@ -646,8 +637,7 @@ def top_hidden_low_roi(
     ]
     candidates.sort(
         key=lambda stats: (
-            stats.hidden_us
-            * (1.0 + stats.hidden_by_compute_us / max(stats.hidden_us, 1.0)),
+            stats.hidden_us * (1.0 + stats.hidden_by_compute_us / max(stats.hidden_us, 1.0)),
             stats.hidden_ratio,
         ),
         reverse=True,
@@ -786,9 +776,7 @@ def kernel_alias_token_groups(kernel_name: str) -> list[tuple[str, ...]]:
     return groups
 
 
-def source_stats_lookup_text(
-    kernel_name: str, stats: KernelSourceStats | None
-) -> str:
+def source_stats_lookup_text(kernel_name: str, stats: KernelSourceStats | None) -> str:
     parts = [kernel_name]
     if stats:
         parts.append(str(stats.best_scope or ""))
@@ -808,9 +796,7 @@ def relaxed_source_stats_lookup(
     best_score = -1
     for candidate_key in source_map:
         candidate_lowered = candidate_key.lower()
-        if candidate_lowered.startswith(lowered) or lowered.startswith(
-            candidate_lowered
-        ):
+        if candidate_lowered.startswith(lowered) or lowered.startswith(candidate_lowered):
             score = min(len(candidate_lowered), len(lowered))
         elif candidate_lowered in lowered or lowered in candidate_lowered:
             score = min(len(candidate_lowered), len(lowered)) // 2
@@ -971,9 +957,7 @@ def extract_cpu_launch_contexts(
                 active_scopes[payload] = scopes[payload]
             elif kind == 1:
                 meaningful = [
-                    scope.normalized_name
-                    for scope in active_scopes.values()
-                    if scope.is_meaningful
+                    scope.normalized_name for scope in active_scopes.values() if scope.is_meaningful
                 ]
                 fallback = (
                     []
@@ -1069,9 +1053,7 @@ def choose_launch_context(
     return min(contexts, key=lambda context: (abs(context.ts - kernel_ts), context.dur))
 
 
-def choose_cpu_context(
-    contexts: Sequence[CPUOpContext], kernel_ts: float
-) -> CPUOpContext | None:
+def choose_cpu_context(contexts: Sequence[CPUOpContext], kernel_ts: float) -> CPUOpContext | None:
     if not contexts:
         return None
     return min(contexts, key=lambda context: (abs(context.ts - kernel_ts), context.dur))
@@ -1103,9 +1085,7 @@ def extract_meaningful_python_scopes(raw_events: Sequence[dict]) -> list[PythonS
     return scopes
 
 
-def choose_temporal_scope_chain(
-    scopes: Sequence[PythonScope], kernel_ts: float
-) -> tuple[str, ...]:
+def choose_temporal_scope_chain(scopes: Sequence[PythonScope], kernel_ts: float) -> tuple[str, ...]:
     matches = [scope for scope in scopes if scope.ts <= kernel_ts <= scope.end]
     if not matches:
         return ()
@@ -1247,8 +1227,7 @@ def build_kernel_source_map(
     fallback_queries = [
         (event.idx, event.ts)
         for event in sampled_events
-        if event.external_id is None
-        or not contexts_by_external_id.get(event.external_id)
+        if event.external_id is None or not contexts_by_external_id.get(event.external_id)
     ]
     temporal_scope_lookup = build_temporal_scope_lookup_from_raw_events(
         mapping_bundle.raw_events,
@@ -1312,9 +1291,7 @@ def build_kernel_source_map(
                         ).strip()
                         if display_location and display_location != "unresolved":
                             launches = int(site.get("launches") or 0)
-                            stats.site_share_counter[display_location] += max(
-                                1, launches
-                            )
+                            stats.site_share_counter[display_location] += max(1, launches)
                             if launches > 0:
                                 stats.scope_counter[display_location] += launches
                         top_cpu_op = site.get("top_cpu_op")
@@ -1412,9 +1389,7 @@ def build_headroom_suggestion(stats: AggregateStats) -> str:
         return "Communication is still exposed. Check overlap with nearby compute."
     if stats.category in {"elementwise", "memory"}:
         return "This work is still exposed. Check fusion or nearby compute coverage."
-    return (
-        "This work is still exposed. Check stream placement and immediate dependencies."
-    )
+    return "This work is still exposed. Check stream placement and immediate dependencies."
 
 
 def build_hidden_suggestion(stats: AggregateStats) -> str:
@@ -1451,9 +1426,7 @@ def same_scope_family(left: str, right: str) -> bool:
     return bool(left_func and right_func and left_func == right_func)
 
 
-def is_neighbor_dependency_like(
-    current: KernelEvent, neighbor: KernelEvent | None
-) -> bool:
+def is_neighbor_dependency_like(current: KernelEvent, neighbor: KernelEvent | None) -> bool:
     if neighbor is None:
         return False
     if current.category == "communication":
@@ -1480,9 +1453,7 @@ def build_stream_neighbor_index(
         stream_events.sort(key=lambda event: (event.ts, event.end, event.idx))
         for pos, event in enumerate(stream_events):
             prev_event = stream_events[pos - 1] if pos > 0 else None
-            next_event = (
-                stream_events[pos + 1] if pos + 1 < len(stream_events) else None
-            )
+            next_event = stream_events[pos + 1] if pos + 1 < len(stream_events) else None
             index[event.idx] = (prev_event, next_event)
     return index
 
@@ -1501,11 +1472,7 @@ def describe_neighbor(
         gap_text = f"{gap_us:.1f} us"
     else:
         gap_text = "n/a"
-    return (
-        f"{short_name(neighbor.canonical_name, 28)} "
-        f"@ {short_name(scope, 28)} "
-        f"(gap {gap_text})"
-    )
+    return f"{short_name(neighbor.canonical_name, 28)} @ {short_name(scope, 28)} (gap {gap_text})"
 
 
 def classify_dependency_signal(
@@ -1516,9 +1483,7 @@ def classify_dependency_signal(
     source_map: dict[str, KernelSourceStats],
 ) -> tuple[str, str, str]:
     current_scope = source.best_scope if source and source.best_scope else "unmapped"
-    current_launch = (
-        source.best_launch_op if source and source.best_launch_op else "n/a"
-    )
+    current_launch = source.best_launch_op if source and source.best_launch_op else "n/a"
 
     prev_gap = current.ts - prev_event.end if prev_event is not None else None
     next_gap = next_event.ts - current.end if next_event is not None else None
@@ -1532,21 +1497,13 @@ def classify_dependency_signal(
         if next_event is not None
         else None
     )
-    prev_scope = (
-        prev_source.best_scope if prev_source and prev_source.best_scope else "unmapped"
-    )
-    next_scope = (
-        next_source.best_scope if next_source and next_source.best_scope else "unmapped"
-    )
+    prev_scope = prev_source.best_scope if prev_source and prev_source.best_scope else "unmapped"
+    next_scope = next_source.best_scope if next_source and next_source.best_scope else "unmapped"
     prev_launch = (
-        prev_source.best_launch_op
-        if prev_source and prev_source.best_launch_op
-        else "n/a"
+        prev_source.best_launch_op if prev_source and prev_source.best_launch_op else "n/a"
     )
     next_launch = (
-        next_source.best_launch_op
-        if next_source and next_source.best_launch_op
-        else "n/a"
+        next_source.best_launch_op if next_source and next_source.best_launch_op else "n/a"
     )
 
     if prev_gap is not None:
@@ -1570,14 +1527,10 @@ def classify_dependency_signal(
     )
 
     prev_unclear = (
-        prev_tight
-        and not prev_risk
-        and (current_scope == "unmapped" or prev_scope == "unmapped")
+        prev_tight and not prev_risk and (current_scope == "unmapped" or prev_scope == "unmapped")
     )
     next_unclear = (
-        next_tight
-        and not next_risk
-        and (current_scope == "unmapped" or next_scope == "unmapped")
+        next_tight and not next_risk and (current_scope == "unmapped" or next_scope == "unmapped")
     )
 
     if prev_risk and next_risk:
@@ -1659,17 +1612,13 @@ def make_action_row(
             (event for event in formal_events if event.idx == representative_idx), None
         )
         if current_event is not None:
-            prev_event, next_event = neighbor_index.get(
-                representative_idx, (None, None)
-            )
-            dependency_signal, prev_neighbor, next_neighbor = (
-                classify_dependency_signal(
-                    current=current_event,
-                    source=source,
-                    prev_event=prev_event,
-                    next_event=next_event,
-                    source_map=source_map,
-                )
+            prev_event, next_event = neighbor_index.get(representative_idx, (None, None))
+            dependency_signal, prev_neighbor, next_neighbor = classify_dependency_signal(
+                current=current_event,
+                source=source,
+                prev_event=prev_event,
+                next_event=next_event,
+                source_map=source_map,
             )
     priority, recommendation = build_priority_and_recommendation(
         verdict=verdict,

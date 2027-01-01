@@ -1009,8 +1009,7 @@ async def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
         rendered_kb_system = kb_agent.agent_runtime.system_prompt_text or ""
         assert "sidecar-knowledge-live" in rendered_kb_system
         assert any(
-            ref.directory.resolve() == ro_ref_dir.resolve()
-            for ref in live_kb_wf.reference_sessions
+            ref.directory.resolve() == ro_ref_dir.resolve() for ref in live_kb_wf.reference_sessions
         )
     finally:
         if live_kb_wf is not None:

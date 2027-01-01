@@ -137,6 +137,7 @@ class SidecarKnowledgeSurveyWorkflow(
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb_dir)
         lit_dir = self.research_literature_dir.resolve()
         repos_dir = self.research_repos_dir.resolve()
+
         async def _build_prompt(
             target_agent: SurveyKnowledgeAgent,
         ) -> tuple[str, str | None]:

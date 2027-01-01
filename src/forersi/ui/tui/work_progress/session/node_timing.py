@@ -29,10 +29,7 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     ActiveClockWindow,
     project_wall_epoch_to_active_clock,
 )
-from forersi.workflow_runtimes.monitoring.active_work import (
-    merge_closed_active_work_interval,
-    subtract_active_work_intervals,
-)
+from forersi.workflow_runtimes.monitoring.active_work import subtract_active_work_intervals
 from forersi.workflow_runtimes.types import WorkflowState
 
 type ActiveNodePhase = Literal["exploring", "queued", "experimenting", "reviewing"]

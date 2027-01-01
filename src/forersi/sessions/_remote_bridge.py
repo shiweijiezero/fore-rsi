@@ -877,6 +877,7 @@ def _apply_workflow_preferences(
                     (json.dumps(parsed, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
                 )
 
+
 _MAX_ACKED_CMD_IDS = 512
 
 
@@ -922,6 +923,7 @@ def _record_acked_cmd_id(session_dir: Path, cmd_id: str, cache: set[str]) -> Non
             path,
             (json.dumps({"cmd_ids": ids}, separators=(",", ":")) + "\n").encode("utf-8"),
         )
+
 
 # ------------------------------------------------------------------
 # Delta scanning, SQLite data_version gating, and external transcripts

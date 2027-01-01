@@ -10,7 +10,8 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -26,7 +27,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     cancel_lazy_pane_hydration,
 )
 from forersi.cli.validation import CliUsageError
-from forersi.config import Config, LoggingConfig, WorkflowConfig
+from forersi.config import CanonicalHarness, Config, LoggingConfig, WorkflowConfig
 from forersi.logging import setup_logging
 from forersi.sessions.location import (
     cleanup_session_agent_working_directories,
@@ -44,7 +45,11 @@ from forersi.sessions.manager import (
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.utils.paths import remove_directory_tree, resolve_project_path, safe_expanduser
-from forersi.utils.process import process_create_time, terminate_local_pid_tree_sync
+from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
+    process_create_time,
+    terminate_local_pid_tree_sync,
+)
 from forersi.utils.terminal import (
     run_terminal,
     terminal_attached_clients,

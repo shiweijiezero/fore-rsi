@@ -1197,7 +1197,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def flush_checkpoint_snapshot(self, snapshot: TaskDefaultWorkflowCheckpoint) -> None:
         """Persist `snapshot` and active elapsed time atomically to disk."""
-        if self.standby or self.storage_abandoned:
+        if self.storage_abandoned:
             return
         self.task.flush_elapsed()
         save_checkpoint(self.session_directory, snapshot)

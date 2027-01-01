@@ -993,6 +993,8 @@ def read_task_stop(session_directory: Path) -> TaskStop | None:
         return TaskStop(**raw)
     except (json.JSONDecodeError, TypeError) as error:
         raise ValueError(f"Invalid task stop record at {stop_file}: {error}") from error
+
+
 def write_task_stop(session_directory: Path, stop: TaskStop) -> Path:
     """Atomically write `<session>/runtime/task/stop.json` under its cross-process file lock."""
     stop_file = task_stop_path(session_directory)

@@ -54,6 +54,7 @@ from forersi.ui.tui.work_progress.session import pause_recovery as _pr
 from forersi.ui.tui.work_progress.session import resource_status as _rs
 from forersi.ui.tui.work_progress.session import subworkflows as _sw
 from forersi.ui.tui.work_progress.session import team_snapshot as _ts
+from forersi.ui.tui.work_progress.session.pause_recovery import read_pause_identity
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
