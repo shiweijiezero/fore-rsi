@@ -116,9 +116,9 @@ def write_task_report(
     usage: SessionUsageSummary | None = None,
     knowledge_store: KnowledgeStore | None = None,
     write_brief: bool = True,
-    is_live_refresh: bool = False,
+    render_charts: bool = True,
 ) -> Path:
-    """Render `report.md` directly from SQLite `pool` and dispatch stale charts to `_chart_worker`."""
+    """Render `report.md` from SQLite `pool`, dispatching 240 DPI charts only when `render_charts` is set."""
     directory = pool.directory.parent
     report_path = directory / "report.md"
     items = pool.list()
@@ -148,11 +148,12 @@ def write_task_report(
     reference_landmarks = read_reference_landmarks(directory)
     disproved_kb_by_card = _collect_disproved_knowledge_cards(items)
     assets_dir = directory / REPORT_ASSETS_DIRECTORY
-    if groups:
+    stage_charts = bool(groups) and render_charts
+    if stage_charts:
         assets_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     with (
         agent_accessible_temp_dir(prefix=".task-report-", dir=assets_dir)
-        if groups
+        if stage_charts
         else nullcontext()
     ) as staging:
         comparisons, charts_ok = (
@@ -168,10 +169,8 @@ def write_task_report(
                 reference_landmarks=reference_landmarks,
                 cache_directory=assets_dir,
                 session_directory=directory,
-                write_svg=not is_live_refresh,
-                dpi=150 if is_live_refresh else 240,
             )
-            if staging is not None and groups
+            if groups
             else ([], True)
         )
         # Reuse the already-snapshotted `items` rather than re-reading SQLite on a newer commit.
@@ -257,7 +256,7 @@ def write_task_report(
                 active_files.add(asset.name)
                 replace_path(asset, assets_dir / asset.name)
         write_private_text(report_path, re.sub(r"\n{3,}", "\n\n", contents).rstrip() + "\n")
-        if charts_ok and assets_dir.is_dir():
+        if staging is not None and charts_ok and assets_dir.is_dir():
             for existing in assets_dir.iterdir():
                 if (
                     existing.is_file()
@@ -460,7 +459,7 @@ def _filter_report_groups(
 
 
 def _render_comparisons(
-    staging: Path,
+    staging: Path | None,
     groups: dict[ComparisonKey, list[Observation]],
     baseline_index: int | None,
     *,
@@ -472,23 +471,25 @@ def _render_comparisons(
     reference_landmarks: Sequence[ReferenceLandmark],
     cache_directory: Path,
     session_directory: Path,
-    write_svg: bool = True,
-    dpi: int = 240,
 ) -> tuple[list[dict[str, object]], bool]:
-    """Prepare all comparison rows and batch all stale chart jobs into ONE off-process worker call."""
+    """Build comparison rows and batch stale 240 DPI charts to `_chart_worker` when `staging` is set."""
     stems = comparison_asset_stems(list(groups))
-    base_meta = build_chart_session_meta(
-        condition="",
-        metric="",
-        unit="",
-        is_zh=is_zh,
-        items=items,
-        usage=usage,
-        baseline_name=baseline_name,
-        include_stage_history=True,
-        session_directory=session_directory,
+    base_meta = (
+        build_chart_session_meta(
+            condition="",
+            metric="",
+            unit="",
+            is_zh=is_zh,
+            items=items,
+            usage=usage,
+            baseline_name=baseline_name,
+            include_stage_history=True,
+            session_directory=session_directory,
+        )
+        if staging is not None
+        else None
     )
-    if total_explorations > base_meta.total_explorations:
+    if base_meta is not None and total_explorations > base_meta.total_explorations:
         base_meta = replace(base_meta, total_explorations=total_explorations)
 
     sorted_entries = sorted(groups.items())
@@ -560,56 +561,62 @@ def _render_comparisons(
         sections.append(section)
 
         if key in chart_keys:
-            chart_meta = replace(
-                base_meta,
-                condition=condition,
-                metric=metric,
-                unit=unit,
-                reference_lines=matched_refs,
-            )
-            has_time = has_meaningful_time_axis(observations, baseline, chart_meta)
             m_name, s_name = f"{stem}-milestones.png", f"{stem}-search.png"
-            s_axis: ResolvedXAxis = "time" if has_time else "step"
-            jobs, digs = prepare_chart_pair_jobs(
-                staging,
-                milestones_name=m_name,
-                search_name=s_name,
-                milestones_axis="step",
-                search_axis=s_axis,
-                y_mode="raw",
-                only_kind=None,
-                title=f"{title} ({objective})",
-                direction=direction,
-                observations=observations,
-                baseline_index=baseline_index,
-                baseline=baseline,
-                meta=chart_meta,
-                write_svg=write_svg,
-                dpi=dpi,
-                wide_layout=False,
-                viewport_aspect=None,
-                cache_directory=cache_directory,
-            )
-            pending_jobs.extend(jobs)
-            digests_updates.update(digs)
+            if staging is not None and base_meta is not None:
+                chart_meta = replace(
+                    base_meta,
+                    condition=condition,
+                    metric=metric,
+                    unit=unit,
+                    reference_lines=matched_refs,
+                )
+                has_time = has_meaningful_time_axis(observations, baseline, chart_meta)
+                s_axis: ResolvedXAxis = "time" if has_time else "step"
+                jobs, digs = prepare_chart_pair_jobs(
+                    staging,
+                    milestones_name=m_name,
+                    search_name=s_name,
+                    milestones_axis="step",
+                    search_axis=s_axis,
+                    y_mode="raw",
+                    only_kind=None,
+                    title=f"{title} ({objective})",
+                    direction=direction,
+                    observations=observations,
+                    baseline_index=baseline_index,
+                    baseline=baseline,
+                    meta=chart_meta,
+                    write_svg=True,
+                    dpi=240,
+                    wide_layout=False,
+                    viewport_aspect=None,
+                    cache_directory=cache_directory,
+                )
+                pending_jobs.extend(jobs)
+                digests_updates.update(digs)
             chart_targets.append((section, m_name, s_name))
 
-    worker_ok = render_chart_jobs_in_subprocess(pending_jobs) if pending_jobs else True
-    completed_digests = {
-        name: dig for name, dig in digests_updates.items() if (staging / name).is_file()
-    }
-    if completed_digests:
-        record_disk_chart_digests(
-            staging, cache_directory, completed_digests, preserve_fallback=not worker_ok
-        )
-    elif not worker_ok and (cache_directory / CHART_MANIFEST_FILENAME).is_file():
-        with suppress(OSError):
-            write_private_text(
-                staging / CHART_MANIFEST_FILENAME,
-                (cache_directory / CHART_MANIFEST_FILENAME).read_text(encoding="utf-8"),
+    if staging is not None:
+        worker_ok = render_chart_jobs_in_subprocess(pending_jobs) if pending_jobs else True
+        completed_digests = {
+            name: dig for name, dig in digests_updates.items() if (staging / name).is_file()
+        }
+        if completed_digests:
+            record_disk_chart_digests(
+                staging, cache_directory, completed_digests, preserve_fallback=not worker_ok
             )
+        elif not worker_ok and (cache_directory / CHART_MANIFEST_FILENAME).is_file():
+            with suppress(OSError):
+                write_private_text(
+                    staging / CHART_MANIFEST_FILENAME,
+                    (cache_directory / CHART_MANIFEST_FILENAME).read_text(encoding="utf-8"),
+                )
+    else:
+        worker_ok = True
 
     def _chart_asset_exists(filename: str) -> bool:
+        if staging is None:
+            return (cache_directory / filename).is_file()
         return (staging / filename).is_file() or (
             not worker_ok and (cache_directory / filename).is_file()
         )

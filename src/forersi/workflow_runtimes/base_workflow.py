@@ -1534,7 +1534,7 @@ class BaseWorkflow(ABC):
         usage: SessionUsageSummary | None = None,
         knowledge_store: KnowledgeStore | None = None,
         write_brief: bool = True,
-        is_live_refresh: bool = False,
+        render_charts: bool = True,
     ) -> None:
         """Render `<session>/report.md` (and optional `exploration_map.md`) via the default report publisher."""
         from forersi.reporting.task_report import write_task_report
@@ -1546,7 +1546,7 @@ class BaseWorkflow(ABC):
             usage=usage,
             knowledge_store=knowledge_store,
             write_brief=write_brief,
-            is_live_refresh=is_live_refresh,
+            render_charts=render_charts,
         )
 
     @classmethod
@@ -1556,6 +1556,7 @@ class BaseWorkflow(ABC):
         goal: str,
         *,
         outcome: str | None = None,
+        items: Sequence[ExplorationItem] | None = None,
         usage: SessionUsageSummary | None = None,
         knowledge_store: KnowledgeStore | None = None,
     ) -> None:
@@ -1566,6 +1567,7 @@ class BaseWorkflow(ABC):
             pool,
             goal,
             outcome=outcome,
+            items=items,
             usage=usage,
             knowledge_store=knowledge_store,
         )

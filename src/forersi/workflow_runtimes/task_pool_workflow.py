@@ -19,7 +19,7 @@ import os
 import sqlite3
 import subprocess
 import time
-from collections.abc import Collection, Coroutine, Mapping, Sequence
+from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -47,10 +47,6 @@ from forersi.agent_runtimes.usage.summary import (
     normalize_short_harness,
 )
 from forersi.config import CanonicalHarness, Config, WorkflowConfig
-from forersi.sessions.snapshots import (
-    snapshot_external_baseline_workspace,
-    snapshot_portable_harness_storage,
-)
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, read_json_object, write_private_text
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_session_snapshot
@@ -73,6 +69,7 @@ from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAM
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
+    ExplorationItem,
     ExplorationPool,
 )
 from forersi.workflow_runtimes.exploration_pool.task import (
@@ -146,6 +143,26 @@ __all__ = [
 ]
 
 
+type _SettledChartSignature = tuple[
+    tuple[str, str, int, tuple[tuple[str, str, float | None, str], ...]],
+    ...,
+]
+
+
+def _settled_chart_signature(items: Sequence[ExplorationItem]) -> _SettledChartSignature:
+    """Return a deterministic signature over `mature`/`reference` nodes for settlement-only chart renders."""
+    return tuple(
+        (
+            it.exploration_id or "",
+            it.status,
+            len(it.prior_stage_evaluations),
+            tuple((m.condition, m.metric, m.value, m.status) for m in it.measurements),
+        )
+        for it in items
+        if it.status in ("mature", "reference")
+    )
+
+
 class TaskPoolWorkflow(BaseWorkflow):
     """Shared `Task` + `ExplorationPool` workflow lifecycle, standby/resume control, and reporting.
 
@@ -157,7 +174,8 @@ class TaskPoolWorkflow(BaseWorkflow):
         background watchers:
             `watch_stop_requests`   --> `.stop-request` (`pause` | `finish`) -> `request_operator_stop`
             `watch_resume_requests` --> `.resume-request` -> auto-activate or wake `Coordinator`
-            `publish_task_reports`  --> singleflight shielded `write_task_report` + `flush_usage`
+            `publish_task_reports`  --> decoupled lightweight `usage` + `exploration_map.md` loop
+                                        and settlement-gated `report.md` + 240 DPI `report_assets/` loop
     """
 
     supports_standby = True
@@ -205,11 +223,14 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.can_clear_task_stop = False
         self.resume_guidance_sent = False
         self.report_requested = asyncio.Event()
+        self._map_report_requested = asyncio.Event()
         self.report_lock = asyncio.Lock()
         self.exploration_map_lock = asyncio.Lock()
         self.report_publisher_active = False
         self.report_dirty_seq = 0
+        self.map_flushed_seq = 0
         self.report_flushed_seq = 0
+        self._last_chart_settlement_sig: _SettledChartSignature | None = None
         self.last_published_kb_sig: tuple[tuple[str, int, int], ...] = ()
         self.cached_standby_targets: (
             tuple[tuple[CanonicalHarness, str | None, str | None], ...] | None
@@ -1686,7 +1707,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.stop_requested.set()
         self.coordinator_wake_event.set()
         self.active_event.set()
-        self.report_requested.set()
+        self._wake_report_publishers()
         self.after_operator_stop(finish_task=False)
 
     def _check_operator_pause_after_cost(
@@ -1756,7 +1777,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.stop_requested.set()
             self.coordinator_wake_event.set()
             self.active_event.set()
-            self.report_requested.set()
+            self._wake_report_publishers()
             self.after_operator_stop(finish_task=False)
             return "paused"
         cleaned = reason.strip() or ("Stopped by operator" if finish_task else "Paused by operator")
@@ -1780,7 +1801,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.stop_requested.set()
         self.coordinator_wake_event.set()
         self.active_event.set()
-        self.report_requested.set()
+        self._wake_report_publishers()
         self.after_operator_stop(finish_task=finish_task)
         return mode
 
@@ -1790,7 +1811,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.stop_requested.set()
         self.coordinator_wake_event.set()
         self.active_event.set()
-        self.report_requested.set()
+        self._wake_report_publishers()
 
     async def close_workflow(self) -> None:
         """Close `Task` submission intake, drain single-flight workspace reclamation, and wake monitors."""
@@ -1798,7 +1819,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.stop_requested.set()
         self.coordinator_wake_event.set()
         self.active_event.set()
-        self.report_requested.set()
+        self._wake_report_publishers()
         self._workspace_reclaim_dirty = False
         if self._workspace_reclaim_task is not None and not self._workspace_reclaim_task.done():
             await drain_tasks_uncancelled((self._workspace_reclaim_task,), cancel=False)
@@ -2248,77 +2269,178 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.stop_requested.set()
             self.coordinator_wake_event.set()
             self.active_event.set()
-            self.report_requested.set()
+            self._wake_report_publishers()
             self.after_operator_stop(finish_task=False)
 
-    def request_report_refresh(self) -> None:
-        """Mark `<session>/report.md` dirty and wake the background report publisher (thread-safe)."""
-        self.report_dirty_seq = max(self.report_dirty_seq, self.report_flushed_seq) + 1
+    def _wake_report_publishers(self) -> None:
+        """Wake both lightweight map/usage and full report loops safely from any thread."""
+
+        def _set_both() -> None:
+            self._map_report_requested.set()
+            self.report_requested.set()
+
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
         if running_loop is not None:
             self._event_loop = running_loop
-            self.report_requested.set()
+            _set_both()
             return
         loop = self._event_loop
         if loop is not None and not loop.is_closed():
             with suppress(RuntimeError):
-                loop.call_soon_threadsafe(self.report_requested.set)
+                loop.call_soon_threadsafe(_set_both)
                 return
-        self.report_requested.set()
+        _set_both()
 
-    async def refresh_exploration_map(self, *, outcome: str | None = None) -> None:
-        """Refresh `explorations/exploration_map.md` under `exploration_map_lock` (decoupled from charts)."""
+    def request_report_refresh(self) -> None:
+        """Mark lightweight map/usage and `<session>/report.md` dirty and wake publishers (thread-safe)."""
+        self.report_dirty_seq = (
+            max(self.report_dirty_seq, self.report_flushed_seq, self.map_flushed_seq) + 1
+        )
+        self._wake_report_publishers()
+
+    def _collect_usage_for_items(
+        self,
+        items: Sequence[ExplorationItem],
+        *,
+        active_seconds: float | None,
+        role_names: Sequence[str],
+        snap_by_node: Mapping[str, Any],
+        snap_watermarks: Mapping[str, Any],
+        snap_ephemeral: Sequence[Any],
+    ) -> SessionUsageSummary:
+        """Collect pure-Python session usage against already-snapshotted pool items and watermarks."""
+        usage = collect_session_usage(
+            self.session_directory,
+            role_names=role_names,
+            active_seconds=active_seconds,
+            items=items,
+            by_node=snap_by_node,
+            member_watermarks=snap_watermarks,
+        )
+        if snap_ephemeral:
+            usage = build_session_usage_summary(
+                (*usage.members, *snap_ephemeral),
+                by_node=usage.by_node,
+                member_watermarks=usage.member_watermarks,
+                active_seconds=usage.active_seconds,
+                experiment_seconds=usage.experiment_seconds,
+                experiment_unit_seconds=usage.experiment_unit_seconds,
+            )
+        return usage
+
+    async def refresh_exploration_map(
+        self,
+        *,
+        outcome: str | None = None,
+        min_seq: int | None = None,
+    ) -> bool:
+        """Pure-Python lightweight refresh of `runtime/usage.json` and `exploration_map.md` (zero charts)."""
         if self.storage_abandoned:
-            return
+            return False
         revision = self.task.current_task
         if revision is None:
-            return
+            return False
         effective_outcome = outcome if outcome is not None else self.report_outcome
         async with self.exploration_map_lock:
-            brief_task = asyncio.create_task(
-                asyncio.to_thread(
-                    self.render_session_exploration_map,
+            if (
+                outcome is None
+                and min_seq is not None
+                and self.map_flushed_seq >= min_seq
+                and self.exploration_map_path.is_file()
+            ):
+                return True
+            snap_by_node, snap_watermarks, snap_ephemeral = self.snapshot_usage_collection_inputs()
+            active_secs = self.task.elapsed_seconds
+            role_names = tuple(self.agent_roles.keys())
+            captured_seq = max(1, self.report_dirty_seq)
+
+            def _render_lightweight() -> SessionUsageSummary:
+                items = self.exploration_pool.list()
+                usage = self._collect_usage_for_items(
+                    items,
+                    active_seconds=active_secs,
+                    role_names=role_names,
+                    snap_by_node=snap_by_node,
+                    snap_watermarks=snap_watermarks,
+                    snap_ephemeral=snap_ephemeral,
+                )
+                self.render_session_exploration_map(
                     self.exploration_pool,
                     revision.task_submission.goal,
                     outcome=effective_outcome,
-                    usage=self.cached_usage_summary,
+                    items=items,
+                    usage=usage,
                     knowledge_store=self.knowledge_store,
                 )
-            )
-            # Invariant: Wait for any in-flight map/archive write before releasing `exploration_map_lock`.
+                return usage
+
+            refresh_task = asyncio.create_task(asyncio.to_thread(_render_lightweight))
+            # Invariant: Wait for any in-flight atomic map replacement before releasing `exploration_map_lock`.
             try:
-                await asyncio.shield(brief_task)
+                usage_snapshot = await asyncio.shield(refresh_task)
             except asyncio.CancelledError:
-                await asyncio.gather(brief_task, return_exceptions=True)
+                await asyncio.gather(refresh_task, return_exceptions=True)
                 raise
             except (OSError, sqlite3.Error, ValueError) as error:
                 logger.warning("Could not refresh {}: {}", self.exploration_map_path, error)
+                return False
+            else:
+                self.commit_collected_usage_snapshot(
+                    usage_snapshot,
+                    active_seconds=self.task.elapsed_seconds,
+                )
+                if effective_outcome is None and not self.shutting_down:
+                    self.schedule_portable_harness_snapshot()
+                self.map_flushed_seq = max(self.map_flushed_seq, captured_seq)
+                return True
 
-    async def publish_task_reports(self) -> None:
-        """Coalesce `ExplorationPool` update signals and refresh `report.md` in the background."""
-        self.report_publisher_active = True
-        try:
-            while not self.shutting_down:
-                self.report_requested.clear()
-                if self.storage_abandoned or self.task.current_task is None:
-                    await self.report_requested.wait()
-                    continue
-                # Coalesce rapid multi-worker pool bursts into one report pass.
-                if self.report_outcome is None and self.report_flushed_seq > 0:
-                    await asyncio.sleep(2.5)
-                    if self.shutting_down:
-                        return
-                    self.report_requested.clear()
-                ok = await self.publish_task_report(min_seq=max(1, self.report_dirty_seq))
+    async def _run_coalesced_publisher(
+        self,
+        event: asyncio.Event,
+        *,
+        debounce_seconds: float,
+        get_flushed_seq: Callable[[], int],
+        publish_once: Callable[[int], Coroutine[Any, Any, bool]],
+    ) -> None:
+        while not self.shutting_down:
+            event.clear()
+            if self.storage_abandoned or self.task.current_task is None:
+                await event.wait()
+                continue
+            if self.report_outcome is None and get_flushed_seq() > 0:
+                await asyncio.sleep(debounce_seconds)
                 if self.shutting_down:
                     return
-                if (not ok and not self.report_requested.is_set()) or (
-                    self.report_flushed_seq >= self.report_dirty_seq
-                ):
-                    await self.report_requested.wait()
+                event.clear()
+            ok = await publish_once(max(1, self.report_dirty_seq))
+            if self.shutting_down:
+                return
+            if (not ok and not event.is_set()) or get_flushed_seq() >= self.report_dirty_seq:
+                await event.wait()
+
+    async def publish_task_reports(self) -> None:
+        """Run decoupled lightweight map/usage and settlement-gated `report.md` publishers concurrently."""
+        self.report_publisher_active = True
+        try:
+            await asyncio.gather(
+                self._run_coalesced_publisher(
+                    self._map_report_requested,
+                    debounce_seconds=0.35,
+                    get_flushed_seq=lambda: self.map_flushed_seq,
+                    publish_once=lambda seq: self.refresh_exploration_map(min_seq=seq),
+                ),
+                self._run_coalesced_publisher(
+                    self.report_requested,
+                    debounce_seconds=2.5,
+                    get_flushed_seq=lambda: self.report_flushed_seq,
+                    publish_once=lambda seq: self.publish_task_report(
+                        min_seq=seq, refresh_map=False
+                    ),
+                ),
+            )
         finally:
             self.report_publisher_active = False
 
@@ -2327,14 +2449,17 @@ class TaskPoolWorkflow(BaseWorkflow):
         *,
         outcome: str | None = None,
         min_seq: int | None = None,
+        refresh_map: bool = True,
     ) -> bool:
-        """Render `<session>/report.md`, `explorations/exploration_map.md`, `runtime/usage.json`, and charts."""
+        """Render `<session>/report.md` (and settlement-only 240 DPI `report_assets/`), decoupled from snapshots."""
         if self.storage_abandoned:
             return False
         revision = self.task.current_task
         if revision is None:
             return False
         effective_outcome = outcome if outcome is not None else self.report_outcome
+        if refresh_map:
+            await self.refresh_exploration_map(outcome=effective_outcome)
 
         async with self.report_lock:
             if (
@@ -2342,49 +2467,31 @@ class TaskPoolWorkflow(BaseWorkflow):
                 and min_seq is not None
                 and self.report_flushed_seq >= min_seq
                 and self.overview_report_path.is_file()
-                and self.exploration_map_path.is_file()
             ):
                 return True
             snap_by_node, snap_watermarks, snap_ephemeral = self.snapshot_usage_collection_inputs()
             active_secs = self.task.elapsed_seconds
             role_names = tuple(self.agent_roles.keys())
+            is_terminal_boundary = effective_outcome is not None or self.shutting_down
+            prev_settled_sig = self._last_chart_settlement_sig
 
-            now_mono = time.monotonic()
-            recently_snapshotted = (
-                not self.shutting_down
-                and self.last_portable_snapshot_at is not None
-                and (now_mono - self.last_portable_snapshot_at) < 5.0
-            )
-            should_snapshot_harnesses = not recently_snapshotted and (
-                effective_outcome is not None
-                or self.shutting_down
-                or self.last_portable_snapshot_at is None
-                or (now_mono - self.last_portable_snapshot_at)
-                >= self.PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS
-            )
-            skip_baseline_copy = self.is_operator_host_stopping()
-
-            def render_snapshot() -> SessionUsageSummary:
-                if should_snapshot_harnesses:
-                    snapshot_portable_harness_storage(self.session_directory)
+            def _render_report() -> tuple[SessionUsageSummary, _SettledChartSignature, bool]:
                 items = self.exploration_pool.list()
-                usage = collect_session_usage(
-                    self.session_directory,
-                    role_names=role_names,
+                usage = self._collect_usage_for_items(
+                    items,
                     active_seconds=active_secs,
-                    items=items,
-                    by_node=snap_by_node,
-                    member_watermarks=snap_watermarks,
+                    role_names=role_names,
+                    snap_by_node=snap_by_node,
+                    snap_watermarks=snap_watermarks,
+                    snap_ephemeral=snap_ephemeral,
                 )
-                if snap_ephemeral:
-                    usage = build_session_usage_summary(
-                        (*usage.members, *snap_ephemeral),
-                        by_node=usage.by_node,
-                        member_watermarks=usage.member_watermarks,
-                        active_seconds=usage.active_seconds,
-                        experiment_seconds=usage.experiment_seconds,
-                        experiment_unit_seconds=usage.experiment_unit_seconds,
-                    )
+                settled_sig = _settled_chart_signature(items)
+                settlement_changed = (
+                    settled_sig != prev_settled_sig
+                    if prev_settled_sig is not None
+                    else bool(settled_sig)
+                )
+                should_render_charts = is_terminal_boundary or settlement_changed
                 self.render_session_report(
                     self.exploration_pool,
                     revision.task_submission.goal,
@@ -2392,17 +2499,15 @@ class TaskPoolWorkflow(BaseWorkflow):
                     usage=usage,
                     knowledge_store=self.knowledge_store,
                     write_brief=False,
-                    is_live_refresh=(effective_outcome is None and not self.shutting_down),
+                    render_charts=should_render_charts,
                 )
-                if not skip_baseline_copy:
-                    snapshot_external_baseline_workspace(self.session_directory)
-                return usage
+                return usage, settled_sig, should_render_charts
 
             captured_seq = max(1, self.report_dirty_seq)
-            publication = asyncio.create_task(asyncio.to_thread(render_snapshot))
+            publication = asyncio.create_task(asyncio.to_thread(_render_report))
             # Invariant: Wait for any in-flight staged file replacement to finish before propagating cancellation.
             try:
-                usage_snapshot = await asyncio.shield(publication)
+                usage_snapshot, settled_sig, rendered_charts = await asyncio.shield(publication)
             except asyncio.CancelledError:
                 await asyncio.gather(publication, return_exceptions=True)
                 raise
@@ -2414,9 +2519,10 @@ class TaskPoolWorkflow(BaseWorkflow):
                     usage_snapshot,
                     active_seconds=self.task.elapsed_seconds,
                 )
-                if should_snapshot_harnesses:
-                    self.last_portable_snapshot_at = time.monotonic()
-                await self.refresh_exploration_map(outcome=effective_outcome)
+                if rendered_charts:
+                    self._last_chart_settlement_sig = settled_sig
+                if effective_outcome is None and not self.shutting_down:
+                    self.schedule_portable_harness_snapshot()
                 self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
                 self.last_published_kb_sig = self.knowledge_store.combined_signature()
                 return True

@@ -10,12 +10,15 @@ pause-seam pills on activity lanes to prevent text overlap (#94).
 
 from __future__ import annotations
 
+import argparse
 import fnmatch
 import json
 import math
 import os
+import queue
 import subprocess
 import sys
+import threading
 import warnings
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -51,7 +54,15 @@ from forersi.reporting.chart_layout import (
 )
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_bytes
 
-__all__ = ["main", "render_worker_job"]
+__all__ = [
+    "CHART_WORKER_IDLE_TIMEOUT_SECONDS",
+    "CHART_WORKER_MAX_JOBS",
+    "main",
+    "render_worker_job",
+]
+
+CHART_WORKER_IDLE_TIMEOUT_SECONDS = 150.0
+CHART_WORKER_MAX_JOBS = 200
 
 _BASELINE_CORAL = "#e05263"
 _PEAK_RING_CYAN = "#0ea5e9"
@@ -1098,12 +1109,43 @@ def _fmt_dur(seconds: float, *, is_zh: bool) -> str:
     return f"{fmt} 小时" if is_zh else f"{fmt}h"
 
 
-def _run_serve_loop(*, has_cjk_font: bool) -> int:
-    """Serve sequential JSONL `{jobs: [...]}` batches over stdin/stdout with one-time font setup."""
-    for raw_line in sys.stdin:
+def _run_serve_loop(
+    *,
+    has_cjk_font: bool,
+    idle_timeout_seconds: float = CHART_WORKER_IDLE_TIMEOUT_SECONDS,
+    max_jobs: int = CHART_WORKER_MAX_JOBS,
+) -> int:
+    """Serve sequential JSONL `{jobs: [...]}` batches with idle auto-exit and job-count recycling."""
+    lines: queue.Queue[str | None] = queue.Queue()
+
+    def _read_stdin() -> None:
+        try:
+            for raw_line in sys.stdin:
+                lines.put(raw_line)
+        except OSError:
+            pass
+        finally:
+            lines.put(None)
+
+    threading.Thread(
+        target=_read_stdin,
+        name="forersi-chart-worker-stdin",
+        daemon=True,
+    ).start()
+
+    timeout = idle_timeout_seconds if idle_timeout_seconds > 0.0 else None
+    jobs_rendered = 0
+    while True:
+        try:
+            raw_line = lines.get(timeout=timeout)
+        except queue.Empty:
+            return 0
+        if raw_line is None:
+            return 0
         stripped = raw_line.strip()
         if not stripped:
             continue
+        batch_count = 0
         try:
             payload = json.loads(stripped)
             jobs = payload.get("jobs") if isinstance(payload, dict) else []
@@ -1111,19 +1153,50 @@ def _run_serve_loop(*, has_cjk_font: bool) -> int:
                 for job in jobs:
                     if isinstance(job, Mapping):
                         render_worker_job(job, has_cjk_font=has_cjk_font)
-            sys.stdout.write('{"ok":true}\n')
-            sys.stdout.flush()
-        except Exception as error:
+                        batch_count += 1
+            jobs_rendered += max(1, batch_count)
+            recycled = max_jobs > 0 and jobs_rendered >= max_jobs
             sys.stdout.write(
-                json.dumps({"ok": False, "error": f"{type(error).__name__}: {error}"}) + "\n"
+                json.dumps({"ok": True, "recycled": recycled}, separators=(",", ":")) + "\n"
             )
             sys.stdout.flush()
-    return 0
+            if recycled:
+                return 0
+        except Exception as error:
+            jobs_rendered += max(1, batch_count)
+            recycled = max_jobs > 0 and jobs_rendered >= max_jobs
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"{type(error).__name__}: {error}",
+                        "recycled": recycled,
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
+            sys.stdout.flush()
+            if recycled:
+                return 0
 
 
 def main() -> int:
     """Render `{jobs: [...]}` from stdin once, or serve persistent JSONL batches with `--serve`."""
-    serve_mode = "--serve" in sys.argv[1:]
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--serve", action="store_true")
+    parser.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=CHART_WORKER_IDLE_TIMEOUT_SECONDS,
+    )
+    parser.add_argument(
+        "--max-jobs",
+        type=int,
+        default=CHART_WORKER_MAX_JOBS,
+    )
+    args, _ = parser.parse_known_args(sys.argv[1:])
+    serve_mode = bool(args.serve)
     jobs: list[Any] = []
     if not serve_mode:
         raw = sys.stdin.buffer.read()
@@ -1152,7 +1225,11 @@ def main() -> int:
             "ignore", message=r"Glyph .* missing from font", category=UserWarning
         )
         if serve_mode:
-            return _run_serve_loop(has_cjk_font=has_cjk_font)
+            return _run_serve_loop(
+                has_cjk_font=has_cjk_font,
+                idle_timeout_seconds=float(args.idle_timeout),
+                max_jobs=int(args.max_jobs),
+            )
         for job in jobs:
             if isinstance(job, Mapping):
                 render_worker_job(job, has_cjk_font=has_cjk_font)
