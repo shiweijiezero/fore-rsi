@@ -42,6 +42,7 @@ from forersi.sessions.location import owns_native_harness_storage
 from forersi.utils.paths import read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.handoffs.briefing import check_boundary_rotation_due
+from forersi.workflow_runtimes.monitoring.view_state import publish_workflow_view_state
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -528,33 +529,14 @@ def list_workflow_team_members(
                     seen_pairs.add((group.workgroup_name, agent.agent_name))
                     listed_members.append(projected)
 
-        is_completed_standby = (
-            owner_wf.standby
-            and owner_wf.prior_state is not None
-            and owner_wf.prior_state.value == "completed"
-        )
-        preserved_standby = (
-            read_preserved_pause_member_states(owner_wf.runtime_directory)
-            if owner_wf.standby
-            else {}
-        )
         for saved_entry in owner_wf.uninstantiated_member_state_entries(
-            paused_all=(owner_wf.standby or owner_wf.workers_paused_awaiting_resume)
-            and not is_completed_standby
+            paused_all=owner_wf.workers_paused_awaiting_resume
         ):
             wg_val = str(saved_entry.get("workgroup") or "")
             ag_val = str(saved_entry.get("agent") or "")
             role_val = str(saved_entry.get("role") or "")
             if not wg_val or not ag_val or (wg_val, ag_val) in seen_pairs:
                 continue
-            prior_state = preserved_standby.get((wg_val, ag_val))
-            if is_completed_standby:
-                saved_entry = {
-                    **saved_entry,
-                    "state": "failed" if prior_state == "failed" else "retired",
-                }
-            elif prior_state in ("quota_exhausted", "auth_required", "failed"):
-                saved_entry = {**saved_entry, "state": prior_state}
             if is_subworkflow and (
                 wg_val in (owner_wf.config.GLOBAL_WORKGROUP_NAME, "checkers")
                 or role_val in ("Coordinator", "Checker")
@@ -618,14 +600,8 @@ def _publish_workflow_agent_states_locked(
     completed_all: bool = False,
 ) -> None:
     """Serialized inner body of `publish_workflow_agent_states` (event-loop & lock held)."""
-    shutdown_inactive = paused_all or completed_all
-    is_completed_standby = (
-        workflow.standby
-        and workflow.prior_state is not None
-        and workflow.prior_state.value == "completed"
-    )
-    effective_completed = completed_all or is_completed_standby
-    effective_paused = (paused_all or workflow.standby) and not effective_completed
+    effective_completed = completed_all
+    effective_paused = paused_all and not effective_completed
     workers_paused = (
         effective_paused or workflow.workers_paused_awaiting_resume
     ) and not effective_completed
@@ -638,7 +614,7 @@ def _publish_workflow_agent_states_locked(
     prior_entries = _read_preserved_member_entries_map(states_file)
     active_paused_pairs = (
         workflow.paused_checkpoint_members()
-        if ((inactive_all or workers_paused or workflow.standby) and not effective_completed)
+        if ((inactive_all or workers_paused) and not effective_completed)
         else set()
     )
     preserved_on_disk = (
@@ -646,7 +622,7 @@ def _publish_workflow_agent_states_locked(
             workflow.runtime_directory,
             active_paused_members=active_paused_pairs,
         )
-        if (inactive_all or workers_paused or workflow.standby)
+        if (inactive_all or workers_paused)
         else {}
     )
     if effective_completed:
@@ -678,26 +654,13 @@ def _publish_workflow_agent_states_locked(
                             and runtime.current_pane_state != effective_now
                         ):
                             pane_badge_updates.append((agent, effective_now))
-            is_woken_standby_entry = (
-                not shutdown_inactive
-                and not workflow.shutting_down
-                and is_entry_or_coord
-                and (
-                    not runtime.dormant
-                    or agent.state in (AgentState.READY, AgentState.RUNNING, AgentState.QUEUED)
-                )
-            )
-            member_paused = (
-                (False if is_woken_standby_entry else effective_paused)
-                if is_entry_or_coord
-                else workers_paused
-            )
+            member_paused = effective_paused if is_entry_or_coord else workers_paused
             members.append(
                 build_live_member_state_entry(
                     workflow,
                     agent,
                     paused_all=member_paused,
-                    completed_all=False if is_woken_standby_entry else effective_completed,
+                    completed_all=effective_completed,
                     prior_entries=prior_entries,
                 )
             )
@@ -763,7 +726,7 @@ def _publish_workflow_agent_states_locked(
                 )
             )
 
-    if (workflow.standby or effective_completed) and states_file.is_file():
+    if effective_completed and states_file.is_file():
         with suppress(OSError, UnicodeError, json.JSONDecodeError):
             existing = json.loads(states_file.read_text(encoding="utf-8"))
             raw_members = existing.get("members") if isinstance(existing, dict) else None
@@ -773,16 +736,10 @@ def _publish_workflow_agent_states_locked(
                         isinstance(entry, dict)
                         and (entry.get("workgroup"), entry.get("agent")) not in live_keys
                     ):
-                        if effective_completed:
-                            if entry.get("state") != "failed":
-                                entry["state"] = "retired"
-                        elif (effective_paused or workflow.standby) and entry.get(
-                            "state"
-                        ) not in PRESERVED_PAUSE_MEMBER_STATES:
-                            entry["state"] = "paused"
-                        if effective_completed:
-                            entry["step"] = None
-                            entry["item_ids"] = []
+                        if entry.get("state") != "failed":
+                            entry["state"] = "retired"
+                        entry["step"] = None
+                        entry["item_ids"] = []
                         if inactive_all:
                             entry["turn_started_at_seconds"] = None
                             entry["active_subagents"] = 0
@@ -857,13 +814,19 @@ def _publish_workflow_agent_states_locked(
                     states_file,
                     error,
                 )
+            publish_workflow_view_state(
+                workflow,
+                members=[e for e in raw_members if isinstance(e, Mapping)],
+                paused_all=effective_paused,
+                completed_all=effective_completed,
+            )
         return
 
     payload_obj: dict[str, object] = {
         "members": members,
         "role_activity_kinds": workflow.declared_role_activity_kinds(),
     }
-    if not shutdown_inactive and workflow.auth_required_harnesses:
+    if not inactive_all and workflow.auth_required_harnesses:
         payload_obj["auth_required_harnesses"] = sorted(workflow.auth_required_harnesses)
     oauth_pools_summary = (
         _collect_session_oauth_pools_summary(
@@ -903,6 +866,12 @@ def _publish_workflow_agent_states_locked(
         and current_signature is not None
         and workflow.last_published_states_entry == (current_signature, payload)
     ):
+        publish_workflow_view_state(
+            workflow,
+            members=members,
+            paused_all=effective_paused,
+            completed_all=effective_completed,
+        )
         return
     try:
         write_private_text(states_file, payload)
@@ -910,6 +879,12 @@ def _publish_workflow_agent_states_locked(
         workflow.last_published_states_entry = ((new_st.st_mtime_ns, new_st.st_size), payload)
     except OSError as error:
         logger.warning("Failed to persist agent_states snapshot {}: {}", states_file, error)
+    publish_workflow_view_state(
+        workflow,
+        members=members,
+        paused_all=effective_paused,
+        completed_all=effective_completed,
+    )
 
 
 def _project_team_member_listing(

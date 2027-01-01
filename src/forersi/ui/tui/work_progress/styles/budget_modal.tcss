@@ -2,8 +2,7 @@
  * SPDX-License-Identifier: Apache-2.0
  * SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
  *
- * Wheel-safe modal stylesheet using strictly Textual's 7 standard theme variables
- * ($background, $foreground, $surface, $panel, $text, $text-muted, $text-disabled).
+ * Textual 8 semantic modal stylesheet using theme variables and compact controls.
  */
 
 BudgetHarnessModal {
@@ -18,7 +17,7 @@ BudgetHarnessModal #budget-dialog {
     max-height: 46;
     background: $background;
     color: $foreground;
-    border: round #64748b;
+    border: round $border;
     padding: 1 2;
 }
 
@@ -138,9 +137,30 @@ BudgetHarnessModal .account-quota {
     margin: 0 0 1 2;
 }
 
-BudgetHarnessModal #per-backend-caps-box {
+BudgetHarnessModal #per-backend-caps-collapsible {
     height: auto;
-    margin-bottom: 1;
+    background: $background;
+    border: none;
+    padding: 0;
+    margin: 0 0 1 0;
+}
+
+BudgetHarnessModal #per-backend-caps-collapsible > CollapsibleTitle {
+    height: 1;
+    padding: 0;
+    background: $background;
+    color: $primary;
+    text-style: bold;
+}
+
+BudgetHarnessModal #per-backend-caps-collapsible > CollapsibleTitle:hover,
+BudgetHarnessModal #per-backend-caps-collapsible > CollapsibleTitle:focus {
+    background: $background;
+    color: $primary-lighten-1;
+}
+
+BudgetHarnessModal #per-backend-caps-collapsible > Contents {
+    padding: 1 0 0 0;
 }
 
 BudgetHarnessModal .harness-auth-row {
@@ -180,27 +200,27 @@ BudgetHarnessModal Input.-invalid:focus {
     height: 1;
     min-height: 1;
     scrollbar-size-horizontal: 0;
-    border: none !important;
+    border: none;
     padding: 0 1;
-    background: $surface !important;
-    color: $foreground !important;
+    background: $surface;
+    color: $foreground;
     text-style: none;
 }
 
 BudgetHarnessModal Input:focus,
 BudgetHarnessModal Input.-invalid:focus {
-    background: $panel !important;
-    color: $foreground !important;
+    background: $panel;
+    color: $foreground;
     text-style: bold;
 }
 
 BudgetHarnessModal Input > .input--placeholder {
-    color: $text-muted !important;
+    color: $text-muted;
 }
 
 BudgetHarnessModal Input > .input--cursor {
-    background: #2563eb !important;
-    color: #ffffff !important;
+    background: $primary;
+    color: #ffffff;
 }
 
 BudgetHarnessModal Button {
@@ -216,15 +236,15 @@ BudgetHarnessModal Button.-active,
 BudgetHarnessModal Button.-default {
     height: 1;
     min-height: 1;
-    border: none !important;
+    border: none;
     tint: transparent;
-    text-style: bold !important;
+    text-style: bold;
 }
 
 BudgetHarnessModal *:disabled,
 BudgetHarnessModal *:disabled:can-focus {
-    opacity: 1 !important;
-    text-opacity: 1 !important;
+    opacity: 1;
+    text-opacity: 1;
 }
 
 BudgetHarnessModal #preset-bar {
@@ -249,14 +269,14 @@ BudgetHarnessModal .login-btn,
 BudgetHarnessModal .logout-slot,
 BudgetHarnessModal #btn-save-only,
 BudgetHarnessModal #btn-cancel {
-    background: $background !important;
+    background: $background;
 }
 
 BudgetHarnessModal .preset-btn,
 BudgetHarnessModal .quick-btn,
 BudgetHarnessModal .step-btn,
 BudgetHarnessModal #btn-save-only {
-    color: $foreground !important;
+    color: $foreground;
 }
 
 BudgetHarnessModal .preset-btn {
@@ -278,8 +298,8 @@ BudgetHarnessModal .step-btn.-active,
 BudgetHarnessModal #btn-save-only:hover,
 BudgetHarnessModal #btn-save-only:focus,
 BudgetHarnessModal #btn-save-only.-active {
-    background: $background !important;
-    color: #2f6fed !important;
+    background: $background;
+    color: $primary;
 }
 
 BudgetHarnessModal .compact-input {
@@ -299,7 +319,7 @@ BudgetHarnessModal .role-count {
     width: 4;
     height: 1;
     content-align: center middle;
-    color: #2f6fed;
+    color: $primary;
     text-style: bold;
 }
 
@@ -311,11 +331,11 @@ BudgetHarnessModal .apikey-toggle-btn {
     width: 13;
     min-width: 13;
     margin-left: 1;
-    color: $text-muted !important;
+    color: $text-muted;
 }
 
 BudgetHarnessModal .apikey-toggle-btn.-key-active {
-    color: #16a34a !important;
+    color: $success;
 }
 
 BudgetHarnessModal .step-btn {
@@ -328,28 +348,28 @@ BudgetHarnessModal .login-btn {
     width: 13;
     min-width: 13;
     margin-left: 1;
-    color: #2f6fed !important;
+    color: $primary;
 }
 
 BudgetHarnessModal .login-btn:hover,
 BudgetHarnessModal .login-btn:focus,
 BudgetHarnessModal .login-btn.-active {
-    background: $background !important;
-    color: #60a5fa !important;
+    background: $background;
+    color: $primary-lighten-1;
 }
 
 BudgetHarnessModal .logout-slot {
     width: 12;
     min-width: 12;
     margin-left: 1;
-    color: $text-muted !important;
+    color: $text-muted;
 }
 
 BudgetHarnessModal .logout-slot:hover,
 BudgetHarnessModal .logout-slot:focus,
 BudgetHarnessModal .logout-slot.-active {
-    background: #e11d48 !important;
-    color: #ffffff !important;
+    background: $error;
+    color: #ffffff;
 }
 
 BudgetHarnessModal .logout-spacer {
@@ -360,12 +380,12 @@ BudgetHarnessModal .logout-spacer {
 }
 
 BudgetHarnessModal #budget-warning {
-    color: #d97706;
+    color: $warning;
     height: auto;
 }
 
 BudgetHarnessModal #budget-error {
-    color: #e11d48;
+    color: $error;
     height: auto;
 }
 
@@ -380,13 +400,13 @@ BudgetHarnessModal #budget-footer Button {
     margin-left: 1;
     height: 1;
     padding: 0 1;
-    border: none !important;
+    border: none;
 }
 
 BudgetHarnessModal #btn-save-resume,
 BudgetHarnessModal #btn-save-live {
-    background: #2563eb !important;
-    color: #ffffff !important;
+    background: $primary;
+    color: #ffffff;
 }
 
 BudgetHarnessModal #btn-save-resume:hover,
@@ -395,19 +415,19 @@ BudgetHarnessModal #btn-save-resume.-active,
 BudgetHarnessModal #btn-save-live:hover,
 BudgetHarnessModal #btn-save-live:focus,
 BudgetHarnessModal #btn-save-live.-active {
-    background: #1d4ed8 !important;
-    color: #ffffff !important;
+    background: $primary-darken-1;
+    color: #ffffff;
 }
 
 BudgetHarnessModal #btn-cancel {
-    color: $text-muted !important;
+    color: $text-muted;
 }
 
 BudgetHarnessModal #btn-cancel:hover,
 BudgetHarnessModal #btn-cancel:focus,
 BudgetHarnessModal #btn-cancel.-active {
-    background: $background !important;
-    color: $foreground !important;
+    background: $background;
+    color: $foreground;
 }
 
 BudgetHarnessModal Button:disabled,
@@ -419,11 +439,13 @@ BudgetHarnessModal #budget-footer Button:disabled:hover,
 BudgetHarnessModal #budget-footer Button:disabled:focus {
     height: 1;
     min-height: 1;
-    border: none !important;
+    border: none;
+    opacity: 1;
+    text-opacity: 1;
     tint: transparent;
-    background: $background !important;
-    color: $text-disabled !important;
-    text-style: dim !important;
+    background: $background;
+    color: $text-disabled;
+    text-style: dim;
 }
 
 BudgetHarnessModal #budget-dialog.-narrow {
@@ -439,7 +461,6 @@ BudgetHarnessModal #budget-dialog.-narrow #budget-scroll {
 }
 
 BudgetHarnessModal #budget-dialog.-narrow #budget-title-row,
-BudgetHarnessModal #budget-dialog.-narrow .section-header-row.-with-action,
 BudgetHarnessModal #budget-dialog.-narrow .account-row,
 BudgetHarnessModal #budget-dialog.-narrow .field-row,
 BudgetHarnessModal #budget-dialog.-narrow .cap-row,
@@ -461,12 +482,10 @@ BudgetHarnessModal #budget-dialog.-narrow .account-actions-row {
     height: 1;
 }
 
-BudgetHarnessModal #budget-dialog.-narrow #budget-title-actions > Button:first-of-type,
-BudgetHarnessModal #budget-dialog.-narrow .section-header-row.-with-action > Button {
+BudgetHarnessModal #budget-dialog.-narrow #budget-title-actions > Button:first-of-type {
     margin-left: 0;
 }
 
-BudgetHarnessModal #budget-dialog.-narrow .section-header-row.-with-action > .section-title,
 BudgetHarnessModal #budget-dialog.-narrow .account-provider,
 BudgetHarnessModal #budget-dialog.-narrow .field-label,
 BudgetHarnessModal #budget-dialog.-narrow .cap-label {

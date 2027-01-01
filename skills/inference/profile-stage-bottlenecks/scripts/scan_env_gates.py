@@ -117,7 +117,9 @@ def discover_readers(inventories: list[str], roots: list[str]) -> dict[str, Any]
             if not eligible(row):
                 continue
             frames = set(str(row.get("stack", "")).split(" <- "))
-            frames.update(str(row.get(key, "")) for key in ("code_leaf", "code_layer", "code_model"))
+            frames.update(
+                str(row.get(key, "")) for key in ("code_leaf", "code_layer", "code_model")
+            )
             for frame in sorted(frames):
                 match = _FRAME_RE.match(frame.strip())
                 if not match:
@@ -265,8 +267,12 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="follow symbol uses, including stored attributes and decorators",
     )
-    ap.add_argument("--inventory", action="append", required=True, help="observed op_inventory file")
-    ap.add_argument("--ids", nargs="+", type=int, help="row ids in one observed worker/rank and phase")
+    ap.add_argument(
+        "--inventory", action="append", required=True, help="observed op_inventory file"
+    )
+    ap.add_argument(
+        "--ids", nargs="+", type=int, help="row ids in one observed worker/rank and phase"
+    )
     ap.add_argument("--source-root", action="append", required=True)
     ap.add_argument("--defaults-file", default=None)
     ap.add_argument("--context", type=int, default=2)

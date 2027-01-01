@@ -5,6 +5,12 @@ pub const BASE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The application version is separate from terminal plugin/API compatibility.
 pub const FORERSI_VERSION: Option<&str> = option_env!("FORERSI_VERSION");
 
+/// Effective ForeRSI version falling back to compile-time `CARGO_PKG_VERSION` when
+/// `FORERSI_VERSION` is unset (never silently degrading product paths to `herdr-dev`).
+pub fn effective_forersi_version() -> &'static str {
+    non_empty(FORERSI_VERSION).unwrap_or(BASE_VERSION)
+}
+
 pub fn channel() -> &'static str {
     non_empty(option_env!("HERDR_BUILD_CHANNEL")).unwrap_or("stable")
 }

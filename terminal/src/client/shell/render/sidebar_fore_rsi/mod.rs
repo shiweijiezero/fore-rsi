@@ -1,56 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the Herdr and ForeRSI projects
 
-//! Workspace, workflow-group, and pane navigation for the ForeRSI terminal.
-//!
-//! The workflow supplies group metadata; this client only arranges existing panes.
-//! A progress view is an ordinary pane, so selecting it uses the same focus path
-//! as selecting an agent.
+//! Thin dumb renderer for the Python-authored ForeRSI sidebar tree and standard Herdr workspaces.
 
 mod chrome;
 mod controls;
 mod graphics;
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet},
-};
+use std::collections::{HashMap, HashSet};
 
 pub(in crate::client::shell) use chrome::{
-    global_alert_uses_view_request, has_non_progress_global_alert,
-    render_fore_rsi_global_alert_bar, sync_global_alert_state,
+    global_alert_uses_view_request, has_non_progress_global_alert, render_fore_rsi_global_alert_bar,
 };
 use chrome::{prepare_sidebar_bottom_chrome, render_sidebar_bottom_chrome};
 #[cfg(test)]
 pub(in crate::client::shell) use controls::with_test_ui_language_path;
 pub(in crate::client::shell) use controls::{
-    active_alert_kind_token, arm_or_confirm_workflow_finish, budget_button_target,
-    expand_inner_session, expire_optimistic_deadlines, has_active_workflow_agents,
-    has_workflow_agent_panes, is_inner_session_expanded, next_optimistic_deadline, progress_pane,
-    request_fore_rsi_open_alert_detail, request_fore_rsi_open_budget,
-    request_fore_rsi_resume_alert, request_fore_rsi_view_switch, request_workflow_resume,
-    request_workflow_stop, resumable_session_dir, session_controls, toggle_inner_session_expanded,
-    toggle_ui_language, ui_language_is_chinese, workflow_status_token, workflow_workspace_id,
+    budget_button_target, expand_inner_session, has_active_workflow_agents,
+    has_workflow_agent_panes, is_inner_session_expanded, progress_pane, resumable_session_dir,
+    session_controls, toggle_inner_session_expanded, toggle_ui_language, ui_language_is_chinese,
+    workflow_workspace_id,
 };
 use controls::{
-    effective_viewed_inner_session, parse_inner_catalog, root_session_dir_for,
-    root_session_dir_for_readonly, token, InnerCatalogEntry, AGENT_STATE_METADATA_KEY,
-    AGENT_WAIT_TARGET_METADATA_KEY, ENTRY_TOKEN, GROUP_ORDER_TOKEN, GROUP_TOKEN,
-    INNER_CATALOG_TOKEN, INNER_SESSIONS_GROUP_KEY, INNER_SESSION_TOKEN,
-    LEGACY_TRUNCATED_TOKEN_VALUE_LEN, MEMBER_TOKEN, VIEW_TOKEN,
+    effective_viewed_inner_session, root_session_dir, sidebar_model, token, VIEW_TOKEN,
 };
 pub(in crate::client::shell) use graphics::{
-    brand_logo_placement, charts_overlay_blocks_surface_patch, charts_overlay_changed_on_disk,
-    sync_and_collect_chart_placements,
+    brand_logo_placement, charts_overlay_blocks_surface_patch, collect_chart_placements,
 };
 use graphics::{render_brand_header_cells, BRAND_HEADER_ROWS};
-
-/// Single-owner ForeRSI sidebar state owned by `ClientShellState`.
-#[derive(Default)]
-pub(in crate::client::shell) struct ForeRsiSidebarState {
-    controls: controls::ForeRsiControlsState,
-    graphics: graphics::ForeRsiGraphicsState,
-}
 
 use super::agent_sidebar::ordered_agent_pane_ids;
 use super::sidebar::{
@@ -58,22 +35,36 @@ use super::sidebar::{
     workspace_entries, workspace_rows,
 };
 use super::*;
-use crate::protocol::{ClientShellAgent, ClientShellPane};
+use crate::protocol::{ClientShellAgent, ClientShellPane, ForeRsiSidebarMember, ForeRsiTone};
 
 const WORK_PROGRESS_LABEL: &str = "Work progress";
 const WORK_PROGRESS_LABEL_ZH: &str = "工作进展";
 const TERMINAL_LABEL: &str = "Terminal";
 const TERMINAL_LABEL_ZH: &str = "终端";
-/// Blank cells kept between the longest member name and the shared state column, which ends flush
-/// against the sidebar divider or scrollbar.
 const MEMBER_STATE_GAP: u16 = 1;
 
-/// Sidebar-wide column that every member's state word (`运行中`, `paused`) starts at.
-///
-/// Appending the state right after each name made the words jump left and right with name
-/// length. One shared column keeps them aligned; Chinese states use uniform 3-character (6-cell)
-/// words across all widths, while English switches from full words to compact words (`quota out`)
-/// when needed to leave more room for names.
+/// Single-owner ForeRSI sidebar state owned by `ClientShellState`.
+#[derive(Default)]
+pub(in crate::client::shell) struct ForeRsiSidebarState {
+    graphics: graphics::ForeRsiGraphicsState,
+}
+
+pub(super) fn tone_fg(tone: ForeRsiTone, palette: &Palette) -> ratatui::style::Color {
+    match tone {
+        ForeRsiTone::Green | ForeRsiTone::Ready => palette.green,
+        ForeRsiTone::Blue => palette.blue,
+        ForeRsiTone::Teal => palette.teal,
+        ForeRsiTone::Mauve => palette.mauve,
+        ForeRsiTone::Yellow | ForeRsiTone::Alert => palette.yellow,
+        ForeRsiTone::Peach => palette.peach,
+        ForeRsiTone::Red => palette.red,
+        ForeRsiTone::Paused => palette.paused_slate(),
+        ForeRsiTone::Retired => palette.overlay0,
+        ForeRsiTone::Subtext => palette.subtext0,
+    }
+}
+
+/// Shared right-aligned state column measured once across all member rows so scrolling never shifts.
 #[derive(Clone, Copy, Default)]
 struct MemberStateColumn {
     width: u16,
@@ -81,35 +72,38 @@ struct MemberStateColumn {
 }
 
 impl MemberStateColumn {
-    /// Measure every member row once so scrolling never shifts the column.
     fn measure<'a>(
-        rows: impl Iterator<Item = (&'a NavigationRow<'a>, &'a ClientShellSnapshot)>,
+        rows: impl Iterator<Item = &'a NavigationRow<'a>>,
         row_width: u16,
-        config: &ClientShellConfig,
+        is_zh: bool,
     ) -> Self {
-        let is_zh = config.fore_rsi && ui_language_is_chinese();
-        let mut full_width = 0;
-        let mut compact_width = 0;
-        // (cells before the name, name width) for rows that show a state word.
-        let mut names = Vec::new();
-        let mut min_names = Vec::new();
-        for (row, snapshot) in rows {
-            let NavigationRow::Member {
+        let (mut full_w, mut compact_w) = (0_u16, 0_u16);
+        let (mut names, mut min_names) = (Vec::new(), Vec::new());
+        for row in rows {
+            let NavigationRow::ModelMember {
                 member,
                 depth,
                 inner_rail,
+                ..
             } = row
             else {
                 continue;
             };
-            let Some(state) = member_agent_state(*member, snapshot) else {
+            let full = member.column_full.pick(is_zh);
+            let compact = member.column_compact.pick(is_zh);
+            if full.is_empty() && compact.is_empty() {
                 continue;
-            };
-            full_width = full_width.max(display_width(localized_agent_state(state, is_zh)));
-            compact_width = compact_width.max(display_width(compact_agent_state(state, is_zh)));
-            // Status icons are one cell wide and followed by one blank cell.
-            let name_x = member_indent(*depth, *inner_rail).saturating_add(2);
-            let label = member_label(*member, is_zh);
+            }
+            full_w = full_w.max(display_width(full));
+            compact_w = compact_w.max(display_width(if compact.is_empty() {
+                full
+            } else {
+                compact
+            }));
+            let name_x = member_indent(*depth, *inner_rail)
+                .saturating_add(display_width(&member.icon))
+                .saturating_add(1);
+            let label = member.display_name.as_str();
             let label_w = display_width(label);
             let min_w = u16::try_from(min_member_label_budget(label))
                 .unwrap_or(4)
@@ -119,22 +113,20 @@ impl MemberStateColumn {
             }
             names.push((name_x, label_w));
         }
-        let fits_all = |items: &[(u16, u16)], column_width: u16| {
-            let reserved = column_width.saturating_add(MEMBER_STATE_GAP);
-            items.iter().all(|(name_x, width)| {
-                name_x.saturating_add(*width).saturating_add(reserved) <= row_width
-            })
+        let fits = |items: &[(u16, u16)], w: u16| {
+            let res = w.saturating_add(MEMBER_STATE_GAP);
+            items
+                .iter()
+                .all(|(x, lw)| x.saturating_add(*lw).saturating_add(res) <= row_width)
         };
-        if fits_all(&names, full_width)
-            || (full_width == compact_width && fits_all(&min_names, full_width))
-        {
+        if fits(&names, full_w) || (full_w == compact_w && fits(&min_names, full_w)) {
             Self {
-                width: full_width,
+                width: full_w,
                 compact: false,
             }
-        } else if fits_all(&min_names, compact_width) {
+        } else if fits(&min_names, compact_w) {
             Self {
-                width: compact_width,
+                width: compact_w,
                 compact: true,
             }
         } else {
@@ -145,64 +137,44 @@ impl MemberStateColumn {
         }
     }
 
-    fn resolve_row_state<'a>(
+    fn pick_state_label(
         self,
-        member: Member<'a>,
-        state: &'a str,
+        member: &ForeRsiSidebarMember,
         free_after_full_name: u16,
         is_zh: bool,
-    ) -> Cow<'a, str> {
-        let max_non_truncating = free_after_full_name.max(self.width);
-        if matches!(state, "waiting" | "queued" | "sleeping") {
-            if let Some(target) = member
-                .token(AGENT_WAIT_TARGET_METADATA_KEY)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                for tier in [
-                    WaitLabelTier::Full,
-                    WaitLabelTier::Compact,
-                    WaitLabelTier::Tight,
-                ] {
-                    if let Some(cand) = format_wait_target_tier(target, tier, is_zh) {
-                        if display_width(&cand) <= max_non_truncating {
-                            return cand;
-                        }
-                    }
+    ) -> Option<&str> {
+        if self.width == 0 {
+            return None;
+        }
+        if member.allow_slack_expand {
+            let max_w = free_after_full_name.max(self.width);
+            for cand in member.state_labels.pick(is_zh) {
+                if !cand.is_empty() && display_width(cand) <= max_w {
+                    return Some(cand.as_str());
                 }
             }
         }
-        Cow::Borrowed(if self.compact {
-            compact_agent_state(state, is_zh)
+        let picked = if self.compact {
+            let c = member.column_compact.pick(is_zh);
+            if c.is_empty() {
+                member.column_full.pick(is_zh)
+            } else {
+                c
+            }
         } else {
-            localized_agent_state(state, is_zh)
-        })
+            member.column_full.pick(is_zh)
+        };
+        (!picked.is_empty()).then_some(picked)
     }
 }
 
-/// Pane identity is available before the harness has been detected as an agent.
 #[derive(Clone, Copy)]
-struct Member<'a> {
+struct PlainPaneMember<'a> {
     pane: &'a ClientShellPane,
     agent: Option<&'a ClientShellAgent>,
     tab_label: Option<&'a str>,
-    seat_label_override: Option<&'a str>,
 }
 
-impl<'a> Member<'a> {
-    fn token(self, key: &str) -> Option<&'a str> {
-        token(&self.pane.tokens, key)
-    }
-}
-
-#[derive(Default)]
-struct ForeRsiGroup<'a> {
-    order: Option<u64>,
-    has_entry: bool,
-    members: Vec<Member<'a>>,
-}
-
-/// Rows in the unified workspace → group → pane tree.
 enum NavigationRow<'a> {
     Workspace {
         entry: WorkspaceEntry,
@@ -213,10 +185,15 @@ enum NavigationRow<'a> {
         depth: u16,
         inner_rail: bool,
     },
-    Member {
-        member: Member<'a>,
+    ModelMember {
+        member: &'a ForeRsiSidebarMember,
+        focused: bool,
         depth: u16,
         inner_rail: bool,
+    },
+    PlainPane {
+        member: PlainPaneMember<'a>,
+        depth: u16,
     },
     InnerSession {
         name: &'a str,
@@ -228,6 +205,7 @@ enum NavigationRow<'a> {
     },
     InnerProgress {
         session_name: &'a str,
+        label: &'a str,
         default_open: bool,
         focused: bool,
     },
@@ -243,7 +221,80 @@ enum EndpointNavigationRow<'a> {
     },
 }
 
-/// Render the unified tree and keep Herdr's existing pane and workspace hit paths.
+fn reset_sidebar_hits(hits: &mut ShellHitMap, area: Rect, bottom_rows: u16) -> Rect {
+    hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
+    hits.sidebar_section_divider = Rect::default();
+    hits.sidebar_resume = Rect::default();
+    hits.sidebar_pause = Rect::default();
+    hits.sidebar_finish = Rect::default();
+    hits.sidebar_budget = Rect::default();
+    let body = Rect::new(
+        area.x,
+        area.y,
+        area.width - 1,
+        area.height.saturating_sub(bottom_rows),
+    );
+    hits.workspace_body = body;
+    hits.agent_body = Rect::default();
+    hits.workspace_scrollbar = Rect::default();
+    hits.agent_scrollbar = Rect::default();
+    hits.workspace_scroll_metrics = None;
+    hits.agent_scroll_metrics = None;
+    hits.workspace_max_scroll = 0;
+    body
+}
+
+fn apply_scroll_window(
+    heights: &[u16],
+    gaps: &[u16],
+    body: Rect,
+    reveal_target: Option<usize>,
+    state: &mut ShellRenderState<'_>,
+    hits: &mut ShellHitMap,
+) -> (crate::pane::ScrollMetrics, bool, u16) {
+    if let Some(target) = reveal_target {
+        *state.workspace_scroll = super::scroll::list_scroll_start_to_reveal(
+            heights,
+            gaps,
+            body.height,
+            *state.workspace_scroll,
+            target,
+        );
+    }
+    let metrics =
+        super::scroll::list_scroll_metrics(heights, gaps, body.height, *state.workspace_scroll);
+    *state.workspace_scroll = metrics
+        .max_offset_from_bottom
+        .saturating_sub(metrics.offset_from_bottom);
+    *state.agent_scroll = 0;
+    hits.workspace_scroll_metrics = Some(metrics);
+    hits.workspace_max_scroll = metrics.max_offset_from_bottom;
+    let show_scrollbar = metrics.max_offset_from_bottom > 0 && body.width > 1;
+    let content_width = body.width.saturating_sub(u16::from(show_scrollbar));
+    (metrics, show_scrollbar, content_width)
+}
+
+fn row_height(
+    row: &NavigationRow<'_>,
+    snapshot: &ClientShellSnapshot,
+    collapsed_groups: &HashSet<String>,
+    config: &ClientShellConfig,
+) -> u16 {
+    match row {
+        NavigationRow::Workspace { entry, workspace } => workspace_rows(
+            workspace,
+            displayed_workspace_status(snapshot, workspace, collapsed_groups),
+            entry.indented,
+            &config.spaces,
+        )
+        .len()
+        .max(1)
+        .min(u16::MAX as usize) as u16,
+        _ => 1,
+    }
+}
+
+/// Render the unified tree and register pane/workspace hit targets.
 pub(crate) fn render_sidebar(
     buffer: &mut Buffer,
     area: Rect,
@@ -258,70 +309,37 @@ pub(crate) fn render_sidebar(
         return;
     }
     let palette = &config.palette;
-    let bottom_chrome =
-        prepare_sidebar_bottom_chrome(area, Some(snapshot), config, state.fore_rsi_sidebar);
-    hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
-    hits.sidebar_section_divider = Rect::default();
-    hits.sidebar_resume = Rect::default();
-    hits.sidebar_pause = Rect::default();
-    hits.sidebar_finish = Rect::default();
-    hits.sidebar_budget = Rect::default();
-    let body = Rect::new(
-        area.x,
-        area.y,
-        area.width - 1,
-        area.height.saturating_sub(bottom_chrome.rows),
-    );
-    hits.workspace_body = body;
-    hits.agent_body = Rect::default();
-    hits.workspace_scrollbar = Rect::default();
-    hits.agent_scrollbar = Rect::default();
-    hits.workspace_scroll_metrics = None;
-    hits.agent_scroll_metrics = None;
-    hits.workspace_max_scroll = 0;
-
+    let is_zh = config.fore_rsi && ui_language_is_chinese();
+    let bottom_chrome = prepare_sidebar_bottom_chrome(area, Some(snapshot), config);
+    let body = reset_sidebar_hits(hits, area, bottom_chrome.rows);
     let rows = navigation_rows(
         snapshot,
         config,
         state.collapsed_groups,
-        state.fore_rsi_sidebar,
         workflow_sidebar,
+        is_zh,
     );
-    let heights = rows
+    let heights: Vec<u16> = rows
         .iter()
-        .map(|row| match row {
-            NavigationRow::Workspace { entry, workspace } => workspace_rows(
-                workspace,
-                displayed_workspace_status(snapshot, workspace, state.collapsed_groups),
-                entry.indented,
-                &config.spaces,
-            )
-            .len()
-            .max(1),
-            NavigationRow::Group { .. }
-            | NavigationRow::Member { .. }
-            | NavigationRow::InnerSession { .. }
-            | NavigationRow::InnerProgress { .. } => 1,
-        })
-        .map(|height| height.min(u16::MAX as usize) as u16)
-        .collect::<Vec<_>>();
-    let gaps = rows
+        .map(|row| row_height(row, snapshot, state.collapsed_groups, config))
+        .collect();
+    let gaps: Vec<u16> = rows
         .iter()
         .enumerate()
-        .map(|(index, cur)| {
-            let cur_in_inner = matches!(
+        .map(|(idx, cur)| {
+            let cur_inner = matches!(
                 cur,
                 NavigationRow::InnerProgress { .. }
                     | NavigationRow::Group {
                         inner_rail: true,
                         ..
                     }
-                    | NavigationRow::Member {
+                    | NavigationRow::ModelMember {
                         inner_rail: true,
                         ..
                     }
             );
-            u16::from(match rows.get(index + 1) {
+            u16::from(match rows.get(idx + 1) {
                 Some(
                     NavigationRow::Workspace { .. }
                     | NavigationRow::Group {
@@ -330,55 +348,37 @@ pub(crate) fn render_sidebar(
                         ..
                     },
                 ) => true,
-                Some(NavigationRow::InnerSession { .. }) if cur_in_inner => true,
+                Some(NavigationRow::InnerSession { .. }) if cur_inner => true,
                 _ => false,
             })
         })
-        .collect::<Vec<_>>();
+        .collect();
+
     let can_reveal = body.height > 1;
     let reveal_focused = can_reveal && std::mem::take(state.reveal_focused_workspace);
-    let reveal_navigation = can_reveal && std::mem::take(state.reveal_navigation_workspace);
-    if reveal_focused || reveal_navigation {
-        let target = rows.iter().position(|row| match row {
+    let reveal_nav = can_reveal && std::mem::take(state.reveal_navigation_workspace);
+    let target = (reveal_focused || reveal_nav).then(|| {
+        rows.iter().position(|row| match row {
             NavigationRow::Workspace { workspace, .. } => {
-                if reveal_navigation {
-                    state.selected_workspace_id.is_some_and(|target| {
-                        target.matches(state.active_endpoint_id, &workspace.workspace_id)
+                if reveal_nav {
+                    state.selected_workspace_id.is_some_and(|t| {
+                        t.matches(state.active_endpoint_id, &workspace.workspace_id)
                     })
                 } else {
                     workspace.focused && !workflow_sidebar
                 }
             }
-            NavigationRow::Member { member, .. } => reveal_focused && member.pane.focused,
+            NavigationRow::ModelMember { focused, .. } => reveal_focused && *focused,
+            NavigationRow::PlainPane { member, .. } => reveal_focused && member.pane.focused,
             NavigationRow::InnerProgress { focused, .. } => reveal_focused && *focused,
             NavigationRow::InnerSession { active, .. } => reveal_focused && *active,
             NavigationRow::Group { .. } => false,
-        });
-        if let Some(target) = target {
-            *state.workspace_scroll = super::scroll::list_scroll_start_to_reveal(
-                &heights,
-                &gaps,
-                body.height,
-                *state.workspace_scroll,
-                target,
-            );
-        }
-    }
-    let metrics =
-        super::scroll::list_scroll_metrics(&heights, &gaps, body.height, *state.workspace_scroll);
-    *state.workspace_scroll = metrics
-        .max_offset_from_bottom
-        .saturating_sub(metrics.offset_from_bottom);
-    *state.agent_scroll = 0;
-    hits.workspace_scroll_metrics = Some(metrics);
-    hits.workspace_max_scroll = metrics.max_offset_from_bottom;
-    let show_scrollbar = metrics.max_offset_from_bottom > 0 && body.width > 1;
-    let content_width = body.width.saturating_sub(u16::from(show_scrollbar));
-    let state_column = MemberStateColumn::measure(
-        rows.iter().map(|row| (row, snapshot)),
-        content_width,
-        config,
-    );
+        })
+    });
+    let (metrics, show_scrollbar, content_width) =
+        apply_scroll_window(&heights, &gaps, body, target.flatten(), state, hits);
+    let state_column = MemberStateColumn::measure(rows.iter(), content_width, is_zh);
+
     let mut y = body.y;
     for (index, row) in rows.iter().enumerate().skip(*state.workspace_scroll) {
         let height = heights[index].min(body.height);
@@ -387,15 +387,12 @@ pub(crate) fn render_sidebar(
         }
         let (selected_workspace, dragged_workspace) = match row {
             NavigationRow::Workspace { workspace, .. } => (
-                state.selected_workspace_id.is_some_and(|target| {
-                    target.matches(state.active_endpoint_id, &workspace.workspace_id)
-                }),
+                state
+                    .selected_workspace_id
+                    .is_some_and(|t| t.matches(state.active_endpoint_id, &workspace.workspace_id)),
                 state.dragged_workspace_id == Some(workspace.workspace_id.as_str()),
             ),
-            NavigationRow::Group { .. }
-            | NavigationRow::Member { .. }
-            | NavigationRow::InnerSession { .. }
-            | NavigationRow::InnerProgress { .. } => (false, false),
+            _ => (false, false),
         };
         let context = RowRenderContext {
             endpoint_id: &ClientEndpointId::Local,
@@ -404,11 +401,11 @@ pub(crate) fn render_sidebar(
             snapshot,
             config,
             collapsed_groups: state.collapsed_groups,
-            fore_rsi_sidebar: state.fore_rsi_sidebar,
             navigating: state.selected_workspace_id.is_some(),
             selected_workspace,
             dragged_workspace,
             state_column,
+            is_zh,
         };
         render_row(
             buffer,
@@ -445,12 +442,11 @@ pub(crate) fn render_sidebar(
         bottom_chrome,
         state.sidebar_is_light,
         config,
-        state.fore_rsi_sidebar,
         hits,
     );
 }
 
-/// Render all endpoint roots, workspaces, workflow groups, and Agent panes in one tree.
+/// Render all endpoint roots, workspaces, and panes in one tree.
 pub(crate) fn render_endpoint_sidebar(
     buffer: &mut Buffer,
     area: Rect,
@@ -463,146 +459,89 @@ pub(crate) fn render_endpoint_sidebar(
         return;
     }
     let palette = &config.palette;
-    let empty_collapsed_groups = HashSet::new();
+    let is_zh = config.fore_rsi && ui_language_is_chinese();
+    let empty_collapsed = HashSet::new();
     let rows = endpoint_navigation_rows(
         state.endpoints,
         state.collapsed_endpoints,
         state.collapsed_groups,
         state.remote_collapsed_groups,
         config,
-        state.fore_rsi_sidebar,
+        is_zh,
     );
     let active_snapshot = state
         .endpoints
         .iter()
-        .find(|endpoint| &endpoint.endpoint_id == state.active_endpoint_id)
-        .and_then(|endpoint| endpoint.snapshot.as_deref());
-    let bottom_chrome =
-        prepare_sidebar_bottom_chrome(area, active_snapshot, config, state.fore_rsi_sidebar);
-    hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
-    hits.sidebar_section_divider = Rect::default();
-    hits.sidebar_resume = Rect::default();
-    hits.sidebar_pause = Rect::default();
-    hits.sidebar_finish = Rect::default();
-    hits.sidebar_budget = Rect::default();
-    hits.workspace_body = Rect::new(
-        area.x,
-        area.y,
-        area.width - 1,
-        area.height.saturating_sub(bottom_chrome.rows),
-    );
-    hits.agent_body = Rect::default();
-    hits.workspace_scrollbar = Rect::default();
-    hits.agent_scrollbar = Rect::default();
-    hits.workspace_scroll_metrics = None;
-    hits.agent_scroll_metrics = None;
-    hits.workspace_max_scroll = 0;
-
-    let heights = rows
+        .find(|e| &e.endpoint_id == state.active_endpoint_id)
+        .and_then(|e| e.snapshot.as_deref());
+    let bottom_chrome = prepare_sidebar_bottom_chrome(area, active_snapshot, config);
+    let body = reset_sidebar_hits(hits, area, bottom_chrome.rows);
+    let heights: Vec<u16> = rows
         .iter()
         .map(|row| match row {
             EndpointNavigationRow::Endpoint { .. } => 1,
-            EndpointNavigationRow::Content { endpoint, row } => match row {
-                NavigationRow::Workspace { entry, workspace } => {
-                    let collapsed_groups =
-                        crate::client::shell::endpoints::sidebar::collapsed_groups_for_endpoint(
-                            state,
-                            &endpoint.endpoint_id,
-                        )
-                        .unwrap_or(&empty_collapsed_groups);
-                    workspace_rows(
-                        workspace,
-                        displayed_workspace_status(
-                            snapshot_for(endpoint),
-                            workspace,
-                            collapsed_groups,
-                        ),
-                        entry.indented,
-                        &config.spaces,
+            EndpointNavigationRow::Content { endpoint, row } => {
+                let collapsed =
+                    crate::client::shell::endpoints::sidebar::collapsed_groups_for_endpoint(
+                        state,
+                        &endpoint.endpoint_id,
                     )
-                    .len()
-                    .max(1)
-                    .min(u16::MAX as usize) as u16
-                }
-                NavigationRow::Group { .. }
-                | NavigationRow::Member { .. }
-                | NavigationRow::InnerSession { .. }
-                | NavigationRow::InnerProgress { .. } => 1,
-            },
+                    .unwrap_or(&empty_collapsed);
+                row_height(row, snapshot_for(endpoint), collapsed, config)
+            }
         })
-        .collect::<Vec<_>>();
-    let gaps = rows
+        .collect();
+    let gaps: Vec<u16> = rows
         .iter()
         .enumerate()
-        .map(|(index, row)| match (row, rows.get(index + 1)) {
+        .map(|(idx, row)| match (row, rows.get(idx + 1)) {
             (
                 EndpointNavigationRow::Content {
                     endpoint,
                     row: NavigationRow::Workspace { .. },
                 },
                 Some(EndpointNavigationRow::Content {
-                    endpoint: next_endpoint,
+                    endpoint: next,
                     row: NavigationRow::Workspace { entry, .. },
                 }),
-            ) if endpoint.endpoint_id == next_endpoint.endpoint_id => {
+            ) if endpoint.endpoint_id == next.endpoint_id => {
                 u16::from(!entry.indented) * config.spaces.row_gap
             }
             _ => 0,
         })
-        .collect::<Vec<_>>();
-    let body = hits.workspace_body;
+        .collect();
+
     let can_reveal = body.height > 1;
     let reveal_focused = can_reveal && std::mem::take(state.reveal_focused_workspace);
-    let reveal_navigation = can_reveal && std::mem::take(state.reveal_navigation_workspace);
-    if reveal_focused || reveal_navigation {
-        let target = rows.iter().position(|row| match row {
-            EndpointNavigationRow::Endpoint { .. } => false,
-            EndpointNavigationRow::Content { endpoint, row } => match row {
-                NavigationRow::Workspace { workspace, .. } => {
-                    if reveal_navigation {
-                        state.selected_workspace_id.is_some_and(|target| {
-                            target.matches(&endpoint.endpoint_id, &workspace.workspace_id)
-                        })
-                    } else {
-                        endpoint.endpoint_id == *state.active_endpoint_id && workspace.focused
-                    }
+    let reveal_nav = can_reveal && std::mem::take(state.reveal_navigation_workspace);
+    let target = (reveal_focused || reveal_nav).then(|| {
+        rows.iter().position(|row| match row {
+            EndpointNavigationRow::Content {
+                endpoint,
+                row: NavigationRow::Workspace { workspace, .. },
+            } => {
+                if reveal_nav {
+                    state
+                        .selected_workspace_id
+                        .is_some_and(|t| t.matches(&endpoint.endpoint_id, &workspace.workspace_id))
+                } else {
+                    endpoint.endpoint_id == *state.active_endpoint_id && workspace.focused
                 }
-                NavigationRow::Group { .. }
-                | NavigationRow::Member { .. }
-                | NavigationRow::InnerSession { .. }
-                | NavigationRow::InnerProgress { .. } => false,
-            },
-        });
-        if let Some(target) = target {
-            *state.workspace_scroll = super::scroll::list_scroll_start_to_reveal(
-                &heights,
-                &gaps,
-                body.height,
-                *state.workspace_scroll,
-                target,
-            );
-        }
-    }
-    let metrics =
-        super::scroll::list_scroll_metrics(&heights, &gaps, body.height, *state.workspace_scroll);
-    *state.workspace_scroll = metrics
-        .max_offset_from_bottom
-        .saturating_sub(metrics.offset_from_bottom);
-    *state.agent_scroll = 0;
-    hits.workspace_scroll_metrics = Some(metrics);
-    hits.workspace_max_scroll = metrics.max_offset_from_bottom;
-    let show_scrollbar = metrics.max_offset_from_bottom > 0 && body.width > 1;
-    let content_width = body.width.saturating_sub(u16::from(show_scrollbar));
+            }
+            _ => false,
+        })
+    });
+    let (metrics, show_scrollbar, content_width) =
+        apply_scroll_window(&heights, &gaps, body, target.flatten(), state, hits);
     let state_column = MemberStateColumn::measure(
         rows.iter().filter_map(|row| match row {
-            EndpointNavigationRow::Content { endpoint, row } => {
-                endpoint.snapshot.as_deref().map(|snapshot| (row, snapshot))
-            }
+            EndpointNavigationRow::Content { row, .. } => Some(row),
             EndpointNavigationRow::Endpoint { .. } => None,
         }),
         content_width,
-        config,
+        is_zh,
     );
+
     let mut y = body.y;
     for (index, row) in rows.iter().enumerate().skip(*state.workspace_scroll) {
         let height = heights[index].min(body.height);
@@ -638,35 +577,31 @@ pub(crate) fn render_endpoint_sidebar(
                 let Some(snapshot) = endpoint.snapshot.as_deref() else {
                     continue;
                 };
-                let collapsed_groups =
+                let collapsed =
                     crate::client::shell::endpoints::sidebar::collapsed_groups_for_endpoint(
                         state,
                         &endpoint.endpoint_id,
                     )
-                    .unwrap_or(&empty_collapsed_groups);
-                let selected = match row {
-                    NavigationRow::Workspace { workspace, .. } => {
-                        state.selected_workspace_id.is_some_and(|target| {
-                            target.matches(&endpoint.endpoint_id, &workspace.workspace_id)
+                    .unwrap_or(&empty_collapsed);
+                let selected = matches!(
+                    row,
+                    NavigationRow::Workspace { workspace, .. }
+                        if state.selected_workspace_id.is_some_and(|t| {
+                            t.matches(&endpoint.endpoint_id, &workspace.workspace_id)
                         })
-                    }
-                    NavigationRow::Group { .. }
-                    | NavigationRow::Member { .. }
-                    | NavigationRow::InnerSession { .. }
-                    | NavigationRow::InnerProgress { .. } => false,
-                };
+                );
                 let context = RowRenderContext {
                     endpoint_id: &endpoint.endpoint_id,
                     endpoint_active: &endpoint.endpoint_id == state.active_endpoint_id,
                     multi_endpoint: true,
                     snapshot,
                     config,
-                    collapsed_groups,
-                    fore_rsi_sidebar: state.fore_rsi_sidebar,
+                    collapsed_groups: collapsed,
                     navigating: state.selected_workspace_id.is_some(),
                     selected_workspace: selected,
                     dragged_workspace: false,
                     state_column,
+                    is_zh,
                 };
                 render_row(
                     buffer,
@@ -700,15 +635,10 @@ pub(crate) fn render_endpoint_sidebar(
         bottom_chrome,
         state.sidebar_is_light,
         config,
-        state.fore_rsi_sidebar,
         hits,
     );
 }
 
-/// Expand the owning navigation scopes and return a pane's row in the unified tree.
-///
-/// Focus actions use this same projection path as rendering so a pane hidden by a
-/// collapsed endpoint or worktree group becomes visible before its row is revealed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reveal_endpoint_pane(
     endpoints: &[ClientShellEndpoint],
@@ -716,28 +646,25 @@ pub(crate) fn reveal_endpoint_pane(
     collapsed_groups: &mut HashSet<String>,
     remote_collapsed_groups: &mut HashMap<ClientEndpointId, HashSet<String>>,
     config: &ClientShellConfig,
-    fore_rsi_sidebar: &mut ForeRsiSidebarState,
     endpoint_id: &ClientEndpointId,
     pane_id: &str,
 ) -> Option<usize> {
     collapsed_endpoints.remove(endpoint_id);
-    let worktree_key = endpoints
+    if let Some(worktree_key) = endpoints
         .iter()
-        .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
-        .and_then(|endpoint| endpoint.snapshot.as_deref())
-        .and_then(|snapshot| {
-            let pane = snapshot.panes.iter().find(|pane| pane.pane_id == pane_id)?;
-            let workspace = snapshot
-                .workspaces
+        .find(|e| &e.endpoint_id == endpoint_id)
+        .and_then(|e| e.snapshot.as_deref())
+        .and_then(|snap| {
+            let pane = snap.panes.iter().find(|p| p.pane_id == pane_id)?;
+            snap.workspaces
                 .iter()
-                .find(|workspace| workspace.workspace_id == pane.workspace_id)?;
-            workspace
+                .find(|w| w.workspace_id == pane.workspace_id)?
                 .worktree
                 .as_ref()
-                .filter(|worktree| worktree.is_linked_worktree)
-                .map(|worktree| worktree.key.clone())
-        });
-    if let Some(worktree_key) = worktree_key {
+                .filter(|wt| wt.is_linked_worktree)
+                .map(|wt| wt.key.clone())
+        })
+    {
         if endpoint_id.is_local() {
             collapsed_groups.remove(&worktree_key);
         } else {
@@ -747,26 +674,31 @@ pub(crate) fn reveal_endpoint_pane(
                 .remove(&worktree_key);
         }
     }
+    let is_zh = config.fore_rsi && ui_language_is_chinese();
     endpoint_navigation_rows(
         endpoints,
         collapsed_endpoints,
         collapsed_groups,
         remote_collapsed_groups,
         config,
-        fore_rsi_sidebar,
+        is_zh,
     )
     .iter()
-    .position(|row| {
-        matches!(
-            row,
-            EndpointNavigationRow::Content {
-                endpoint,
-                row: NavigationRow::Member { member, .. },
-            } if &endpoint.endpoint_id == endpoint_id && member.pane.pane_id == pane_id
-        )
+    .position(|row| match row {
+        EndpointNavigationRow::Content { endpoint, row }
+            if &endpoint.endpoint_id == endpoint_id =>
+        {
+            match row {
+                NavigationRow::ModelMember { member, .. } => member.matches_pane(Some(pane_id)),
+                NavigationRow::PlainPane { member, .. } => member.pane.pane_id == pane_id,
+                _ => false,
+            }
+        }
+        _ => false,
     })
 }
-/// Pin the ForeRSI brand header, progress shortcut, and terminal creation above the scrollable tree.
+
+/// Pin the ForeRSI brand header and progress shortcut above the scrollable tree.
 pub(super) fn render_progress_shortcuts(
     buffer: &mut Buffer,
     mut area: Rect,
@@ -777,8 +709,8 @@ pub(super) fn render_progress_shortcuts(
     workflow_sidebar: bool,
 ) -> Rect {
     let pane = progress_pane(snapshot);
-    let viewed_inner = effective_viewed_inner_session(state.fore_rsi_sidebar, snapshot);
-    let root_dir = root_session_dir_for(state.fore_rsi_sidebar, snapshot);
+    let viewed_inner = effective_viewed_inner_session(snapshot);
+    let root_dir = root_session_dir(snapshot);
     if config.fore_rsi && !state.sidebar_collapsed && area.width >= 16 && area.height >= 10 {
         render_sidebar_background(
             buffer,
@@ -792,23 +724,14 @@ pub(super) fn render_progress_shortcuts(
         }
         if config.mouse_capture {
             if let Some(progress) = pane {
-                if let Some(ref rdir) = root_dir {
-                    hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
-                        rect: brand_rect,
-                        progress_pane_id: progress.pane_id.clone(),
-                        root_session_dir: rdir.as_ref().to_owned(),
-                        inner_session: None,
-                        default_open: false,
-                    });
-                } else if state.endpoints.len() > 1 {
-                    hits.endpoint_agents.push((
-                        brand_rect,
-                        state.active_endpoint_id.clone(),
-                        progress.pane_id.clone(),
-                    ));
-                } else {
-                    hits.agents.push((brand_rect, progress.pane_id.clone()));
-                }
+                push_progress_hit(
+                    hits,
+                    brand_rect,
+                    progress,
+                    root_dir,
+                    state.endpoints.len() > 1,
+                    state.active_endpoint_id,
+                );
             }
         }
         area = Rect::new(
@@ -831,83 +754,220 @@ pub(super) fn render_progress_shortcuts(
         &config.palette,
     );
     let row = Rect::new(area.x, area.y, area.width - 1, 1);
-    let label = if config.fore_rsi && ui_language_is_chinese() {
-        WORK_PROGRESS_LABEL_ZH
-    } else {
-        WORK_PROGRESS_LABEL
-    };
-    let outer_progress_focused = pane.focused && viewed_inner.is_none();
-    if outer_progress_focused {
+    let is_zh = config.fore_rsi && ui_language_is_chinese();
+    let label = sidebar_model(snapshot)
+        .map(|m| m.progress_label.pick(is_zh))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_zh {
+            WORK_PROGRESS_LABEL_ZH
+        } else {
+            WORK_PROGRESS_LABEL
+        });
+    let focused = pane.focused && viewed_inner.is_none();
+    if focused {
         buffer.set_style(row, Style::default().bg(config.palette.active_row_bg));
-        let marker_end = put_segment(
-            buffer,
-            row.x,
-            row.y,
-            row.right(),
-            " ◉ ",
-            Style::default()
-                .fg(config.palette.accent)
-                .add_modifier(Modifier::BOLD),
-        );
-        put_text(
-            buffer,
-            marker_end,
-            row.y,
-            row.right().saturating_sub(marker_end),
-            label,
-            Style::default()
-                .fg(config.palette.text)
-                .add_modifier(Modifier::BOLD),
-        );
-    } else {
-        let shortcut_style = Style::default().fg(config.palette.accent);
-        let marker_end = put_segment(buffer, row.x, row.y, row.right(), " ◈ ", shortcut_style);
-        put_text(
-            buffer,
-            marker_end,
-            row.y,
-            row.right().saturating_sub(marker_end),
-            label,
-            shortcut_style,
-        );
     }
+    let marker_style = if focused {
+        Style::default()
+            .fg(config.palette.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(config.palette.accent)
+    };
+    let text_style = if focused {
+        Style::default()
+            .fg(config.palette.text)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        marker_style
+    };
+    let end = put_segment(
+        buffer,
+        row.x,
+        row.y,
+        row.right(),
+        if focused { " ◉ " } else { " ◈ " },
+        marker_style,
+    );
+    put_text(
+        buffer,
+        end,
+        row.y,
+        row.right().saturating_sub(end),
+        label,
+        text_style,
+    );
     if workflow_sidebar && config.mouse_capture && !config.fore_rsi {
-        let label = format!("+ {TERMINAL_LABEL}");
-        let width = display_width(&label).min(row.width);
-        hits.sidebar_new_terminal = Rect::new(row.x, row.y + 1, width, 1);
+        let lbl = format!("+ {TERMINAL_LABEL}");
+        let w = display_width(&lbl).min(row.width);
+        hits.sidebar_new_terminal = Rect::new(row.x, row.y + 1, w, 1);
         put_text(
             buffer,
             row.x,
             row.y + 1,
-            width,
-            &label,
+            w,
+            &lbl,
             Style::default().fg(config.palette.overlay1),
         );
     }
-    if let Some(rdir) = root_dir {
-        hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
-            rect: row,
-            progress_pane_id: pane.pane_id.clone(),
-            root_session_dir: rdir.into_owned(),
-            inner_session: None,
-            default_open: false,
-        });
-    } else if state.endpoints.len() > 1 {
-        hits.endpoint_agents
-            .push((row, state.active_endpoint_id.clone(), pane.pane_id.clone()));
-    } else {
-        hits.agents.push((row, pane.pane_id.clone()));
-    }
+    push_progress_hit(
+        hits,
+        row,
+        pane,
+        root_dir,
+        state.endpoints.len() > 1,
+        state.active_endpoint_id,
+    );
     Rect::new(area.x, area.y + height, area.width, area.height - height)
 }
 
-/// Project each pane into its actual workspace and group once. The entry reference only
-/// affects ordering; it never replaces the member's name or creates a second row.
+fn push_progress_hit(
+    hits: &mut ShellHitMap,
+    rect: Rect,
+    pane: &ClientShellPane,
+    root_dir: Option<&str>,
+    multi_endpoint: bool,
+    active_endpoint_id: &ClientEndpointId,
+) {
+    if let Some(rdir) = root_dir {
+        hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
+            rect,
+            progress_pane_id: pane.pane_id.clone(),
+            root_session_dir: rdir.to_owned(),
+            inner_session: None,
+            default_open: false,
+        });
+    } else if multi_endpoint {
+        hits.endpoint_agents
+            .push((rect, active_endpoint_id.clone(), pane.pane_id.clone()));
+    } else {
+        hits.agents.push((rect, pane.pane_id.clone()));
+    }
+}
+
 fn navigation_rows<'a>(
     snapshot: &'a ClientShellSnapshot,
     config: &ClientShellConfig,
     collapsed_groups: &HashSet<String>,
-    fore_rsi_sidebar: &mut ForeRsiSidebarState,
+    workflow_sidebar: bool,
+    is_zh: bool,
+) -> Vec<NavigationRow<'a>> {
+    if let Some(model) = sidebar_model(snapshot) {
+        return model_navigation_rows(snapshot, model, collapsed_groups, workflow_sidebar, is_zh);
+    }
+    plain_workspace_navigation_rows(snapshot, config, collapsed_groups, workflow_sidebar)
+}
+
+fn model_navigation_rows<'a>(
+    snapshot: &'a ClientShellSnapshot,
+    model: &'a crate::protocol::ForeRsiSidebarModel,
+    collapsed_groups: &HashSet<String>,
+    workflow_sidebar: bool,
+    is_zh: bool,
+) -> Vec<NavigationRow<'a>> {
+    let focused_pane = snapshot.focused_pane_id.as_deref().or_else(|| {
+        snapshot
+            .panes
+            .iter()
+            .find(|p| p.focused)
+            .map(|p| p.pane_id.as_str())
+    });
+    let mut rows = Vec::new();
+    for group in &model.groups {
+        let label = group.label.pick(is_zh);
+        if !label.is_empty() {
+            rows.push(NavigationRow::Group {
+                label,
+                depth: 0,
+                inner_rail: false,
+            });
+        }
+        let depth = u16::from(!label.is_empty());
+        for member in &group.members {
+            rows.push(NavigationRow::ModelMember {
+                member,
+                focused: member.matches_pane(focused_pane),
+                depth,
+                inner_rail: false,
+            });
+        }
+    }
+
+    if workflow_sidebar && !model.inner_sessions.is_empty() {
+        let viewed_inner = effective_viewed_inner_session(snapshot);
+        let progress_focused = progress_pane(snapshot).is_some_and(|p| p.focused);
+        let inner_heading = model.inner_sessions_label.pick(is_zh);
+        let progress_label = {
+            let l = model.progress_label.pick(is_zh);
+            if !l.is_empty() {
+                l
+            } else if is_zh {
+                WORK_PROGRESS_LABEL_ZH
+            } else {
+                WORK_PROGRESS_LABEL
+            }
+        };
+        if !inner_heading.is_empty() {
+            rows.push(NavigationRow::Group {
+                label: inner_heading,
+                depth: 0,
+                inner_rail: false,
+            });
+        }
+        for entry in &model.inner_sessions {
+            let default_open =
+                entry.default_open || entry.live || viewed_inner == Some(entry.name.as_str());
+            let expanded = is_inner_session_expanded(collapsed_groups, &entry.name, default_open);
+            let progress_on_this = progress_focused && viewed_inner == Some(entry.name.as_str());
+            let member_focused = entry
+                .groups
+                .iter()
+                .flat_map(|g| g.members.iter())
+                .any(|m| m.matches_pane(focused_pane));
+            rows.push(NavigationRow::InnerSession {
+                name: &entry.name,
+                node_badge: &entry.node_badge,
+                live: entry.live,
+                expanded,
+                default_open,
+                active: progress_on_this || member_focused,
+            });
+            if expanded {
+                rows.push(NavigationRow::InnerProgress {
+                    session_name: &entry.name,
+                    label: progress_label,
+                    default_open,
+                    focused: progress_on_this,
+                });
+                for group in &entry.groups {
+                    let glabel = group.label.pick(is_zh);
+                    if !glabel.is_empty() {
+                        rows.push(NavigationRow::Group {
+                            label: glabel,
+                            depth: 1,
+                            inner_rail: true,
+                        });
+                    }
+                    let depth = 1 + u16::from(!glabel.is_empty());
+                    for member in &group.members {
+                        rows.push(NavigationRow::ModelMember {
+                            member,
+                            focused: member.matches_pane(focused_pane),
+                            depth,
+                            inner_rail: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn plain_workspace_navigation_rows<'a>(
+    snapshot: &'a ClientShellSnapshot,
+    config: &ClientShellConfig,
+    collapsed_groups: &HashSet<String>,
     workflow_sidebar: bool,
 ) -> Vec<NavigationRow<'a>> {
     let agents: HashMap<_, _> = snapshot
@@ -918,232 +978,62 @@ fn navigation_rows<'a>(
     let ranks: HashMap<_, _> = ordered_agent_pane_ids(snapshot, config.agent_panel_sort)
         .into_iter()
         .enumerate()
-        .map(|(rank, id)| (id, rank))
-        .collect();
-    let entries: HashSet<_> = snapshot
-        .workspaces
-        .iter()
-        .filter_map(|w| token(&w.tokens, ENTRY_TOKEN))
+        .map(|(r, id)| (id, r))
         .collect();
     let workflow_workspace = workflow_workspace_id(snapshot);
-    let mut by_workspace = HashMap::<&str, BTreeMap<Option<&str>, ForeRsiGroup>>::new();
-    let mut by_inner = HashMap::<&str, BTreeMap<Option<&str>, ForeRsiGroup>>::new();
-    let mut extra_inner_names: Vec<&str> = Vec::new();
+    let mut by_ws: HashMap<&str, Vec<PlainPaneMember<'a>>> = HashMap::new();
     for pane in &snapshot.panes {
-        let mut member = Member {
-            pane,
-            agent: agents.get(pane.pane_id.as_str()).copied(),
-            tab_label: None,
-            seat_label_override: None,
-        };
-        if let Some(inner_name) = member.token(INNER_SESSION_TOKEN).filter(|s| !s.is_empty()) {
-            if member.token(VIEW_TOKEN) == Some("progress") {
-                continue;
-            }
-            if !extra_inner_names.contains(&inner_name) {
-                extra_inner_names.push(inner_name);
-            }
-            let label = member.token(GROUP_TOKEN);
-            let group = by_inner
-                .entry(inner_name)
-                .or_default()
-                .entry(label)
-                .or_default();
-            if let Some(order) = member
-                .token(GROUP_ORDER_TOKEN)
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                group.order = Some(group.order.map_or(order, |current| current.min(order)));
-            }
-            group.members.push(member);
+        if token(&pane.tokens, VIEW_TOKEN) == Some("progress") {
             continue;
         }
-        let label = member.token(GROUP_TOKEN);
-        let entry = entries.contains(pane.terminal_id.as_str());
-        let declared_member = label.is_some() && snapshot.agent_view_label.is_none();
-        // A workflow workspace uses this tree to switch shells as well as agents.
-        let workflow_pane =
-            workflow_sidebar && workflow_workspace == Some(pane.workspace_id.as_str());
-        let visible =
-            entry || declared_member || workflow_pane || ranks.contains_key(&pane.pane_id);
-        if !visible || member.token(VIEW_TOKEN) == Some("progress") {
+        let wf_pane = workflow_sidebar && workflow_workspace == Some(pane.workspace_id.as_str());
+        if !wf_pane && !ranks.contains_key(&pane.pane_id) {
             continue;
         }
-        // A tab name identifies an unnamed standalone shell, not an individual split.
-        if workflow_pane
-            && member.agent.is_none()
+        let agent = agents.get(pane.pane_id.as_str()).copied();
+        let tab_label = (wf_pane
+            && agent.is_none()
             && pane.label.is_none()
             && !snapshot
                 .panes
                 .iter()
-                .any(|other| other.tab_id == pane.tab_id && other.pane_id != pane.pane_id)
-        {
-            member.tab_label = snapshot
+                .any(|o| o.tab_id == pane.tab_id && o.pane_id != pane.pane_id))
+        .then(|| {
+            snapshot
                 .tabs
                 .iter()
-                .find(|tab| tab.tab_id == pane.tab_id)
-                .map(|tab| tab.label.as_str());
-        }
-        let group = by_workspace
+                .find(|t| t.tab_id == pane.tab_id)
+                .map(|t| t.label.as_str())
+        })
+        .flatten();
+        by_ws
             .entry(&pane.workspace_id)
             .or_default()
-            .entry(label)
-            .or_default();
-        group.has_entry |= entry;
-        if let Some(order) = member
-            .token(GROUP_ORDER_TOKEN)
-            .and_then(|s| s.parse::<u64>().ok())
-        {
-            group.order = Some(group.order.map_or(order, |current| current.min(order)));
-        }
-        group.members.push(member);
+            .push(PlainPaneMember {
+                pane,
+                agent,
+                tab_label,
+            });
     }
-
-    // In a single-workspace workflow, the progress shortcut already identifies the view.
-    // Keep workspace rows for ordinary terminals and whenever there is a choice of workspaces.
-    let show_workspace = snapshot.workspaces.len() != 1 || workflow_workspace.is_none();
+    let show_ws = snapshot.workspaces.len() != 1 || workflow_workspace.is_none();
     let mut rows = Vec::new();
     for entry in workspace_entries(snapshot, collapsed_groups) {
         let Some(workspace) = snapshot.workspaces.get(entry.index) else {
             continue;
         };
-        let depth = if show_workspace {
-            let depth = u16::from(entry.indented) + 1;
+        let depth = if show_ws {
             rows.push(NavigationRow::Workspace { entry, workspace });
-            depth
+            u16::from(entry.indented) + 1
         } else {
             0
         };
-        let Some(groups) = by_workspace.remove(workspace.workspace_id.as_str()) else {
-            continue;
-        };
-        let mut groups = groups.into_iter().collect::<Vec<_>>();
-        groups.sort_by_key(|(label, g)| (!g.has_entry, g.order.unwrap_or(u64::MAX), *label));
-        for (label, mut group) in groups {
-            if let Some(label) = label {
-                rows.push(NavigationRow::Group {
-                    label,
-                    depth,
-                    inner_rail: false,
-                });
-                if config.fore_rsi {
-                    group.members = consolidate_fore_rsi_seat_members(group.members, snapshot);
-                }
-            }
-            group.members.sort_by_key(|m| {
-                let member_key = workflow_member_sort_key(m.token(MEMBER_TOKEN));
-                (
-                    !entries.contains(m.pane.terminal_id.as_str()),
-                    member_key.0,
-                    member_key.1,
-                    member_key.2,
-                    member_key.3,
-                    ranks.get(&m.pane.pane_id).copied().unwrap_or(usize::MAX),
-                )
-            });
+        if let Some(mut members) = by_ws.remove(workspace.workspace_id.as_str()) {
+            members.sort_by_key(|m| ranks.get(&m.pane.pane_id).copied().unwrap_or(usize::MAX));
             rows.extend(
-                group
-                    .members
+                members
                     .into_iter()
-                    .map(|member| NavigationRow::Member {
-                        member,
-                        depth: depth + u16::from(label.is_some()),
-                        inner_rail: false,
-                    }),
+                    .map(|member| NavigationRow::PlainPane { member, depth }),
             );
-        }
-    }
-
-    if workflow_sidebar {
-        let mut catalog = parse_inner_catalog(snapshot);
-        let has_complete_catalog = progress_pane(snapshot)
-            .and_then(|pane| token(&pane.tokens, INNER_CATALOG_TOKEN))
-            .is_some_and(|raw| raw.chars().count() != LEGACY_TRUNCATED_TOKEN_VALUE_LEN);
-        if !has_complete_catalog {
-            let root_completed = matches!(
-                workflow_status_token(snapshot),
-                Some("completed" | "stopped_condition")
-            );
-            for extra in extra_inner_names {
-                if !catalog.iter().any(|entry| entry.name == extra) {
-                    catalog.push(InnerCatalogEntry {
-                        name: extra,
-                        node_badge: "",
-                        live: false,
-                        completed: root_completed,
-                    });
-                }
-            }
-        }
-        if !catalog.is_empty() {
-            let viewed_inner = effective_viewed_inner_session(fore_rsi_sidebar, snapshot);
-            let progress_focused = progress_pane(snapshot).is_some_and(|p| p.focused);
-            rows.push(NavigationRow::Group {
-                label: INNER_SESSIONS_GROUP_KEY,
-                depth: 0,
-                inner_rail: false,
-            });
-            for entry in catalog {
-                let default_open = entry.live || viewed_inner.as_deref() == Some(entry.name);
-                let expanded =
-                    is_inner_session_expanded(collapsed_groups, entry.name, default_open);
-                let progress_on_this =
-                    progress_focused && viewed_inner.as_deref() == Some(entry.name);
-                let member_focused = snapshot.panes.iter().any(|p| {
-                    p.focused && token(&p.tokens, INNER_SESSION_TOKEN) == Some(entry.name)
-                });
-                rows.push(NavigationRow::InnerSession {
-                    name: entry.name,
-                    node_badge: entry.node_badge,
-                    live: entry.live,
-                    expanded,
-                    default_open,
-                    active: progress_on_this || member_focused,
-                });
-                if expanded {
-                    rows.push(NavigationRow::InnerProgress {
-                        session_name: entry.name,
-                        default_open,
-                        focused: progress_on_this,
-                    });
-                    if let Some(groups) = by_inner.remove(entry.name) {
-                        let mut groups = groups.into_iter().collect::<Vec<_>>();
-                        groups.sort_by_key(|(label, g)| {
-                            (!g.has_entry, g.order.unwrap_or(u64::MAX), *label)
-                        });
-                        for (label, mut group) in groups {
-                            if let Some(label) = label {
-                                rows.push(NavigationRow::Group {
-                                    label,
-                                    depth: 1,
-                                    inner_rail: true,
-                                });
-                                if config.fore_rsi {
-                                    group.members =
-                                        consolidate_fore_rsi_seat_members(group.members, snapshot);
-                                }
-                            }
-                            group.members.sort_by_key(|m| {
-                                let member_key = workflow_member_sort_key(m.token(MEMBER_TOKEN));
-                                (
-                                    member_key.0,
-                                    member_key.1,
-                                    member_key.2,
-                                    member_key.3,
-                                    ranks.get(&m.pane.pane_id).copied().unwrap_or(usize::MAX),
-                                )
-                            });
-                            rows.extend(group.members.into_iter().map(|member| {
-                                NavigationRow::Member {
-                                    member,
-                                    depth: 1 + u16::from(label.is_some()),
-                                    inner_rail: true,
-                                }
-                            }));
-                        }
-                    }
-                }
-            }
         }
     }
     rows
@@ -1155,9 +1045,9 @@ fn endpoint_navigation_rows<'a>(
     collapsed_groups: &HashSet<String>,
     remote_collapsed_groups: &HashMap<ClientEndpointId, HashSet<String>>,
     config: &ClientShellConfig,
-    fore_rsi_sidebar: &mut ForeRsiSidebarState,
+    is_zh: bool,
 ) -> Vec<EndpointNavigationRow<'a>> {
-    let empty_collapsed_groups = HashSet::new();
+    let empty = HashSet::new();
     let mut rows = Vec::new();
     for endpoint in endpoints {
         rows.push(EndpointNavigationRow::Endpoint { endpoint });
@@ -1167,15 +1057,15 @@ fn endpoint_navigation_rows<'a>(
         let Some(snapshot) = endpoint.snapshot.as_deref() else {
             continue;
         };
-        let endpoint_groups = if endpoint.endpoint_id.is_local() {
+        let groups = if endpoint.endpoint_id.is_local() {
             collapsed_groups
         } else {
             remote_collapsed_groups
                 .get(&endpoint.endpoint_id)
-                .unwrap_or(&empty_collapsed_groups)
+                .unwrap_or(&empty)
         };
         rows.extend(
-            navigation_rows(snapshot, config, endpoint_groups, fore_rsi_sidebar, false)
+            navigation_rows(snapshot, config, groups, false, is_zh)
                 .into_iter()
                 .map(|row| EndpointNavigationRow::Content { endpoint, row }),
         );
@@ -1190,14 +1080,26 @@ struct RowRenderContext<'a> {
     snapshot: &'a ClientShellSnapshot,
     config: &'a ClientShellConfig,
     collapsed_groups: &'a HashSet<String>,
-    fore_rsi_sidebar: &'a ForeRsiSidebarState,
     navigating: bool,
     selected_workspace: bool,
     dragged_workspace: bool,
     state_column: MemberStateColumn,
+    is_zh: bool,
 }
 
-/// Draw one tree row and register its existing Herdr interaction target.
+fn draw_inner_rail(buffer: &mut Buffer, rect: Rect, palette: &Palette) {
+    put_segment(
+        buffer,
+        rect.x,
+        rect.y,
+        rect.right(),
+        " │",
+        Style::default()
+            .fg(palette.overlay0)
+            .add_modifier(Modifier::DIM),
+    );
+}
+
 fn render_row(
     buffer: &mut Buffer,
     rect: Rect,
@@ -1210,15 +1112,14 @@ fn render_row(
         NavigationRow::Workspace { entry, workspace } => {
             let status =
                 displayed_workspace_status(context.snapshot, workspace, context.collapsed_groups);
-            let workspace_rows =
-                workspace_rows(workspace, status, entry.indented, &context.config.spaces);
+            let ws_rows = workspace_rows(workspace, status, entry.indented, &context.config.spaces);
             render_workspace_rows(
                 buffer,
                 rect,
                 status,
                 context.config.status_indicators,
                 entry,
-                workspace_rows,
+                ws_rows,
                 context.endpoint_active && workspace.focused,
                 context.selected_workspace,
                 context.navigating,
@@ -1246,102 +1147,70 @@ fn render_row(
             depth,
             inner_rail,
         } => {
-            let is_zh = context.config.fore_rsi && ui_language_is_chinese();
-            let display_label = localized_group_label(label, is_zh);
-            if *inner_rail {
-                put_segment(
-                    buffer,
-                    rect.x,
-                    rect.y,
-                    rect.right(),
-                    " │",
-                    Style::default()
-                        .fg(palette.overlay0)
-                        .add_modifier(Modifier::DIM),
-                );
-                let x = rect.x.saturating_add(3);
-                put_text(
-                    buffer,
-                    x,
-                    rect.y,
-                    rect.width.saturating_sub(x.saturating_sub(rect.x)),
-                    &display_label,
+            let (x, style) = if *inner_rail {
+                draw_inner_rail(buffer, rect, palette);
+                (
+                    rect.x.saturating_add(3),
                     Style::default().fg(palette.overlay1),
-                );
+                )
             } else {
-                let x = rect.x.saturating_add(depth.saturating_mul(2));
-                put_text(
-                    buffer,
-                    x,
-                    rect.y,
-                    rect.width.saturating_sub(x.saturating_sub(rect.x)),
-                    &display_label,
+                (
+                    rect.x.saturating_add(depth.saturating_mul(2)),
                     Style::default()
                         .fg(palette.overlay1)
                         .add_modifier(Modifier::BOLD),
-                );
-            }
-        }
-        NavigationRow::Member {
-            member,
-            depth,
-            inner_rail,
-        } => {
-            let is_zh = context.config.fore_rsi && ui_language_is_chinese();
-            let pane = member.pane;
-            if *inner_rail {
-                put_segment(
-                    buffer,
-                    rect.x,
-                    rect.y,
-                    rect.right(),
-                    " │",
-                    Style::default()
-                        .fg(palette.overlay0)
-                        .add_modifier(Modifier::DIM),
-                );
-            }
-            let x = rect.x.saturating_add(member_indent(*depth, *inner_rail));
-            let content = Rect::new(
+                )
+            };
+            put_text(
+                buffer,
                 x,
                 rect.y,
                 rect.width.saturating_sub(x.saturating_sub(rect.x)),
-                rect.height,
+                label,
+                style,
             );
-            let label = member_label(*member, is_zh);
-            let agent_state = member_agent_state(*member, context.snapshot);
-            let (status_icon, icon_style, name_style, state_style) = member_row_visuals(
-                *member,
-                agent_state,
-                palette,
-                context.config.status_indicators,
-                None,
-            );
-            let status_icon_width = display_width(status_icon);
-            let name_x = content.x.saturating_add(status_icon_width + 1);
-            let free_after_full_name = rect.right().saturating_sub(
+        }
+        NavigationRow::ModelMember {
+            member,
+            focused,
+            depth,
+            inner_rail,
+        } => {
+            if *inner_rail {
+                draw_inner_rail(buffer, rect, palette);
+            }
+            let x = rect.x.saturating_add(member_indent(*depth, *inner_rail));
+            let tone_color = tone_fg(member.tone, palette);
+            let base_style = if member.tone == ForeRsiTone::Retired {
+                Style::default().fg(tone_color).add_modifier(Modifier::DIM)
+            } else {
+                Style::default().fg(tone_color)
+            };
+            let name_style = if member.muted_name {
+                Style::default().fg(palette.subtext0)
+            } else {
+                base_style
+            };
+            let icon = if member.icon.is_empty() {
+                "○"
+            } else {
+                member.icon.as_str()
+            };
+            let icon_w = display_width(icon);
+            let name_x = x.saturating_add(icon_w + 1);
+            let label = member.display_name.as_str();
+            let free = rect.right().saturating_sub(
                 name_x
                     .saturating_add(display_width(label))
                     .saturating_add(MEMBER_STATE_GAP),
             );
-            // The state word sits in the sidebar-wide column so every row shares one left edge;
-            // explicit wait targets (`等 #12 评测`) right-expand into spare slack without truncating names.
-            let state_text = agent_state
-                .filter(|_| context.state_column.width > 0)
-                .map(|state| {
-                    context.state_column.resolve_row_state(
-                        *member,
-                        state,
-                        free_after_full_name,
-                        is_zh,
-                    )
-                });
-            let eff_state_col_w = state_text
-                .as_deref()
-                .map_or(context.state_column.width, |txt| {
-                    display_width(txt).max(context.state_column.width)
-                });
-            let state_x = rect.right().saturating_sub(eff_state_col_w);
+            let state_text = context
+                .state_column
+                .pick_state_label(member, free, context.is_zh);
+            let eff_w = state_text.map_or(context.state_column.width, |t| {
+                display_width(t).max(context.state_column.width)
+            });
+            let state_x = rect.right().saturating_sub(eff_w);
             let min_name_w = u16::try_from(min_member_label_budget(label))
                 .unwrap_or(4)
                 .min(rect.right().saturating_sub(name_x));
@@ -1355,51 +1224,99 @@ fn render_row(
             } else {
                 rect.right()
             };
-            let name_width = name_limit.saturating_sub(name_x);
-            if context.endpoint_active && pane.focused {
-                let hl_rect = if *inner_rail && rect.width > 2 {
+            let name_w = name_limit.saturating_sub(name_x);
+            if context.endpoint_active && *focused {
+                let hl = if *inner_rail && rect.width > 2 {
                     Rect::new(rect.x + 2, rect.y, rect.width - 2, rect.height)
                 } else {
                     rect
                 };
-                buffer.set_style(hl_rect, Style::default().bg(palette.active_row_bg));
+                buffer.set_style(hl, Style::default().bg(palette.active_row_bg));
             }
-            put_text(
-                buffer,
-                content.x,
-                content.y,
-                status_icon_width,
-                status_icon,
-                icon_style,
-            );
-            let trunc_name = truncate_member_label_preserving_seat(label, usize::from(name_width));
-            let drawn_name_w = display_width(&trunc_name).min(name_width);
+            put_text(buffer, x, rect.y, icon_w, icon, base_style);
+            let trunc = truncate_member_label_preserving_seat(label, usize::from(name_w));
             put_text(
                 buffer,
                 name_x,
-                content.y,
-                drawn_name_w,
-                &trunc_name,
+                rect.y,
+                display_width(&trunc).min(name_w),
+                &trunc,
                 name_style,
             );
-            if let Some(ref state_text) = state_text.filter(|_| show_state) {
+            if let Some(st) = state_text.filter(|_| show_state) {
                 put_text(
                     buffer,
                     state_x,
-                    content.y,
+                    rect.y,
                     rect.right().saturating_sub(state_x),
-                    state_text,
-                    state_style,
+                    st,
+                    base_style,
                 );
             }
+            if !member.pane_id.is_empty() {
+                if context.multi_endpoint {
+                    hits.endpoint_agents.push((
+                        rect,
+                        context.endpoint_id.clone(),
+                        member.pane_id.clone(),
+                    ));
+                } else {
+                    hits.agents.push((rect, member.pane_id.clone()));
+                }
+            }
+        }
+        NavigationRow::PlainPane { member, depth } => {
+            use crate::api::types::AgentStatus;
+            let x = rect.x.saturating_add(member_indent(*depth, false));
+            let status = member
+                .agent
+                .map_or(AgentStatus::Unknown, |a| a.agent_status);
+            let icon = status_icon(status, context.config.status_indicators);
+            let icon_w = display_width(icon);
+            let label = member
+                .agent
+                .and_then(|a| {
+                    a.display_agent
+                        .as_deref()
+                        .or(a.name.as_deref())
+                        .or(a.agent.as_deref())
+                        .or(a.title.as_deref())
+                })
+                .or(member.pane.label.as_deref())
+                .or(member.tab_label)
+                .unwrap_or(if context.is_zh {
+                    TERMINAL_LABEL_ZH
+                } else {
+                    TERMINAL_LABEL
+                });
+            if context.endpoint_active && member.pane.focused {
+                buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
+            }
+            put_text(
+                buffer,
+                x,
+                rect.y,
+                icon_w,
+                icon,
+                Style::default().fg(status_color(status, palette)),
+            );
+            let nx = x.saturating_add(icon_w + 1);
+            put_text(
+                buffer,
+                nx,
+                rect.y,
+                rect.right().saturating_sub(nx),
+                label,
+                Style::default().fg(palette.subtext0),
+            );
             if context.multi_endpoint {
                 hits.endpoint_agents.push((
                     rect,
                     context.endpoint_id.clone(),
-                    pane.pane_id.clone(),
+                    member.pane.pane_id.clone(),
                 ));
             } else {
-                hits.agents.push((rect, pane.pane_id.clone()));
+                hits.agents.push((rect, member.pane.pane_id.clone()));
             }
         }
         NavigationRow::InnerSession {
@@ -1413,18 +1330,17 @@ fn render_row(
             if *active && !*expanded {
                 buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
             }
-            let chevron = if *expanded { " ▾ " } else { " ▸ " };
-            let chevron_end = put_segment(
+            let chev_end = put_segment(
                 buffer,
                 rect.x,
                 rect.y,
                 rect.right(),
-                chevron,
+                if *expanded { " ▾ " } else { " ▸ " },
                 Style::default().fg(palette.overlay1),
             );
             let dot_end = put_segment(
                 buffer,
-                chevron_end,
+                chev_end,
                 rect.y,
                 rect.right(),
                 if *live { "● " } else { "○ " },
@@ -1439,14 +1355,11 @@ fn render_row(
             } else {
                 display_width(node_badge).saturating_add(1)
             };
-            let name_pad = if badge_w > 0 {
-                badge_w.saturating_add(1)
-            } else {
-                0
-            };
-            let right_limit = rect.right().saturating_sub(name_pad);
-            if right_limit > dot_end {
-                let name_style = if *active || *live {
+            let right_lim = rect
+                .right()
+                .saturating_sub(if badge_w > 0 { badge_w + 1 } else { 0 });
+            if right_lim > dot_end {
+                let st = if *active || *live {
                     Style::default()
                         .fg(palette.text)
                         .add_modifier(Modifier::BOLD)
@@ -1457,16 +1370,15 @@ fn render_row(
                     buffer,
                     dot_end,
                     rect.y,
-                    right_limit.saturating_sub(dot_end),
+                    right_lim.saturating_sub(dot_end),
                     name,
-                    name_style,
+                    st,
                 );
             }
             if !node_badge.is_empty() && rect.width > badge_w.saturating_add(6) {
-                let bx = rect.right().saturating_sub(badge_w);
                 put_text(
                     buffer,
-                    bx,
+                    rect.right().saturating_sub(badge_w),
                     rect.y,
                     display_width(node_badge),
                     node_badge,
@@ -1477,24 +1389,24 @@ fn render_row(
                     }),
                 );
             }
-            let chevron_w = chevron_end.saturating_sub(rect.x);
-            if chevron_w > 0 {
+            let chev_w = chev_end.saturating_sub(rect.x);
+            if chev_w > 0 {
                 hits.fore_rsi_inner_toggles.push(ForeRsiInnerToggleHit {
-                    rect: Rect::new(rect.x, rect.y, chevron_w, rect.height),
+                    rect: Rect::new(rect.x, rect.y, chev_w, rect.height),
                     inner_session: (*name).to_owned(),
                     default_open: *default_open,
                 });
             }
             if let (Some(progress), Some(rdir)) = (
                 progress_pane(context.snapshot),
-                root_session_dir_for_readonly(context.fore_rsi_sidebar, context.snapshot),
+                root_session_dir(context.snapshot),
             ) {
-                let body_x = chevron_end.min(rect.right());
+                let body_x = chev_end.min(rect.right());
                 if rect.right() > body_x {
                     hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
                         rect: Rect::new(body_x, rect.y, rect.right() - body_x, rect.height),
                         progress_pane_id: progress.pane_id.clone(),
-                        root_session_dir: rdir.into_owned(),
+                        root_session_dir: rdir.to_owned(),
                         inner_session: Some((*name).to_owned()),
                         default_open: *default_open,
                     });
@@ -1503,33 +1415,17 @@ fn render_row(
         }
         NavigationRow::InnerProgress {
             session_name,
+            label,
             default_open,
             focused,
         } => {
-            let is_zh = context.config.fore_rsi && ui_language_is_chinese();
-            let label = if is_zh {
-                WORK_PROGRESS_LABEL_ZH
-            } else {
-                WORK_PROGRESS_LABEL
-            };
-            put_segment(
-                buffer,
-                rect.x,
-                rect.y,
-                rect.right(),
-                " │",
-                Style::default()
-                    .fg(palette.overlay0)
-                    .add_modifier(Modifier::DIM),
-            );
+            draw_inner_rail(buffer, rect, palette);
             if *focused && rect.width > 2 {
                 buffer.set_style(
                     Rect::new(rect.x + 2, rect.y, rect.width - 2, rect.height),
                     Style::default().bg(palette.active_row_bg),
                 );
             }
-            let x = rect.x.saturating_add(2);
-            let marker = if *focused { " ◉ " } else { " ◈ " };
             let marker_style = if *focused {
                 Style::default()
                     .fg(palette.accent)
@@ -1537,32 +1433,39 @@ fn render_row(
             } else {
                 Style::default().fg(palette.accent)
             };
-            let marker_end = put_segment(buffer, x, rect.y, rect.right(), marker, marker_style);
             let text_style = if *focused {
                 Style::default()
                     .fg(palette.text)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(palette.accent)
+                marker_style
             };
-            if rect.right() > marker_end {
+            let end = put_segment(
+                buffer,
+                rect.x.saturating_add(2),
+                rect.y,
+                rect.right(),
+                if *focused { " ◉ " } else { " ◈ " },
+                marker_style,
+            );
+            if rect.right() > end {
                 put_text(
                     buffer,
-                    marker_end,
+                    end,
                     rect.y,
-                    rect.right().saturating_sub(marker_end),
+                    rect.right().saturating_sub(end),
                     label,
                     text_style,
                 );
             }
             if let (Some(progress), Some(rdir)) = (
                 progress_pane(context.snapshot),
-                root_session_dir_for_readonly(context.fore_rsi_sidebar, context.snapshot),
+                root_session_dir(context.snapshot),
             ) {
                 hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
                     rect,
                     progress_pane_id: progress.pane_id.clone(),
-                    root_session_dir: rdir.into_owned(),
+                    root_session_dir: rdir.to_owned(),
                     inner_session: Some((*session_name).to_owned()),
                     default_open: *default_open,
                 });
@@ -1578,7 +1481,6 @@ fn snapshot_for(endpoint: &ClientShellEndpoint) -> &ClientShellSnapshot {
         .expect("endpoint navigation content requires a snapshot")
 }
 
-/// Cells between the row's left edge and a member's status icon at `depth`.
 fn member_indent(depth: u16, inner_rail: bool) -> u16 {
     if inner_rail {
         4
@@ -1589,481 +1491,42 @@ fn member_indent(depth: u16, inner_rail: bool) -> u16 {
     }
 }
 
-/// Name shown for a member row: canonical logical seat override, workflow member, detected agent, pane label, or tab name.
-fn member_label<'a>(member: Member<'a>, is_zh: bool) -> &'a str {
-    member
-        .seat_label_override
-        .or_else(|| member.token(MEMBER_TOKEN))
-        .or_else(|| {
-            member.agent.and_then(|agent| {
-                agent
-                    .display_agent
-                    .as_deref()
-                    .or(agent.name.as_deref())
-                    .or(agent.agent.as_deref())
-                    .or(agent.title.as_deref())
-            })
-        })
-        .or(member.pane.label.as_deref())
-        .or(member.tab_label)
-        .unwrap_or(if is_zh {
-            TERMINAL_LABEL_ZH
-        } else {
-            TERMINAL_LABEL
-        })
-}
-
-/// State word key for a member row, reconciling the member's own state with the session status.
-///
-/// A stopped or completed session pauses or retires members still advertising live states, while
-/// the global Coordinator entry stays `ready` whenever its terminal can still be attached.
-fn member_agent_state<'a>(
-    member: Member<'a>,
-    snapshot: &'a ClientShellSnapshot,
-) -> Option<&'a str> {
-    let raw_agent_state = member.token(AGENT_STATE_METADATA_KEY);
-    if let Some(inner_name) = member.token(INNER_SESSION_TOKEN) {
-        if let Some(entry) = parse_inner_catalog(snapshot)
-            .into_iter()
-            .find(|entry| entry.name == inner_name)
-        {
-            if entry.completed
-                && (member.agent.is_none() || member.pane.terminal_id.is_empty())
-                && matches!(
-                    raw_agent_state,
-                    Some(
-                        "running"
-                            | "queued"
-                            | "ready"
-                            | "waiting"
-                            | "sleeping"
-                            | "pausing"
-                            | "paused"
-                            | "quota_exhausted"
-                            | "auth_required"
-                    )
-                )
-            {
-                return Some("retired");
-            }
-            if !entry.live
-                && matches!(
-                    raw_agent_state,
-                    Some("running" | "queued" | "ready" | "waiting" | "sleeping" | "pausing")
-                )
-            {
-                return Some("paused");
-            }
-        }
-        return raw_agent_state;
+fn split_seat_suffix(label: &str) -> Option<(&str, &str)> {
+    let (head, digits) = label.rsplit_once('-')?;
+    if !head.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some((head, &label[head.len()..]))
+    } else {
+        None
     }
-    let session_wf_status = workflow_status_token(snapshot);
-    let is_global_entry = member.token(GROUP_TOKEN) == Some("global");
-    let is_completed_wf = matches!(session_wf_status, Some("completed" | "stopped_condition"));
-    let is_paused_wf = controls::is_paused_or_stopped_workflow_status(session_wf_status);
-    let has_live_agent = member.agent.is_some() && !member.pane.terminal_id.is_empty();
-    match raw_agent_state {
-        Some(
-            "running" | "queued" | "ready" | "waiting" | "sleeping" | "pausing" | "paused"
-            | "quota_exhausted" | "auth_required",
-        ) if !is_global_entry && is_completed_wf => Some("retired"),
-        Some("running" | "queued" | "ready" | "waiting" | "sleeping" | "pausing")
-            if !is_global_entry && is_paused_wf =>
-        {
-            Some("paused")
-        }
-        Some(
-            "running" | "queued" | "ready" | "waiting" | "sleeping" | "pausing" | "paused"
-            | "retired" | "failed" | "quota_exhausted" | "auth_required",
-        ) if is_global_entry && (is_paused_wf || is_completed_wf) => {
-            if has_live_agent {
-                Some("ready")
-            } else if matches!(raw_agent_state, Some("failed")) {
-                Some("failed")
-            } else if is_completed_wf || matches!(raw_agent_state, Some("retired")) {
-                Some("retired")
-            } else if matches!(raw_agent_state, Some("quota_exhausted" | "auth_required")) {
-                raw_agent_state
-            } else {
-                Some("paused")
-            }
-        }
-        state => state,
-    }
-}
-
-fn canonical_logical_seat_slice(raw_name: &str) -> Option<((&str, u64), &str, u64)> {
-    let (prefix, seat_num, generation) = parse_workflow_member_name(raw_name);
-    if seat_num == 0 || prefix.is_empty() {
-        return None;
-    }
-    if generation > 1 {
-        if let Some((canonical, _)) = raw_name.rsplit_once('-') {
-            return Some(((prefix, seat_num), canonical, generation));
-        }
-    }
-    Some(((prefix, seat_num), raw_name, generation))
-}
-
-type SeatKey<'a> = (&'a str, u64);
-type SeatShiftPriority = (u8, u8, u64, u8);
-type SeatMemberCandidate<'a> = (Member<'a>, &'a str, u64);
-type BestSeatMember<'a> = (Member<'a>, &'a str, SeatShiftPriority);
-
-fn seat_shift_priority(
-    member: Member<'_>,
-    generation: u64,
-    snapshot: &ClientShellSnapshot,
-) -> SeatShiftPriority {
-    let focused_rank = u8::from(member.pane.focused);
-    let state_rank = match member_agent_state(member, snapshot) {
-        Some("running" | "queued") => 5,
-        Some("waiting" | "sleeping" | "ready") => 4,
-        Some("quota_exhausted" | "auth_required" | "failed") => 3,
-        Some("paused" | "pausing") => 2,
-        Some("retired") => 1,
-        _ => 0,
-    };
-    let live_term = u8::from(!member.pane.terminal_id.is_empty());
-    (focused_rank, state_rank, generation, live_term)
-}
-
-/// Fold multi-generation shift panes (`watchdog-1..watchdog-1-22`) into one canonical logical seat row.
-fn consolidate_fore_rsi_seat_members<'a>(
-    members: Vec<Member<'a>>,
-    snapshot: &'a ClientShellSnapshot,
-) -> Vec<Member<'a>> {
-    let mut passthrough: Vec<Member<'a>> = Vec::new();
-    let mut seat_order: Vec<SeatKey<'a>> = Vec::new();
-    let mut by_seat: HashMap<SeatKey<'a>, Vec<SeatMemberCandidate<'a>>> = HashMap::new();
-    for member in members {
-        let Some(raw_name) = member.token(MEMBER_TOKEN) else {
-            passthrough.push(member);
-            continue;
-        };
-        let Some((seat_key, canonical_label, generation)) = canonical_logical_seat_slice(raw_name)
-        else {
-            passthrough.push(member);
-            continue;
-        };
-        by_seat
-            .entry(seat_key)
-            .or_insert_with(|| {
-                seat_order.push(seat_key);
-                Vec::new()
-            })
-            .push((member, canonical_label, generation));
-    }
-    for seat_key in seat_order {
-        let Some(group) = by_seat.remove(&seat_key) else {
-            continue;
-        };
-        let mut best: Option<BestSeatMember<'a>> = None;
-        for (m, canonical_label, generation) in group {
-            let prio = seat_shift_priority(m, generation, snapshot);
-            if best.as_ref().is_none_or(|(_, _, cur_p)| prio > *cur_p) {
-                best = Some((m, canonical_label, prio));
-            }
-        }
-        if let Some((mut incumbent, canonical_label, _)) = best {
-            incumbent.seat_label_override = Some(canonical_label);
-            passthrough.push(incumbent);
-        }
-    }
-    passthrough
 }
 
 fn min_member_label_budget(label: &str) -> usize {
-    let (head, _, _) = parse_workflow_member_name(label);
-    if head.len() < label.len() {
-        let tail = &label[head.len()..];
-        let first_head_w = head
+    if let Some((head, tail)) = split_seat_suffix(label) {
+        let first_w = head
             .chars()
             .next()
             .and_then(unicode_width::UnicodeWidthChar::width)
             .unwrap_or(1)
             .max(1);
         return usize::from(display_width(tail))
-            .saturating_add(first_head_w)
+            .saturating_add(first_w)
             .saturating_add(1);
     }
     4
 }
 
-/// Shorten a numbered seat label (`experimenter-1-10` -> `ex…-1-10`) without clipping its seat suffix.
 fn truncate_member_label_preserving_seat(label: &str, max_width: usize) -> String {
     if usize::from(display_width(label)) <= max_width {
         return label.to_owned();
     }
-    let (head, _, _) = parse_workflow_member_name(label);
-    if head.len() < label.len() {
-        let tail = &label[head.len()..];
+    if let Some((head, tail)) = split_seat_suffix(label) {
         let tail_w = usize::from(display_width(tail));
         if max_width >= tail_w.saturating_add(2) {
-            let head_with_ellipsis = crate::ui::truncate_end(head, max_width - tail_w);
-            if !head_with_ellipsis.is_empty() && head_with_ellipsis != "…" {
-                return format!("{head_with_ellipsis}{tail}");
+            let head_ell = crate::ui::truncate_end(head, max_width - tail_w);
+            if !head_ell.is_empty() && head_ell != "…" {
+                return format!("{head_ell}{tail}");
             }
         }
     }
     crate::ui::truncate_end(label, max_width)
-}
-
-fn parse_workflow_member_name(name: &str) -> (&str, u64, u64) {
-    if let Some((rest, last_tail)) = name.rsplit_once('-') {
-        if !rest.is_empty() {
-            if let Ok(last_num) = last_tail.parse::<u64>() {
-                if let Some((head, mid_tail)) = rest.rsplit_once('-') {
-                    if !head.is_empty() {
-                        if let Ok(seat_num) = mid_tail.parse::<u64>() {
-                            return (head, seat_num, last_num);
-                        }
-                    }
-                }
-                return (rest, last_num, 1);
-            }
-        }
-    }
-    (name, 0, 1)
-}
-
-fn workflow_member_sort_key(member_name: Option<&str>) -> (u8, u64, u64, &str) {
-    let Some(name) = member_name else {
-        return (6, u64::MAX, u64::MAX, "");
-    };
-    let (prefix, seat, generation) = parse_workflow_member_name(name);
-    let role_rank = match prefix {
-        "coordinator" => 0,
-        "supervisor" | "maintainer" | "watchdog" | "auditor" => 1,
-        "explorer" | "knowledge" | "verifier" | "designer" => 2,
-        "checker" => 3,
-        "experimenter" => 4,
-        _ => 5,
-    };
-    (role_rank, seat, generation, name)
-}
-
-fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
-    if label == INNER_SESSIONS_GROUP_KEY {
-        return Cow::Borrowed(if is_zh { "子会话" } else { "Inner sessions" });
-    }
-    if !is_zh {
-        return Cow::Borrowed(label);
-    }
-    match label {
-        "global" => Cow::Borrowed("全局"),
-        "watchdogs" => Cow::Borrowed("巡检池"),
-        "auditors" => Cow::Borrowed("稽核池"),
-        "supervisors" => Cow::Borrowed("监督池"),
-        "maintainers" => Cow::Borrowed("维护池"),
-        "explorers" => Cow::Borrowed("探索池"),
-        "knowledge" | "knowledges" => Cow::Borrowed("知识池"),
-        "verifiers" => Cow::Borrowed("核验池"),
-        "designers" => Cow::Borrowed("设计池"),
-        "checkers" => Cow::Borrowed("审查池"),
-        "experimenters" => Cow::Borrowed("实验池"),
-        _ => Cow::Borrowed(label),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum WaitLabelTier {
-    Full,
-    Compact,
-    Tight,
-}
-
-fn format_wait_target_tier<'a>(
-    target: &'a str,
-    tier: WaitLabelTier,
-    is_zh: bool,
-) -> Option<Cow<'a, str>> {
-    if let Some(item_tag) = target.strip_prefix("eval:") {
-        let item = item_tag.trim();
-        if !item.is_empty() {
-            return Some(Cow::Owned(match (is_zh, tier) {
-                (true, WaitLabelTier::Full) => format!("等 {item} 评测"),
-                (true, WaitLabelTier::Compact) => format!("等{item}评测"),
-                (true, WaitLabelTier::Tight) => format!("等{item}测"),
-                (false, WaitLabelTier::Full) => format!("await {item} eval"),
-                (false, WaitLabelTier::Compact) => format!("{item} eval"),
-                (false, WaitLabelTier::Tight) => format!("{item}ev"),
-            }));
-        }
-    }
-    if let Some(item_tag) = target.strip_prefix("review:") {
-        let item = item_tag.trim();
-        if !item.is_empty() {
-            return Some(Cow::Owned(match (is_zh, tier) {
-                (true, WaitLabelTier::Full) => format!("等 {item} 审查"),
-                (true, WaitLabelTier::Compact) => format!("等{item}审查"),
-                (true, WaitLabelTier::Tight) => format!("等{item}审"),
-                (false, WaitLabelTier::Full) => format!("await {item} review"),
-                (false, WaitLabelTier::Compact) => format!("{item} rev"),
-                (false, WaitLabelTier::Tight) => format!("{item}rv"),
-            }));
-        }
-    }
-    if let Some(item_tag) = target.strip_prefix("closeout:") {
-        let item = item_tag.trim();
-        if !item.is_empty() {
-            return Some(Cow::Owned(match (is_zh, tier) {
-                (true, WaitLabelTier::Full) => format!("等 {item} 结项"),
-                (true, WaitLabelTier::Compact) => format!("等{item}结项"),
-                (true, WaitLabelTier::Tight) => format!("等{item}结"),
-                (false, WaitLabelTier::Full) => format!("await {item} close"),
-                (false, WaitLabelTier::Compact) => format!("{item} close"),
-                (false, WaitLabelTier::Tight) => format!("{item}cl"),
-            }));
-        }
-    }
-    let compact = !matches!(tier, WaitLabelTier::Full);
-    match target {
-        "eval" => Some(Cow::Borrowed(if is_zh {
-            "等评测"
-        } else if compact {
-            "eval"
-        } else {
-            "await eval"
-        })),
-        "review" => Some(Cow::Borrowed(if is_zh {
-            "等审查"
-        } else if compact {
-            "review"
-        } else {
-            "await review"
-        })),
-        "closeout" => Some(Cow::Borrowed(if is_zh {
-            "等结项"
-        } else if compact {
-            "closeout"
-        } else {
-            "await closeout"
-        })),
-        "inner" => Some(Cow::Borrowed(if is_zh {
-            "盯内层"
-        } else if compact {
-            "inner"
-        } else {
-            "watch inner"
-        })),
-        "curation" => Some(Cow::Borrowed(if is_zh {
-            if compact {
-                "等整理"
-            } else {
-                "等知识整理"
-            }
-        } else if compact {
-            "curate"
-        } else {
-            "await curation"
-        })),
-        "slot" => Some(Cow::Borrowed(if is_zh {
-            "等槽位"
-        } else if compact {
-            "slot"
-        } else {
-            "await slot"
-        })),
-        _ => None,
-    }
-}
-
-fn compact_agent_state(state: &str, is_zh: bool) -> &str {
-    if is_zh {
-        return localized_agent_state(state, true);
-    }
-    match state {
-        "auth_required" => "sign in",
-        "quota_exhausted" => "quota out",
-        _ => state,
-    }
-}
-
-fn localized_agent_state(state: &str, is_zh: bool) -> &str {
-    if !is_zh {
-        return match state {
-            "auth_required" => "sign in required",
-            "quota_exhausted" => "quota exhausted",
-            _ => state,
-        };
-    }
-    match state {
-        "ready" => "已就绪",
-        "queued" => "排队中",
-        "running" => "运行中",
-        "auth_required" => "需登录",
-        "quota_exhausted" => "待配额",
-        "waiting" => "等待中",
-        "sleeping" => "休眠中",
-        "pausing" => "暂停中",
-        "paused" => "已暂停",
-        "retired" => "已退役",
-        "completed" => "已完成",
-        "failed" => "已失败",
-        _ => state,
-    }
-}
-
-/// Single-owner icon and foreground styles for a ForeRSI member row across desktop and `<80`-col mobile.
-fn member_row_visuals(
-    member: Member<'_>,
-    agent_state: Option<&str>,
-    palette: &Palette,
-    indicators: crate::config::StatusIndicatorStyle,
-    row_bg: Option<ratatui::style::Color>,
-) -> (&'static str, Style, Style, Style) {
-    use crate::api::types::AgentStatus;
-
-    let with_bg = |style: Style| match row_bg {
-        Some(bg) => style.bg(bg),
-        None => style,
-    };
-    let paused_style = with_bg(Style::default().fg(palette.paused_slate()));
-    let retired_style = with_bg(
-        Style::default()
-            .fg(palette.overlay0)
-            .add_modifier(Modifier::DIM),
-    );
-    let uniform = |status, color| {
-        let st = with_bg(Style::default().fg(color));
-        (status_icon(status, indicators), st, st, st)
-    };
-    match agent_state {
-        Some("paused") => (
-            "‖",
-            paused_style,
-            with_bg(Style::default().fg(palette.subtext0)),
-            paused_style,
-        ),
-        Some("retired") => (
-            status_icon(AgentStatus::Unknown, indicators),
-            retired_style,
-            retired_style,
-            retired_style,
-        ),
-        Some("completed") => uniform(AgentStatus::Done, palette.green),
-        Some("waiting") => uniform(AgentStatus::Idle, palette.teal),
-        Some("sleeping") => uniform(AgentStatus::Unknown, palette.mauve),
-        Some("quota_exhausted") => uniform(AgentStatus::Blocked, palette.peach),
-        Some("auth_required") => uniform(AgentStatus::Blocked, palette.yellow),
-        Some("failed") => uniform(AgentStatus::Blocked, palette.red),
-        _ => {
-            let status = member
-                .agent
-                .map_or(AgentStatus::Unknown, |a| a.agent_status);
-            let st = with_bg(Style::default().fg(match agent_state {
-                Some("ready") => palette.blue,
-                Some("running") => palette.green,
-                Some("queued" | "pausing") => palette.yellow,
-                _ => palette.subtext0,
-            }));
-            (
-                status_icon(status, indicators),
-                with_bg(Style::default().fg(status_color(status, palette))),
-                st,
-                st,
-            )
-        }
-    }
 }

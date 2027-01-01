@@ -793,3 +793,44 @@ pub struct PaneLinkRegion {
     pub start_col: u16,
     pub end_col: u16,
 }
+
+/// One Kitty PNG chart placement anchored relative to a pane surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphicsOverlayRect {
+    pub path: String,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Per-pane Kitty graphics overlay specification stored in server memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneGraphicsOverlay {
+    #[serde(default)]
+    pub visible: bool,
+    #[serde(default)]
+    pub charts: Vec<GraphicsOverlayRect>,
+}
+
+/// Parameters for `pane.set_graphics_overlay`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneSetGraphicsOverlayParams {
+    pub pane_id: String,
+    #[serde(default)]
+    pub visible: bool,
+    #[serde(default)]
+    pub charts: Vec<GraphicsOverlayRect>,
+}
+
+/// Parameters for `forersi.command` typed control events emitted over `herdr.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForersiCommandParams {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_pane_id: Option<String>,
+}

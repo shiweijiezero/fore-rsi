@@ -644,8 +644,7 @@ class CheckerAgent(BaseAgent):
         artifacts_dir = item_dir / "artifacts"
         artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
         hidden_detail_paths = [
-            f"`{hp}`"
-            for hp in read_private_eval_hidden_detail_paths(target_dir, exploration_id)
+            f"`{hp}`" for hp in read_private_eval_hidden_detail_paths(target_dir, exploration_id)
         ]
         text_views_dir = session_transcript_text_views_directory(self.workflow.session_directory)
 

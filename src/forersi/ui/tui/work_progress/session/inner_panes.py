@@ -31,12 +31,16 @@ from forersi.ui.tui.work_progress.session.subworkflows import (
     file_stat_signature,
 )
 from forersi.utils import terminal as _term
+from forersi.utils.terminal_focus import (
+    TerminalFocusEvent,
+    TerminalFocusSubscription,
+    get_terminal_focus_hub,
+)
 from forersi.workflow_runtimes.handoffs import roster as _roster
 
 __all__ = ["InnerSessionPaneRegistry"]
 
 _PANE_ERRS = (OSError, subprocess.CalledProcessError)
-_LISTEN_ERRS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError)
 
 
 @dataclass(slots=True)
@@ -65,7 +69,7 @@ class InnerSessionPaneRegistry:
     def __init__(self) -> None:
         self.sessions: dict[str, MountedInnerSessionPanes] = {}
         self.reconciled_server_panes = False
-        self.focus_listener_task: asyncio.Task[None] | None = None
+        self._focus_subscription: TerminalFocusSubscription | None = None
         self.sync_lock = asyncio.Lock()
         self.closed = False
 
@@ -75,12 +79,9 @@ class InnerSessionPaneRegistry:
 
     async def close(self) -> None:
         self.closed = True
-        task, self.focus_listener_task = self.focus_listener_task, None
-        if task is not None:
-            if not task.done():
-                task.cancel()
-            with suppress(asyncio.CancelledError, *_LISTEN_ERRS):
-                await task
+        sub, self._focus_subscription = self._focus_subscription, None
+        if sub is not None:
+            await sub.aclose()
 
     def ensure_focus_listener(
         self,
@@ -89,31 +90,17 @@ class InnerSessionPaneRegistry:
     ) -> None:
         if self.closed or not callable(on_focus_change):
             return
-        if self.focus_listener_task and not self.focus_listener_task.done():
+        if self._focus_subscription is not None and not self._focus_subscription.closed:
             return
-        if _term.can_subscribe_terminal_events(terminal_session):
-            self.focus_listener_task = asyncio.create_task(
-                self._watch_focus(terminal_session, on_focus_change)
-            )
 
-    async def _watch_focus(
-        self, sess: str, on_change: Callable[[], Coroutine[Any, Any, None]]
-    ) -> None:
-        while not self.closed:
-            try:
-                async for env in _term.subscribe_terminal_events(
-                    sess, _term.PANE_FOCUS_SUBSCRIPTIONS
-                ):
-                    if self.closed:
-                        return
-                    if env.get("event") in _term.PANE_FOCUS_EVENTS:
-                        await on_change()
-            except asyncio.CancelledError:
-                raise
-            except _LISTEN_ERRS as err:
-                logger.debug("Inner focus listener for {} disconnected: {}", sess, err)
+        async def _handle_focus(_event: TerminalFocusEvent) -> None:
             if not self.closed:
-                await asyncio.sleep(1.0)
+                await on_focus_change()
+
+        self._focus_subscription = get_terminal_focus_hub(terminal_session).subscribe(
+            _handle_focus,
+            coalesce=True,
+        )
 
     async def sync(
         self,

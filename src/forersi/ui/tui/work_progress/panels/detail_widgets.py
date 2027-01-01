@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 import re
-from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, cast
 
@@ -36,7 +35,6 @@ from textual.selection import Selection
 from textual.theme import Theme
 from textual.widgets import Static
 
-from forersi.config import WorkflowConfig
 from forersi.ui.tui.work_progress.i18n import COLOR_BLUE
 from forersi.utils.math_text import (
     CODE_SPAN_OR_FENCE_RE,
@@ -65,7 +63,6 @@ __all__ = [
     "format_overview_number",
     "install_forersi_ansi_themes",
     "normalize_prose_markdown",
-    "read_client_light_signal",
     "read_companion_preview",
     "read_document",
     "render_latex_math",
@@ -83,7 +80,6 @@ __all__ = [
 
 PROSE_MAX_WIDTH = 108
 TABLE_MAX_WIDTH = 116
-CLIENT_LIGHT_FILENAME = ".client-light"
 FORERSI_ANSI_DARK_THEME = "forersi-ansi-dark"
 FORERSI_ANSI_LIGHT_THEME = "forersi-ansi-light"
 ANSI_THEME_ALIASES: dict[str, str] = {
@@ -116,21 +112,23 @@ class SelectableBody(Static):
     def __init__(self, *, id: str | None = None) -> None:
         super().__init__(id=id, markup=False)
         self.raw_renderable: RenderableType = Text("")
-        self.cache_token: int | None = None
         self.cached_width, self.cached_lines = -1, 1
+        self._cached_light_theme: bool | None = None
         self.cached_visual: Content | None = None
         self.action_lines: dict[str, int] = {}
-        self.visual_cache: dict[tuple[int, int, bool], tuple[Content, int, dict[str, int]]] = {}
 
     @property
     def link_style(self) -> Style:
         return self.styles.link_style
 
-    def set_renderable(self, renderable: RenderableType, *, cache_token: int | None = None) -> None:
-        self.raw_renderable, self.cache_token = renderable, cache_token
-        self.cached_width, self.cached_visual, self.action_lines = -1, None, {}
-        if cache_token is None:
-            self.visual_cache.clear()
+    def set_renderable(self, renderable: RenderableType) -> None:
+        self.raw_renderable = renderable
+        self.cached_width, self._cached_light_theme, self.cached_visual, self.action_lines = (
+            -1,
+            None,
+            None,
+            {},
+        )
         self.refresh(layout=True)
 
     def on_resize(self, event: events.Resize) -> None:
@@ -146,12 +144,11 @@ class SelectableBody(Static):
 
     def ensure_visual(self, width: int) -> Content:
         tw = max(20, width)
-        tok = -id(self.raw_renderable) if self.cache_token is None else self.cache_token
-        key = (tok, tw, ACTIVE_SYNTAX_LIGHT_THEME)
-        if (hit := self.visual_cache.get(key)) is not None:
-            self.visual_cache[key] = self.visual_cache.pop(key)
-            self.cached_visual, self.cached_lines, self.action_lines = hit
-            self.cached_width = tw
+        if (
+            self.cached_visual is not None
+            and self.cached_width == tw
+            and self._cached_light_theme == ACTIVE_SYNTAX_LIGHT_THEME
+        ):
             return self.cached_visual
         rendered = renderable_to_selectable_text(self.app.console, self.raw_renderable, tw)
         acts: dict[str, int] = {}
@@ -160,15 +157,13 @@ class SelectableBody(Static):
                 acts.setdefault(a, rendered.plain.count("\n", 0, sp.start))
         nlines = rendered.plain.count("\n") + 1
         visual = Content.from_rich_text(rendered, console=self.app.console)
-        if len(self.visual_cache) >= 10:
-            self.visual_cache.pop(next(iter(self.visual_cache)))
-        self.visual_cache[key] = (visual, nlines, acts)
         self.cached_width, self.cached_lines, self.cached_visual, self.action_lines = (
             tw,
             nlines,
             visual,
             acts,
         )
+        self._cached_light_theme = ACTIVE_SYNTAX_LIGHT_THEME
         return visual
 
     def find_action_line(self, action: str) -> int | None:
@@ -188,7 +183,7 @@ class SelectableBody(Static):
 
 
 class _RailBlock:
-    """Width-capped, optionally left-railed and segment-cached block wrapper."""
+    """Width-capped, optionally left-railed block wrapper."""
 
     def __init__(
         self,
@@ -199,34 +194,22 @@ class _RailBlock:
         prefix_style: Style | None = None,
         trim_blank_edges: bool = True,
         min_inner_width: int = 16,
-        cache_key: tuple[object, ...] | None = None,
-        cache_store: dict[tuple[object, ...], list[list[Segment]]] | None = None,
     ) -> None:
         self.renderable, self.max_width = renderable, max_width
         self.prefix_text, self.prefix_style = prefix_text, prefix_style
         self.trim_blank_edges, self.min_inner_width = trim_blank_edges, min_inner_width
-        self.cache_key, self.cache_store = cache_key, cache_store
-        self._selectable_cache: tuple[int, bool, list[Text]] | None = None
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         eff = (
             options.max_width if self.max_width is None else min(options.max_width, self.max_width)
         )
         inner = max(self.min_inner_width, eff - cell_len(self.prefix_text))
-        fkey = (*self.cache_key, inner, ACTIVE_SYNTAX_LIGHT_THEME) if self.cache_key else None
-        store = self.cache_store
-        lines = store.get(fkey) if (fkey is not None and store is not None) else None
-        if lines is None:
-            lines = console.render_lines(self.renderable, options.update_width(inner), pad=False)
-            if self.trim_blank_edges:
-                while lines and not any(s.text.strip() for s in lines[0]):
-                    lines.pop(0)
-                while lines and not any(s.text.strip() for s in lines[-1]):
-                    lines.pop()
-            if fkey is not None and store is not None:
-                if len(store) >= 128:
-                    store.pop(next(iter(store)))
-                store[fkey] = lines
+        lines = console.render_lines(self.renderable, options.update_width(inner), pad=False)
+        if self.trim_blank_edges:
+            while lines and not any(s.text.strip() for s in lines[0]):
+                lines.pop(0)
+            while lines and not any(s.text.strip() for s in lines[-1]):
+                lines.pop()
         prefix = Segment(self.prefix_text, self.prefix_style) if self.prefix_text else None
         nl = Segment.line()
         for line in lines:
@@ -458,7 +441,13 @@ def install_forersi_ansi_themes(app: App[Any]) -> None:
             accent="#22c55e",
             surface="#1e2430",
             panel="#283244",
-            variables={"text": "ansi_default", "text-muted": "#94a3b8", "text-disabled": "#64748b"},
+            variables={
+                "text": "ansi_default",
+                "text-muted": "#94a3b8",
+                "text-disabled": "#64748b",
+                "border": "#64748b",
+                "border-blurred": "#64748b",
+            },
         )
     )
     app.register_theme(
@@ -475,46 +464,30 @@ def install_forersi_ansi_themes(app: App[Any]) -> None:
             accent="#059669",
             surface="#e6ebf2",
             panel="#d8e0ec",
-            variables={"text": "ansi_default", "text-muted": "#64748b", "text-disabled": "#94a3b8"},
+            variables={
+                "text": "ansi_default",
+                "text-muted": "#64748b",
+                "text-disabled": "#94a3b8",
+                "border": "#64748b",
+                "border-blurred": "#64748b",
+            },
         )
     )
 
 
-def resolve_tui_theme_config(
-    session_directory: Path | None = None, *, client_light_override: bool | None = None
-) -> tuple[bool, str]:
-    """Resolve `(ansi_color, theme_name)` from `TEXTUAL_THEME`, `.client-light`, or `COLORFGBG`."""
+def resolve_tui_theme_config(*, client_light_override: bool | None = None) -> tuple[bool, str]:
+    """Resolve `(ansi_color, theme_name)` from `TEXTUAL_THEME`, client capabilities, or `COLORFGBG`."""
     if env := (os.environ.get("TEXTUAL_THEME") or "").strip():
         mapped = ANSI_THEME_ALIASES.get(env, env)
         return mapped in (FORERSI_ANSI_DARK_THEME, FORERSI_ANSI_LIGHT_THEME), mapped
-    light = (
-        read_client_light_signal(session_directory)
-        if client_light_override is None
-        else client_light_override
-    )
-    if light is not None:
-        return True, (FORERSI_ANSI_LIGHT_THEME if light else FORERSI_ANSI_DARK_THEME)
+    if client_light_override is not None:
+        return True, (
+            FORERSI_ANSI_LIGHT_THEME if client_light_override else FORERSI_ANSI_DARK_THEME
+        )
     fgbg = (os.environ.get("COLORFGBG") or "").strip()
     if ";" in fgbg and fgbg.rsplit(";", 1)[-1].strip() in ("7", "15"):
         return True, FORERSI_ANSI_LIGHT_THEME
     return True, FORERSI_ANSI_DARK_THEME
-
-
-def read_client_light_signal(session_directory: Path | None) -> bool | None:
-    """Read `<root_session>/runtime/.client-light` synced by `forersi-terminal`."""
-    if session_directory is None:
-        return None
-    cur = session_directory.resolve()
-    while True:
-        marker = cur / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_LIGHT_FILENAME
-        with suppress(OSError, UnicodeError):
-            if marker.is_file():
-                raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
-                if raw in ("0", "1"):
-                    return raw == "1"
-        if cur.parent.name != WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
-            return None
-        cur = cur.parent.parent
 
 
 def set_active_syntax_light_theme(light_theme: bool) -> None:
@@ -726,14 +699,7 @@ def renderable_to_selectable_text(console: Console, renderable: RenderableType, 
             if isinstance(child, Text) and "\n" not in child.plain and child.cell_len <= ew:
                 pieces.append(child if child.plain else Text(" ", no_wrap=True))
                 continue
-            cached = getattr(child, "_selectable_cache", None)
-            if cached is not None and cached[0] == ew and cached[1] == ACTIVE_SYNTAX_LIGHT_THEME:
-                pieces.extend(cached[2])
-                continue
-            crows = _segments_to_rows(console, child, opts)
-            if isinstance(child, (MaxWidthBlock, OverviewNoteBlock)):
-                child._selectable_cache = (ew, ACTIVE_SYNTAX_LIGHT_THEME, crows)
-            pieces.extend(crows)
+            pieces.extend(_segments_to_rows(console, child, opts))
         return Text("\n", no_wrap=True).join(pieces) if pieces else Text(" ", no_wrap=True)
     rows = _segments_to_rows(console, renderable, opts)
     return Text("\n", no_wrap=True).join(rows) if rows else Text(" ", no_wrap=True)

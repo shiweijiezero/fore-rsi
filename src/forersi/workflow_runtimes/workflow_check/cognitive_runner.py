@@ -295,9 +295,7 @@ def build_source_walkthrough_prompt(
         if not resolved_file.is_file():
             continue
         if (staged_copy := staged_map.get(resolved_file)) is not None:
-            staged_python_files.append(
-                {"path": str(staged_copy), "original": str(resolved_file)}
-            )
+            staged_python_files.append({"path": str(staged_copy), "original": str(resolved_file)})
         else:
             direct_source_files.append(resolved_file)
     python_files = list(

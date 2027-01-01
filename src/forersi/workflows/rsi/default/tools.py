@@ -903,13 +903,17 @@ async def pause_inner_session(
     silent: bool = False,
     clear_request_on_timeout: bool = True,
 ) -> bool:
-    """Request cooperative clean-boundary pause without killing background experiments."""
+    """Request cooperative clean-boundary pause over `herdr.sock` without killing experiments."""
+    _ = clear_request_on_timeout
+    from forersi.utils.terminal import send_forersi_command
+
     rec = WorkflowRunner.read_workflow_session(inner_dir)
     if not rec or str(rec.get("state") or "").strip().lower() != WorkflowState.RUNNING.value:
         return True
-    stop_req_path = WorkflowRunner.stop_request_path(inner_dir)
-    write_private_text(stop_req_path, "silent_pause\n" if silent else "pause\n")
+    cmd = "silent_pause" if silent else "pause"
+    await send_forersi_command(inner_dir.name, cmd, session_dir=inner_dir)
     deadline = monotonic() + timeout_seconds
+    next_resend_at = monotonic() + 1.5
     while monotonic() < deadline:
         cur = WorkflowRunner.read_workflow_session(inner_dir)
         if (
@@ -917,16 +921,16 @@ async def pause_inner_session(
             or str(cur.get("state") or "").strip().lower() != WorkflowState.RUNNING.value
         ):
             return True
-        await asyncio.sleep(1.0)
+        now = monotonic()
+        if not cur.get("stopping_mode") and now >= next_resend_at:
+            next_resend_at = now + 1.5
+            await send_forersi_command(inner_dir.name, cmd, session_dir=inner_dir)
+        await asyncio.sleep(0.5)
     final_rec = WorkflowRunner.read_workflow_session(inner_dir)
-    paused = (
+    return (
         final_rec is None
         or str(final_rec.get("state") or "").strip().lower() != WorkflowState.RUNNING.value
     )
-    if not paused and clear_request_on_timeout:
-        with suppress(OSError):
-            stop_req_path.unlink(missing_ok=True)
-    return paused
 
 
 def _read_launch_log_tail(log_path: Path, *, max_bytes: int = 4096) -> str:
@@ -1081,7 +1085,7 @@ async def reload_inner_session_with_workflow(
         return (
             False,
             "Timed out waiting for inner session to pause at clean step boundary "
-            "(removed any unread `.stop-request`; check inner session status before retrying).",
+            "(check inner session status before retrying).",
         )
     # Read fresh post-pause elapsed telemetry after the inner host has flushed its final clock/usage.
     elapsed = await read_elapsed_seconds()

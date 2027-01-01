@@ -56,9 +56,11 @@ pub(super) fn snapshot() -> ClientShellSnapshot {
             foreground_cwd: Some("/repo".into()),
             focused: true,
             right_click_passthrough: false,
+            graphics_overlay: None,
         }],
         agents: Vec::new(),
         commands: Vec::new(),
+        fore_rsi_sidebar: None,
     }
 }
 

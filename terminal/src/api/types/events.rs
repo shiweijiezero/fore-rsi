@@ -75,6 +75,10 @@ pub enum Subscription {
     PaneScrollChanged { pane_id: String },
     #[serde(rename = "layout.updated")]
     LayoutUpdated {},
+    #[serde(rename = "client.changed")]
+    ClientChanged {},
+    #[serde(rename = "forersi.command")]
+    ForersiCommand {},
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +212,8 @@ pub enum EventKind {
     PaneAgentDetected,
     PaneAgentStatusChanged,
     LayoutUpdated,
+    ClientChanged,
+    ForersiCommand,
 }
 
 impl EventKind {
@@ -237,6 +243,8 @@ impl EventKind {
             EventKind::PaneAgentDetected => "pane.agent_detected",
             EventKind::PaneAgentStatusChanged => "pane.agent_status_changed",
             EventKind::LayoutUpdated => "layout.updated",
+            EventKind::ClientChanged => "client.changed",
+            EventKind::ForersiCommand => "forersi.command",
         }
     }
 }
@@ -266,6 +274,8 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::PaneAgentDetected,
     EventKind::PaneAgentStatusChanged,
     EventKind::LayoutUpdated,
+    EventKind::ClientChanged,
+    EventKind::ForersiCommand,
 ];
 
 #[cfg(test)]
@@ -475,5 +485,15 @@ pub enum EventData {
     },
     LayoutUpdated {
         layout: super::panes::PaneLayoutSnapshot,
+    },
+    ClientChanged {
+        capabilities: super::session::ClientCapabilities,
+    },
+    ForersiCommand {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_dir: Option<String>,
     },
 }

@@ -13,7 +13,7 @@ import sqlite3
 import subprocess
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass
@@ -66,14 +66,16 @@ from forersi.sessions.location import rebase_session_internal_path
 from forersi.utils.math_text import render_markdown_math
 from forersi.utils.terminal import (
     DORMANT_JSON_WIRE_BYTE_CAP,
-    PANE_FOCUS_EVENTS,
-    PANE_FOCUS_SUBSCRIPTIONS,
     PaneLocation,
-    can_subscribe_terminal_events,
     clamp_dormant_text_to_json_budget,
     ensure_terminal_pane,
+    query_outer_pane_views,
     report_terminal_metadata,
-    subscribe_terminal_events,
+)
+from forersi.utils.terminal_focus import (
+    TerminalFocusEvent,
+    TerminalFocusSubscription,
+    get_terminal_focus_hub,
 )
 
 __all__ = [
@@ -177,7 +179,7 @@ class _LazySavedPaneSpec:
 
 
 _LAZY_PANE_REGISTRY: dict[str, dict[str, _LazySavedPaneSpec]] = {}
-_LAZY_HYDRATION_TASKS: dict[str, asyncio.Task[None]] = {}
+_LAZY_HYDRATION_SUBSCRIPTIONS: dict[str, TerminalFocusSubscription] = {}
 _LAZY_HYDRATION_LIMITS: dict[str, int] = {}
 
 
@@ -185,11 +187,9 @@ async def cancel_lazy_pane_hydration(terminal_session_name: str) -> None:
     """Cancel any active lazy-pane hydration watcher and clear registered specs for `terminal_session_name`."""
     _LAZY_PANE_REGISTRY.pop(terminal_session_name, None)
     _LAZY_HYDRATION_LIMITS.pop(terminal_session_name, None)
-    task = _LAZY_HYDRATION_TASKS.pop(terminal_session_name, None)
-    if task is not None and not task.done():
-        task.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await task
+    sub = _LAZY_HYDRATION_SUBSCRIPTIONS.pop(terminal_session_name, None)
+    if sub is not None:
+        await sub.aclose()
 
 
 async def mount_saved_member_panes(
@@ -206,6 +206,7 @@ async def mount_saved_member_panes(
     skip_members: Collection[tuple[str, str]] = (),
     inner_session_name: str | None = None,
     max_hydrated: int = MAX_HYDRATED_MEMBER_PANES,
+    start_watcher: bool = True,
 ) -> None:
     """Mount 100% lazy zero-PTY metadata stubs for saved workflow members and hydrate on focus (#109).
 
@@ -315,30 +316,28 @@ async def mount_saved_member_panes(
 
     await asyncio.gather(*(_mount_stub(k, spec) for k, spec in specs.items()))
 
+    if not start_watcher:
+        return
+
     # Stage 2: merge specs into the per-session registry and ensure one focus hydration watcher runs.
     registry = _LAZY_PANE_REGISTRY.setdefault(terminal_session_name, {})
     registry.update(specs)
     _LAZY_HYDRATION_LIMITS[terminal_session_name] = max(1, max_hydrated)
-    existing = _LAZY_HYDRATION_TASKS.get(terminal_session_name)
-    if existing is None or existing.done():
-        task = asyncio.create_task(_watch_and_hydrate_lazy_panes(terminal_session_name))
-        _LAZY_HYDRATION_TASKS[terminal_session_name] = task
-        task.add_done_callback(
-            lambda t: (
-                _LAZY_HYDRATION_TASKS.pop(terminal_session_name, None)
-                if _LAZY_HYDRATION_TASKS.get(terminal_session_name) is t
-                else None
-            )
-        )
+    existing = _LAZY_HYDRATION_SUBSCRIPTIONS.get(terminal_session_name)
+    if existing is None or existing.closed:
+        sync_fn = _build_lazy_pane_hydrator(terminal_session_name)
+        _LAZY_HYDRATION_SUBSCRIPTIONS[terminal_session_name] = get_terminal_focus_hub(
+            terminal_session_name
+        ).subscribe(sync_fn, coalesce=True, emit_initial=True)
 
 
-async def _watch_and_hydrate_lazy_panes(terminal_session_name: str) -> None:
-    """Hydrate focused dormant saved member panes on demand and evict oldest LRU panes back to stubs."""
-    from forersi.utils.terminal import query_outer_pane_views
-
+def _build_lazy_pane_hydrator(
+    terminal_session_name: str,
+) -> Callable[[TerminalFocusEvent], Awaitable[None]]:
+    """Build a stateful focus callback that hydrates viewed dormant panes under bounded LRU."""
     hydrated_lru: OrderedDict[str, None] = OrderedDict()
 
-    async def _sync_focused() -> None:
+    async def _sync_focused(_event: TerminalFocusEvent) -> None:
         registry = _LAZY_PANE_REGISTRY.get(terminal_session_name)
         if not registry:
             return
@@ -438,25 +437,7 @@ async def _watch_and_hydrate_lazy_panes(terminal_session_name: str) -> None:
                         dormant_text_state="stub",
                     )
 
-    try:
-        await _sync_focused()
-        if can_subscribe_terminal_events(terminal_session_name):
-            async for envelope in subscribe_terminal_events(
-                terminal_session_name, PANE_FOCUS_SUBSCRIPTIONS
-            ):
-                if envelope.get("event") in PANE_FOCUS_EVENTS:
-                    await _sync_focused()
-        else:
-            prior_viewed: frozenset[str] | None = None
-            while True:
-                await asyncio.sleep(0.5)
-                viewed_now, _ = await query_outer_pane_views(terminal_session_name)
-                frozen = frozenset(viewed_now)
-                if frozen != prior_viewed:
-                    prior_viewed = frozen
-                    await _sync_focused()
-    except (asyncio.CancelledError, OSError, subprocess.CalledProcessError):
-        return
+    return _sync_focused
 
 
 def clip_fold_tool_output(raw_output: str) -> str:
@@ -587,7 +568,7 @@ async def sync_dormant_member_pane(
     existing_dormant_ready: bool = False,
     keep_existing_text: bool = False,
 ) -> PaneLocation:
-    """Sync a dormant sidebar pane via metadata-only update, `<0.1ms` placeholder, or full transcript."""
+    """Sync a dormant sidebar pane via metadata-only update (`stub`/`full`), placeholder, or full transcript."""
     if not hydrate_full and existing_dormant_ready and existing_pane_id and existing_terminal_id:
         await report_terminal_metadata(terminal_session_name, "pane", existing_pane_id, tokens)
         return {

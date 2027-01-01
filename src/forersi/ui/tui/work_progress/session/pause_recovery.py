@@ -6,13 +6,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import os
 import re
 import shutil
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -56,6 +58,55 @@ from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_sess
 from forersi.workflow_runtimes.types import TurnErrorCategory, is_os_io_error_text
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
+
+def read_pause_identity(
+    session_directory: Path,
+    *,
+    raw_record: Mapping[str, object] | None = None,
+    record_stat: os.stat_result | None = None,
+) -> tuple[int, int] | None:
+    """Return immutable `(pause_seq, paused_at_us)` pause identity independent of `workflow.json` `mtime`."""
+    record_path = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    parsed = raw_record
+    stat_obj = record_stat
+    if parsed is None:
+        try:
+            if stat_obj is None:
+                stat_obj = record_path.stat()
+            loaded = json.loads(record_path.read_text(encoding="utf-8"))
+            parsed = loaded if isinstance(loaded, dict) else None
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+    if isinstance(parsed, Mapping):
+        raw_seq = parsed.get("pause_seq")
+        raw_paused_at = parsed.get("paused_at")
+        seq = (
+            int(raw_seq)
+            if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0
+            else 0
+        )
+        paused_at_us = (
+            round(float(raw_paused_at) * 1_000_000)
+            if (
+                isinstance(raw_paused_at, int | float)
+                and not isinstance(raw_paused_at, bool)
+                and math.isfinite(float(raw_paused_at))
+                and float(raw_paused_at) > 0.0
+            )
+            else 0
+        )
+        if seq > 0 or paused_at_us > 0:
+            return (seq, paused_at_us)
+    if stat_obj is None:
+        with suppress(OSError):
+            stat_obj = record_path.stat()
+    if stat_obj is not None:
+        return (stat_obj.st_mtime_ns, stat_obj.st_size)
+    return None
+
+
 _ACTIONABLE = ("quota", "auth", "budget", "deadline", "spend_pause", "fault")
 _LOG_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} [^|]+\|\s*([A-Z]+)\s*\|")
 _ACTOR_BY_KIND = {"fault": "failed", "quota": "quota_exhausted", "auth": "auth_required"}
@@ -69,6 +120,7 @@ __all__ = [
     "build_pause_detail_modal",
     "copy_to_clipboard_nonblocking",
     "diagnose_session_pause",
+    "format_global_alert_bilingual",
     "format_global_alert_metadata",
     "render_overview_pause_card",
     "resolve_pause_alert_targets",
@@ -141,7 +193,11 @@ def diagnose_session_pause(
     cat = (resolved_category or "").strip().lower()
     paused_at = _bp.read_saved_paused_at_epoch(session_directory) if session_directory else None
     if paused_at is None and workflow_signature is not None:
-        paused_at = workflow_signature[0] / 1_000_000_000.0
+        first, second = workflow_signature
+        if first >= 1_000_000_000_000_000_000:
+            paused_at = first / 1_000_000_000.0
+        elif second >= 1_000_000_000_000_000:
+            paused_at = second / 1_000_000.0
     compact = " ".join(
         ((task_stop.reason if task_stop else None) or stop_reason or "").split()
     ).strip()
@@ -327,6 +383,40 @@ def format_global_alert_metadata(
     kind = "quota_ready" if (d.kind == "quota" and d.quota_reset_due) else d.kind
     head = _headline(target, language)
     return (kind, head if len(head) <= 72 else f"{head[:69]}...")
+
+
+def format_global_alert_bilingual(
+    target: PauseAlertTarget | None,
+) -> tuple[str, str, str]:
+    """Return `(kind, headline_en, headline_zh)` with genuine per-language headlines for 0ms toggle."""
+    if target is None or target.diagnostic.kind == "spend_pause":
+        return ("", "", "")
+    d = target.diagnostic
+    kind = "quota_ready" if (d.kind == "quota" and d.quota_reset_due) else d.kind
+    sdir = target.session_directory
+    wf = WorkflowRunner.read_workflow_session(sdir) or {}
+    stop = read_task_stop(sdir)
+    sig = file_stat_signature(
+        WorkflowRunner.runtime_directory(sdir) / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    state_val = str(wf.get("state") or "") or None
+    stop_reason = cast("str | None", wf.get("stop_reason"))
+    heads: dict[UiLanguage, str] = {}
+    for lang in ("en", "zh"):
+        lang_diag = diagnose_session_pause(
+            sdir,
+            state_value=state_val,
+            stop_reason=stop_reason,
+            task_stop=stop,
+            workflow_signature=sig,
+            language=lang,
+        )
+        localized_target = (
+            replace(target, diagnostic=lang_diag) if lang_diag is not None else target
+        )
+        head = _headline(localized_target, lang)
+        heads[lang] = head if len(head) <= 72 else f"{head[:69]}..."
+    return (kind, heads["en"], heads["zh"])
 
 
 def _child_pause(
@@ -700,7 +790,12 @@ class PauseDetailModal(ModalScreen[str | None]):
             hdr.append(f"  ({ctx.display_name})", style=_i18n.COLOR_SKY)
 
         def _btn(lbl: str, bid: str, prim: bool = False) -> Button:
-            w = Button(Text(f"[{lbl.strip()}]"), id=bid, classes="" if prim else "pause-detail-btn")
+            w = Button(
+                Text(f"[{lbl.strip()}]"),
+                id=bid,
+                classes="" if prim else "pause-detail-btn",
+                compact=True,
+            )
             w.can_focus = False
             return w
 

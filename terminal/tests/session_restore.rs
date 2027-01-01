@@ -68,11 +68,7 @@ fn server_restores_while_git_metadata_is_blocked() {
         let config_home = base.join("config");
         let runtime_dir = base.join("runtime");
         let socket_path = runtime_dir.join("herdr.sock");
-        let data_dir = config_home.join(if cfg!(debug_assertions) {
-            "herdr-dev"
-        } else {
-            "herdr"
-        });
+        let data_dir = config_home.join("forersi");
         let repo = base.join("repo");
         fs::create_dir_all(repo.join(".git/objects")).unwrap();
         fs::create_dir_all(&data_dir).unwrap();

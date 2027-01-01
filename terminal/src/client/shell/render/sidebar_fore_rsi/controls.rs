@@ -1,88 +1,58 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the Herdr and ForeRSI projects
 
-//! ForeRSI UI language state, pane metadata token queries, and atomic runtime control IPC.
+//! ForeRSI UI language state and Python sidebar model accessors.
 
 use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
-use crate::protocol::{ClientShellPane, ClientShellSnapshot};
+use crate::protocol::{ClientShellPane, ClientShellSnapshot, ForeRsiSidebarModel};
 
-pub(super) const GROUP_TOKEN: &str = "forersi_group";
-pub(super) const GROUP_ORDER_TOKEN: &str = "forersi_group_order";
-pub(super) const MEMBER_TOKEN: &str = "forersi_member";
-pub(super) const ENTRY_TOKEN: &str = "forersi_entry";
 pub(super) const VIEW_TOKEN: &str = "forersi_view";
-pub(super) const CAN_RESUME_TOKEN: &str = "forersi_can_resume";
-pub(super) const CAN_PAUSE_TOKEN: &str = "forersi_can_pause";
-pub(super) const CAN_FINISH_TOKEN: &str = "forersi_can_finish";
-pub(super) const WORKFLOW_STATUS_TOKEN: &str = "forersi_workflow_status";
-pub(super) const SESSION_DIR_TOKEN: &str = "forersi_session_dir";
-pub(super) const ROOT_SESSION_DIR_TOKEN: &str = "forersi_root_session_dir";
-pub(super) const VIEWED_INNER_SESSION_TOKEN: &str = "forersi_viewed_inner_session";
-pub(super) const INNER_CATALOG_TOKEN: &str = "forersi_inner_catalog";
-pub(super) const INNER_SESSION_TOKEN: &str = "forersi_inner_session";
-pub(super) const INNER_SESSIONS_GROUP_KEY: &str = "forersi_inner_sessions";
-pub(super) const AGENT_STATE_METADATA_KEY: &str = "forersi_state";
-pub(super) const AGENT_WAIT_TARGET_METADATA_KEY: &str = "forersi_wait_target";
-pub(super) const BUDGET_ATTENTION_TOKEN: &str = "forersi_budget_attention";
-pub(super) const ALERT_KIND_TOKEN: &str = "forersi_alert_kind";
-pub(super) const ALERT_TEXT_TOKEN: &str = "forersi_alert_text";
+const ENTRY_TOKEN: &str = "forersi_entry";
+const GROUP_TOKEN: &str = "forersi_group";
+const MEMBER_TOKEN: &str = "forersi_member";
 
-const UI_LANGUAGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
-const RESUME_OPTIMISTIC_TTL: std::time::Duration = std::time::Duration::from_secs(6);
-const CONFIRM_FINISH_TTL: std::time::Duration = std::time::Duration::from_secs(4);
-const SESSION_DIR_NEGATIVE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
-pub(super) const LEGACY_TRUNCATED_TOKEN_VALUE_LEN: usize = 80;
-
-enum CachedSessionDir {
-    Resolved(String),
-    Unresolved(std::time::Instant),
-}
+const UI_LANGUAGE_CACHE_TTL: Duration = Duration::from_millis(500);
 
 static NEXT_ATOMIC_WRITE_TEMP: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
-    static UI_LANGUAGE_CACHE: std::cell::Cell<Option<(std::time::Instant, bool)>> =
+    static UI_LANGUAGE_CACHE: std::cell::Cell<Option<(Instant, bool)>> =
         const { std::cell::Cell::new(None) };
     #[cfg(test)]
     static TEST_UI_LANGUAGE_PATH: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Per-client-shell ForeRSI sidebar optimistic control state and resolved path cache.
-#[derive(Default)]
-pub(super) struct ForeRsiControlsState {
-    resuming_session: Option<(String, std::time::Instant)>,
-    resuming_alert: Option<(String, String, std::time::Instant)>,
-    stopping_session: Option<(String, bool, std::time::Instant)>,
-    confirm_finish_session: Option<(String, std::time::Instant)>,
-    optimistic_viewed_inner: Option<(String, String, std::time::Instant)>,
-    resolved_session_dirs: HashMap<String, CachedSessionDir>,
-}
-
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(in crate::client::shell) struct ForeRsiControlBar<'a> {
-    pub(in crate::client::shell) session_dir: Cow<'a, str>,
+    pub(in crate::client::shell) session_dir: &'a str,
     pub(in crate::client::shell) can_resume: bool,
     pub(in crate::client::shell) can_pause: bool,
     pub(in crate::client::shell) can_finish: bool,
     pub(in crate::client::shell) stopping_status: Option<bool>,
 }
 
-/// Return whether the shared ForeRSI UI language preference is set to Chinese (`"zh"`).
-///
-/// Called by ForeRSI sidebar, menu, overlay, mode-bar, and confirmation renderers. Caches the
-/// file check per thread for `UI_LANGUAGE_CACHE_TTL` so 60 FPS frame composition avoids per-frame
-/// filesystem reads while still syncing external `Work progress` toggles within 500 ms.
+pub(super) fn sidebar_model(snapshot: &ClientShellSnapshot) -> Option<&ForeRsiSidebarModel> {
+    snapshot.fore_rsi_sidebar.as_ref()
+}
+
+pub(super) fn token<'a>(tokens: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    tokens
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
 pub(in crate::client::shell) fn ui_language_is_chinese() -> bool {
     let Some(path) = ui_language_path() else {
         return false;
     };
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     if let Some((checked_at, is_zh)) = UI_LANGUAGE_CACHE.with(|cache| cache.get()) {
         if now.saturating_duration_since(checked_at) < UI_LANGUAGE_CACHE_TTL {
             return is_zh;
@@ -93,15 +63,12 @@ pub(in crate::client::shell) fn ui_language_is_chinese() -> bool {
     is_zh
 }
 
-/// Atomically write `payload` to `path` via a private (`0o600`) sibling staging file and
-/// Windows-safe `crate::platform::replace_file`.
 fn write_private_file_atomically(
     path: &std::path::Path,
     temp_prefix: &str,
     payload: &[u8],
 ) -> std::io::Result<()> {
     use std::io::Write as _;
-
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -116,39 +83,29 @@ fn write_private_file_atomically(
         builder.create(parent)?;
     }
     #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let sequence = NEXT_ATOMIC_WRITE_TEMP.fetch_add(1, Ordering::Relaxed);
-    let temp_path = parent.join(format!(
-        "{temp_prefix}.tmp-{}-{sequence}",
-        std::process::id()
-    ));
-    let write_result = (|| -> std::io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
+    std::fs::create_dir_all(parent)?;
+    let seq = NEXT_ATOMIC_WRITE_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!("{temp_prefix}.tmp-{}-{seq}", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
+            opts.mode(0o600);
         }
-        let mut file = options.open(&temp_path)?;
+        let mut file = opts.open(&temp_path)?;
         file.write_all(payload)?;
         file.flush()?;
         drop(file);
         crate::platform::replace_file(&temp_path, path)
     })();
-    if write_result.is_err() {
+    if res.is_err() {
         let _ = std::fs::remove_file(&temp_path);
     }
-    write_result
+    res
 }
 
-/// Toggle the shared ForeRSI UI language (`"en"` <-> `"zh"`) atomically on disk and refresh cache.
-///
-/// Called by `ClientShellState::handle_mouse` when clicking the sidebar footer language button.
-/// Writes `<config_dir>/ui-language` via a private (`0o600`) sibling staging file in a `0o700`
-/// parent directory and returns whether the newly persisted preference is Chinese.
 pub(in crate::client::shell) fn toggle_ui_language() -> std::io::Result<bool> {
     let path = ui_language_path().ok_or_else(|| {
         std::io::Error::new(
@@ -162,116 +119,41 @@ pub(in crate::client::shell) fn toggle_ui_language() -> std::io::Result<bool> {
         ".ui-language",
         if next_is_zh { b"zh\n" } else { b"en\n" },
     )?;
-    UI_LANGUAGE_CACHE.with(|cache| cache.set(Some((std::time::Instant::now(), next_is_zh))));
+    UI_LANGUAGE_CACHE.with(|cache| cache.set(Some((Instant::now(), next_is_zh))));
     Ok(next_is_zh)
 }
 
-pub(super) fn token<'a>(tokens: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    tokens
-        .iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value.as_str())
-}
-
-/// Return whether the snapshot contains any workflow-managed agent pane (including standby).
 pub(in crate::client::shell) fn has_workflow_agent_panes(snapshot: &ClientShellSnapshot) -> bool {
+    if let Some(model) = sidebar_model(snapshot) {
+        return model.has_agent_panes;
+    }
     snapshot.panes.iter().any(|pane| {
         token(&pane.tokens, GROUP_TOKEN).is_some() || token(&pane.tokens, MEMBER_TOKEN).is_some()
     })
 }
 
-pub(super) fn is_paused_or_stopped_workflow_status(status: Option<&str>) -> bool {
-    matches!(
-        status,
-        Some(
-            "paused"
-                | "paused_quota"
-                | "paused_quota_ready"
-                | "paused_auth"
-                | "paused_fault"
-                | "stopped"
-                | "stopped_budget"
-                | "stopped_deadline"
-                | "interrupted"
-                | "failed"
-        )
-    )
-}
-
-/// Return whether any workflow-managed pane owns a live agent in an active execution state.
 pub(in crate::client::shell) fn has_active_workflow_agents(snapshot: &ClientShellSnapshot) -> bool {
-    let wf_status = workflow_status_token(snapshot);
-    if matches!(wf_status, Some("running" | "pausing" | "stopping")) {
-        return true;
-    }
-    if is_paused_or_stopped_workflow_status(wf_status)
-        || matches!(wf_status, Some("completed" | "stopped_condition"))
-    {
-        return false;
-    }
-    snapshot.panes.iter().any(|pane| {
-        if token(&pane.tokens, INNER_SESSION_TOKEN).is_some() {
-            return false;
-        }
-        let is_workflow_member = token(&pane.tokens, GROUP_TOKEN).is_some()
-            || token(&pane.tokens, MEMBER_TOKEN).is_some();
-        let state = token(&pane.tokens, AGENT_STATE_METADATA_KEY);
-        is_workflow_member
-            && matches!(
-                state,
-                Some("queued" | "running" | "waiting" | "sleeping" | "pausing")
-            )
-    })
+    sidebar_model(snapshot).is_some_and(|model| model.has_active_agents)
 }
 
-/// Return the workflow lifecycle status token advertised by `Work progress`, if any.
-pub(in crate::client::shell) fn workflow_status_token(
+pub(in crate::client::shell) fn session_controls(
     snapshot: &ClientShellSnapshot,
-) -> Option<&str> {
-    let pane = progress_pane(snapshot)?;
-    token(&pane.tokens, WORKFLOW_STATUS_TOKEN).filter(|value| !value.is_empty())
-}
-
-/// Return `<session_dir>` and active control flags advertised by `Work progress`.
-pub(in crate::client::shell) fn session_controls<'a>(
-    state: &mut super::ForeRsiSidebarState,
-    snapshot: &'a ClientShellSnapshot,
-) -> Option<ForeRsiControlBar<'a>> {
-    let pane = progress_pane(snapshot)?;
-    if token(&pane.tokens, ALERT_KIND_TOKEN)
-        .filter(|value| !value.is_empty())
-        .is_none()
-    {
-        clear_resuming_alert(state);
-    }
-    let session_dir = resolve_session_dir_token(
-        &mut state.controls.resolved_session_dirs,
-        token(&pane.tokens, SESSION_DIR_TOKEN)?,
-    );
-    let can_resume = progress_flag(pane, CAN_RESUME_TOKEN);
-    let can_pause = progress_flag(pane, CAN_PAUSE_TOKEN);
-    let can_finish = progress_flag(pane, CAN_FINISH_TOKEN);
-    let stopping_status = match token(&pane.tokens, WORKFLOW_STATUS_TOKEN) {
-        Some("pausing") => Some(false),
-        Some("stopping") => Some(true),
-        _ => None,
+) -> Option<ForeRsiControlBar<'_>> {
+    let model = sidebar_model(snapshot)?;
+    let controls = model.controls.as_ref()?;
+    let session_dir = if !model.session_dir.is_empty() {
+        model.session_dir.as_str()
+    } else if !model.root_session_dir.is_empty() {
+        model.root_session_dir.as_str()
+    } else {
+        return None;
     };
-    if !can_resume {
-        state.controls.resuming_session = None;
-    }
-    if stopping_status.is_none()
-        && ((!can_pause && !can_finish)
-            || (can_resume
-                && matches!(
-                    state.controls.stopping_session.as_ref(),
-                    Some((_, false, _))
-                )))
-    {
-        state.controls.stopping_session = None;
-    }
-    if !can_finish {
-        state.controls.confirm_finish_session = None;
-    }
+    let (can_resume, can_pause, can_finish, stopping_status) = (
+        controls.can_resume,
+        controls.can_pause,
+        controls.can_finish,
+        controls.stopping_is_finish,
+    );
     if !can_resume && !can_pause && !can_finish && stopping_status.is_none() {
         return None;
     }
@@ -284,350 +166,36 @@ pub(in crate::client::shell) fn session_controls<'a>(
     })
 }
 
-/// Return `<session_dir>` when `Work progress` advertises a resumable stopped/failed session.
-pub(in crate::client::shell) fn resumable_session_dir<'a>(
-    state: &mut super::ForeRsiSidebarState,
-    snapshot: &'a ClientShellSnapshot,
-) -> Option<Cow<'a, str>> {
-    session_controls(state, snapshot)
+pub(in crate::client::shell) fn resumable_session_dir(
+    snapshot: &ClientShellSnapshot,
+) -> Option<&str> {
+    session_controls(snapshot)
         .filter(|ctrl| ctrl.can_resume)
         .map(|ctrl| ctrl.session_dir)
 }
 
-pub(super) fn write_runtime_request(
-    session_dir: &str,
-    filename: &str,
-    payload: &[u8],
-) -> std::io::Result<()> {
-    let target_path = std::path::Path::new(session_dir)
-        .join("runtime")
-        .join(filename);
-    write_private_file_atomically(&target_path, filename, payload)
-}
-
-/// Atomically write `<session_dir>/runtime/.resume-request` when `▶ Resume` is clicked.
-pub(in crate::client::shell) fn request_workflow_resume(
-    state: &mut super::ForeRsiSidebarState,
-    session_dir: &str,
-) -> std::io::Result<()> {
-    write_runtime_request(session_dir, ".resume-request", b"resume\n")?;
-    state.controls.confirm_finish_session = None;
-    state.controls.resuming_session = Some((
-        session_dir.to_owned(),
-        std::time::Instant::now() + RESUME_OPTIMISTIC_TTL,
-    ));
-    Ok(())
-}
-
-/// Atomically write `<session_dir>/runtime/.stop-request` (`pause` or `finish`).
-pub(in crate::client::shell) fn request_workflow_stop(
-    state: &mut super::ForeRsiSidebarState,
-    session_dir: &str,
-    finish: bool,
-) -> std::io::Result<()> {
-    let payload: &[u8] = if finish { b"finish\n" } else { b"pause\n" };
-    write_runtime_request(session_dir, ".stop-request", payload)?;
-    state.controls.confirm_finish_session = None;
-    state.controls.stopping_session = Some((
-        session_dir.to_owned(),
-        finish,
-        std::time::Instant::now() + RESUME_OPTIMISTIC_TTL,
-    ));
-    Ok(())
-}
-
-/// Arm a 4-second inline confirmation on 1st click; return `true` on 2nd click within TTL.
-pub(in crate::client::shell) fn arm_or_confirm_workflow_finish(
-    state: &mut super::ForeRsiSidebarState,
-    session_dir: &str,
-) -> bool {
-    let now = std::time::Instant::now();
-    if let Some((dir, until)) = state.controls.confirm_finish_session.as_ref() {
-        if dir == session_dir && now < *until {
-            state.controls.confirm_finish_session = None;
-            return true;
-        }
-    }
-    state.controls.confirm_finish_session =
-        Some((session_dir.to_owned(), now + CONFIRM_FINISH_TTL));
-    false
-}
-
-pub(super) fn is_session_resuming(
-    state: &mut super::ForeRsiSidebarState,
-    session_dir: &str,
-) -> bool {
-    match state.controls.resuming_session.as_ref() {
-        Some((dir, until)) if dir == session_dir && std::time::Instant::now() < *until => true,
-        Some(_) => {
-            state.controls.resuming_session = None;
-            false
-        }
-        None => false,
+pub(super) fn root_session_dir(snapshot: &ClientShellSnapshot) -> Option<&str> {
+    let model = sidebar_model(snapshot)?;
+    if !model.root_session_dir.is_empty() {
+        Some(model.root_session_dir.as_str())
+    } else if !model.session_dir.is_empty() {
+        Some(model.session_dir.as_str())
+    } else {
+        None
     }
 }
 
-pub(super) fn session_stopping_mode(
-    state: &mut super::ForeRsiSidebarState,
-    session_dir: &str,
-) -> Option<bool> {
-    match state.controls.stopping_session.as_ref() {
-        Some((dir, finish, until)) if dir == session_dir && std::time::Instant::now() < *until => {
-            Some(*finish)
-        }
-        Some(_) => {
-            state.controls.stopping_session = None;
-            None
-        }
-        None => None,
-    }
+pub(super) fn effective_viewed_inner_session(snapshot: &ClientShellSnapshot) -> Option<&str> {
+    let reported = sidebar_model(snapshot)?.viewed_inner_session.as_str();
+    (!reported.is_empty()).then_some(reported)
 }
 
-pub(super) fn is_confirming_finish(
-    state: &mut super::ForeRsiSidebarState,
-    session_dir: &str,
-) -> bool {
-    match state.controls.confirm_finish_session.as_ref() {
-        Some((dir, until)) if dir == session_dir && std::time::Instant::now() < *until => true,
-        Some(_) => {
-            state.controls.confirm_finish_session = None;
-            false
-        }
-        None => false,
-    }
-}
-
-/// Return the explicit `forersi_alert_kind` metadata token advertised by `Work progress`, if any.
-pub(in crate::client::shell) fn active_alert_kind_token(
+pub(in crate::client::shell) fn budget_button_target(
     snapshot: &ClientShellSnapshot,
-) -> Option<&str> {
+) -> Option<(&str, &str)> {
     let pane = progress_pane(snapshot)?;
-    token(&pane.tokens, ALERT_KIND_TOKEN).filter(|value| !value.is_empty())
-}
-
-pub(super) fn clear_resuming_alert(state: &mut super::ForeRsiSidebarState) {
-    state.controls.resuming_alert = None;
-}
-
-pub(super) fn is_alert_resuming(
-    state: &mut super::ForeRsiSidebarState,
-    root_session_dir: &str,
-    current_alert_kind: Option<&str>,
-) -> bool {
-    let Some(expected_kind) = current_alert_kind.filter(|value| !value.is_empty()) else {
-        clear_resuming_alert(state);
-        return false;
-    };
-    match state.controls.resuming_alert.as_ref() {
-        Some((dir, kind, until))
-            if dir == root_session_dir
-                && kind == expected_kind
-                && std::time::Instant::now() < *until =>
-        {
-            true
-        }
-        Some(_) => {
-            state.controls.resuming_alert = None;
-            false
-        }
-        None => false,
-    }
-}
-
-/// Return the earliest optimistic sidebar badge deadline (`Confirm`, `Resuming…`, `Pausing…`, view switch).
-pub(in crate::client::shell) fn next_optimistic_deadline(
-    state: &super::ForeRsiSidebarState,
-) -> Option<std::time::Instant> {
-    [
-        state.controls.resuming_session.as_ref().map(|(_, u)| *u),
-        state.controls.resuming_alert.as_ref().map(|(_, _, u)| *u),
-        state.controls.stopping_session.as_ref().map(|(_, _, u)| *u),
-        state
-            .controls
-            .confirm_finish_session
-            .as_ref()
-            .map(|(_, u)| *u),
-        state
-            .controls
-            .optimistic_viewed_inner
-            .as_ref()
-            .map(|(_, _, u)| *u),
-    ]
-    .into_iter()
-    .flatten()
-    .min()
-}
-
-/// Clear expired optimistic sidebar badge deadlines and return `true` when any expired.
-pub(in crate::client::shell) fn expire_optimistic_deadlines(
-    state: &mut super::ForeRsiSidebarState,
-    now: std::time::Instant,
-) -> bool {
-    let mut expired = false;
-    if state
-        .controls
-        .resuming_session
-        .as_ref()
-        .is_some_and(|(_, u)| now >= *u)
-    {
-        state.controls.resuming_session = None;
-        expired = true;
-    }
-    if state
-        .controls
-        .resuming_alert
-        .as_ref()
-        .is_some_and(|(_, _, u)| now >= *u)
-    {
-        state.controls.resuming_alert = None;
-        expired = true;
-    }
-    if state
-        .controls
-        .stopping_session
-        .as_ref()
-        .is_some_and(|(_, _, u)| now >= *u)
-    {
-        state.controls.stopping_session = None;
-        expired = true;
-    }
-    if state
-        .controls
-        .confirm_finish_session
-        .as_ref()
-        .is_some_and(|(_, u)| now >= *u)
-    {
-        state.controls.confirm_finish_session = None;
-        expired = true;
-    }
-    if state
-        .controls
-        .optimistic_viewed_inner
-        .as_ref()
-        .is_some_and(|(_, _, u)| now >= *u)
-    {
-        state.controls.optimistic_viewed_inner = None;
-        expired = true;
-    }
-    expired
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct InnerCatalogEntry<'a> {
-    pub(super) name: &'a str,
-    pub(super) node_badge: &'a str,
-    pub(super) live: bool,
-    pub(super) completed: bool,
-}
-
-pub(super) fn root_session_dir_for<'a>(
-    state: &mut super::ForeRsiSidebarState,
-    snapshot: &'a ClientShellSnapshot,
-) -> Option<Cow<'a, str>> {
-    let pane = progress_pane(snapshot)?;
-    token(&pane.tokens, ROOT_SESSION_DIR_TOKEN)
-        .filter(|s| !s.is_empty())
-        .or_else(|| token(&pane.tokens, SESSION_DIR_TOKEN).filter(|s| !s.is_empty()))
-        .map(|raw| resolve_session_dir_token(&mut state.controls.resolved_session_dirs, raw))
-}
-
-pub(super) fn root_session_dir_for_readonly<'a>(
-    state: &super::ForeRsiSidebarState,
-    snapshot: &'a ClientShellSnapshot,
-) -> Option<Cow<'a, str>> {
-    let pane = progress_pane(snapshot)?;
-    token(&pane.tokens, ROOT_SESSION_DIR_TOKEN)
-        .filter(|s| !s.is_empty())
-        .or_else(|| token(&pane.tokens, SESSION_DIR_TOKEN).filter(|s| !s.is_empty()))
-        .map(|raw| resolve_session_dir_token_readonly(&state.controls.resolved_session_dirs, raw))
-}
-
-pub(super) fn effective_viewed_inner_session(
-    state: &mut super::ForeRsiSidebarState,
-    snapshot: &ClientShellSnapshot,
-) -> Option<String> {
-    let pane = progress_pane(snapshot)?;
-    let reported = token(&pane.tokens, VIEWED_INNER_SESSION_TOKEN).unwrap_or("");
-    let root_dir = root_session_dir_for(state, snapshot).unwrap_or(Cow::Borrowed(""));
-    let optimistic = match state.controls.optimistic_viewed_inner.as_ref() {
-        Some((dir, target, until))
-            if dir == root_dir.as_ref() && std::time::Instant::now() < *until =>
-        {
-            if target == reported {
-                state.controls.optimistic_viewed_inner = None;
-                None
-            } else {
-                Some(target.clone())
-            }
-        }
-        Some(_) => {
-            state.controls.optimistic_viewed_inner = None;
-            None
-        }
-        None => None,
-    };
-    let resolved = optimistic.unwrap_or_else(|| reported.to_owned());
-    (!resolved.is_empty()).then_some(resolved)
-}
-
-/// Return `(progress_pane_id, root_session_dir)` for the left-sidebar `账号与预算` / `Accounts & budgets` button.
-pub(in crate::client::shell) fn budget_button_target<'a>(
-    state: &mut super::ForeRsiSidebarState,
-    snapshot: &'a ClientShellSnapshot,
-) -> Option<(&'a str, Cow<'a, str>)> {
-    let pane = progress_pane(snapshot)?;
-    let root_dir = root_session_dir_for(state, snapshot)?;
+    let root_dir = root_session_dir(snapshot)?;
     Some((pane.pane_id.as_str(), root_dir))
-}
-
-/// Write `<root_session_dir>/runtime/.view-request` (`open_budget`) to pop open `BudgetHarnessModal`.
-pub(in crate::client::shell) fn request_fore_rsi_open_budget(
-    root_session_dir: &str,
-) -> std::io::Result<()> {
-    write_runtime_request(root_session_dir, ".view-request", b"open_budget\n")
-}
-
-/// Write `<root_session_dir>/runtime/.view-request` (`open_alert_detail`) to pop open `PauseDetailModal`.
-pub(in crate::client::shell) fn request_fore_rsi_open_alert_detail(
-    root_session_dir: &str,
-) -> std::io::Result<()> {
-    write_runtime_request(root_session_dir, ".view-request", b"open_alert_detail\n")
-}
-
-/// Write `<root_session_dir>/runtime/.view-request` (`resume_alert`) to trigger 1-click alert recovery.
-pub(in crate::client::shell) fn request_fore_rsi_resume_alert(
-    state: &mut super::ForeRsiSidebarState,
-    root_session_dir: &str,
-    alert_kind: &str,
-) -> std::io::Result<()> {
-    write_runtime_request(root_session_dir, ".view-request", b"resume_alert\n")?;
-    if !alert_kind.is_empty() {
-        state.controls.resuming_alert = Some((
-            root_session_dir.to_owned(),
-            alert_kind.to_owned(),
-            std::time::Instant::now() + RESUME_OPTIMISTIC_TTL,
-        ));
-    }
-    Ok(())
-}
-
-/// Write `<root_session_dir>/runtime/.view-request` (`root` or `inner:<name>`) on sidebar click.
-pub(in crate::client::shell) fn request_fore_rsi_view_switch(
-    state: &mut super::ForeRsiSidebarState,
-    root_session_dir: &str,
-    inner_session: Option<&str>,
-) -> std::io::Result<()> {
-    let payload = match inner_session {
-        Some(name) if !name.is_empty() => format!("inner:{name}\n"),
-        _ => "root\n".to_owned(),
-    };
-    write_runtime_request(root_session_dir, ".view-request", payload.as_bytes())?;
-    state.controls.optimistic_viewed_inner = Some((
-        root_session_dir.to_owned(),
-        inner_session.unwrap_or("").to_owned(),
-        std::time::Instant::now() + std::time::Duration::from_millis(2500),
-    ));
-    Ok(())
 }
 
 pub(in crate::client::shell) fn is_inner_session_expanded(
@@ -647,12 +215,12 @@ pub(in crate::client::shell) fn toggle_inner_session_expanded(
     name: &str,
     default_open: bool,
 ) {
-    let currently_open = is_inner_session_expanded(collapsed_groups, name, default_open);
+    let open = is_inner_session_expanded(collapsed_groups, name, default_open);
     collapsed_groups.remove(&inner_open_key(name));
     collapsed_groups.remove(&inner_closed_key(name));
-    if currently_open && default_open {
+    if open && default_open {
         collapsed_groups.insert(inner_closed_key(name));
-    } else if !currently_open && !default_open {
+    } else if !open && !default_open {
         collapsed_groups.insert(inner_open_key(name));
     }
 }
@@ -668,58 +236,44 @@ pub(in crate::client::shell) fn expand_inner_session(
     }
 }
 
-pub(super) fn parse_inner_catalog(snapshot: &ClientShellSnapshot) -> Vec<InnerCatalogEntry<'_>> {
-    let Some(pane) = progress_pane(snapshot) else {
-        return Vec::new();
-    };
-    let Some(raw) = token(&pane.tokens, INNER_CATALOG_TOKEN).filter(|s| !s.is_empty()) else {
-        return Vec::new();
-    };
-    let mut entries = Vec::new();
-    for chunk in raw.split(';') {
-        if chunk.is_empty() {
-            continue;
-        }
-        let mut fields = chunk.splitn(3, '|');
-        let (Some(raw_name), Some(raw_badge), Some(raw_live)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        let name = raw_name.trim();
-        let live_flag = raw_live.trim();
-        if name.is_empty() || !matches!(live_flag, "0" | "1" | "2") {
-            continue;
-        }
-        let node_badge = raw_badge.trim();
-        let live = live_flag == "1";
-        let completed = live_flag == "2";
-        entries.push(InnerCatalogEntry {
-            name,
-            node_badge,
-            live,
-            completed,
-        });
-    }
-    entries
-}
-
-/// Find the progress view independently of whether a harness is detected in its pane.
 pub(in crate::client::shell) fn progress_pane(
     snapshot: &ClientShellSnapshot,
 ) -> Option<&ClientShellPane> {
+    if let Some(model) = sidebar_model(snapshot) {
+        if !model.progress_pane_id.is_empty() {
+            if let Some(pane) = snapshot
+                .panes
+                .iter()
+                .find(|pane| pane.pane_id == model.progress_pane_id)
+            {
+                return Some(pane);
+            }
+        }
+    }
     snapshot
         .panes
         .iter()
         .find(|pane| token(&pane.tokens, VIEW_TOKEN) == Some("progress"))
 }
 
-/// Identify the workspace hosting a ForeRSI workflow even if the progress pane is restarting.
 pub(in crate::client::shell) fn workflow_workspace_id(
     snapshot: &ClientShellSnapshot,
 ) -> Option<&str> {
     if let Some(pane) = progress_pane(snapshot) {
         return Some(pane.workspace_id.as_str());
+    }
+    if let Some(model) = sidebar_model(snapshot) {
+        for group in &model.groups {
+            for member in &group.members {
+                if let Some(pane) = snapshot
+                    .panes
+                    .iter()
+                    .find(|pane| pane.pane_id == member.pane_id)
+                {
+                    return Some(pane.workspace_id.as_str());
+                }
+            }
+        }
     }
     snapshot
         .workspaces
@@ -738,120 +292,6 @@ pub(in crate::client::shell) fn workflow_workspace_id(
         })
 }
 
-fn progress_flag(pane: &ClientShellPane, key: &str) -> bool {
-    token(&pane.tokens, key) == Some("1")
-}
-
-/// Recover a full session directory path when a legacy running terminal server clamped tokens at 80 chars.
-fn resolve_session_dir_token<'a>(
-    cache: &mut HashMap<String, CachedSessionDir>,
-    raw: &'a str,
-) -> Cow<'a, str> {
-    if raw.chars().count() != LEGACY_TRUNCATED_TOKEN_VALUE_LEN {
-        return Cow::Borrowed(raw);
-    }
-    if let Some(entry) = cache.get(raw) {
-        match entry {
-            CachedSessionDir::Resolved(cached) => return Cow::Owned(cached.clone()),
-            CachedSessionDir::Unresolved(checked_at)
-                if checked_at.elapsed() < SESSION_DIR_NEGATIVE_CACHE_TTL =>
-            {
-                return Cow::Borrowed(raw);
-            }
-            CachedSessionDir::Unresolved(_) => {}
-        }
-    }
-    let raw_path = std::path::Path::new(raw);
-    if raw_path.join("runtime").join("workflow.json").is_file() {
-        cache.insert(raw.to_owned(), CachedSessionDir::Resolved(raw.to_owned()));
-        return Cow::Borrowed(raw);
-    }
-    if let Some(found) = resolve_truncated_session_dir(raw_path, raw) {
-        cache.insert(raw.to_owned(), CachedSessionDir::Resolved(found.clone()));
-        return Cow::Owned(found);
-    }
-    cache.insert(
-        raw.to_owned(),
-        CachedSessionDir::Unresolved(std::time::Instant::now()),
-    );
-    Cow::Borrowed(raw)
-}
-
-fn resolve_session_dir_token_readonly<'a>(
-    cache: &HashMap<String, CachedSessionDir>,
-    raw: &'a str,
-) -> Cow<'a, str> {
-    if raw.chars().count() != LEGACY_TRUNCATED_TOKEN_VALUE_LEN {
-        return Cow::Borrowed(raw);
-    }
-    if let Some(CachedSessionDir::Resolved(cached)) = cache.get(raw) {
-        return Cow::Owned(cached.clone());
-    }
-    Cow::Borrowed(raw)
-}
-
-fn resolve_truncated_session_dir(raw_path: &std::path::Path, raw: &str) -> Option<String> {
-    let mut ancestor = raw_path.parent();
-    for _ in 0..8 {
-        if ancestor.is_some_and(std::path::Path::is_dir) {
-            break;
-        }
-        ancestor = ancestor.and_then(std::path::Path::parent);
-    }
-    let root_anc = ancestor.filter(|p| p.is_dir())?;
-    let mut matches: Vec<(std::path::PathBuf, bool)> = Vec::new();
-    collect_truncated_session_matches(root_anc, raw, 8, &mut matches);
-    matches.sort_by(|a, b| a.0.cmp(&b.0));
-    if matches.len() == 1 {
-        return Some(matches[0].0.to_string_lossy().into_owned());
-    }
-    if matches.len() > 1 {
-        let mut running = matches.iter().filter(|(_, live)| *live);
-        if let (Some((only_live, _)), None) = (running.next(), running.next()) {
-            return Some(only_live.to_string_lossy().into_owned());
-        }
-    }
-    None
-}
-
-fn collect_truncated_session_matches(
-    dir: &std::path::Path,
-    raw_prefix: &str,
-    remaining_depth: usize,
-    out: &mut Vec<(std::path::PathBuf, bool)>,
-) {
-    if remaining_depth == 0 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let candidate = entry.path();
-        if !candidate.is_dir() {
-            continue;
-        }
-        let cand_str = candidate.to_string_lossy();
-        // Prune branches that already diverge from `raw_prefix`.
-        if cand_str.len() <= raw_prefix.len() {
-            if !raw_prefix.starts_with(cand_str.as_ref()) {
-                continue;
-            }
-        } else if !cand_str.starts_with(raw_prefix) {
-            continue;
-        }
-        let wf_file = candidate.join("runtime").join("workflow.json");
-        if cand_str.len() > raw_prefix.len() && wf_file.is_file() {
-            let is_running = std::fs::read_to_string(&wf_file).ok().is_some_and(|body| {
-                body.contains("\"state\": \"running\"") || body.contains("\"state\":\"running\"")
-            });
-            out.push((candidate, is_running));
-        } else {
-            collect_truncated_session_matches(&candidate, raw_prefix, remaining_depth - 1, out);
-        }
-    }
-}
-
 fn inner_open_key(name: &str) -> String {
     format!("forersi:inner:open:{name}")
 }
@@ -867,7 +307,6 @@ fn ui_language_path() -> Option<std::path::PathBuf> {
     }
     #[cfg(not(test))]
     {
-        // Matches the preference written by forersi.config, not the session or daemon locale.
         Some(crate::config::config_dir().join("ui-language"))
     }
 }

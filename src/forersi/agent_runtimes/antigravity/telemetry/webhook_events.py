@@ -152,6 +152,7 @@ def _apply_agy_status_snapshot_in_memory(
             and grace_elapsed
         ):
             runtime.active_turn = False
+            runtime.last_turn_activity_unix_ms = int(time.time() * 1000)
             runtime.pre_invocation_seen = False
             if runtime.workflow_turn_active and not runtime.has_ready_steers:
                 runtime.workflow_turn_active = False
@@ -173,6 +174,7 @@ def _apply_agy_status_snapshot_in_memory(
             runtime.awaiting_start_deadline = None
             runtime.awaiting_background_tasks = False
             runtime.active_turn = False
+            runtime.last_turn_activity_unix_ms = int(time.time() * 1000)
             runtime.pre_invocation_seen = False
             runtime.error_since = None
             runtime.workflow_turn_active = False
@@ -314,6 +316,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     response_payload = {"injectSteps": injected}
             else:
                 runtime.active_turn = True
+                runtime.last_turn_activity_unix_ms = int(time.time() * 1000)
                 runtime.tui_preempt_cancelled = False
                 runtime.pre_invocation_seen = True
                 runtime.awaiting_background_tasks = False

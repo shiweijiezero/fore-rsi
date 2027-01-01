@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from typing import ClassVar, Literal
 
@@ -17,7 +16,11 @@ from ..agents import (
     KnowledgeAgent,
     KnowledgeCheckpointBase,
     KnowledgeWorkflowBase,
-    collect_primary_node_coordinates,
+)
+from ..common import (
+    collect_reference_evidence_lines,
+    ensure_rotated_knowledge_lead,
+    update_knowledge_checkpoint,
 )
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
 
@@ -57,32 +60,17 @@ class SidecarKnowledgeDistillWorkflow(
 
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
         """Validate bound `--reference` sessions after `bind_reference_sessions` before running."""
-        if not self.standby:
-            self._validate_reference_sessions()
+        self._validate_reference_sessions()
         return await super().run_workflow(workspace_id)
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Distill `--reference` sessions directly into `target_knowledge_dir` and exit."""
         ref_dirs = self._validate_reference_sessions()
-        ref_kb_dirs = [
-            (rdir / "knowledge").resolve() for rdir in ref_dirs if (rdir / "knowledge").is_dir()
-        ]
-        primary_lines: list[str] = []
-        record_lines: list[str] = []
-        for rdir in ref_dirs:
-            p_lines, r_lines = await asyncio.to_thread(
-                collect_primary_node_coordinates,
-                rdir,
-                max_recent=20,
-            )
-            if p_lines:
-                primary_lines.append(f"Session `{rdir.name}` (`{rdir}`):")
-                primary_lines.extend(p_lines)
-            if r_lines:
-                record_lines.append(f"Session `{rdir.name}`:")
-                record_lines.extend(r_lines)
-
-        agent = await self.ensure_lead_member(workspace_id)
+        primary_lines, record_lines, ref_kb_dirs = await collect_reference_evidence_lines(
+            ref_dirs,
+            max_recent_per_session=20,
+        )
+        agent = await ensure_rotated_knowledge_lead(self, workspace_id)
         await self.execute_knowledge_turn(
             agent,
             template_name="knowledge/distill_reference.j2",
@@ -93,6 +81,7 @@ class SidecarKnowledgeDistillWorkflow(
                 "record_claim_lines": record_lines,
             },
         )
-        async with self._steering_lock:
-            self.checkpoint.distilled_session_dirs = [str(d) for d in ref_dirs]
-            self.save_checkpoint()
+        await update_knowledge_checkpoint(
+            self,
+            lambda ckpt: setattr(ckpt, "distilled_session_dirs", [str(d) for d in ref_dirs]),
+        )

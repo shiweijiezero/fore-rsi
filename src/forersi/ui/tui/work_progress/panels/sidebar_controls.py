@@ -17,7 +17,7 @@ from rich.style import Style
 from rich.text import Text
 from textual.containers import Horizontal
 from textual.css.query import NoMatches, WrongType
-from textual.widgets import Button, Static, Tab, Tabs
+from textual.widgets import Button, Static, Tab, TabbedContent, Tabs
 
 from forersi.agent_runtimes.base_runtime import PAUSED_PANE_STATES, TERMINAL_PANE_STATES
 from forersi.agent_runtimes.usage.store import localize_role_noun, split_member_reference
@@ -43,16 +43,23 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     format_action_button,
 )
 from forersi.ui.tui.work_progress.panels.modals import CoordinatorRefreshModal
+from forersi.ui.tui.work_progress.panels.sidebar_model import (
+    build_sidebar_view_model,
+    publish_sidebar_view_model,
+)
 from forersi.ui.tui.work_progress.session.pause_recovery import (
     PauseAlertTarget,
     build_pause_bar_spec,
-    format_global_alert_metadata,
+    format_global_alert_bilingual,
 )
-from forersi.ui.tui.work_progress.session.read_model import load_off_view_budget_context
+from forersi.ui.tui.work_progress.session.read_model import (
+    ClientSignalsSnapshot,
+    client_signals_from_capabilities,
+    load_off_view_budget_context,
+)
 from forersi.ui.tui.work_progress.session.subworkflows import (
     InnerSessionSummary,
     NodeInnerSession,
-    format_inner_session_catalog_token,
 )
 from forersi.ui.tui.work_progress.session.team_snapshot import (
     AgentMemberSnapshot,
@@ -63,7 +70,6 @@ from forersi.ui.tui.work_progress.session.team_snapshot import (
 from forersi.utils.terminal import (
     call_terminal_rpc,
     list_terminal_panes,
-    report_terminal_metadata,
     run_terminal,
     terminal_session_snapshot,
 )
@@ -76,21 +82,25 @@ from forersi.workflow_runtimes.exploration_pool.task_state import TaskBudgets, T
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
+from forersi.workflow_runtimes.monitoring.view_state import (
+    ViewStateSnapshot,
+    read_view_state_snapshot,
+)
 from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
     "MastheadTabLabelsSig",
-    "SidebarControlTuple",
     "available_masthead_cost_columns",
     "build_budget_settings_modal",
     "build_coordinator_refresh_modal",
-    "consume_sidebar_request_file",
     "find_rotatable_coordinator_member",
     "focus_exploration_item_pane",
     "focus_team_member_pane",
     "format_sidebar_workflow_status",
-    "publish_sidebar_resume_metadata",
+    "progress_pane_id",
+    "query_terminal_client_presence",
+    "query_terminal_client_state",
     "query_terminal_viewer_active",
     "render_masthead_cost_badge",
     "render_masthead_session_status",
@@ -98,9 +108,9 @@ __all__ = [
     "resolve_inner_target_directory",
     "resolve_viewed_inner_session_name",
     "sync_masthead_tab_labels",
+    "sync_terminal_sidebar_model",
 ]
 
-type SidebarControlTuple = tuple[bool, bool, bool, str, str, str, str, str, str]
 type MastheadTabLabelsSig = tuple[UiLanguage, str, bool, bool, bool, bool]
 
 _WORKFLOW_TOKENS = {
@@ -192,7 +202,7 @@ def find_rotatable_coordinator_member(
     return None
 
 
-async def _progress_pane_id(herdr_session: str) -> str:
+async def progress_pane_id(herdr_session: str) -> str:
     if env_pane := (os.environ.get("HERDR_PANE_ID") or "").strip():
         return env_pane
     for pane in await list_terminal_panes(herdr_session) or ():
@@ -338,42 +348,56 @@ async def focus_exploration_item_pane(
     )
 
 
-async def query_terminal_viewer_active(root_session_directory: Path) -> bool | None:
+async def query_terminal_client_state(
+    root_session_directory: Path,
+) -> tuple[bool | None, bool, ClientSignalsSnapshot | None]:
+    """Return `(viewer_active, has_attached_clients, client_signals)` from one `session.snapshot` RPC."""
     if not inside_forersi_pane():
-        return None
+        return None, False, None
     hs = active_terminal_session_name(root_session_directory.name)
-    if not (hp := await _progress_pane_id(hs)):
-        return None
+    if not (hp := await progress_pane_id(hs)):
+        return None, False, None
     with suppress(OSError, subprocess.SubprocessError, ValueError):
-        res = await call_terminal_rpc(hs, "session.snapshot")
-        if isinstance(res, dict) and isinstance(snap := res.get("snapshot"), dict):
+        snap = await terminal_session_snapshot(hs)
+        if isinstance(snap, Mapping):
             clients = snap.get("attached_clients")
-            attached = (
+            has_attached = (
                 int(clients) > 0
                 if (isinstance(clients, int) and not isinstance(clients, bool))
                 else False
             )
+            attached = has_attached
             focused = snap.get("focused_clients")
             if isinstance(focused, int) and not isinstance(focused, bool):
                 attached = attached and focused > 0
             viewed = snap.get("viewed_pane_ids")
-            return attached and (not isinstance(viewed, list) or hp in viewed)
-    return None
+            viewer_active = attached and (not isinstance(viewed, list) or hp in viewed)
+            raw_caps = snap.get("client_capabilities")
+            signals = (
+                client_signals_from_capabilities(raw_caps)
+                if isinstance(raw_caps, Mapping)
+                else None
+            )
+            return viewer_active, has_attached, signals
+    return None, False, None
 
 
-def consume_sidebar_request_file(request_path: Path) -> str:
-    """Atomically read and unlink a one-shot sidebar request file (run via `asyncio.to_thread`)."""
-    if not request_path.is_file():
-        return ""
-    try:
-        return request_path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return ""
-    finally:
-        request_path.unlink(missing_ok=True)
+async def query_terminal_client_presence(
+    root_session_directory: Path,
+) -> tuple[bool, bool] | None:
+    """Return `(viewer_pane_active, any_attached_client)` from `session.snapshot`, or `None`."""
+    viewer_active, has_attached, _ = await query_terminal_client_state(root_session_directory)
+    if viewer_active is None:
+        return None
+    return (viewer_active, has_attached)
 
 
-async def publish_sidebar_resume_metadata(
+async def query_terminal_viewer_active(root_session_directory: Path) -> bool | None:
+    viewer_active, _, _ = await query_terminal_client_state(root_session_directory)
+    return viewer_active
+
+
+async def sync_terminal_sidebar_model(
     root_session_directory: Path,
     *,
     can_resume: bool,
@@ -382,50 +406,50 @@ async def publish_sidebar_resume_metadata(
     workflow_status: str,
     budget_attention: str,
     alert_target: PauseAlertTarget | None,
-    language: UiLanguage,
     viewed_inner: str,
     inner_sessions: Sequence[InnerSessionSummary],
-    prior_controls: SidebarControlTuple | None,
-) -> SidebarControlTuple | None:
-    ak, at = format_global_alert_metadata(alert_target, language=language)
-    cat = format_inner_session_catalog_token(inner_sessions)
-    ctrl: SidebarControlTuple = (
-        can_resume,
-        can_pause,
-        can_finish,
-        workflow_status,
-        budget_attention,
-        ak,
-        at,
-        viewed_inner,
-        cat,
-    )
-    if ctrl == prior_controls or not inside_forersi_pane():
-        return prior_controls
+    view_state: ViewStateSnapshot | None = None,
+    prior_digest: str | None = None,
+) -> str | None:
+    """Build and push the Python-owned `ForeRsiSidebarModel` over `herdr.sock` when changed."""
+    if not inside_forersi_pane():
+        return prior_digest
     hs = active_terminal_session_name(root_session_directory.name)
-    if not (hp := await _progress_pane_id(hs)):
-        return prior_controls
-    r_root = str(root_session_directory)
-    payload = {
-        "forersi_view": "progress",
-        "forersi_session_dir": r_root,
-        "forersi_root_session_dir": r_root,
-        "forersi_viewed_inner_session": viewed_inner,
-        "forersi_inner_catalog": cat,
-        "forersi_workflow_status": workflow_status,
-        "forersi_budget_attention": budget_attention,
-        "forersi_alert_kind": ak,
-        "forersi_alert_text": at,
-        "forersi_can_resume": "1" if can_resume else "0",
-        "forersi_can_pause": "1" if can_pause else "0",
-        "forersi_can_finish": "1" if can_finish else "0",
-    }
+    if not (hp := await progress_pane_id(hs)):
+        return prior_digest
+    snap = await terminal_session_snapshot(hs)
+    raw_panes = snap.get("panes") if isinstance(snap, Mapping) else None
+    panes_list = (
+        [p for p in raw_panes if isinstance(p, Mapping)] if isinstance(raw_panes, list) else []
+    )
+    root_vs = view_state
+    if root_vs is None or Path(root_vs.session_dir).resolve() != root_session_directory.resolve():
+        root_vs = await asyncio.to_thread(read_view_state_snapshot, root_session_directory)
+    bilingual_alert = (
+        await asyncio.to_thread(format_global_alert_bilingual, alert_target)
+        if alert_target is not None
+        else ("", "", "")
+    )
+    model = build_sidebar_view_model(
+        root_session_directory=root_session_directory,
+        progress_pane_id=hp,
+        raw_terminal_panes=panes_list,
+        workflow_status=workflow_status,
+        budget_attention=budget_attention,
+        can_resume=can_resume,
+        can_pause=can_pause,
+        can_finish=can_finish,
+        alert_target=alert_target,
+        bilingual_alert=bilingual_alert,
+        viewed_inner=viewed_inner,
+        inner_sessions=inner_sessions,
+        view_state=root_vs,
+    )
     try:
-        await report_terminal_metadata(hs, "pane", hp, payload)
-        return ctrl
+        return await publish_sidebar_view_model(hs, model, prior_digest=prior_digest)
     except (OSError, subprocess.CalledProcessError) as exc:
-        logger.debug("Skipping sidebar resume metadata sync: {}", exc)
-        return prior_controls
+        logger.debug("Skipping sidebar.model.set sync: {}", exc)
+        return prior_digest
 
 
 async def build_budget_settings_modal(
@@ -607,12 +631,23 @@ def sync_masthead_tab_labels(
         ("experiment", "Experiments", "Results"),
         ("watchdog-tab", rep_lbl, "Report"),
     )
+    changed = False
     for tid, lbl in zip(_GRAPH_TAB_IDS, (gl, tl, cl), strict=True):
-        app.query_one(f"#{tid}", Tab).label = translate(lbl, language)
-    for tid, full, short in lower_pairs:
-        app.query_one(f"#{tid}", Tab).label = translate(short if narrow_l else full, language)
+        tab = app.query_one(f"#{tid}", Tab)
+        translated = translate(lbl, language)
+        if str(tab.label) != translated:
+            tab.label = translated
+            changed = True
     with suppress(NoMatches, WrongType):
-        app.query_one("#graph-tabs", Tabs).refresh(layout=True)
+        tc = app.query_one("#detail-tabs-content", TabbedContent)
+        for tid, full, short in lower_pairs:
+            tab = tc.get_tab(tid)
+            translated = translate(short if narrow_l else full, language)
+            if str(tab.label) != translated:
+                tab.label = translated
+    if changed:
+        with suppress(NoMatches, WrongType):
+            app.query_one("#graph-tabs", Tabs).refresh(layout=True)
     return sig
 
 

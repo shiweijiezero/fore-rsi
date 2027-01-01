@@ -450,9 +450,7 @@ def format_explorer_result_block(record: ExperimentResultRecord) -> str:
     if record.elapsed_seconds is not None:
         lines.append(f"- Elapsed: {record.elapsed_seconds:.1f}s")
     public_artifacts = [
-        p.strip()
-        for p in record.artifacts
-        if p.strip() and not _is_private_eval_path(p)
+        p.strip() for p in record.artifacts if p.strip() and not _is_private_eval_path(p)
     ]
     if public_artifacts:
         lines.append("- Artifacts: " + ", ".join(f"`{p}`" for p in public_artifacts))

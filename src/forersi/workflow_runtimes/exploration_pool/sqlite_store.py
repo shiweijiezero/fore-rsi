@@ -77,7 +77,6 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("expected_outcome", "TEXT NOT NULL DEFAULT ''"),
     ("status", "TEXT NOT NULL"),
     ("parent_exploration_ids", "TEXT NOT NULL"),
-    ("required_parent_exploration_id", "TEXT"),
     ("provisioned_from_parent_id", "TEXT"),
     ("code_workspace_path", "TEXT"),
     ("submitted_workspace_fingerprint", "TEXT"),
@@ -128,7 +127,6 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
 )
 
 ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
-    "required_parent_exploration_id": "TEXT",
     "provisioned_from_parent_id": "TEXT",
     "explorer_model": "TEXT",
     "checker_model": "TEXT",
@@ -403,7 +401,6 @@ def row_values(
         "active_work_seconds": item.active_work_seconds,
         "evaluation_step": item.evaluation_step,
         "parent_exploration_ids": json.dumps(item.parent_exploration_ids, ensure_ascii=False),
-        "required_parent_exploration_id": item.required_parent_exploration_id,
         "provisioned_from_parent_id": item.provisioned_from_parent_id,
         "code_workspace_path": stored_workspace,
         "submitted_workspace_fingerprint": item.submitted_workspace_fingerprint,

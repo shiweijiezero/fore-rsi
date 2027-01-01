@@ -60,10 +60,10 @@ impl HeadlessServer {
             .collect::<Vec<_>>();
         crate::server::clipboard_image::remove_files(staged_files);
 
-        if self.app.policy.persist_session {
+        if self.app.policy.persist_session && self.owns_public_sockets() {
             self.app.save_session_on_shutdown();
-            self.app.policy.persist_session = false;
         }
+        self.app.policy.persist_session = false;
 
         // Terminate all owned pane PTY runtimes (including embedded `work-progress-runtime`
         // viewers) before unlinking public socket files so child processes never outlive
@@ -76,7 +76,8 @@ impl HeadlessServer {
         Ok(())
     }
 
-    /// Returns whether this server still owns its public client and API socket files on disk.
+    /// Returns whether this server still owns its public client and API socket files on disk
+    /// and its backing session data directory still exists.
     pub(super) fn owns_public_sockets(&self) -> bool {
         let client_owned = socket_file_identity(&self.client_socket_path)
             .is_ok_and(|current| current == self.client_socket_identity);
@@ -84,7 +85,9 @@ impl HeadlessServer {
             .api_server
             .as_ref()
             .is_none_or(api::ServerHandle::owns_socket_file);
-        client_owned && api_owned
+        let data_dir_intact =
+            !self.app.policy.persist_session || crate::session::data_dir().is_dir();
+        client_owned && api_owned && data_dir_intact
     }
 
     /// Removes socket files created by the server.

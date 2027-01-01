@@ -20,6 +20,7 @@ from forersi.ui.tui.work_progress.runtime import prepare_progress_runtime
 from forersi.utils.terminal import (
     call_terminal_rpc,
     is_forersi_socket_path,
+    resolve_terminal_session_name_from_socket_path,
     run_terminal,
     terminal_command,
     terminal_executable,
@@ -121,15 +122,7 @@ def active_terminal_session_name(fallback_session_name: str) -> str:
     if explicit := (os.environ.get("HERDR_SESSION") or "").strip():
         return explicit
     if sock_raw := (os.environ.get("HERDR_SOCKET_PATH") or "").strip():
-        sock, root = Path(sock_raw), user_state_dir() / "sessions"
-        if sock.parent.parent == root and sock.parent.name:
-            return sock.parent.name
-        try:
-            rsock = sock.resolve()
-            if rsock.parent.parent == root.resolve() and rsock.parent.name:
-                return rsock.parent.name
-        except OSError:
-            pass
+        return resolve_terminal_session_name_from_socket_path(Path(sock_raw), fallback_session_name)
     return fallback_session_name
 
 

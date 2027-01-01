@@ -14,10 +14,10 @@ pub(crate) use content::strip_ansi_codes;
 
 use super::responses::{encode_error, encode_success};
 use crate::api::types::{
-    EventData, EventEnvelope, EventKind, PaneCurrentParams, PaneEnsureParams, PaneInfo,
-    PaneInputSetParams, PaneListParams, PaneProcessInfo, PaneProcessInfoParams,
-    PaneProcessInfoProcess, PaneRemoveParams, PaneRenameParams, PaneSplitParams, PaneTarget,
-    ResponseResult,
+    EventData, EventEnvelope, EventKind, PaneCurrentParams, PaneEnsureParams, PaneGraphicsOverlay,
+    PaneInfo, PaneInputSetParams, PaneListParams, PaneProcessInfo, PaneProcessInfoParams,
+    PaneProcessInfoProcess, PaneRemoveParams, PaneRenameParams, PaneSetGraphicsOverlayParams,
+    PaneSplitParams, PaneTarget, ResponseResult,
 };
 use crate::app::App;
 use crate::layout::PaneId;
@@ -47,6 +47,36 @@ impl App {
         };
 
         encode_success(id, ResponseResult::PaneCurrent { pane })
+    }
+
+    pub(super) fn handle_pane_set_graphics_overlay(
+        &mut self,
+        id: String,
+        params: PaneSetGraphicsOverlayParams,
+    ) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let Some(terminal) = self.state.terminals.get_mut(&terminal_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let next = if params.visible && !params.charts.is_empty() {
+            Some(PaneGraphicsOverlay {
+                visible: true,
+                charts: params.charts,
+            })
+        } else {
+            None
+        };
+        if terminal.graphics_overlay != next {
+            terminal.graphics_overlay = next;
+            self.render_dirty.request_generic();
+            self.render_notify.notify_one();
+        }
+        encode_success(id, ResponseResult::Ok {})
     }
 
     pub(super) fn handle_pane_get(&mut self, id: String, target: PaneTarget) -> String {
@@ -197,8 +227,11 @@ impl App {
                     .dormant_text_state
                     .unwrap_or(crate::terminal::DormantBufferState::Full);
                 let pinned = self.viewed_terminal_ids();
+                let mut was_dormant = true;
+                let mut label_changed = false;
                 let evicted = if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
-                    let evicted = if has_runtime || !terminal.dormant {
+                    was_dormant = terminal.dormant;
+                    let evicted = if has_runtime || !was_dormant {
                         terminal.suspend_for_dormant(
                             &self.state.dormant_cache,
                             params.dormant_text,
@@ -216,11 +249,19 @@ impl App {
                         Vec::new()
                     };
                     if let Some(label) = params.label {
+                        let previous_manual_label = terminal.manual_label.clone();
                         terminal.set_manual_label(label.clone());
+                        if terminal.manual_label != previous_manual_label {
+                            label_changed = true;
+                        }
                         if let Some(tab_idx) =
                             self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id)
                         {
-                            self.state.workspaces[ws_idx].tabs[tab_idx].set_custom_name(label);
+                            let tab = &mut self.state.workspaces[ws_idx].tabs[tab_idx];
+                            if tab.custom_name.as_deref() != Some(label.as_str()) {
+                                label_changed = true;
+                            }
+                            tab.set_custom_name(label);
                         }
                     }
                     evicted
@@ -228,6 +269,9 @@ impl App {
                     Vec::new()
                 };
                 self.handle_evicted_dormant_terminals(evicted);
+                if has_runtime || !was_dormant || label_changed {
+                    self.schedule_session_save();
+                }
                 self.emit_pane_updated(ws_idx, pane_id);
                 self.render_dirty.request_generic();
                 self.render_notify.notify_one();

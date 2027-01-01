@@ -13,7 +13,7 @@ CoordinatorRefreshModal {
         height: auto;
         background: $background;
         color: $text;
-        border: round #c27803;
+        border: round $warning;
         padding: 1 2;
     }
 
@@ -38,31 +38,33 @@ CoordinatorRefreshModal {
         min-width: 0;
         margin-left: 1;
         padding: 0;
-        border: none !important;
+        border: none;
         tint: transparent;
         text-style: bold;
     }
 
     #coord-refresh-confirm {
         padding: 0 1;
-        background: #2563eb !important;
-        color: #ffffff !important;
+        background: $primary;
+        color: #ffffff;
     }
 
     #coord-refresh-confirm:hover,
-    #coord-refresh-confirm:focus {
-        background: #1d4ed8 !important;
-        color: #ffffff !important;
+    #coord-refresh-confirm:focus,
+    #coord-refresh-confirm.-active {
+        background: $primary-darken-1;
+        color: #ffffff;
     }
 
     #coord-refresh-cancel {
-        background: $background !important;
-        color: $text-muted !important;
+        background: $background;
+        color: $text-muted;
     }
 
     #coord-refresh-cancel:hover,
-    #coord-refresh-cancel:focus {
-        background: $background !important;
-        color: $text !important;
+    #coord-refresh-cancel:focus,
+    #coord-refresh-cancel.-active {
+        background: $background;
+        color: $text;
     }
 }

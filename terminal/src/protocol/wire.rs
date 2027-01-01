@@ -937,6 +937,9 @@ pub struct ClientShellSnapshot {
     /// Current pane, tab and workspace IDs whose close action would remove a workflow pane.
     #[serde(default)]
     pub protected_close_targets: std::collections::BTreeSet<String>,
+    /// Optional Python-authored ForeRSI sidebar domain view model pushed over `herdr.sock`.
+    #[serde(default)]
+    pub fore_rsi_sidebar: Option<super::ForeRsiSidebarModel>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1040,6 +1043,9 @@ pub struct ClientShellPane {
     /// Display metadata is also available for panes without a detected agent.
     #[serde(default)]
     pub tokens: Vec<(String, String)>,
+    /// Optional Kitty chart overlay pushed via `pane.set_graphics_overlay`.
+    #[serde(default)]
+    pub graphics_overlay: Option<crate::api::types::PaneGraphicsOverlay>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2818,6 +2824,7 @@ mod tests {
                 foreground_cwd: Some("/repo".into()),
                 focused: true,
                 right_click_passthrough: false,
+                graphics_overlay: None,
             }],
             agents: Vec::new(),
             commands: vec![ClientShellCommand {
@@ -2827,6 +2834,7 @@ mod tests {
                 action: ClientShellCommandAction::Shell,
                 description: Some("deploy".into()),
             }],
+            fore_rsi_sidebar: None,
         }));
         let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
         let (decoded, _): (ServerMessage, _) =

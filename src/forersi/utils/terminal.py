@@ -15,7 +15,7 @@ import sys
 import sysconfig
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import suppress
 from functools import cache
 from importlib.metadata import PackageNotFoundError, distribution
@@ -30,6 +30,8 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
 __all__ = [
     "DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS",
     "DORMANT_JSON_WIRE_BYTE_CAP",
+    "FORERSI_HOST_SUBSCRIPTIONS",
+    "FORERSI_UI_SUBSCRIPTIONS",
     "MAX_AGENT_PROMPT_BYTES",
     "MAX_RPC_REQUEST_BYTES",
     "PANE_FOCUS_EVENTS",
@@ -49,8 +51,12 @@ __all__ = [
     "read_terminal_agent",
     "remove_terminal_pane",
     "report_terminal_metadata",
+    "resolve_terminal_session_name_from_socket_path",
     "run_terminal",
+    "send_forersi_command",
     "send_terminal_agent_keys",
+    "set_pane_graphics_overlay",
+    "set_terminal_sidebar_model",
     "submit_terminal_agent_prompt",
     "subscribe_terminal_events",
     "terminal_attached_clients",
@@ -70,6 +76,11 @@ PANE_FOCUS_SUBSCRIPTIONS: tuple[dict[str, str], ...] = (
 PANE_FOCUS_EVENTS: frozenset[str] = frozenset(
     {"pane_focused", "tab_focused", "workspace_focused", "pane_closed"}
 )
+FORERSI_UI_SUBSCRIPTIONS: tuple[dict[str, str], ...] = (
+    {"type": "forersi.command"},
+    {"type": "client.changed"},
+)
+FORERSI_HOST_SUBSCRIPTIONS: tuple[dict[str, str], ...] = ({"type": "forersi.command"},)
 
 _MAX_IDLE_RPC_CONNECTIONS = 8
 _MAX_UNIX_SOCKET_PATH_BYTES = 96
@@ -94,6 +105,7 @@ class PaneLocation(TypedDict):
     workspace_id: str
     terminal_id: str
     created: NotRequired[bool]
+    dormant_buffer_state: NotRequired[Literal["stub", "full"] | None]
 
 
 class OuterPaneView(NamedTuple):
@@ -445,20 +457,78 @@ async def wait_terminal_agent(
 
 
 def can_subscribe_terminal_events(session: str) -> bool:
-    """Return whether `session` supports real-time Unix-socket `events.subscribe` streaming."""
-    if os.name == "nt":
-        return False
+    """Return whether `session` supports real-time `events.subscribe` streaming."""
     socket_path = terminal_socket_path(session)
+    if os.name == "nt":
+        return socket_path.exists()
     return _socket_path_fits_unix_limit(socket_path) and socket_path.exists()
 
 
 async def subscribe_terminal_events(
     session: str,
     subscriptions: Sequence[Mapping[str, object]],
+    *,
+    on_ready: Callable[[], None] | None = None,
 ) -> AsyncIterator[dict[str, object]]:
     """Stream real-time `SubscriptionEventEnvelope` dicts from `herdr.sock` `events.subscribe`."""
-    if sys.platform == "win32" or not can_subscribe_terminal_events(session):
+    if not can_subscribe_terminal_events(session):
         return
+    if sys.platform == "win32":
+        command = terminal_command(["api", "subscribe"], session)
+        req_id = f"sub-r{next(_REQUEST_SEQUENCE)}"
+        payload = (
+            json.dumps(
+                {
+                    "id": req_id,
+                    "method": "events.subscribe",
+                    "params": {"subscriptions": [dict(entry) for entry in subscriptions]},
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            + "\n"
+        )
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        try:
+            assert process.stdin is not None and process.stdout is not None
+            process.stdin.write(payload.encode("utf-8", errors="replace"))
+            await process.stdin.drain()
+            process.stdin.close()
+            ready_fired = False
+            while True:
+                raw_line = await read_stream_line(
+                    process.stdout, max_line_bytes=MAX_RPC_REQUEST_BYTES
+                )
+                if not raw_line:
+                    break
+                parsed = json.loads(raw_line)
+                if not isinstance(parsed, dict):
+                    continue
+                if not ready_fired and "result" in parsed:
+                    ready_fired = True
+                    if on_ready is not None:
+                        on_ready()
+                    continue
+                if "event" in parsed:
+                    if not ready_fired:
+                        ready_fired = True
+                        if on_ready is not None:
+                            on_ready()
+                    yield parsed
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError, OSError):
+                    process.kill()
+            with suppress(OSError):
+                await process.wait()
+        return
+
     socket_path = terminal_socket_path(session)
     reader, writer = await asyncio.wait_for(
         asyncio.open_unix_connection(str(socket_path), limit=_RPC_STREAM_READ_LIMIT_BYTES),
@@ -471,6 +541,8 @@ async def subscribe_terminal_events(
             {"subscriptions": [dict(entry) for entry in subscriptions]},
             timeout=DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS,
         )
+        if on_ready is not None:
+            on_ready()
         while True:
             raw_line = await read_stream_line(reader, max_line_bytes=MAX_RPC_REQUEST_BYTES)
             if not raw_line:
@@ -480,6 +552,51 @@ async def subscribe_terminal_events(
                 yield parsed
     finally:
         conn.close()
+
+
+async def send_forersi_command(
+    session: str,
+    command: str,
+    *,
+    target: str | None = None,
+    session_dir: Path | str | None = None,
+    focus_pane_id: str | None = None,
+) -> bool:
+    """Emit a typed `forersi.command` event over `herdr.sock`; return `False` if server is down."""
+    params: dict[str, object] = {"command": command}
+    if target is not None:
+        params["target"] = target
+    if session_dir is not None:
+        params["session_dir"] = str(session_dir)
+    if focus_pane_id is not None:
+        params["focus_pane_id"] = focus_pane_id
+    try:
+        await call_terminal_rpc_or_stdin(session, "forersi.command", params)
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+async def set_pane_graphics_overlay(
+    session: str,
+    *,
+    pane_id: str,
+    visible: bool,
+    charts: Sequence[Mapping[str, object]] = (),
+) -> bool:
+    """Update the in-memory Kitty graphics overlay for `pane_id` over `herdr.sock`."""
+    if not pane_id:
+        return False
+    params: dict[str, object] = {
+        "pane_id": pane_id,
+        "visible": bool(visible),
+        "charts": [dict(chart) for chart in charts],
+    }
+    try:
+        await call_terminal_rpc_or_stdin(session, "pane.set_graphics_overlay", params)
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+        return False
+    return True
 
 
 async def list_terminal_panes(session: str) -> list[dict[str, object]] | None:
@@ -739,6 +856,14 @@ async def report_terminal_metadata(
     )
 
 
+async def set_terminal_sidebar_model(
+    session: str,
+    model: Mapping[str, object],
+) -> None:
+    """Push the Python-authored ForeRSI sidebar domain view model over `herdr.sock`."""
+    await call_terminal_rpc_or_stdin(session, "sidebar.model.set", {"model": dict(model)})
+
+
 async def remove_terminal_pane(
     session: str,
     *,
@@ -808,20 +933,30 @@ def terminal_executable() -> Path:
     )
 
 
+def _normalize_unix_path_bytes(path: Path) -> bytes:
+    """Lexically normalize POSIX path bytes (collapse repeated `/` and `.`) matching Rust."""
+    raw = os.fsencode(path)
+    is_abs = raw.startswith(b"/")
+    segments = [segment for segment in raw.split(b"/") if segment and segment != b"."]
+    if not segments:
+        if is_abs:
+            return b"/"
+        return b"." if raw else b""
+    joined = b"/".join(segments)
+    return b"/" + joined if is_abs else joined
+
+
 def _unix_socket_tag(natural_dir: Path) -> str:
     """Return the deterministic 16-hex SHA-256 tag matching `terminal/src/session.rs`."""
-    raw = os.fsencode(natural_dir)
-    if len(raw) > 1:
-        raw = raw.rstrip(b"/") or b"/"
-    return hashlib.sha256(raw).hexdigest()[:16]
+    return hashlib.sha256(_normalize_unix_path_bytes(natural_dir)).hexdigest()[:16]
 
 
 def _short_unix_socket_root(sample_filename_len: int = _SHORT_CLIENT_SOCKET_FILENAME_LEN) -> Path:
     """Return the per-user short Unix socket root matching `terminal/src/session.rs`."""
     euid = os.geteuid() if hasattr(os, "geteuid") else 0
-    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip().rstrip("/")
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if xdg_runtime.startswith("/"):
-        base = Path(xdg_runtime)
+        base = Path(os.fsdecode(_normalize_unix_path_bytes(Path(xdg_runtime))))
         try:
             st = base.stat()
         except OSError:
@@ -829,7 +964,7 @@ def _short_unix_socket_root(sample_filename_len: int = _SHORT_CLIENT_SOCKET_FILE
         if st is not None and base.is_dir() and st.st_uid == euid:
             candidate_root = base / "frsi"
             if (
-                len(os.fsencode(candidate_root)) + 1 + sample_filename_len
+                len(_normalize_unix_path_bytes(candidate_root)) + 1 + sample_filename_len
                 <= _MAX_UNIX_SOCKET_PATH_BYTES
             ):
                 return candidate_root
@@ -865,6 +1000,37 @@ def terminal_socket_path(session: str) -> Path:
     tag = _unix_socket_tag(natural_dir)
     filename = f"{tag}.sock"
     return _short_unix_socket_root(max(len(filename), _SHORT_CLIENT_SOCKET_FILENAME_LEN)) / filename
+
+
+def resolve_terminal_session_name_from_socket_path(socket_path: Path, fallback: str) -> str:
+    """Resolve a `HERDR_SOCKET_PATH` (legacy state-dir or hashed POSIX short socket) to session name."""
+    if fallback:
+        expected = terminal_socket_path(fallback)
+        if socket_path == expected:
+            return fallback
+        with suppress(OSError):
+            if socket_path.resolve() == expected.resolve():
+                return fallback
+    sessions_root = user_state_dir() / "sessions"
+    if socket_path.parent.parent == sessions_root and socket_path.parent.name:
+        return socket_path.parent.name
+    with suppress(OSError):
+        resolved_socket = socket_path.resolve()
+        resolved_root = sessions_root.resolve()
+        if resolved_socket.parent.parent == resolved_root and resolved_socket.parent.name:
+            return resolved_socket.parent.name
+    if (
+        os.name != "nt"
+        and socket_path.suffix == ".sock"
+        and len(socket_path.stem) == 16
+        and sessions_root.is_dir()
+    ):
+        target_tag = socket_path.stem
+        with suppress(OSError):
+            for entry in sessions_root.iterdir():
+                if _unix_socket_tag(sessions_root / entry.name) == target_tag:
+                    return entry.name
+    return fallback
 
 
 async def _close_terminal_rpc_session(session: str) -> None:

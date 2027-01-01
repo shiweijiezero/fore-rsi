@@ -29,12 +29,12 @@ async def main(args: Sequence[str] | None = None) -> None:
                    +-> session_action == "check"               --> dispatch_workflow_check --> END
                    +-> non-interactive session_action          --> dispatch_local_session_action --> END
                    +-> session route (`--detach` skips TTY & nested-pane checks)
-                           +-- session_action == "resume"      --> resume_existing_workflow(standby=False)
-                           +-- saved workflow record exists    --> resume_existing_workflow(standby=True)
+                           +-- session_action == "resume"      --> resume_existing_workflow(activate=True)
+                           +-- saved workflow record exists    --> resume_existing_workflow(activate=False)
                            +-- new session name                --> run_new_workflow (detached host)
                        +-- config.detach                       --> print session directory --> END
                        +-> attach terminal client
-                           +-- user detaches (Ctrl+B, q)       --> keep RUNNING host alive; stop if inactive --> END
+                           +-- user detaches (Ctrl+B, q)       --> keep RUNNING host alive; stop idle terminal if stopped --> END
                            +-- user interrupts (Ctrl+C)        --> stop_session --> END
     """
     arguments = args if args is not None else sys.argv[1:]
@@ -76,7 +76,6 @@ async def main(args: Sequence[str] | None = None) -> None:
 
     # Import session host and TUI modules only on the interactive/detached workflow launch route.
     from forersi.sessions.host import (
-        cancel_lazy_pane_hydration,
         resume_existing_workflow,
         run_new_workflow,
         strip_pause_after_cost_args,
@@ -91,7 +90,6 @@ async def main(args: Sequence[str] | None = None) -> None:
         SessionLockedError,
         resolve_session_storage,
         session_startup,
-        stop_inactive_session,
         stop_session,
     )
     from forersi.sessions.portability import (
@@ -264,18 +262,17 @@ async def main(args: Sequence[str] | None = None) -> None:
             saved = record.is_file()
             terminal = TuiRunner(name)
             if config.session_action == "resume":
-                live = await resume_existing_workflow(
-                    config, terminal, arguments, standby=False, lock_held=True
+                await resume_existing_workflow(
+                    config, terminal, arguments, activate=True, lock_held=True
                 )
                 focus_progress = False
             elif saved:
-                live = await resume_existing_workflow(
-                    config, terminal, arguments, standby=True, lock_held=True
+                await resume_existing_workflow(
+                    config, terminal, arguments, activate=False, lock_held=True
                 )
                 focus_progress = True
             else:
                 await run_new_workflow(config, terminal, arguments, lock_held=True)
-                live = True
                 focus_progress = False
     except SessionLockedError as error:
         raise SystemExit(f"forersi: {error}") from None
@@ -292,15 +289,16 @@ async def main(args: Sequence[str] | None = None) -> None:
 
     stop_requested = False
     try:
-        stop_requested = await terminal.run(progress=focus_progress, live=live)
+        # Local sessions always attach with `live=True` so double-Ctrl+C confirmation activates
+        # dynamically whenever the session runs (including after clicking Resume from paused state).
+        stop_requested = await terminal.run(progress=focus_progress, live=True)
     finally:
-        await cancel_lazy_pane_hydration(name)
         try:
             with session_startup(name):
                 stopping = asyncio.create_task(
                     stop_session(name, config.output_dir)
                     if stop_requested
-                    else stop_inactive_session(name, config.output_dir)
+                    else _cleanup_detached_idle_terminal(name, config.output_dir)
                 )
                 try:
                     await asyncio.shield(stopping)
@@ -310,6 +308,26 @@ async def main(args: Sequence[str] | None = None) -> None:
         except SessionLockedError as error:
             if stop_requested:
                 raise SystemExit(f"forersi: {error}") from None
+
+
+async def _cleanup_detached_idle_terminal(name: str, output_dir: Path) -> None:
+    """Stop an unattached terminal server after detaching from a non-running session."""
+    import subprocess
+    from contextlib import suppress
+
+    from forersi.sessions.manager import resolve_session_storage
+    from forersi.utils.terminal import run_terminal, terminal_attached_clients
+    from forersi.workflow_runtimes.types import WorkflowState
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+    resolved_output = await asyncio.to_thread(resolve_session_storage, name, output_dir)
+    session_dir = WorkflowRunner.session_directory(resolved_output, name)
+    record = await asyncio.to_thread(WorkflowRunner.read_workflow_session, session_dir)
+    if record is not None and str(record.get("state") or "") == WorkflowState.RUNNING.value:
+        return
+    if await terminal_attached_clients(name) == 0:
+        with suppress(OSError, subprocess.CalledProcessError):
+            await run_terminal(["session", "stop", "--", name], capture_output=True)
 
 
 async def dispatch_workflow_check(

@@ -29,6 +29,7 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     ActiveClockWindow,
     project_wall_epoch_to_active_clock,
 )
+from forersi.workflow_runtimes.monitoring.active_work import subtract_active_work_intervals
 from forersi.workflow_runtimes.types import WorkflowState
 
 type ActiveNodePhase = Literal["exploring", "queued", "experimenting", "reviewing"]
@@ -1149,22 +1150,7 @@ def _open_queue_wait(
     return max(0.0, live_s - (max(anchors) if anchors else live_s))
 
 
-def _subtract_1d(base: Sequence[_Iv], carveouts: Sequence[_Iv]) -> list[_Iv]:
-    rem = list(base)
-    for cs, ce in carveouts:
-        if ce <= cs or not rem:
-            continue
-        nxt = []
-        for bs, be in rem:
-            if be <= cs or bs >= ce:
-                nxt.append((bs, be))
-            else:
-                if bs < cs:
-                    nxt.append((bs, cs))
-                if ce < be:
-                    nxt.append((ce, be))
-        rem = nxt
-    return [seg for seg in rem if seg[1] - seg[0] > 1e-6]
+_subtract_1d = subtract_active_work_intervals
 
 
 def _is_nested_eval(

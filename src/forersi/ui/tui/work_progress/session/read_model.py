@@ -45,7 +45,6 @@ from forersi.sessions.location import (
 from forersi.sessions.manager import resolve_session_storage
 from forersi.ui.tui.work_progress.graphs import sidecar_graphs as _sg
 from forersi.ui.tui.work_progress.i18n import PauseDiagnostic, clean_model_label
-from forersi.ui.tui.work_progress.panels.detail_widgets import read_client_light_signal
 from forersi.ui.tui.work_progress.runtime import (
     installed_ui_package_mtime_ns,
     progress_runtime_stamp_path,
@@ -55,6 +54,7 @@ from forersi.ui.tui.work_progress.session import pause_recovery as _pr
 from forersi.ui.tui.work_progress.session import resource_status as _rs
 from forersi.ui.tui.work_progress.session import subworkflows as _sw
 from forersi.ui.tui.work_progress.session import team_snapshot as _ts
+from forersi.ui.tui.work_progress.session.pause_recovery import read_pause_identity
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -84,6 +84,11 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     read_operator_pause_state,
     resolve_effective_session_budget_and_usage,
 )
+from forersi.workflow_runtimes.monitoring.view_state import (
+    VIEW_STATE_FILENAME,
+    ViewStateSnapshot,
+    read_view_state_snapshot,
+)
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.subworkflows import SubworkflowBinding, discover_session_subworkflows
 from forersi.workflow_runtimes.types import WorkflowState
@@ -93,6 +98,7 @@ __all__ = [
     "ClientSignalsSnapshot",
     "SessionReadModel",
     "SessionViewSnapshot",
+    "client_signals_from_capabilities",
     "load_off_view_budget_context",
 ]
 
@@ -110,6 +116,26 @@ class ClientSignalsSnapshot:
     client_kitty: bool = False
     client_ssh: bool = False
     cell_aspect: float = 0.5
+
+
+def client_signals_from_capabilities(
+    capabilities: Mapping[str, object] | None,
+) -> ClientSignalsSnapshot:
+    """Convert `herdr.sock` `ClientCapabilities` payload into `ClientSignalsSnapshot`."""
+    if not isinstance(capabilities, Mapping):
+        return ClientSignalsSnapshot()
+    raw_light = capabilities.get("light_theme")
+    light = raw_light if isinstance(raw_light, bool) else None
+    kitty = bool(capabilities.get("kitty_active"))
+    ssh = bool(capabilities.get("ssh_session"))
+    aspect = 0.5
+    raw_cell = capabilities.get("cell_size_px")
+    if isinstance(raw_cell, (list, tuple)) and len(raw_cell) >= 2:
+        with suppress(TypeError, ValueError):
+            w, h = float(raw_cell[0]), float(raw_cell[1])
+            if w > 0.0 and h > 0.0:
+                aspect = max(0.25, min(1.0, w / h))
+    return ClientSignalsSnapshot(light, kitty, ssh, aspect)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +160,6 @@ class SessionViewSnapshot:
     workflow_name: str
     supports_progress_charts: bool
     workflow_state: WorkflowState | None
-    standby_live: bool
     stop_reason: str | None
     workflow_signature: tuple[int, int] | None
     stopping_mode: Literal["pause", "finish"] | None
@@ -148,7 +173,6 @@ class SessionViewSnapshot:
     node_inner_sessions: dict[str, tuple[_sw.NodeInnerSession, ...]]
     root_inner_sessions: tuple[_sw.InnerSessionSummary, ...]
     root_workflow_state: WorkflowState | None
-    root_standby_live: bool
     root_stop_reason: str | None
     root_task_stop: _tst.TaskStop | None
     root_workflow_signature: tuple[int, int] | None
@@ -163,7 +187,6 @@ class SessionViewSnapshot:
     pause_alerts: _pr.PauseAlertResolution
     archive_stamp_sig: tuple[int, int] | None
     ui_package_mtime_ns: int
-    client_signals: ClientSignalsSnapshot = field(default_factory=ClientSignalsSnapshot)
     pause_at_cost_usd: float | None = None
     pause_effective_spent_usd: float | None = None
     pause_segment_usd: tuple[float, float] | None = None
@@ -171,11 +194,12 @@ class SessionViewSnapshot:
     report_timestamps: Mapping[Path, str] = field(default_factory=dict)
     item_record_paths: Mapping[str, tuple[Path, Path]] = field(default_factory=dict)
     effective_budget: EffectiveSessionBudgetSnapshot | None = None
+    view_state: ViewStateSnapshot | None = None
+    root_is_remote_mirror: bool = False
 
     def data_signature(self) -> tuple[object, ...]:
-        u, cs, sp, eb = (
+        u, sp, eb = (
             self.usage_summary,
-            self.client_signals,
             self.sidecar_projection,
             self.effective_budget,
         )
@@ -187,7 +211,6 @@ class SessionViewSnapshot:
             self.workflow_name,
             self.supports_progress_charts,
             self.workflow_state,
-            self.standby_live,
             self.stop_reason,
             self.stopping_mode,
             self.pause_at_cost_usd,
@@ -216,9 +239,8 @@ class SessionViewSnapshot:
             self.ssh_disconnect_error,
             self.reference_models,
             self.pause_alerts,
-            cs.client_kitty,
-            cs.client_ssh,
             sp.graph_signature() if sp is not None else None,
+            self.view_state,
         )
 
 
@@ -290,6 +312,9 @@ class SessionReadModel:
         self.task_dir = rt / _tst.TASK_DIR_NAME
         self.checkpoint_path = rt / "workflow" / "checkpoint.json"
         self.agent_states_path = rt / "agent_states.json"
+        self.view_state_path = rt / VIEW_STATE_FILENAME
+        self._view_state_sig: object = None
+        self._view_state_cache: ViewStateSnapshot | None = None
         self.activity_path = rt / ACTIVITY_LOG_FILENAME
         self.elapsed_path = self.task_dir / _tst.TASK_ELAPSED_FILENAME
         self.items: list[ExplorationItem] = []
@@ -374,9 +399,6 @@ class SessionReadModel:
     def _close_sync(self) -> None:
         if self.pool_monitor is not None:
             self.pool_monitor.close()
-
-    async def poll_client_signals(self) -> ClientSignalsSnapshot:
-        return await asyncio.to_thread(_read_client_signals_snapshot, self.root_session_directory)
 
     async def poll(
         self, *, is_root_view: bool, language: UiLanguage, entry_archive_path: Path | None
@@ -540,7 +562,7 @@ class SessionReadModel:
         shared_entries = self._shared_docs_cache
 
         timing_ctx = self._poll_timing(tick_bag, agent_states, checkpoint, subworkflows)
-        workflow_name, supports_charts, workflow_state, standby_live, stop_reason = _parse_wf(
+        workflow_name, supports_charts, workflow_state, stop_reason = _parse_wf(
             workflow_record, bool(self.items and not report_paths)
         )
         sidecar_projection = self.sidecar_graph_cache.poll(
@@ -621,9 +643,7 @@ class SessionReadModel:
             )
             self._node_inner_sig = sub_sig
         node_inner_sessions = self._node_inner_cache
-        workflow_sig = _sw.file_stat_signature(
-            WorkflowRunner.runtime_directory(session_dir) / WorkflowConfig.SESSION_RECORD_NAME
-        )
+        workflow_sig = read_pause_identity(session_dir, raw_record=workflow_record)
 
         if is_root_view:
             root_workflow, root_task_stop, root_workflow_sig = (
@@ -645,9 +665,7 @@ class SessionReadModel:
             inner_pulse = self._poll_pulse(tick_bag, checkpoint)
         else:
             root_workflow, root_task_stop = tick_bag.wf(root_dir), tick_bag.stop(root_dir)
-            root_workflow_sig = _sw.file_stat_signature(
-                WorkflowRunner.runtime_directory(root_dir) / WorkflowConfig.SESSION_RECORD_NAME
-            )
+            root_workflow_sig = read_pause_identity(root_dir, raw_record=root_workflow)
             root_checkpoint = tick_bag.json_obj(_rt(root_dir) / "workflow" / "checkpoint.json")
             root_subworkflows = tick_bag.subs(root_dir)
             root_items = self._read_root_pool_items(root_dir)
@@ -679,12 +697,10 @@ class SessionReadModel:
         effective_budgets = eff_budget.budgets if eff_budget.is_coupled else task_budgets
         budget_usage = eff_budget.combined_usage if eff_budget.is_coupled else usage_summary
         resource_telemetry = self._poll_resources(tick_bag, checkpoint)
-        _, _, root_state, root_standby_live, root_stop_reason = _parse_wf(root_workflow, False)
-        root_stopping_mode = _stopping_mode(root_workflow, root_state, root_dir)
+        _, _, root_state, root_stop_reason = _parse_wf(root_workflow, False)
+        root_stopping_mode = _stopping_mode(root_workflow, root_state)
         viewed_stopping_mode = (
-            root_stopping_mode
-            if is_root_view
-            else _stopping_mode(workflow_record, workflow_state, session_dir)
+            root_stopping_mode if is_root_view else _stopping_mode(workflow_record, workflow_state)
         )
         ssh_error = _ssh_err(session_dir)
         root_ssh_error = ssh_error if is_root_view else _ssh_err(root_dir)
@@ -762,6 +778,14 @@ class SessionReadModel:
         viewed_completed = workflow_state == WorkflowState.COMPLETED or bool(
             task_stop and task_stop.is_natural_completion
         )
+        view_state_sig = _sw.file_stat_signature(self.view_state_path)
+        if view_state_sig != self._view_state_sig:
+            self._view_state_cache = read_view_state_snapshot(session_dir)
+            self._view_state_sig = view_state_sig
+        view_state = self._view_state_cache
+        spot_checking_ids = (
+            frozenset(view_state.spot_checking_nodes()) if view_state is not None else frozenset()
+        )
         node_projection = _ts.build_node_status_projection(
             self.items,
             team_snapshot=team_snapshot,
@@ -774,6 +798,7 @@ class SessionReadModel:
                 (task_stop and not task_stop.is_budget_limit) or viewed_stopping_mode == "finish"
             ),
             language=language,
+            spot_checking_node_ids=spot_checking_ids,
         )
         root_live = (
             root_state in (None, WorkflowState.RUNNING)
@@ -794,7 +819,6 @@ class SessionReadModel:
             viewed_budgets=effective_budgets,
             viewed_usage=budget_usage,
         )
-        client_signals = _read_client_signals_snapshot(root_dir)
         archive_stamp = (
             _sw.file_stat_signature(progress_runtime_stamp_path(entry_archive_path))
             if entry_archive_path
@@ -820,7 +844,6 @@ class SessionReadModel:
             workflow_name,
             supports_charts,
             workflow_state,
-            standby_live,
             stop_reason,
             workflow_sig,
             viewed_stopping_mode,
@@ -834,7 +857,6 @@ class SessionReadModel:
             node_inner_sessions,
             root_inner_sessions,
             root_state,
-            root_standby_live,
             root_stop_reason,
             root_task_stop,
             root_workflow_sig,
@@ -849,7 +871,6 @@ class SessionReadModel:
             pause_alerts,
             archive_stamp,
             self.cached_ui_package_mtime_ns,
-            client_signals,
             pause_at_usd,
             pause_spent_usd,
             pause_segment_usd,
@@ -857,6 +878,8 @@ class SessionReadModel:
             report_stamps,
             record_paths,
             eff_budget,
+            view_state,
+            bool(root_workflow and root_workflow.get("remote_ssh_target")),
         )
 
     def _report_ts(self, paths: Sequence[Path]) -> dict[Path, str]:
@@ -1275,32 +1298,6 @@ class SessionReadModel:
         return (self.task_goal, self.task_budgets)
 
 
-def _read_client_signals_snapshot(root_session_directory: Path) -> ClientSignalsSnapshot:
-    rt = _rt(root_session_directory)
-
-    def _flag(name: str) -> bool:
-        with suppress(OSError, UnicodeError):
-            return (rt / name).is_file() and (rt / name).read_text(
-                "utf-8", errors="ignore"
-            ).strip() == "1"
-        return False
-
-    aspect = 0.5
-    with suppress(OSError, UnicodeError, ValueError):
-        if (cp := rt / ".client-cell-size").is_file() and len(
-            ps := cp.read_text("utf-8", errors="ignore").strip().split()
-        ) >= 2:
-            w, h = float(ps[0]), float(ps[1])
-            if w > 0.0 and h > 0.0:
-                aspect = max(0.25, min(1.0, w / h))
-    return ClientSignalsSnapshot(
-        read_client_light_signal(root_session_directory),
-        _flag(".client-kitty"),
-        _flag(".client-ssh"),
-        aspect,
-    )
-
-
 def load_off_view_budget_context(target_dir: Path, *, language: UiLanguage) -> OffViewBudgetContext:
     eff = resolve_effective_session_budget_and_usage(target_dir)
     usage = eff.combined_usage if eff.is_coupled else eff.own_usage
@@ -1334,9 +1331,9 @@ def _latest_rev(task_dir: Path) -> Path | None:
 
 def _parse_wf(
     wf: Mapping[str, object] | None, fb_charts: bool
-) -> tuple[str, bool, WorkflowState | None, bool, str | None]:
+) -> tuple[str, bool, WorkflowState | None, str | None]:
     if wf is None:
-        return ("", fb_charts, None, False, None)
+        return ("", fb_charts, None, None)
     wfn, rch, rst = (
         str(wf.get("workflow_name") or ""),
         wf.get("supports_progress_charts"),
@@ -1348,26 +1345,17 @@ def _parse_wf(
         wfn,
         sup,
         st,
-        bool(wf.get("standby_live")),
         str(wf["stop_reason"]) if wf.get("stop_reason") else None,
     )
 
 
 def _stopping_mode(
-    wf: Mapping[str, object] | None, r_st: WorkflowState | None, rdir: Path
+    wf: Mapping[str, object] | None, r_st: WorkflowState | None
 ) -> Literal["pause", "finish"] | None:
     if r_st != WorkflowState.RUNNING:
         return None
     if wf and wf.get("stopping_mode") in ("pause", "finish"):
         return cast("Literal['pause', 'finish']", wf["stopping_mode"])
-    if (sf := WorkflowRunner.stop_request_path(rdir)).is_file():
-        with suppress(OSError):
-            return (
-                "finish"
-                if sf.read_text("utf-8", errors="replace").strip().lower() == "finish"
-                else "pause"
-            )
-        return "pause"
     return None
 
 

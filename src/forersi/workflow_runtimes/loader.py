@@ -70,7 +70,6 @@ __all__ = [
     "validate_saved_workflow_session",
     "validate_workflow_spec",
     "workflow_requires_agent_runtime",
-    "workflow_supports_standby",
 ]
 
 WORKFLOW_ENTRY_POINT_GROUP = "forersi.workflows"
@@ -107,7 +106,6 @@ class BuiltinWorkflowDeclaration:
     target: str
     package_dir: Path
     checkpoint_module: str | None
-    supports_standby: bool = True
     requires_agent_runtime: bool = True
 
 
@@ -330,7 +328,6 @@ def create_workflow_runner(
     config: Config,
     *,
     resume: bool = False,
-    standby: bool = False,
     elastic_slots_configured: bool = False,
     drain_on_budget_configured: bool = False,
 ) -> WorkflowRunner:
@@ -346,7 +343,6 @@ def create_workflow_runner(
         output_dir=config.output_dir,
         cache_dir=config.cache_dir,
         resume=resume,
-        standby=standby,
         workflow_spec=canonical,
         elastic_slots_configured=elastic_slots_configured,
         drain_on_budget_configured=drain_on_budget_configured,
@@ -377,15 +373,6 @@ def validate_workflow_spec(workflow_spec: str) -> None:
     if spec in discover_builtin_workflows():
         return
     load_workflow_class(spec)
-
-
-def workflow_supports_standby(workflow_spec: str) -> bool:
-    """Return `supports_standby` for `workflow_spec` without importing built-in workflow modules."""
-    spec = canonicalize_workflow_spec(workflow_spec)
-    builtins = discover_builtin_workflows()
-    if (decl := builtins.get(spec)) is not None:
-        return decl.supports_standby
-    return load_workflow_class(spec).supports_standby
 
 
 def workflow_requires_agent_runtime(workflow_spec: str) -> bool:

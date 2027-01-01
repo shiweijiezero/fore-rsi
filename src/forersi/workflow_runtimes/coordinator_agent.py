@@ -558,9 +558,6 @@ class BaseCoordinatorAgent(BaseAgent):
         reparse = bool(getattr(self.workflow, "subworkflow_reparse_task", False))
         if task_file is None or (self.task.current_task is not None and not reparse):
             return
-        if self.workflow.standby:
-            await self.workflow.wait_until_active()
-        reparse = bool(getattr(self.workflow, "subworkflow_reparse_task", False))
         if self.workflow.shutting_down or (self.task.current_task is not None and not reparse):
             return
         from forersi.sessions.location import PORTABLE_TASK_FILENAME

@@ -25,6 +25,7 @@ from rich.text import Text
 from textual import events
 from textual.css.query import NoMatches, WrongType
 from textual.geometry import Region
+from textual.reactive import reactive
 from textual.widgets import Static, Tabs
 
 from forersi.config import WorkflowConfig
@@ -61,6 +62,7 @@ from forersi.reporting.progress_charts import (
     render_progress_charts,
 )
 from forersi.reporting.task_report import REPORT_ASSETS_DIRECTORY, comparison_asset_stems
+from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.ui.tui.work_progress.graphs.canvas_view import wrap_framed_box
 from forersi.ui.tui.work_progress.graphs.dag_layout import (
     abbreviate_metric_name,
@@ -76,7 +78,8 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     format_action_button,
     format_overview_number,
 )
-from forersi.utils.paths import write_private_text
+from forersi.ui.tui.work_progress.panels.sidebar_controls import progress_pane_id
+from forersi.utils.terminal import set_pane_graphics_overlay
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     REFERENCE_LANDMARKS_FILENAME,
@@ -100,14 +103,12 @@ type _RenderJob = tuple[
 ]
 type _PairKey = tuple[Path, ComparisonKey, ResolvedXAxis, ChartYMode, bool, float | None]
 
-CHARTS_OVERLAY_FILENAME = ".charts-overlay.json"
 CHART_CACHE_DIRNAME = ".chart_cache"
 LOCAL_INLINE_CHART_DPI, SSH_INLINE_CHART_DPI, PUBLICATION_EXPORT_DPI = 200, 144, 240
 MAX_CACHED_CHART_FILES = 72
 _MAX_PNG_CACHE = 64
 _MAX_CTX_CACHE = 8
 _DEFAULT_CELL_ASPECT = 0.48
-_HIDE_JSON = '{"visible": false, "charts": []}'
 
 CHART_KIND_OPTIONS: tuple[tuple[ChartKind, str], ...] = (
     ("milestones", "Milestones"),
@@ -242,19 +243,137 @@ def _meta_from_ctx(key: ComparisonKey, *, zh: bool, dark: bool, ctx: _ChartCtx) 
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _ChartRenderRequest:
+    """Immutable snapshot of all inputs needed to render or locate cached chart PNGs off-thread."""
+
+    source_dir: Path
+    key: ComparisonKey
+    all_keys: tuple[ComparisonKey, ...]
+    has_baseline_item: bool
+    axis: ResolvedXAxis
+    observations: tuple[Observation, ...]
+    baseline: MeasuredBaseline | None
+    meta: ChartSessionMeta
+    y_mode: ChartYMode
+    only_kind: ChartKind | None
+    viewport_aspect: float | None
+    dpi: int
+    explicit_dpi: bool = False
+
+
+def _ensure_png_sync(req: _ChartRenderRequest) -> tuple[Path | None, Path | None]:
+    """Pure off-thread chart PNG renderer; never touches Textual widgets or app state."""
+    obs = list(req.observations)
+    if (not obs and req.baseline is None) or not (
+        stem := comparison_asset_stems(list(req.all_keys)).get(req.key)
+    ):
+        return None, None
+    eff = resolve_effective_y_mode(req.y_mode, req.key[3], req.baseline, obs)
+    cdir = req.source_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
+    cstem = (
+        f"{stem}-{req.axis}"
+        f"{'' if eff == 'raw' else f'-{eff}'}"
+        f"{'-dark' if req.meta.dark_theme else ''}"
+        f"{f'-dpi{req.dpi}' if req.explicit_dpi else ''}"
+    )
+    title = (
+        f"{req.key[0]}  {req.key[1]} ({req.key[2]})  "
+        f"{'Higher is better' if req.key[3] == 'higher' else 'Lower is better'}"
+    )
+    bidx = 0 if req.has_baseline_item else None
+    mp, sp, stale = are_cached_progress_charts_fresh(
+        cdir,
+        cstem,
+        title,
+        req.key[3],
+        obs,
+        bidx,
+        req.baseline,
+        meta=req.meta,
+        x_axis=req.axis,
+        y_mode=eff,
+        only_kind=req.only_kind,
+        dpi=req.dpi,
+        wide_layout=True,
+        viewport_aspect=req.viewport_aspect,
+    )
+    if not stale:
+        return mp, sp
+    cdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    mn, sn = render_progress_charts(
+        cdir,
+        cstem,
+        title,
+        req.key[3],
+        obs,
+        bidx,
+        req.baseline,
+        meta=req.meta,
+        x_axis=req.axis,
+        y_mode=eff,
+        only_kind=req.only_kind,
+        write_svg=False,
+        dpi=req.dpi,
+        wide_layout=True,
+        viewport_aspect=req.viewport_aspect,
+    )
+    with suppress(OSError):
+        prune_chart_cache_directory(cdir)
+    return (
+        cdir / mn if (cdir / mn).is_file() else None,
+        cdir / sn if (cdir / sn).is_file() else None,
+    )
+
+
+def _resolve_export_png_sync(
+    req: _ChartRenderRequest,
+    *,
+    kind: ChartKind,
+    is_delegated: bool,
+    has_task_report: bool,
+    show_live_progress: bool,
+    has_meaningful_time: bool,
+) -> Path | None:
+    """Resolve an existing report asset or render an export PNG purely off-thread."""
+    stem = comparison_asset_stems(list(req.all_keys)).get(req.key)
+    if (
+        req.y_mode == "raw"
+        and stem
+        and not is_delegated
+        and has_task_report
+        and not show_live_progress
+    ):
+        assets = req.source_dir / REPORT_ASSETS_DIRECTORY
+        rel = {
+            ("time", "milestones"): f"{stem}-time-milestones.png",
+            ("time", "search"): f"{stem}-search.png" if has_meaningful_time else None,
+            ("step", "milestones"): f"{stem}-milestones.png",
+            ("step", "search"): (
+                f"{stem}-step-search.png" if has_meaningful_time else f"{stem}-search.png"
+            ),
+        }.get((req.axis, kind))
+        if rel and (cand := assets / rel).is_file() and cand.stat().st_size > 0:
+            return cand
+    mp, sp = _ensure_png_sync(req)
+    tgt = mp if kind == "milestones" else sp
+    return tgt if (tgt and tgt.is_file()) else None
+
+
 class ProgressChartsView(Static):
-    """Full-width native Kitty PNG chart viewer with zero UI-thread disk I/O."""
+    """Full-width native Kitty PNG chart viewer with pure rendering and main-loop DOM access."""
 
     DEFAULT_CSS = "ProgressChartsView { height: 1fr; width: 1fr; overflow: hidden; }"
+
+    chart_kind: reactive[ChartKind] = reactive("milestones", init=False)
+    selected_key: reactive[ComparisonKey | None] = reactive(None, init=False)
+    x_axis: reactive[ResolvedXAxis] = reactive("time", init=False)
+    y_mode: reactive[ChartYMode] = reactive("raw", init=False)
 
     def __init__(self) -> None:
         super().__init__(id="progress-charts", markup=False)
         self.can_focus = True
         self.auto_links = self.user_selected_axis = False
-        self.chart_kind: ChartKind = "milestones"
-        self.selected_key: ComparisonKey | None = None
-        self.x_axis: ResolvedXAxis = "time"
-        self.y_mode: ChartYMode = "raw"
         self.ordered_keys: list[ComparisonKey] = []
         self.rendering_keys: set[_RenderJob] = set()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -264,7 +383,24 @@ class ProgressChartsView(Static):
         self._png_cache: OrderedDict[_PairKey, tuple[int, Path | None, Path | None]] = OrderedDict()
         self._overlay_lock = asyncio.Lock()
         self._overlay_seq = 0
+        self._pane_id = ""
         self.last_overlay_payload = ""
+
+    def watch_chart_kind(self, _value: ChartKind) -> None:
+        if self.is_mounted:
+            self.sync_view_state()
+
+    def watch_selected_key(self, _value: ComparisonKey | None) -> None:
+        if self.is_mounted:
+            self.sync_view_state()
+
+    def watch_x_axis(self, _value: ResolvedXAxis) -> None:
+        if self.is_mounted:
+            self.sync_view_state()
+
+    def watch_y_mode(self, _value: ChartYMode) -> None:
+        if self.is_mounted:
+            self.sync_view_state()
 
     @property
     def progress_app(self) -> WorkProgressApp:
@@ -348,25 +484,25 @@ class ProgressChartsView(Static):
     def select_metric_index(self, index: int) -> None:
         if 0 <= index < len(ks := self.sorted_numeric_keys()):
             self.selected_key = ks[index]
-            self.refresh()
 
     def cycle_metric(self, delta: int) -> None:
         if ks := self.sorted_numeric_keys():
             i = ks.index(self.selected_key) if self.selected_key in ks else 0
             self.selected_key = ks[(i + delta) % len(ks)]
-            self.refresh()
 
     def set_chart_kind(self, kind: str) -> None:
         if kind in VALID_CHART_KINDS and kind != self.chart_kind:
             self.chart_kind = kind
-            self.refresh()
 
     def set_axis_mode(self, mode: str) -> None:
         if mode in VALID_CHART_AXES:
-            changed = (not self.user_selected_axis) or mode != self.x_axis
-            self.x_axis, self.user_selected_axis = mode, True
-            if changed:
-                self.refresh()
+            resolved = mode
+            changed = (not self.user_selected_axis) or resolved != self.x_axis
+            self.user_selected_axis = True
+            if resolved != self.x_axis:
+                self.x_axis = resolved
+            elif changed and self.is_mounted:
+                self.sync_view_state()
 
     def cycle_axis_mode(self, delta: int = 1) -> None:
         if (k := self.sync_selection()) is None:
@@ -402,7 +538,6 @@ class ProgressChartsView(Static):
         ):
             return False
         self.y_mode = mode
-        self.refresh()
         return True
 
     def cycle_y_mode(self, delta: int = 1) -> bool:
@@ -427,7 +562,6 @@ class ProgressChartsView(Static):
             self.y_mode = avail[
                 ((avail.index(self.y_mode) if self.y_mode in avail else 0) + delta) % len(avail)
             ]
-        self.refresh()
         return True
 
     def _snapshot_meta_inputs(
@@ -472,11 +606,12 @@ class ProgressChartsView(Static):
         return src, items, zh, dark, u, (app.session_directory if dlg else None), sig
 
     def _resolve_cached_meta(
-        self, key: ComparisonKey, *, dark_theme: bool | None = None
+        self, key: ComparisonKey, *, dark_theme: bool | None = None, touch_lru: bool = True
     ) -> tuple[int, ChartSessionMeta]:
         _, items, zh, dark, u, _, sig = self._snapshot_meta_inputs(dark_theme=dark_theme)
         if (cached := self._ctx_cache.get(sig)) is not None:
-            self._ctx_cache.move_to_end(sig)
+            if touch_lru:
+                self._ctx_cache.move_to_end(sig)
             ctx = cached[1]
             return id(ctx), _meta_from_ctx(key, zh=zh, dark=dark, ctx=ctx)
         base = next((i for i in items if i.exploration_id == BASELINE_ID), None)
@@ -533,7 +668,11 @@ class ProgressChartsView(Static):
 
     def on_resize(self, _e: events.Resize) -> None:
         if self.display:
-            self.refresh()
+            self.sync_view_state()
+
+    def on_show(self) -> None:
+        if self.display:
+            self.sync_view_state()
 
     def on_hide(self) -> None:
         self.hide_overlay()
@@ -550,69 +689,93 @@ class ProgressChartsView(Static):
         self._tasks.add(t)
         t.add_done_callback(self._tasks.discard)
 
-    def _write_overlay(self, payload: str, *, force: bool = False) -> None:
+    def _publish_overlay_rpc(
+        self,
+        *,
+        visible: bool,
+        charts: list[dict[str, object]],
+        force: bool = False,
+    ) -> None:
+        if not inside_forersi_pane():
+            return
         rdir = getattr(self.app, "root_session_directory", None)
-        if not isinstance(rdir, Path) or (not force and payload == self.last_overlay_payload):
+        if not isinstance(rdir, Path):
+            return
+        payload = json.dumps({"visible": visible, "charts": charts}, ensure_ascii=False)
+        if not force and payload == self.last_overlay_payload:
             return
         self.last_overlay_payload = payload
         self._overlay_seq += 1
         seq = self._overlay_seq
-        path = rdir / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
+        term_session = active_terminal_session_name(rdir.name)
 
-        async def _serialized_write() -> None:
+        async def _serialized_send() -> None:
             async with self._overlay_lock:
                 if seq != self._overlay_seq:
                     return
-                await asyncio.to_thread(_write_overlay_sync, path, payload)
+                pane_id = self._pane_id or await progress_pane_id(term_session)
+                if not pane_id:
+                    return
+                self._pane_id = pane_id
+                await set_pane_graphics_overlay(
+                    term_session,
+                    pane_id=pane_id,
+                    visible=visible,
+                    charts=charts,
+                )
 
         with suppress(RuntimeError):
-            self.app.call_later(lambda: self._spawn(_serialized_write()))
+            self.app.call_later(lambda: self._spawn(_serialized_send()))
 
     def hide_overlay(self, *, force: bool = False) -> None:
-        if force or (self.last_overlay_payload and self.last_overlay_payload != _HIDE_JSON):
-            self._write_overlay(_HIDE_JSON, force=force)
+        if force or (
+            self.last_overlay_payload
+            and self.last_overlay_payload != '{"visible": false, "charts": []}'
+        ):
+            self._publish_overlay_rpc(visible=False, charts=[], force=force)
 
     async def open_chart_png(self, kind: str, key: ComparisonKey | None = None) -> None:
         app = self.progress_app
-        src, _, b, c, dlg = self.chart_data_source()
+        src, raw_items, b, c, dlg = self.chart_data_source()
         if (rk := key if key in c else self.sync_selection()) is None:
             return
         rkind: ChartKind = kind if kind in VALID_CHART_KINDS else self.chart_kind
-        obs, base = list(c.get(rk, ())), b.get(rk)
+        obs, base = tuple(c.get(rk, ())), b.get(rk)
         ym = self.effective_y_mode(rk[3], base, obs)
         _, meta = await self._load_meta_async(rk, dark_theme=False)
         axis, has_t = (
             self.effective_axis(obs, base, meta),
             has_meaningful_time_axis(obs, base, meta),
         )
-
-        def _resolve() -> Path | None:
-            stem = comparison_asset_stems(list(c)).get(rk)
-            if (
-                ym == "raw"
-                and stem
-                and not dlg
-                and app.has_task_report
-                and not app.show_live_progress
-            ):
-                assets = src / REPORT_ASSETS_DIRECTORY
-                rel = {
-                    ("time", "milestones"): f"{stem}-time-milestones.png",
-                    ("time", "search"): f"{stem}-search.png" if has_t else None,
-                    ("step", "milestones"): f"{stem}-milestones.png",
-                    ("step", "search"): f"{stem}-step-search.png"
-                    if has_t
-                    else f"{stem}-search.png",
-                }.get((axis, rkind))
-                if rel and (cand := assets / rel).is_file() and cand.stat().st_size > 0:
-                    return cand
-            mp, sp = self._ensure_png_sync(
-                rk, axis, obs, base, meta, y_mode=ym, only_kind=rkind, dpi=PUBLICATION_EXPORT_DPI
-            )
-            tgt = mp if rkind == "milestones" else sp
-            return tgt if (tgt and tgt.is_file()) else None
-
-        if (tgt := await asyncio.to_thread(_resolve)) is None:
+        # Snapshot every DOM/app value on the main event loop before crossing into `to_thread`.
+        req = _ChartRenderRequest(
+            source_dir=src,
+            key=rk,
+            all_keys=tuple(c.keys()),
+            has_baseline_item=any(
+                isinstance(i, ExplorationItem) and i.exploration_id == BASELINE_ID
+                for i in raw_items
+            ),
+            axis=axis,
+            observations=obs,
+            baseline=base,
+            meta=meta,
+            y_mode=ym,
+            only_kind=rkind,
+            viewport_aspect=self._viewport_aspect(),
+            dpi=PUBLICATION_EXPORT_DPI,
+            explicit_dpi=True,
+        )
+        tgt = await asyncio.to_thread(
+            _resolve_export_png_sync,
+            req,
+            kind=rkind,
+            is_delegated=bool(dlg),
+            has_task_report=bool(app.has_task_report),
+            show_live_progress=bool(app.show_live_progress),
+            has_meaningful_time=has_t,
+        )
+        if tgt is None:
             return
         try:
             await asyncio.to_thread(open_file_in_system_viewer, tgt)
@@ -643,81 +806,6 @@ class ProgressChartsView(Static):
         )
         return min(4.8, max(1.6, round(((ic * ca) / max(1, ir)) * 20.0) / 20.0))
 
-    def _ensure_png_sync(
-        self,
-        key: ComparisonKey,
-        axis: ResolvedXAxis,
-        obs: list[Observation],
-        base: MeasuredBaseline | None,
-        meta: ChartSessionMeta,
-        *,
-        y_mode: ChartYMode = "raw",
-        only_kind: ChartKind | None = None,
-        aspect: float | None = None,
-        dpi: int | None = None,
-    ) -> tuple[Path | None, Path | None]:
-        src, raw_items, _, comp, _ = self.chart_data_source()
-        if (not obs and base is None) or not (stem := comparison_asset_stems(list(comp)).get(key)):
-            return None, None
-        eff, rdpi = (
-            resolve_effective_y_mode(y_mode, key[3], base, obs),
-            self.inline_chart_dpi() if dpi is None else dpi,
-        )
-        asp = self._viewport_aspect() if aspect is None else aspect
-        cdir = src / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
-        cstem = f"{stem}-{axis}{'' if eff == 'raw' else f'-{eff}'}{'-dark' if meta.dark_theme else ''}{f'-dpi{rdpi}' if dpi is not None else ''}"
-        title = f"{key[0]}  {key[1]} ({key[2]})  {'Higher is better' if key[3] == 'higher' else 'Lower is better'}"
-        bidx = (
-            0
-            if any(
-                isinstance(i, ExplorationItem) and i.exploration_id == BASELINE_ID
-                for i in raw_items
-            )
-            else None
-        )
-        mp, sp, stale = are_cached_progress_charts_fresh(
-            cdir,
-            cstem,
-            title,
-            key[3],
-            obs,
-            bidx,
-            base,
-            meta=meta,
-            x_axis=axis,
-            y_mode=eff,
-            only_kind=only_kind,
-            dpi=rdpi,
-            wide_layout=True,
-            viewport_aspect=asp,
-        )
-        if not stale:
-            return mp, sp
-        cdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        mn, sn = render_progress_charts(
-            cdir,
-            cstem,
-            title,
-            key[3],
-            obs,
-            bidx,
-            base,
-            meta=meta,
-            x_axis=axis,
-            y_mode=eff,
-            only_kind=only_kind,
-            write_svg=False,
-            dpi=rdpi,
-            wide_layout=True,
-            viewport_aspect=asp,
-        )
-        with suppress(OSError):
-            prune_chart_cache_directory(cdir)
-        return (
-            cdir / mn if (cdir / mn).is_file() else None,
-            cdir / sn if (cdir / sn).is_file() else None,
-        )
-
     def schedule_background_png_render(
         self,
         key: ComparisonKey,
@@ -729,15 +817,20 @@ class ProgressChartsView(Static):
         viewport_aspect: float | None = None,
     ) -> None:
         app = self.progress_app
-        src, _, b, c, _ = self.chart_data_source()
+        src, raw_items, b, c, _ = self.chart_data_source()
         asp = self._viewport_aspect() if viewport_aspect is None else viewport_aspect
+        dpi = self.inline_chart_dpi()
+        all_keys = tuple(c.keys())
+        has_baseline_item = any(
+            isinstance(i, ExplorationItem) and i.exploration_id == BASELINE_ID for i in raw_items
+        )
+        obs, base = tuple(c.get(key, ())), b.get(key)
         job: _RenderJob = (src, key, axis, y_mode, chart_kind, dark_theme, asp)
         if job in self.rendering_keys:
             return
         self.rendering_keys.add(job)
 
         async def _worker() -> None:
-            obs, base = list(c.get(key, ())), b.get(key)
             try:
                 ctx_id, meta = await self._load_meta_async(key, dark_theme=dark_theme)
             except BaseException:
@@ -761,18 +854,22 @@ class ProgressChartsView(Static):
                     if j in self.rendering_keys:
                         continue
                     self.rendering_keys.add(j)
+                req = _ChartRenderRequest(
+                    source_dir=src,
+                    key=key,
+                    all_keys=all_keys,
+                    has_baseline_item=has_baseline_item,
+                    axis=axis,
+                    observations=obs,
+                    baseline=base,
+                    meta=meta,
+                    y_mode=ym,
+                    only_kind=knd,
+                    viewport_aspect=asp,
+                    dpi=dpi,
+                )
                 try:
-                    mp, sp = await asyncio.to_thread(
-                        self._ensure_png_sync,
-                        key,
-                        axis,
-                        obs,
-                        base,
-                        meta,
-                        y_mode=ym,
-                        only_kind=knd,
-                        aspect=asp,
-                    )
+                    mp, sp = await asyncio.to_thread(_ensure_png_sync, req)
                     pk: _PairKey = (src, key, axis, ym, dark_theme, asp)
                     _, pm, ps = self._png_cache.get(pk, (0, None, None))
                     if mp or pm or sp or ps:
@@ -793,7 +890,7 @@ class ProgressChartsView(Static):
                         )
                     )
                 ):
-                    self.refresh()
+                    self.sync_view_state()
 
         with suppress(RuntimeError):
             app.call_later(lambda: self._spawn(_worker()))
@@ -834,15 +931,13 @@ class ProgressChartsView(Static):
         with suppress(NoMatches, WrongType):
             if (gr := app.query_one("#graphs").region).width > 0 and gr.height > 0:
                 cl, ct, cr, cb = max(cl, gr.x), max(ct, gr.y), min(cr, gr.right), min(cb, gr.bottom)
-        charts = [
+        charts: list[dict[str, object]] = [
             {"path": str(png), "x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0}
             for png, rx, ry, rw, rh in placements
             if (x1 := min(cr, clip.x + rx + max(1, rw))) - (x0 := max(0, cl, clip.x + rx)) >= 8
             and (y1 := min(cb, clip.y + ry + max(1, rh))) - (y0 := max(0, ct, clip.y + ry)) >= 4
         ]
-        self._write_overlay(
-            json.dumps({"visible": True, "charts": charts}, ensure_ascii=False)
-        ) if charts else self.hide_overlay()
+        self._publish_overlay_rpc(visible=True, charts=charts) if charts else self.hide_overlay()
 
     def _kind_and_y(
         self, dlg: str | None, act_y: ChartYMode, sup_y: Sequence[ChartYMode], max_w: int
@@ -895,30 +990,28 @@ class ProgressChartsView(Static):
                     return Text.assemble(kb, sep, yb, no_wrap=True)
         return next((kb for kb in k_bars if kb.cell_len <= max_w), cmp_k)
 
-    def render(self) -> Text:
-        """Pure in-memory render of toolbar, card frame, cached Kitty PNG overlay, and footer."""
+    def sync_view_state(self) -> None:
+        """Main-loop reconciliation: update selection, schedule PNG renders, and publish overlay."""
+        if not self.is_mounted:
+            return
         app, reg = self.progress_app, self.effective_viewport_region()
-        w, h = (
-            max(24, self.content_size.width or reg.width or (app.size.width - 4)),
-            self.content_size.height or reg.height or 14,
-        )
-        if (key := self.sync_selection()) is None or not self.client_kitty_active():
+        w = max(24, self.content_size.width or reg.width or (app.size.width - 4))
+        h = self.content_size.height or reg.height or 14
+        key = self.sync_selection()
+        if key is None or not self.client_kitty_active() or not self._tab_active():
             self.hide_overlay()
-            return Text("", style="dim")
-
-        src, raw_items, bases, comp, dlg = self.chart_data_source()
-        obs, base = list(comp.get(key, ())), bases.get(key)
-        sup_y, act_y = (
-            supported_chart_y_modes(key[3], base, obs),
-            resolve_effective_y_mode(self.y_mode, key[3], base, obs),
-        )
-        ctx_id, meta = self._resolve_cached_meta(key)
-        axis = self.effective_axis(obs, base, meta)
-        tb = self._toolbar(w, axis)
+            self.refresh()
+            return
         if h < 5:
             self.hide_overlay()
-            return tb
+            self.refresh()
+            return
 
+        src, _, bases, comp, _ = self.chart_data_source()
+        obs, base = list(comp.get(key, ())), bases.get(key)
+        act_y = resolve_effective_y_mode(self.y_mode, key[3], base, obs)
+        ctx_id, meta = self._resolve_cached_meta(key, touch_lru=True)
+        axis = self.effective_axis(obs, base, meta)
         ah, has_f, resizing = h - 1, h >= 8, bool(getattr(app, "resizing_split", False))
         asp, png = self._viewport_aspect(), None
         if not resizing:
@@ -937,6 +1030,53 @@ class ProgressChartsView(Static):
                     viewport_aspect=asp,
                 )
 
+        settled = self.content_size.height <= 0 or reg.height == self.content_size.height
+        iw, ph = max(1, w - 2), max(1, ah - 2 - int(has_f))
+        ok = not resizing and settled and reg.width > 0 and png is not None and ph >= 4
+        if not resizing and (
+            self.region.width <= 0
+            or (self.content_size.height > 0 and self.region.height != self.content_size.height)
+        ):
+            app.call_after_refresh(self.sync_view_state)
+
+        if ok and png is not None:
+            self.publish_overlay([(png, 1, 2, iw, ph)])
+        else:
+            self.hide_overlay()
+        self.refresh()
+
+    def render(self) -> Text:
+        """Pure side-effect-free render of toolbar, card frame, placeholder, and milestone footer."""
+        app, reg = self.progress_app, self.effective_viewport_region()
+        w, h = (
+            max(24, self.content_size.width or reg.width or (app.size.width - 4)),
+            self.content_size.height or reg.height or 14,
+        )
+        keys = self.ordered_keys or self.sorted_numeric_keys()
+        key = self.selected_key if self.selected_key in keys else (keys[0] if keys else None)
+        if key is None or not self.client_kitty_active():
+            return Text("", style="dim")
+
+        src, raw_items, bases, comp, dlg = self.chart_data_source()
+        obs, base = list(comp.get(key, ())), bases.get(key)
+        sup_y, act_y = (
+            supported_chart_y_modes(key[3], base, obs),
+            resolve_effective_y_mode(self.y_mode, key[3], base, obs),
+        )
+        _, meta = self._resolve_cached_meta(key, touch_lru=False)
+        axis = self.effective_axis(obs, base, meta)
+        tb = self._toolbar(w, axis, keys=keys, active_key=key)
+        if h < 5:
+            return tb
+
+        ah, has_f, resizing = h - 1, h >= 8, bool(getattr(app, "resizing_split", False))
+        asp = self._viewport_aspect()
+        png: Path | None = None
+        if not resizing:
+            pk = (src, key, axis, act_y, meta.dark_theme, asp)
+            hit = self._png_cache.get(pk)
+            png = (hit[1] if self.chart_kind == "milestones" else hit[2]) if hit else None
+
         scale = build_chart_scale(key[3], base, meta, y_mode=act_y, observations=obs)
         bidx = (
             0
@@ -951,15 +1091,6 @@ class ProgressChartsView(Static):
         tab_ok = self._tab_active()
         iw, ph = max(1, w - 2), max(1, ah - 2 - int(has_f))
         ok = not resizing and settled and tab_ok and reg.width > 0 and png is not None and ph >= 4
-        if (
-            not resizing
-            and tab_ok
-            and (
-                self.region.width <= 0
-                or (self.content_size.height > 0 and self.region.height != self.content_size.height)
-            )
-        ):
-            app.call_after_refresh(self.refresh)
 
         title = self._kind_and_y(dlg, act_y, sup_y, max(14, iw - (13 if iw < 48 else 15)))
         rail = self._right_rail(key, obs, base, scale, stops, max(7, iw - title.cell_len - 6))
@@ -979,9 +1110,6 @@ class ProgressChartsView(Static):
             tb,
             *wrap_framed_box(rows_in, width=w, title=title, right_rail=rail, border_style="dim"),
         ]
-        self.publish_overlay([(png, 1, 2, iw, ph)]) if (
-            ok and png is not None
-        ) else self.hide_overlay()
         return Text("\n", no_wrap=True).join(out[:h])
 
     def _footer(
@@ -1136,9 +1264,18 @@ class ProgressChartsView(Static):
             else btn
         )
 
-    def _toolbar(self, width: int, axis: ResolvedXAxis) -> Text:
+    def _toolbar(
+        self,
+        width: int,
+        axis: ResolvedXAxis,
+        *,
+        keys: Sequence[ComparisonKey] | None = None,
+        active_key: ComparisonKey | None = None,
+    ) -> Text:
         app, lang = self.progress_app, self.progress_app.language
-        zh, mc = lang == "zh", len({k[0] for k in self.ordered_keys}) > 1
+        ordered = list(self.ordered_keys if keys is None else keys)
+        sel_key = self.selected_key if active_key is None else active_key
+        zh, mc = lang == "zh", len({k[0] for k in ordered}) > 1
         rb = max(8, width - min(18, max(8, width // 3)) - 2)
         opts = [(a, z if zh else e, f"app.set_chart_axis({a!r})") for a, e, z in CHART_AXIS_OPTIONS]
         ids = [o[0] for o in CHART_AXIS_OPTIONS]
@@ -1162,14 +1299,10 @@ class ProgressChartsView(Static):
         )
 
         lb = max(6, width - right.cell_len - 2)
-        sel = (
-            self.ordered_keys.index(self.selected_key)
-            if self.selected_key in self.ordered_keys
-            else 0
-        )
+        sel = ordered.index(sel_key) if sel_key in ordered else 0
         lbls = [
             f"{compact_condition_label(k[0]) if mc else ''} {abbreviate_metric_name(k[1], lang)} {'↑' if k[3] == 'higher' else '↓'}".strip()
-            for k in self.ordered_keys
+            for k in ordered
         ]
         ws = [cell_len(f"[{'●' if i == sel else '○'} {lbl}]") for i, lbl in enumerate(lbls)]
         s, e = sel, sel + 1
@@ -1213,26 +1346,14 @@ class ProgressChartsView(Static):
         return line
 
 
-def _write_overlay_sync(path: Path, payload: str) -> None:
-    with suppress(OSError):
-        write_private_text(path, payload + "\n")
-
-
-def hide_charts_overlay(
-    root_session_directory: Path, *, previous: str = "", force: bool = False
-) -> str:
-    path = root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
-    has_disk = False
-    if path.is_file():
-        with suppress(OSError):
-            if (raw := path.read_text(encoding="utf-8").strip()) == _HIDE_JSON:
-                return _HIDE_JSON
-            has_disk = bool(raw)
-    if has_disk or previous or (force and path.is_file()):
-        with suppress(OSError):
-            write_private_text(path, _HIDE_JSON + "\n")
-            return _HIDE_JSON
-    return ""
+async def hide_charts_overlay(root_session_directory: Path) -> None:
+    """Clear the Kitty graphics overlay on the enclosing `Work progress` pane via `herdr.sock`."""
+    if not inside_forersi_pane():
+        return
+    term_session = active_terminal_session_name(root_session_directory.name)
+    pane_id = await progress_pane_id(term_session)
+    if pane_id:
+        await set_pane_graphics_overlay(term_session, pane_id=pane_id, visible=False, charts=())
 
 
 def prune_chart_cache_directory(

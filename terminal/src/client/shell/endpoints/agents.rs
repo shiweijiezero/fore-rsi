@@ -114,7 +114,6 @@ impl ClientShellState {
                 &mut self.collapsed_groups,
                 &mut self.remote_collapsed_groups,
                 &self.config,
-                &mut self.fore_rsi_sidebar,
                 endpoint_id,
                 pane_id,
             ) {

@@ -153,6 +153,8 @@ pub(crate) struct ClientConnection {
     pub(crate) host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
     /// Whether appearance came from an explicit host color-scheme report.
     pub(crate) host_terminal_appearance_explicit: bool,
+    /// Latest live terminal capabilities reported by this client shell.
+    pub(crate) client_capabilities: Option<crate::api::types::ClientCapabilities>,
     /// Last reported focus state for this client's outer terminal.
     pub(crate) outer_terminal_focus: Option<bool>,
     /// Last focused-pane report-all demand sent to a client-owned shell.
@@ -229,6 +231,7 @@ impl ClientConnection {
             host_terminal_theme: crate::host_term::theme::TerminalTheme::default(),
             host_terminal_appearance: None,
             host_terminal_appearance_explicit: false,
+            client_capabilities: None,
             outer_terminal_focus: None,
             host_keyboard_report_all_active: None,
             render_pending: false,

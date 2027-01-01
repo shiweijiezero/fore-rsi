@@ -166,6 +166,7 @@ pub struct TerminalState {
     dormant_expanded_folds: std::collections::BTreeSet<u32>,
     pub dormant_active_fold: Option<u32>,
     dormant_inner_size: std::sync::atomic::AtomicU32,
+    pub graphics_overlay: Option<crate::api::types::PaneGraphicsOverlay>,
 }
 
 const DORMANT_INITIAL_TAIL_LINES: usize = 600;
@@ -483,6 +484,7 @@ impl TerminalState {
             dormant_expanded_folds: std::collections::BTreeSet::new(),
             dormant_active_fold: None,
             dormant_inner_size: std::sync::atomic::AtomicU32::new(0),
+            graphics_overlay: None,
         }
     }
 

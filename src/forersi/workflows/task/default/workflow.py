@@ -187,21 +187,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     # ------------------------------------------------------------------
 
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
-        """Coordinate startup intake, standby/resume, dynamic worker pools, and attached sidecars.
+        """Coordinate startup intake, resume recovery, dynamic worker pools, and attached sidecars.
 
         Called by `BaseWorkflow.run()` inside the active MCP host and task group.
-
-        Execution flow:
-            restore_saved_state (if resume/standby) --> start Coordinator
-                --> spawn stop/resume/report watchers + receive_task
-                --> wait_until_active & TaskRevision ready --> sync hardware units & start clock
-                --> run ExplorerSlot loops + Experimenter workers + Watchdog sidecar + extra workers
-                --> on stop signal or worker fault: cancel workers & close Checker sidecar
-                --> finalize_run_outcome() (None on confirmed completion, STOPPED on pause/stop)
         """
         if self.task.current_task is not None and not self.subworkflow_reparse_task:
             await self.apply_saved_task_quotas(self.task.current_task)
-        if self.resume or self.standby:
+        if self.resume:
             self.restore_saved_state()
             if self.task.current_task is not None and not self.subworkflow_reparse_task:
                 await self.apply_saved_task_quotas(self.task.current_task)
@@ -210,25 +202,23 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             bool(workspace_id)
             and self.subworkflow_pane_prefix is None
             and self.resume
-            and not self.standby
             and (self.task.recorded_stop is not None or self.prior_state == WorkflowState.COMPLETED)
         )
         self.awaiting_operator_update = needs_operator_update
-        self.can_clear_task_stop = bool(self.resume or self.standby)
+        self.can_clear_task_stop = bool(self.resume)
 
-        coordinator = await self.start_coordinator_or_standby(
+        coordinator = await self.start_coordinator(
             CoordinatorAgent,
             workspace_id,
             saved_coordinator_name=self.checkpoint.coordinator_name,
         )
-        if self.resume and (self.standby or not needs_operator_update):
+        if self.resume and not needs_operator_update:
             coordinator.add_to_inbox(
                 self.build_resume_notice(needs_operator_update),
                 coalesce_key=SESSION_RECOVERY_COALESCE_KEY,
             )
 
-        self.subflow_tasks.create_task(self.watch_stop_requests())
-        self.subflow_tasks.create_task(self.watch_resume_requests())
+        self.subflow_tasks.create_task(self.watch_session_maintenance())
         self.subflow_tasks.create_task(self.publish_task_reports())
         needs_reparse = bool(self.subworkflow_reparse_task)
         if self.is_resident_coordinator_enabled():
@@ -241,16 +231,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 self.subflow_tasks.create_task(run_resident_coordinator_loop(self, coordinator))
         else:
             receive_task_worker = self.subflow_tasks.create_task(coordinator.receive_task())
-        if not self.standby and needs_operator_update:
+        if needs_operator_update:
             self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
 
-        if (
-            not self.standby
-            and not needs_operator_update
-            and (
-                (self.task.current_task is not None and not needs_reparse)
-                or self.config.task is not None
-            )
+        if not needs_operator_update and (
+            (self.task.current_task is not None and not needs_reparse)
+            or self.config.task is not None
         ):
             await self.activate_from_coordinator()
 
@@ -259,7 +245,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if self.shutting_down or self.stop_requested.is_set():
             if (
                 self.was_activated
-                and not self.standby
                 and self.task.recorded_stop is not None
                 and not self.task.recorded_stop.is_budget_limit
                 and not self.storage_abandoned
@@ -290,7 +275,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if revision is None or self.shutting_down or self.stop_requested.is_set():
             if (
                 self.was_activated
-                and not self.standby
                 and self.task.recorded_stop is not None
                 and not self.task.recorded_stop.is_budget_limit
                 and not self.storage_abandoned
@@ -412,9 +396,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             async def _finalize_if_clean_exit() -> None:
                 nonlocal settled_return
                 if active_exc is None or (
-                    isinstance(active_exc, asyncio.CancelledError)
-                    and not self.standby
-                    and not self.storage_abandoned
+                    isinstance(active_exc, asyncio.CancelledError) and not self.storage_abandoned
                 ):
                     settled_return = await self.finalize_run_outcome()
 
@@ -1190,7 +1172,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def snapshot_checkpoint_for_save(self) -> TaskDefaultWorkflowCheckpoint | None:
         """Capture `self.checkpoint` in memory from live pool/coordinator state on the event loop."""
-        if self.standby or self.storage_abandoned:
+        if self.storage_abandoned:
             return None
         retired_records = self._collect_checkpoint_retired_records(self.checkpoint.retired_records)
         self.checkpoint = self.checkpoint.model_copy(
@@ -1215,7 +1197,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def flush_checkpoint_snapshot(self, snapshot: TaskDefaultWorkflowCheckpoint) -> None:
         """Persist `snapshot` and active elapsed time atomically to disk."""
-        if self.standby or self.storage_abandoned:
+        if self.storage_abandoned:
             return
         self.task.flush_elapsed()
         save_checkpoint(self.session_directory, snapshot)
@@ -1515,15 +1497,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.checkpoint.experimenter_pool_agents = list(self.experiments.saved_agent_names)
             self.save_checkpoint()
 
-    async def on_standby_external_task_revision(self, revision: TaskRevision) -> None:
-        """Apply external `TaskRevision` quota edits and trim idle saved pool seats in `standby`."""
+    async def on_paused_external_task_revision(self, revision: TaskRevision) -> None:
+        """Apply external `TaskRevision` quota edits while awaiting operator update."""
         prior_revision = (
             self.task.task_revisions[-2] if len(self.task.task_revisions) >= 2 else None
         )
         await self.apply_saved_task_quotas(revision)
         self.sync_exploration_policy_from_revision(previous=prior_revision, current=revision)
         self._reconcile_unspawned_pool_quotas()
-        self.publish_agent_states(paused_all=self.standby)
+        self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
 
     async def on_external_task_revision(self, revision: TaskRevision) -> None:
@@ -2093,7 +2075,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         state: str | None = None,
     ) -> str:
         """Resolve specific node/stage wait target tokens (`eval:#12`, `review:#12`, `review`, `eval`)."""
-        if self.shutting_down or self.standby:
+        if self.shutting_down:
             return ""
         eff_state = state if state is not None else self.effective_sidebar_state(agent)
         if eff_state not in ("waiting", "queued", "sleeping"):

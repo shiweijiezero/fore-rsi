@@ -633,6 +633,7 @@ fn session_snapshot_request_and_response_round_trip() {
                 attached_clients: 0,
                 focused_clients: None,
                 viewed_pane_ids: Vec::new(),
+                client_capabilities: None,
                 workspaces: Vec::new(),
                 tabs: Vec::new(),
                 panes: Vec::new(),

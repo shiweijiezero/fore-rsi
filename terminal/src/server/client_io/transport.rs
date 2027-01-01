@@ -556,6 +556,11 @@ pub(crate) enum ServerEvent {
         client_id: u64,
         update: crate::protocol::ClientHostThemeUpdate,
     },
+    /// A client-owned shell reported its live terminal capabilities.
+    ClientShellCapabilities {
+        client_id: u64,
+        capabilities: crate::api::types::ClientCapabilities,
+    },
     /// A client-owned shell reported whether its outer terminal has focus.
     ClientShellFocus { client_id: u64, focused: bool },
     /// A client-owned shell updated its local mouse-capture preference.
@@ -1479,6 +1484,20 @@ fn client_read_loop_with_endpoint_controls(
                             .blocking_send(ServerEvent::ClientDisconnected { client_id });
                         break;
                     }
+                }
+            }
+            ClientMessage::EndpointControl { kind, data }
+                if kind == crate::protocol::endpoint::CLIENT_CAPABILITIES_KIND =>
+            {
+                let Ok(capabilities) =
+                    serde_json::from_str::<crate::api::types::ClientCapabilities>(&data)
+                else {
+                    debug!(client_id, "ignoring malformed client capabilities update");
+                    continue;
+                };
+                ServerEvent::ClientShellCapabilities {
+                    client_id,
+                    capabilities,
                 }
             }
             ClientMessage::EndpointControl { kind, data }

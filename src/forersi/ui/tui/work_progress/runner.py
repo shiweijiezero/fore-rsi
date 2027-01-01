@@ -9,6 +9,7 @@ import asyncio
 import atexit
 import os
 import signal
+import subprocess
 import sys
 import time
 from contextlib import suppress
@@ -21,7 +22,12 @@ from forersi.config import Config, user_state_dir
 from forersi.sessions.manager import get_workflow_session_directory
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import process_create_time
-from forersi.utils.terminal import ensure_terminal_pane, terminal_socket_path
+from forersi.utils.terminal import (
+    ensure_terminal_pane,
+    set_terminal_sidebar_model,
+    terminal_session_snapshot,
+    terminal_socket_path,
+)
 
 __all__ = [
     "enclosing_viewer_pane_alive",
@@ -32,17 +38,23 @@ __all__ = [
 RESUMABLE_STATES = frozenset({"stopped", "completed", "failed", "interrupted"})
 _VIEWER_INSTANCE_FILENAME = ".work-progress-viewer.pid"
 _SHUTDOWN_SIGNAL_RECEIVED = False
+_CRASH_STATE_ENV = "FORERSI_VIEWER_CRASH_STATE"
+_MAX_RAPID_CRASHES = 3
+_CRASH_WINDOW_SECONDS = 60.0
+_HEALTHY_RUN_SECONDS = 15.0
 
 
 async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> str:
     """Create or reuse the session's `Work progress` pane and return its `workspace_id`."""
     from forersi.config import read_ui_language, ui_language_path
     from forersi.ui.tui.work_progress.panels.sidebar_controls import format_sidebar_workflow_status
+    from forersi.ui.tui.work_progress.panels.sidebar_model import build_sidebar_view_model
     from forersi.ui.tui.work_progress.session.pause_recovery import (
         diagnose_session_pause,
         resolve_sidebar_budget_attention,
     )
     from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
+    from forersi.workflow_runtimes.monitoring.view_state import read_view_state_snapshot
     from forersi.workflow_runtimes.types import WorkflowState
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -112,17 +124,29 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
         label=Config.WORK_PROGRESS_LABEL,
         tokens={
             "forersi_view": "progress",
-            "forersi_session_dir": str(session_dir),
-            "forersi_root_session_dir": str(session_dir),
-            "forersi_workflow_status": workflow_status,
-            "forersi_budget_attention": budget_attention,
-            "forersi_can_resume": "1" if can_resume else "0",
-            "forersi_can_pause": "1" if can_pause else "0",
-            "forersi_can_finish": "1" if can_finish else "0",
         },
         command=[sys.executable, "-P", *entry, session_name],
         environment=pane_env,
     )
+    with suppress(OSError, ValueError):
+        snap = await terminal_session_snapshot(session_name)
+        raw_panes = snap.get("panes") if isinstance(snap, dict) else None
+        panes_list = (
+            [p for p in raw_panes if isinstance(p, dict)] if isinstance(raw_panes, list) else []
+        )
+        root_vs = await asyncio.to_thread(read_view_state_snapshot, session_dir)
+        seed_model = build_sidebar_view_model(
+            root_session_directory=session_dir,
+            progress_pane_id=str(pane.get("pane_id") or ""),
+            raw_terminal_panes=panes_list,
+            workflow_status=workflow_status,
+            budget_attention=budget_attention,
+            can_resume=can_resume,
+            can_pause=can_pause,
+            can_finish=can_finish,
+            view_state=root_vs,
+        )
+        await set_terminal_sidebar_model(session_name, seed_model)
     return pane["workspace_id"]
 
 
@@ -174,15 +198,10 @@ def run_embedded_page() -> None:
         (os.isatty(0) and os.isatty(1)),
         inside_forersi_pane(),
     )
+    pid_file: Path | None = None
     if in_pane:
         pid_file = _claim_viewer_instance(active_terminal_session_name(session_name))
-        atexit.register(
-            lambda: (
-                pid_file.unlink(missing_ok=True)
-                if (_read_viewer_owner(pid_file) or (os.getpid(),))[0] == os.getpid()
-                else None
-            )
-        )
+        atexit.register(_release_viewer_instance, pid_file)
 
     def _alive() -> bool:
         return not _SHUTDOWN_SIGNAL_RECEIVED and enclosing_viewer_pane_alive(
@@ -194,43 +213,123 @@ def run_embedded_page() -> None:
         resolve_active_progress_runtime(),
     )
     while _alive():
+        started_at = time.monotonic()
         try:
             app = WorkProgressApp(session_dir)
             result = app.run()
         except SystemExit:
             break
-        except (ValidationError, sqlite3.Error, ValueError, KeyError, IndexError):
+        except (ValidationError, sqlite3.Error):
             logger.exception(
-                "Session {!r} uses an incompatible or corrupted format; stopping viewer.",
+                "Session {!r} storage or schema could not be read; stopping viewer.",
                 session_name,
             )
+            _clear_crash_state()
             break
         except Exception:
             if not _alive():
                 break
-            logger.exception("Work progress viewer crashed; restarting in place.")
-            time.sleep(1.0)
-            if _alive() and is_valid_runtime_entry(entry):
-                ensure_runtime_entry_pythonpath(entry)
-                os.execv(sys.executable, [sys.executable, "-P", *sys.argv])
+            run_elapsed = time.monotonic() - started_at
+            crash_count, delay = _record_rapid_crash(run_elapsed)
+            if crash_count >= _MAX_RAPID_CRASHES:
+                logger.exception(
+                    "Work progress viewer crashed {} times within {:.0f}s; stopping to prevent a restart loop.",
+                    crash_count,
+                    _CRASH_WINDOW_SECONDS,
+                )
+                _clear_crash_state()
+                break
+            logger.exception(
+                "Work progress viewer crashed with an unexpected UI error ({}/{}); restarting in {:.1f}s.",
+                crash_count,
+                _MAX_RAPID_CRASHES,
+                delay,
+            )
+            time.sleep(delay)
+            if not _alive():
+                break
+            if os.name != "nt" and (entry is None or is_valid_runtime_entry(entry)):
+                _relaunch_viewer_process(entry, pid_file=pid_file)
             continue
         if not _alive():
             break
-        if result == "reload" or app.return_code not in (None, 0):
-            if app.return_code not in (None, 0):
-                logger.warning(
-                    "Work progress viewer exited with return_code={}; restarting in place.",
-                    app.return_code,
-                )
-                time.sleep(0.5)
-                if not _alive():
-                    break
+        if result == "reload":
+            _clear_crash_state()
             if entry is None or is_valid_runtime_entry(entry):
-                ensure_runtime_entry_pythonpath(entry)
-                os.execv(sys.executable, [sys.executable, "-P", *sys.argv])
+                _relaunch_viewer_process(entry, pid_file=pid_file)
             time.sleep(0.3)
             continue
+        if app.return_code not in (None, 0):
+            run_elapsed = time.monotonic() - started_at
+            crash_count, delay = _record_rapid_crash(run_elapsed)
+            if crash_count >= _MAX_RAPID_CRASHES:
+                logger.error(
+                    "Work progress viewer exited with return_code={} ({} times within {:.0f}s); stopping.",
+                    app.return_code,
+                    crash_count,
+                    _CRASH_WINDOW_SECONDS,
+                )
+                _clear_crash_state()
+                break
+            logger.warning(
+                "Work progress viewer exited with return_code={} ({}/{}); restarting in {:.1f}s.",
+                app.return_code,
+                crash_count,
+                _MAX_RAPID_CRASHES,
+                delay,
+            )
+            time.sleep(delay)
+            if not _alive():
+                break
+            if os.name != "nt" and (entry is None or is_valid_runtime_entry(entry)):
+                _relaunch_viewer_process(entry, pid_file=pid_file)
+            continue
+        _clear_crash_state()
         break
+
+
+def _clear_crash_state() -> None:
+    os.environ.pop(_CRASH_STATE_ENV, None)
+
+
+def _record_rapid_crash(run_elapsed_seconds: float) -> tuple[int, float]:
+    """Track consecutive rapid crashes across restarts and return `(crash_count, backoff_seconds)`."""
+    now = time.time()
+    prev_count = 0
+    window_start = now
+    if run_elapsed_seconds < _HEALTHY_RUN_SECONDS:
+        raw = os.environ.get(_CRASH_STATE_ENV, "").strip()
+        if ":" in raw:
+            c_str, ts_str = raw.split(":", 1)
+            with suppress(ValueError):
+                parsed_count = int(c_str)
+                parsed_ts = float(ts_str)
+                if parsed_count > 0 and (now - parsed_ts) <= _CRASH_WINDOW_SECONDS:
+                    prev_count = parsed_count
+                    window_start = parsed_ts
+    next_count = prev_count + 1
+    os.environ[_CRASH_STATE_ENV] = f"{next_count}:{window_start:.3f}"
+    backoff = min(4.0, float(1 << (next_count - 1)))
+    return next_count, backoff
+
+
+def _release_viewer_instance(pid_file: Path) -> None:
+    if (_read_viewer_owner(pid_file) or (os.getpid(),))[0] == os.getpid():
+        pid_file.unlink(missing_ok=True)
+
+
+def _relaunch_viewer_process(entry: Path | None, *, pid_file: Path | None) -> None:
+    """Replace the viewer process in-place on POSIX, or run a synchronous reload child on Windows."""
+    ensure_runtime_entry_pythonpath(entry)
+    argv = [sys.executable, "-P", *sys.argv]
+    if os.name != "nt":
+        os.execv(sys.executable, argv)
+    # Windows CRT `_execv` spawns an async child and exits the parent immediately, detaching
+    # the console and terminating the enclosing pane; run synchronously instead.
+    if pid_file is not None:
+        _release_viewer_instance(pid_file)
+    completed = subprocess.run(argv, check=False)
+    raise SystemExit(completed.returncode)
 
 
 def _read_viewer_owner(record_path: Path) -> tuple[int, float] | None:

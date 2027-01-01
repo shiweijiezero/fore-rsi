@@ -168,12 +168,8 @@ def build_triage_parser() -> argparse.ArgumentParser:
         default=DEFAULT_WARMUP_STEPS,
         help="Warmup steps to run before arming the profiler for URL capture.",
     )
-    parser.add_argument(
-        "--profile-by-stage", action=argparse.BooleanOptionalAction, default=True
-    )
-    parser.add_argument(
-        "--merge-profiles", action=argparse.BooleanOptionalAction, default=False
-    )
+    parser.add_argument("--profile-by-stage", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--merge-profiles", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--probe-requests", type=int, default=1)
     parser.add_argument(
         "--probe-prompt",
@@ -330,9 +326,7 @@ def resolve_profile_targets(
     traces, server_args = discover_trace_targets(resolved, all_traces=False)
     if server_args is None:
         server_args = load_server_args(resolved)
-    framework = resolve_framework(
-        args.framework, input_path=resolved, server_args=server_args
-    )
+    framework = resolve_framework(args.framework, input_path=resolved, server_args=server_args)
     return traces, server_args, framework
 
 
@@ -341,15 +335,13 @@ def build_mapping_kernel_map(trace_paths: Sequence[Path], framework: str) -> dic
         lambda: defaultdict(lambda: defaultdict(kernel_helpers.MappingSiteAggregate))
     )
     stage_kernel_categories: dict[str, dict[str, str]] = defaultdict(dict)
-    global_site_stats = defaultdict(
-        lambda: defaultdict(kernel_helpers.MappingSiteAggregate)
-    )
+    global_site_stats = defaultdict(lambda: defaultdict(kernel_helpers.MappingSiteAggregate))
     global_kernel_categories: dict[str, str] = {}
 
     for trace_path in trace_paths:
         trace = load_trace_json(trace_path)
-        kernels, cpu_ops, python_frames, launch_events, _, _ = (
-            kernel_helpers.extract_trace_data(trace)
+        kernels, cpu_ops, python_frames, launch_events, _, _ = kernel_helpers.extract_trace_data(
+            trace
         )
         if not kernels:
             continue
@@ -372,9 +364,7 @@ def build_mapping_kernel_map(trace_paths: Sequence[Path], framework: str) -> dic
                 launches_by_correlation=launches_by_correlation,
                 site_context_cache=site_context_cache,
             )
-            kernel_categories = {
-                kernel.canonical_name: kernel.category for kernel in stage_kernels
-            }
+            kernel_categories = {kernel.canonical_name: kernel.category for kernel in stage_kernels}
             kernel_helpers.merge_site_stats(stage_site_stats[stage], local_site_stats)
             kernel_helpers.merge_site_stats(global_site_stats, local_site_stats)
             stage_kernel_categories[stage].update(kernel_categories)
@@ -489,9 +479,7 @@ def group_rows_by_stage(rows: Sequence[dict]) -> list[tuple[str, list[dict]]]:
     grouped: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
         grouped[str(row.get("stage") or "all")].append(row)
-    return [
-        (stage, grouped[stage]) for stage in sorted(grouped.keys(), key=stage_index)
-    ]
+    return [(stage, grouped[stage]) for stage in sorted(grouped.keys(), key=stage_index)]
 
 
 def render_kernel_table_for_stage(rows: Sequence[dict]) -> list[str]:
@@ -500,9 +488,7 @@ def render_kernel_table_for_stage(rows: Sequence[dict]) -> list[str]:
         "| --- | --- | ---: | ---: | ---: | --- | --- |",
     ]
     if not rows:
-        lines.append(
-            "| No kernel rows at or above 1.0% share. | - | - | - | - | - | - |"
-        )
+        lines.append("| No kernel rows at or above 1.0% share. | - | - | - | - | - | - |")
         return lines
     for row in rows:
         lines.append(
@@ -541,9 +527,7 @@ def render_stage_section_tables(
 
 
 def render_kernel_tables(rows: Sequence[dict]) -> list[str]:
-    return render_stage_section_tables(
-        rows, render_stage_fn=render_kernel_table_for_stage
-    )
+    return render_stage_section_tables(rows, render_stage_fn=render_kernel_table_for_stage)
 
 
 def render_overlap_table_for_stage(rows: Sequence[dict]) -> list[str]:
@@ -604,9 +588,7 @@ def render_fuse_table_for_stage(rows: Sequence[dict]) -> list[str]:
                 gpu_time=kernel_helpers.format_ms(row["related_us"]),
                 share=row["share_pct"],
                 evidence=kernel_helpers.escape_md_cell(row["evidence"]),
-                current_locations=kernel_helpers.escape_md_cell(
-                    row["current_locations"]
-                ),
+                current_locations=kernel_helpers.escape_md_cell(row["current_locations"]),
                 candidate_path=kernel_helpers.escape_md_cell(row["candidate_path"]),
                 rationale=kernel_helpers.escape_md_cell(row["rationale"]),
             )
@@ -636,15 +618,13 @@ def run_triage(args: argparse.Namespace) -> int:
         mapping_server_args = formal_server_args
         mapping_framework = formal_framework
     else:
-        mapping_traces, mapping_server_args, mapping_framework = (
-            resolve_profile_targets(
-                label="mapping",
-                input_path=args.mapping_input,
-                url=args.mapping_url,
-                output_dir=args.mapping_output_dir,
-                profile_prefix=args.mapping_profile_prefix,
-                args=args,
-            )
+        mapping_traces, mapping_server_args, mapping_framework = resolve_profile_targets(
+            label="mapping",
+            input_path=args.mapping_input,
+            url=args.mapping_url,
+            output_dir=args.mapping_output_dir,
+            profile_prefix=args.mapping_profile_prefix,
+            args=args,
         )
         formal_traces, formal_server_args, formal_framework = resolve_profile_targets(
             label="formal",
@@ -663,17 +643,15 @@ def run_triage(args: argparse.Namespace) -> int:
 
     for formal_trace in formal_traces:
         trace = load_trace_json(formal_trace)
-        kernels, cpu_ops, python_frames, launch_events, _, _ = (
-            kernel_helpers.extract_trace_data(trace)
+        kernels, cpu_ops, python_frames, launch_events, _, _ = kernel_helpers.extract_trace_data(
+            trace
         )
         if not kernels:
             continue
         default_stage = parse_stage(formal_trace)
         stage_groups = kernel_helpers.group_kernels_by_stage(kernels, default_stage)
         formal_cpu_ops_by_external_id = kernel_helpers.build_cpu_op_index(cpu_ops)
-        formal_launches_by_correlation = kernel_helpers.build_launch_index(
-            launch_events
-        )
+        formal_launches_by_correlation = kernel_helpers.build_launch_index(launch_events)
         formal_site_context_cache = {}
         for stage_name, stage_kernels in stage_groups.items():
             local_site_stats = kernel_helpers.aggregate_kernel_sites(
@@ -702,9 +680,7 @@ def run_triage(args: argparse.Namespace) -> int:
             kernel_stats = kernel_helpers.aggregate(
                 stage_kernels, key_fn=lambda item: item.canonical_name
             )
-            kernel_categories = {
-                kernel.canonical_name: kernel.category for kernel in stage_kernels
-            }
+            kernel_categories = {kernel.canonical_name: kernel.category for kernel in stage_kernels}
             full_kernel_rows = kernel_helpers.build_kernel_rows(
                 stage=stage,
                 kernel_stats=kernel_stats,
@@ -773,9 +749,7 @@ def run_triage(args: argparse.Namespace) -> int:
             mapping_bundle = pick_stage_value(mapping_overlap_bundles, stage)
             if formal_bundle is None or mapping_bundle is None:
                 continue
-            formal_bundle.overlap_stats = overlap_helpers.analyze_overlap(
-                formal_bundle.events
-            )
+            formal_bundle.overlap_stats = overlap_helpers.analyze_overlap(formal_bundle.events)
             aggregates = overlap_helpers.aggregate_events(formal_bundle.events)
             source_map = overlap_helpers.build_kernel_source_map(
                 mapping_bundle,
@@ -828,15 +802,9 @@ def run_triage(args: argparse.Namespace) -> int:
         if mapping_framework == formal_framework:
             lines.append(f"Framework: {framework_display_name(formal_framework)}")
         else:
-            lines.append(
-                f"Mapping framework: {framework_display_name(mapping_framework)}"
-            )
-            lines.append(
-                f"Formal framework: {framework_display_name(formal_framework)}"
-            )
-        lines.append(
-            f"Mapping traces: {', '.join(str(path) for path in mapping_traces)}"
-        )
+            lines.append(f"Mapping framework: {framework_display_name(mapping_framework)}")
+            lines.append(f"Formal framework: {framework_display_name(formal_framework)}")
+        lines.append(f"Mapping traces: {', '.join(str(path) for path in mapping_traces)}")
         lines.append(f"Formal traces: {', '.join(str(path) for path in formal_traces)}")
     if formal_server_args or mapping_server_args:
         server_args = formal_server_args or mapping_server_args

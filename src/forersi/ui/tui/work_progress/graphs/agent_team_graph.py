@@ -145,7 +145,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         self.snapshot = AgentTeamSnapshot()
         self._multi_acct = False
         self._acct_peers: tuple[str, ...] = ()
-        self._last_live = self._last_done = self._last_standby = False
+        self._last_live = self._last_done = False
         self._last_bucket = -1
 
     @staticmethod
@@ -162,7 +162,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 self.snapshot,
                 live=self._last_live,
                 completed=self._last_done,
-                standby_live=self._last_standby,
             )
 
     def show_team(
@@ -171,7 +170,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         *,
         live: bool,
         completed: bool = False,
-        standby_live: bool = False,
     ) -> None:
         """Partition pools into responsive columns, bake seat cards, and route `#ID` wires."""
         old_sz = (self.canvas_width, self.canvas_height)
@@ -185,7 +183,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             for p in snapshot.oauth_pools
         )
         self._acct_peers = _collect_account_peers(snapshot) if self._multi_acct else ()
-        self._last_live, self._last_done, self._last_standby = live, completed, standby_live
+        self._last_live, self._last_done = live, completed
         vw = self.viewport_width(0)
         self._last_bucket = self._bucket(vw)
         self.box_lines, self.cards, self.active_nodes = {}, [], []
@@ -307,7 +305,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     reports,
                     live=live,
                     completed=completed,
-                    standby=standby_live,
                 )
             self._finalize(old_sz, pad_x=1)
             return
@@ -323,7 +320,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 hdr_row.append(" " * gw)
             col_x.append(cx)
             cy, mids, acts, amids, mag, mit = self._place_spec(
-                sp, cx, top_y, queues, reports, live=live, completed=completed, standby=standby_live
+                sp, cx, top_y, queues, reports, live=live, completed=completed
             )
             hdr = self._spec_header(sp, queues, live=live, completed=completed)
             hdr.truncate(sp.width, overflow="ellipsis", pad=True)
@@ -392,7 +389,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         *,
         live: bool,
         completed: bool,
-        standby: bool,
     ) -> tuple[int, list[int], list[int], list[int], dict[str, int], dict[str, list[int]]]:
         mids, acts, aux_mids = [], [], []
         mag: dict[str, int] = {}
@@ -419,7 +415,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     sp.width,
                     live=live,
                     completed=completed,
-                    standby=standby,
                     reviews=reports.get(m.agent, 0),
                     mode="control",
                 )
@@ -889,12 +884,11 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         *,
         live: bool,
         completed: bool,
-        standby: bool = False,
         reviews: int = 0,
         mode: str = "control",
     ) -> TeamPlacedCard:
         is_entry = mode == "control" and m.workgroup == "global"
-        e_live = live or (standby and is_entry and m.state in ("ready", "running", "queued"))
+        e_live = live
         eff = effective_member_state(m.state, live=e_live, completed=completed)
         working, wait, sleep = (
             e_live and eff in ("running", "queued"),

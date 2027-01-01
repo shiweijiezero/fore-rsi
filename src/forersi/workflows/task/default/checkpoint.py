@@ -89,6 +89,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
             self.pending_closeout_due = True
         return self
 
+
 def checkpoint_file_path(session_directory: Path) -> Path:
     """Return `<session>/runtime/workflow/checkpoint.json`."""
     return (

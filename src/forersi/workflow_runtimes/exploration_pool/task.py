@@ -219,6 +219,7 @@ class TaskConstraints(BaseModel):
     checker_spot_check_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
         default=DEFAULT_CHECKER_SPOT_CHECK_INTERVAL_SECONDS,
     )
+
     @model_validator(mode="before")
     @classmethod
     def _migrate_legacy_spot_check_alias(cls, data: object) -> object:

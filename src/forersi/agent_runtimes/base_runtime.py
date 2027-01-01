@@ -2461,16 +2461,18 @@ class AgentRuntime(ABC):
             self.headless_active and self.turn_in_progress and initial_state == "running"
         )
         manager = get_pane_activation_manager(self.terminal_session_name)
-        dormant_text_loaded = manager.is_dormant_text_loaded(self.pane_id)
-        if not dormant_text_loaded:
+        full_text_loaded = manager.is_dormant_text_loaded(self.pane_id)
+        buffer_present = manager.has_dormant_buffer(self.pane_id)
+        if not full_text_loaded:
             self._pushed_dormant_signature = None
         is_viewed = force_full_text or manager.is_pane_viewed(self.pane_id)
-        existing_ready = bool(
+        existing_dormant_pane = bool(
             self.pane_id is not None
             and self.terminal_id is not None
             and (self.dormant or self.headless_active)
-            and dormant_text_loaded
         )
+        existing_full_ready = existing_dormant_pane and full_text_loaded
+        existing_buffer_ready = existing_dormant_pane and buffer_present
         desired_sig: tuple[object, ...] | None = None
         if is_viewed:
             tx_sig = await asyncio.to_thread(
@@ -2480,13 +2482,13 @@ class AgentRuntime(ABC):
                 self.agent_name,
             )
             desired_sig = (tx_sig, model_label, live_headless, target_steps)
-            if existing_ready and self._pushed_dormant_signature == desired_sig:
+            if existing_full_ready and self._pushed_dormant_signature == desired_sig:
                 is_viewed = False
 
         keep_existing = bool(
             self.pane_id is not None and self._pushed_dormant_signature is not None
         )
-        can_skip_pane_ensure = existing_ready and (
+        can_skip_pane_ensure = existing_buffer_ready and (
             keep_existing or self._pushed_placeholder_live == live_headless
         )
         pane = await sync_dormant_member_pane(
@@ -2508,13 +2510,21 @@ class AgentRuntime(ABC):
             existing_dormant_ready=can_skip_pane_ensure,
             keep_existing_text=keep_existing,
         )
+        raw_buffer_state = pane.get("dormant_buffer_state")
         if desired_sig is not None:
             self._pushed_dormant_signature = desired_sig
             self._pushed_placeholder_live = False
-            manager.mark_dormant_text_loaded(pane["pane_id"])
         elif not keep_existing:
             self._pushed_dormant_signature = None
             self._pushed_placeholder_live = live_headless
+        if raw_buffer_state in ("stub", "full"):
+            manager.mark_dormant_buffer_state(pane["pane_id"], raw_buffer_state)
+        elif desired_sig is not None:
+            manager.mark_dormant_buffer_state(pane["pane_id"], "full")
+        elif not keep_existing and not can_skip_pane_ensure:
+            manager.mark_dormant_buffer_state(pane["pane_id"], "stub")
+        elif pane.get("created"):
+            manager.mark_dormant_buffer_state(pane["pane_id"], None)
         if pane.get("created"):
             self.failed_pane_id = pane["terminal_id"]
             if desired_sig is None:

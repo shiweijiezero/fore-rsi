@@ -70,6 +70,7 @@ impl App {
             attached_clients: self.attached_clients,
             focused_clients: Some(self.focused_clients),
             viewed_pane_ids: self.viewed_pane_ids.clone(),
+            client_capabilities: self.client_capabilities.clone(),
             workspaces,
             tabs,
             panes,

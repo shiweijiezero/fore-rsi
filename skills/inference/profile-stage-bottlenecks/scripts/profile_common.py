@@ -418,9 +418,7 @@ def detect_framework_from_path(path: Path) -> str | None:
     return None
 
 
-def detect_framework_from_url(
-    url: str, output_dir: str | None = None
-) -> str | None:
+def detect_framework_from_url(url: str, output_dir: str | None = None) -> str | None:
     hint = detect_framework_from_text(output_dir or "")
     if hint:
         return hint
@@ -454,11 +452,7 @@ def resolve_framework(
     for hint in (
         detect_framework_from_server_args(server_args),
         detect_framework_from_path(input_path) if input_path else None,
-        (
-            detect_framework_from_url(url, str(input_path) if input_path else None)
-            if url
-            else None
-        ),
+        (detect_framework_from_url(url, str(input_path) if input_path else None) if url else None),
     ):
         if hint:
             return hint
@@ -557,27 +551,19 @@ def newest_trace_dir(path: Path) -> Path:
     if not trace_dirs:
         raise FileNotFoundError(f"No trace files found under {path}")
     trace_dirs.sort(
-        key=lambda item: max(
-            trace.stat().st_mtime for trace in traces if trace.parent == item
-        )
+        key=lambda item: max(trace.stat().st_mtime for trace in traces if trace.parent == item)
     )
     return trace_dirs[-1]
 
 
-def discover_trace_targets(
-    path: Path, all_traces: bool
-) -> tuple[list[Path], dict | None]:
+def discover_trace_targets(path: Path, all_traces: bool) -> tuple[list[Path], dict | None]:
     if path.is_file():
         return [path], load_server_args(path)
 
     direct_traces = discover_trace_files(path, recursive=False)
     recursive_traces = discover_trace_files(path, recursive=True)
     recursive_stages = {parse_stage(trace) for trace in recursive_traces}
-    if (
-        not direct_traces
-        and recursive_traces
-        and any(stage != "all" for stage in recursive_stages)
-    ):
+    if not direct_traces and recursive_traces and any(stage != "all" for stage in recursive_stages):
         traces = recursive_traces
         trace_dir = path
     else:
@@ -590,11 +576,7 @@ def discover_trace_targets(
     selected = non_merged or traces
     if not all_traces:
         ranks = sorted(
-            {
-                rank
-                for rank in (parse_tp_rank(trace) for trace in selected)
-                if rank is not None
-            }
+            {rank for rank in (parse_tp_rank(trace) for trace in selected) if rank is not None}
         )
         if ranks:
             rank = 0 if 0 in ranks else ranks[0]
@@ -603,8 +585,7 @@ def discover_trace_targets(
         for trace in selected:
             grouped[parse_stage(trace)].append(trace)
         selected = [
-            sorted(group, key=lambda item: item.stat().st_mtime)[-1]
-            for group in grouped.values()
+            sorted(group, key=lambda item: item.stat().st_mtime)[-1] for group in grouped.values()
         ]
 
     selected.sort(key=lambda item: (STAGE_ORDER.get(parse_stage(item), 99), item.name))
@@ -775,9 +756,7 @@ def build_probe_plan(
 def expand_profile_workload(profile_workload: str) -> list[str]:
     workload = normalize_text(profile_workload).lower()
     if workload not in PROFILE_WORKLOAD_CHOICES:
-        raise ValueError(
-            f"--profile-workload must be one of {', '.join(PROFILE_WORKLOAD_CHOICES)}"
-        )
+        raise ValueError(f"--profile-workload must be one of {', '.join(PROFILE_WORKLOAD_CHOICES)}")
     if workload == "both":
         return ["prefill", "decode"]
     if workload == "legacy":
@@ -798,9 +777,7 @@ def discover_openai_model(url: str) -> str:
     raise RuntimeError(f"Malformed /v1/models payload from {url.rstrip('/')}")
 
 
-def ensure_remote_profiler_output_path(
-    output_dir: str | None, framework: str
-) -> Path:
+def ensure_remote_profiler_output_path(output_dir: str | None, framework: str) -> Path:
     if not output_dir:
         raise ValueError(
             f"{framework_display_name(framework)} live capture requires --output-dir "
@@ -836,9 +813,7 @@ def wait_for_profiler_artifact(path: Path, timeout_s: float = 60.0) -> Path:
     return path
 
 
-def start_remote_profiler(
-    url: str, framework: str, payload: dict | None = None
-) -> None:
+def start_remote_profiler(url: str, framework: str, payload: dict | None = None) -> None:
     try:
         post_json(url.rstrip("/") + "/start_profile", payload=payload, timeout=60.0)
     except Exception as exc:
@@ -917,15 +892,9 @@ def run_remote_profiler(
             f"{framework_display_name(framework)} so each stage trace can be labeled."
         )
     before_traces = (
-        set(discover_trace_files(output_path, recursive=True))
-        if output_path.exists()
-        else set()
+        set(discover_trace_files(output_path, recursive=True)) if output_path.exists() else set()
     )
-    model = (
-        discover_openai_model(url)
-        if framework in {"vllm", "trtllm", "tokenspeed"}
-        else None
-    )
+    model = discover_openai_model(url) if framework in {"vllm", "trtllm", "tokenspeed"} else None
     if probe_plan.warmup_requests > 0:
         send_probe_requests(
             url=url,
@@ -1075,9 +1044,7 @@ def run_profiler(
         framework,
         url=url,
         input_path=(
-            Path(framework_hint_path).expanduser().resolve()
-            if framework_hint_path
-            else None
+            Path(framework_hint_path).expanduser().resolve() if framework_hint_path else None
         ),
     )
     if resolved_framework == "sglang":
@@ -1116,9 +1083,7 @@ def run_profiler(
                     num_steps=stage_num_steps,
                     profile_by_stage=False,
                     merge_profiles=merge_profiles,
-                    profile_prefix=(
-                        f"{profile_prefix}-{stage}" if profile_prefix else stage
-                    ),
+                    profile_prefix=(f"{profile_prefix}-{stage}" if profile_prefix else stage),
                     probe_plan=probe_plan,
                     probe_delay=probe_delay,
                     start_step=start_step,

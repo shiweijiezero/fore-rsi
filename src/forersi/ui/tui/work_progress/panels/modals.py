@@ -47,8 +47,10 @@ class CoordinatorRefreshModal(ModalScreen[bool]):
             yield Static(self.title_text, id="coord-refresh-title")
             yield Static(self.body_text, id="coord-refresh-body")
             with Horizontal(id="coord-refresh-actions"):
-                yield Button(Text(cancel_text), id="coord-refresh-cancel")
-                yield Button(Text(self.confirm_label.strip()), id="coord-refresh-confirm")
+                yield Button(Text(cancel_text), id="coord-refresh-cancel", compact=True)
+                yield Button(
+                    Text(self.confirm_label.strip()), id="coord-refresh-confirm", compact=True
+                )
 
     @on(Button.Pressed, "#coord-refresh-confirm")
     def action_confirm(self) -> None:

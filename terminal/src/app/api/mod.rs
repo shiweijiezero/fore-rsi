@@ -1028,6 +1028,26 @@ impl App {
                 };
             }
             Method::PaneSendKeys(params) => return self.handle_pane_send_keys(request.id, params),
+            Method::SidebarModelSet(params) => {
+                self.state.fore_rsi_sidebar = Some(params.model);
+                return responses::encode_success(
+                    request.id,
+                    crate::api::types::ResponseResult::Ok {},
+                );
+            }
+            Method::PaneSetGraphicsOverlay(params) => {
+                return self.handle_pane_set_graphics_overlay(request.id, params);
+            }
+            Method::ForersiCommand(params) => {
+                return self.handle_forersi_command(request.id, params);
+            }
+            Method::SidebarModelClear(_) => {
+                self.state.fore_rsi_sidebar = None;
+                return responses::encode_success(
+                    request.id,
+                    crate::api::types::ResponseResult::Ok {},
+                );
+            }
             _ => {
                 return responses::encode_error(
                     request.id,
@@ -1038,6 +1058,53 @@ impl App {
         };
 
         serde_json::to_string(&response).unwrap()
+    }
+
+    pub(crate) fn set_client_capabilities(
+        &mut self,
+        capabilities: Option<crate::api::types::ClientCapabilities>,
+    ) {
+        if self.client_capabilities == capabilities {
+            return;
+        }
+        self.client_capabilities = capabilities.clone();
+        if let Some(capabilities) = capabilities {
+            self.emit_event(crate::api::types::EventEnvelope {
+                event: crate::api::types::EventKind::ClientChanged,
+                data: crate::api::types::EventData::ClientChanged { capabilities },
+            });
+        }
+    }
+
+    fn handle_forersi_command(
+        &mut self,
+        id: String,
+        params: crate::api::types::ForersiCommandParams,
+    ) -> String {
+        let command = params.command.trim();
+        if command.is_empty() {
+            return responses::encode_error(id, "invalid_params", "forersi command is empty");
+        }
+        if let Some((ws_idx, pane_id)) = params
+            .focus_pane_id
+            .as_deref()
+            .and_then(|focus_pane_id| self.parse_pane_id(focus_pane_id))
+        {
+            let previous_tab = self.active_tab_focus_surface();
+            if self.state.focus_pane_in_workspace(ws_idx, pane_id) {
+                self.reset_active_tab_scroll_if_switched(previous_tab);
+                self.sync_focus_events();
+            }
+        }
+        self.emit_event(crate::api::types::EventEnvelope {
+            event: crate::api::types::EventKind::ForersiCommand,
+            data: crate::api::types::EventData::ForersiCommand {
+                command: command.to_owned(),
+                target: params.target,
+                session_dir: params.session_dir,
+            },
+        });
+        responses::encode_success(id, crate::api::types::ResponseResult::Ok {})
     }
 
     fn handle_notification_show(

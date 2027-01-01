@@ -140,78 +140,42 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     active_conds = _active_conditions(details)
     pulse = app.inner_experiment_pulse if is_root else None
     prenodes = tuple(active_prenode_activities(details))
-    skey = (
-        app.session_directory,
-        is_root,
-        app.language,
-        details.available_content_width(),
-        goal,
-        diag,
-        tuple(app.report_paths),
-        (app.pool_version, len(items)) if items is app.items else tuple(items),
-        tuple((k, b.value, b.source.exploration_id) for k, b in sorted(app.baselines.items())),
-        (
-            app.team_snapshot.oauth_pools,
-            tuple(
-                (m.workgroup, m.agent, m.account_profile, m.account_label)
-                for m in app.team_snapshot.members
+    head: list[RenderableType] = []
+    if diag is not None and (diag.kind == "fault" or diag.has_more_detail):
+        head.extend(render_overview_pause_card(details, diag))
+    if pending := [it.exploration_id for it in items if it.cleanup_pending and it.exploration_id]:
+        if head:
+            head.append(Text(""))
+        w = ProseText()
+        w.append(f"! {tr('Experiment cleanup unconfirmed')}  ", style=f"bold {COLOR_ROSE}")
+        w.append(
+            tr("Verify jobs stopped before reusing resources: {nodes}").format(
+                nodes=", ".join(f"#{e}" for e in pending)
             ),
-        ),
-        res,
-        pulse,
-        inner_sessions,
-        prenodes,
-        app.show_live_progress,
-        round(app.usage_summary.active_seconds or 0.0) // 60,
-        app.active_nodes_timing_signature(include_minutes=True),
-        tuple(
-            (k, v)
-            for k, v in sorted(details.section_states.items())
-            if not k.startswith("overview:benchmark")
-        ),
-    )
-    if details.overview_static_cache is not None and details.overview_static_cache[0] == skey:
-        head, tail = details.overview_static_cache[1], details.overview_static_cache[2]
-    else:
-        head: list[RenderableType] = []
-        if diag is not None and (diag.kind == "fault" or diag.has_more_detail):
-            head.extend(render_overview_pause_card(details, diag))
-        if pending := [
-            it.exploration_id for it in items if it.cleanup_pending and it.exploration_id
-        ]:
-            if head:
-                head.append(Text(""))
-            w = ProseText()
-            w.append(f"! {tr('Experiment cleanup unconfirmed')}  ", style=f"bold {COLOR_ROSE}")
-            w.append(
-                tr("Verify jobs stopped before reusing resources: {nodes}").format(
-                    nodes=", ".join(f"#{e}" for e in pending)
-                ),
-                style=COLOR_ROSE,
-            )
-            head.append(MaxWidthBlock(w, max_width=PROSE_MAX_WIDTH))
-        if goal:
-            if head:
-                head.append(Text(""))
-            head.extend(_render_goal_section(details, goal))
-        if has_res and res is not None and (rb := _render_host_section(details, res)):
-            if head:
-                head.append(Text(""))
-            head.extend(rb)
-        if pulse is not None:
-            if head:
-                head.append(Text(""))
-            head.extend(_render_inner_pulse(details, pulse))
-        if inner_sessions:
-            if head:
-                head.append(Text(""))
-            head.extend(_render_subworkflows(details, inner_sessions))
-        tail: list[RenderableType] = (
-            _render_explorations(details, items, prenodes)
-            if (items or prenodes)
-            else ([] if (goal or head) else [Text(app.empty_message(), style="dim")])
+            style=COLOR_ROSE,
         )
-        details.overview_static_cache = (skey, head, tail)
+        head.append(MaxWidthBlock(w, max_width=PROSE_MAX_WIDTH))
+    if goal:
+        if head:
+            head.append(Text(""))
+        head.extend(_render_goal_section(details, goal))
+    if has_res and res is not None and (rb := _render_host_section(details, res)):
+        if head:
+            head.append(Text(""))
+        head.extend(rb)
+    if pulse is not None:
+        if head:
+            head.append(Text(""))
+        head.extend(_render_inner_pulse(details, pulse))
+    if inner_sessions:
+        if head:
+            head.append(Text(""))
+        head.extend(_render_subworkflows(details, inner_sessions))
+    tail: list[RenderableType] = (
+        _render_explorations(details, items, prenodes)
+        if (items or prenodes)
+        else ([] if (goal or head) else [Text(app.empty_message(), style="dim")])
+    )
 
     parts: list[RenderableType] = list(head)
     if active_conds and (mb := _render_measurements(details, active_conds, items)):
@@ -896,24 +860,7 @@ def _render_measurements(
             Text.assemble("  ", build_measurement_color_legend(tr, max_width=sub_b), no_wrap=True)
         )
 
-    skey = (
-        app.session_directory,
-        getattr(app, "is_root_view", True),
-        app.language,
-        aw,
-        (app.pool_version, len(items)) if items is app.items else tuple(items),
-        tuple((k, b.value, b.source.exploration_id) for k, b in sorted(app.baselines.items())),
-        app.active_nodes_timing_signature(include_minutes=False),
-    )
-    if (
-        details.overview_benchmark_cache
-        and details.overview_benchmark_cache[0] == skey
-        and isinstance(details.overview_benchmark_cache[1], _BenchSkel)
-    ):
-        skel = details.overview_benchmark_cache[1]
-    else:
-        skel = _build_bench_skel(details, active_conds, items, zh)
-        details.overview_benchmark_cache = (skey, skel)
+    skel = _build_bench_skel(details, active_conds, items, zh)
 
     scales: dict[ComparisonKey, ChartScale | None] = {}
     for _, ser in active_conds:

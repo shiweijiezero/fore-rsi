@@ -113,6 +113,8 @@ mod tests {
             "pane.split",
             "pane.ensure",
             "pane.remove",
+            "pane.set_graphics_overlay",
+            "forersi.command",
             "pane.swap",
             "pane.move",
             "pane.zoom",
@@ -131,6 +133,8 @@ mod tests {
             "pane.release_agent",
             "pane.close",
             "popup.close",
+            "sidebar.model.set",
+            "sidebar.model.clear",
         ]
         .into_iter()
         .collect::<BTreeSet<_>>();

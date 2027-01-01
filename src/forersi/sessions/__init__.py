@@ -11,11 +11,11 @@ if TYPE_CHECKING:
         apply_session_budget_and_pause_overrides,
         extend_paused_session_budget,
         persist_session_budget_revision,
+        request_coordinator_rotation,
         resume_child_session,
         resume_root_session,
         sync_task_store_usage,
         terminate_root_session,
-        write_coordinator_rotate_request,
         write_operator_pause_state,
     )
     from forersi.sessions.host import resume_existing_workflow, run_new_workflow
@@ -44,6 +44,7 @@ LAZY_EXPORTS = {
     "open_session_index": "forersi.sessions.manager:open_session_index",
     "persist_session_budget_revision": "forersi.sessions.controls:persist_session_budget_revision",
     "read_session_bindings": "forersi.sessions.manager:read_session_bindings",
+    "request_coordinator_rotation": "forersi.sessions.controls:request_coordinator_rotation",
     "resolve_session_storage": "forersi.sessions.manager:resolve_session_storage",
     "resume_child_session": "forersi.sessions.controls:resume_child_session",
     "resume_existing_workflow": "forersi.sessions.host:resume_existing_workflow",
@@ -54,7 +55,6 @@ LAZY_EXPORTS = {
     "sync_task_store_usage": "forersi.sessions.controls:sync_task_store_usage",
     "terminate_root_session": "forersi.sessions.controls:terminate_root_session",
     "unbind_session_storage": "forersi.sessions.manager:unbind_session_storage",
-    "write_coordinator_rotate_request": "forersi.sessions.controls:write_coordinator_rotate_request",
     "write_operator_pause_state": "forersi.sessions.controls:write_operator_pause_state",
 }
 
@@ -69,6 +69,7 @@ __all__ = [
     "open_session_index",
     "persist_session_budget_revision",
     "read_session_bindings",
+    "request_coordinator_rotation",
     "resolve_session_storage",
     "resume_child_session",
     "resume_existing_workflow",
@@ -79,7 +80,6 @@ __all__ = [
     "sync_task_store_usage",
     "terminate_root_session",
     "unbind_session_storage",
-    "write_coordinator_rotate_request",
     "write_operator_pause_state",
 ]
 

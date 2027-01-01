@@ -751,20 +751,9 @@ def _merge_seat_generations(lanes: Sequence[ActivityLane]) -> list[ActivityLane]
 
 def _interval_union_seconds(spans: Sequence[ActivitySpan]) -> float:
     """Measure the exact 1D interval union length across possibly overlapping spans."""
-    intervals = sorted(
-        (s.start_seconds, s.end_seconds) for s in spans if s.end_seconds > s.start_seconds
-    )
-    if not intervals:
-        return 0.0
-    total = 0.0
-    cur_s, cur_e = intervals[0]
-    for s, e in intervals[1:]:
-        if s <= cur_e:
-            cur_e = max(cur_e, e)
-        else:
-            total += cur_e - cur_s
-            cur_s, cur_e = s, e
-    return total + (cur_e - cur_s)
+    from forersi.workflow_runtimes.monitoring.active_work import interval_union_seconds
+
+    return interval_union_seconds([(s.start_seconds, s.end_seconds) for s in spans])
 
 
 def _flatten_spans(spans: Sequence[ActivitySpan]) -> tuple[ActivitySpan, ...]:

@@ -11,16 +11,16 @@ import subprocess
 import time
 from collections.abc import Coroutine
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from weakref import WeakKeyDictionary
 
 from loguru import logger
 
-from forersi.utils.terminal import (
-    PANE_FOCUS_SUBSCRIPTIONS,
-    can_subscribe_terminal_events,
-    subscribe_terminal_events,
-    terminal_session_snapshot,
+from forersi.utils.terminal import terminal_session_snapshot
+from forersi.utils.terminal_focus import (
+    TerminalFocusEvent,
+    TerminalFocusSubscription,
+    get_terminal_focus_hub,
 )
 
 if TYPE_CHECKING:
@@ -34,6 +34,8 @@ __all__ = [
 
 MAX_CONCURRENT_RUNTIME_PROCESSES = 64
 MAX_CONCURRENT_HEADLESS_TURNS = 128
+
+type DormantBufferState = Literal["stub", "full"]
 
 
 class PaneActivationManager:
@@ -61,7 +63,7 @@ class PaneActivationManager:
         self.terminal_session_name = terminal_session_name
         self.runtimes_by_pane: dict[str, AgentRuntime] = {}
         self.viewed_pane_ids: set[str] = set()
-        self.dormant_text_loaded_by_pane: dict[str, bool] = {}
+        self.dormant_buffer_state_by_pane: dict[str, DormantBufferState | None] = {}
         self.attached_clients: int = 0
         self.turn_process_semaphore = asyncio.Semaphore(
             self.resolve_concurrency_limit(
@@ -75,7 +77,7 @@ class PaneActivationManager:
         )
         self.turn_permit_holders: set[AgentRuntime] = set()
         self.headless_permit_holders: set[AgentRuntime] = set()
-        self.listener_task: asyncio.Task[None] | None = None
+        self._focus_subscription: TerminalFocusSubscription | None = None
         self.background_tasks: set[asyncio.Task[None]] = set()
         self._snapshot_refresh_lock = asyncio.Lock()
         self._last_snapshot_refresh_at = 0.0
@@ -100,10 +102,16 @@ class PaneActivationManager:
             if owner is runtime and stale_pane_id != runtime.pane_id:
                 self.runtimes_by_pane.pop(stale_pane_id, None)
                 self.viewed_pane_ids.discard(stale_pane_id)
-                self.dormant_text_loaded_by_pane.pop(stale_pane_id, None)
+                self.dormant_buffer_state_by_pane.pop(stale_pane_id, None)
         self.runtimes_by_pane[runtime.pane_id] = runtime
-        if self.listener_task is None or self.listener_task.done():
-            self.listener_task = asyncio.create_task(self.watch_focus_events())
+        if self._focus_subscription is None or self._focus_subscription.closed:
+            hub = get_terminal_focus_hub(self.terminal_session_name)
+            self._focus_subscription = hub.subscribe(
+                self._on_focus_event,
+                coalesce=False,
+                emit_initial=True,
+                poll_on_unchanged=True,
+            )
 
     def unregister(self, runtime: AgentRuntime) -> None:
         """Remove `runtime` from focus tracking, release any turn permit, and stop idle listeners."""
@@ -112,10 +120,10 @@ class PaneActivationManager:
             if owner is runtime:
                 self.runtimes_by_pane.pop(pane_id, None)
                 self.viewed_pane_ids.discard(pane_id)
-                self.dormant_text_loaded_by_pane.pop(pane_id, None)
+                self.dormant_buffer_state_by_pane.pop(pane_id, None)
         if runtime.pane_id is not None:
             self.viewed_pane_ids.discard(runtime.pane_id)
-            self.dormant_text_loaded_by_pane.pop(runtime.pane_id, None)
+            self.dormant_buffer_state_by_pane.pop(runtime.pane_id, None)
         if (
             not self.runtimes_by_pane
             and not self.turn_permit_holders
@@ -126,16 +134,16 @@ class PaneActivationManager:
     def close(self) -> None:
         """Mark this manager closed and cancel its focus listener and pending background tasks."""
         self.closed = True
-        listener, self.listener_task = self.listener_task, None
-        if listener is not None and not listener.done():
-            listener.cancel()
+        sub, self._focus_subscription = self._focus_subscription, None
+        if sub is not None:
+            sub.close()
         for task in list(self.background_tasks):
             if not task.done():
                 task.cancel()
         self.background_tasks.clear()
         self.runtimes_by_pane.clear()
         self.viewed_pane_ids.clear()
-        self.dormant_text_loaded_by_pane.clear()
+        self.dormant_buffer_state_by_pane.clear()
 
     async def acquire_turn_permit(self, runtime: AgentRuntime) -> None:
         """Acquire one interactive PTY `turn_process_semaphore` slot held until the turn settles."""
@@ -169,16 +177,32 @@ class PaneActivationManager:
             return False
         return pane_id in self.viewed_pane_ids
 
-    def is_dormant_text_loaded(self, pane_id: str | None) -> bool:
-        """Return whether the terminal server still holds this dormant pane's text in its LRU cache."""
+    def dormant_buffer_state(self, pane_id: str | None) -> DormantBufferState | None:
+        """Return the terminal server's resident dormant buffer state (`"stub"`, `"full"`, or `None`)."""
         if pane_id is None:
-            return False
-        return self.dormant_text_loaded_by_pane.get(pane_id, True)
+            return None
+        return self.dormant_buffer_state_by_pane.get(pane_id)
 
-    def mark_dormant_text_loaded(self, pane_id: str | None) -> None:
-        """Record that a dormant pane's text was just pushed into the terminal server's LRU cache."""
-        if pane_id is not None:
-            self.dormant_text_loaded_by_pane[pane_id] = True
+    def has_dormant_buffer(self, pane_id: str | None) -> bool:
+        """Return whether the terminal server holds any dormant buffer (`"stub"` or `"full"`) for `pane_id`."""
+        return self.dormant_buffer_state(pane_id) in ("stub", "full")
+
+    def is_dormant_text_loaded(self, pane_id: str | None) -> bool:
+        """Return whether the terminal server holds this dormant pane's full transcript in its LRU cache."""
+        return self.dormant_buffer_state(pane_id) == "full"
+
+    def mark_dormant_buffer_state(
+        self,
+        pane_id: str | None,
+        state: DormantBufferState | None,
+    ) -> None:
+        """Record the dormant buffer state (`"stub"`, `"full"`, or `None`) just reconciled on the server."""
+        if pane_id is None:
+            return
+        if state is None:
+            self.dormant_buffer_state_by_pane.pop(pane_id, None)
+        else:
+            self.dormant_buffer_state_by_pane[pane_id] = state
 
     def notify_member_idle(self, runtime: AgentRuntime) -> None:
         """Schedule post-turn hibernation or LRU eviction once `runtime` enters an idle state."""
@@ -200,7 +224,12 @@ class PaneActivationManager:
             return
         targets = set(self.viewed_pane_ids - prior_viewed)
         for pane_id in self.viewed_pane_ids:
-            if not self.is_dormant_text_loaded(pane_id):
+            runtime = self.runtimes_by_pane.get(pane_id)
+            if (
+                runtime is not None
+                and not runtime.has_live_pane_process()
+                and not self.is_dormant_text_loaded(pane_id)
+            ):
                 targets.add(pane_id)
         if focused_pane_id and focused_pane_id in self.viewed_pane_ids:
             targets.add(focused_pane_id)
@@ -239,47 +268,37 @@ class PaneActivationManager:
                     self.viewed_pane_ids = set()
                 raw_panes = snapshot.get("panes")
                 if isinstance(raw_panes, list):
-                    next_loaded: dict[str, bool] = {}
+                    next_states: dict[str, DormantBufferState | None] = {}
                     for entry in raw_panes:
                         if not isinstance(entry, dict):
                             continue
                         pane_id = str(entry.get("pane_id") or "")
                         if pane_id and entry.get("dormant"):
-                            next_loaded[pane_id] = bool(entry.get("dormant_text_loaded", False))
-                    self.dormant_text_loaded_by_pane = next_loaded
+                            raw_state = entry.get("dormant_buffer_state")
+                            if raw_state in ("stub", "full"):
+                                next_states[pane_id] = raw_state
+                            elif "dormant_buffer_state" not in entry and entry.get(
+                                "dormant_text_loaded"
+                            ):
+                                next_states[pane_id] = "full"
+                            else:
+                                next_states[pane_id] = None
+                    self.dormant_buffer_state_by_pane = next_states
                 self._last_snapshot_refresh_at = time.monotonic()
 
-    async def watch_focus_events(self) -> None:
-        """Watch focus events via `herdr.sock` or cross-platform snapshot polling."""
-        await self.refresh_snapshot_views()
-        while not self.closed and self.runtimes_by_pane:
-            try:
-                if can_subscribe_terminal_events(self.terminal_session_name):
-                    async for envelope in subscribe_terminal_events(
-                        self.terminal_session_name,
-                        PANE_FOCUS_SUBSCRIPTIONS,
-                    ):
-                        if self.closed or not self.runtimes_by_pane:
-                            return
-                        event_type = envelope.get("event")
-                        data = envelope.get("data")
-                        pane_id = str(data.get("pane_id") or "") if isinstance(data, dict) else ""
-                        if event_type in ("pane_focused", "tab_focused", "workspace_focused"):
-                            await self.handle_focus_change(pane_id)
-                        elif event_type == "pane_closed" and pane_id:
-                            self.viewed_pane_ids.discard(pane_id)
-                else:
-                    await self.handle_focus_change()
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                logger.debug(
-                    "Pane focus listener for {} disconnected: {}",
-                    self.terminal_session_name,
-                    error,
-                )
-            if not self.closed and self.runtimes_by_pane:
-                await asyncio.sleep(1.0)
+    async def _on_focus_event(self, event: TerminalFocusEvent) -> None:
+        """Handle unified focus events from `TerminalFocusHub`."""
+        if self.closed or not self.runtimes_by_pane:
+            return
+        if event.event_type == "initial":
+            await self.refresh_snapshot_views()
+        elif event.event_type in ("pane_focused", "tab_focused", "workspace_focused"):
+            await self.handle_focus_change(event.pane_id)
+        elif event.event_type == "pane_closed" and event.pane_id:
+            self.viewed_pane_ids.discard(event.pane_id)
+            self.dormant_buffer_state_by_pane.pop(event.pane_id, None)
+        elif event.event_type in ("poll_changed", "poll_tick"):
+            await self.handle_focus_change()
 
     def schedule_task(self, coro: Coroutine[Any, Any, None]) -> None:
         """Schedule a background hibernation/activation coroutine with strong task retention."""
