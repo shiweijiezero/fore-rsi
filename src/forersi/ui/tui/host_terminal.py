@@ -249,6 +249,19 @@ def resolve_linux_gpu_terminal(
     return None
 
 
+def _env_value_case_insensitive(env: Mapping[str, str], key: str) -> str:
+    """Look up `key` case-insensitively in `env` (handles uppercased Windows `os.environ` copies)."""
+    if direct := env.get(key, "").strip():
+        return direct
+    if upper := env.get(key.upper(), "").strip():
+        return upper
+    target = key.lower()
+    for name, value in env.items():
+        if name.lower() == target and value.strip():
+            return value.strip()
+    return ""
+
+
 def resolve_windows_gpu_terminal(
     preference: str, *, environ: Mapping[str, str] | None = None, search_path: str | None = None
 ) -> tuple[str, Path, str] | None:
@@ -258,10 +271,10 @@ def resolve_windows_gpu_terminal(
         if found := shutil.which(b, path=search_path):
             return "wezterm", Path(found), "WezTerm"
     env = os.environ if environ is None else environ
-    lad = env.get("LOCALAPPDATA", "").strip()
+    lad = _env_value_case_insensitive(env, "LOCALAPPDATA")
     for root in (
-        env.get("ProgramFiles", ""),
-        env.get("ProgramW6432", ""),
+        _env_value_case_insensitive(env, "ProgramFiles"),
+        _env_value_case_insensitive(env, "ProgramW6432"),
         str(Path(lad) / "Programs") if lad else "",
     ):
         if root and (c := Path(root) / "WezTerm" / "wezterm-gui.exe").is_file():

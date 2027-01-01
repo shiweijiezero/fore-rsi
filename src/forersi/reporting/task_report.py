@@ -14,7 +14,6 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
 from forersi.agent_runtimes.usage.store import localize_role_noun
@@ -28,7 +27,12 @@ from forersi.agent_runtimes.usage.summary import (
 )
 from forersi.config import WorkflowConfig
 from forersi.utils.math_text import contains_cjk
-from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, replace_path, write_private_text
+from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
+    agent_accessible_temp_dir,
+    replace_path,
+    write_private_text,
+)
 from forersi.utils.prompt_renderer import render_prompt
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -156,9 +160,10 @@ def write_task_report(
     if groups:
         assets_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     with (
-        TemporaryDirectory(prefix=".task-report-", dir=assets_dir) if groups else nullcontext()
-    ) as tmp:
-        staging = Path(tmp) if tmp is not None else None
+        agent_accessible_temp_dir(prefix=".task-report-", dir=assets_dir)
+        if groups
+        else nullcontext()
+    ) as staging:
         comparisons, charts_ok = (
             _render_comparisons(
                 staging,

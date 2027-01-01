@@ -1169,11 +1169,37 @@ async def delegate_subagent(
     cwd = (
         Path(working_directory).expanduser().resolve()
         if working_directory
-        else caller.base_workflow.agent_working_directory
+        else caller.base_workflow.agent_working_directory.expanduser().resolve()
     )
     if not cwd.is_dir():
         raise ToolError(f"working_directory does not exist or is not a directory: {cwd}")
+    accessible_dirs = caller.agent_runtime.accessible_directories()
     session_root = caller.base_workflow.session_directory.resolve()
+    if working_directory:
+        allowed_roots = (
+            *accessible_dirs,
+            caller.base_workflow.agent_working_directory.expanduser().resolve(),
+        )
+        if not any(cwd.is_relative_to(root) for root in allowed_roots):
+            raise ToolError(
+                f"working_directory {cwd} is outside this role's accessible directories."
+            )
+    from forersi.workflow_runtimes.evaluation.report import (
+        PRIVILEGED_RESULT_ROLES,
+        _is_private_eval_path,
+        private_eval_directory_for_session,
+    )
+
+    private_eval_roots = (
+        private_eval_directory_for_session(session_root).resolve(),
+        (session_root / WorkflowConfig.RUNTIME_DIR_NAME / "private_eval").resolve(),
+    )
+    caller_role = str(getattr(caller, "role_name", "") or "").strip().lower()
+    if caller_role not in PRIVILEGED_RESULT_ROLES and (
+        any(cwd.is_relative_to(priv_root) for priv_root in private_eval_roots)
+        or _is_private_eval_path(str(cwd))
+    ):
+        raise ToolError(f"working_directory {cwd} targets a restricted private evaluation path.")
     scope_root = (
         cwd
         if (working_directory and cwd.is_relative_to(session_root))
@@ -1213,10 +1239,11 @@ async def delegate_subagent(
                 model=clean_model,
                 effort=effective_effort,
                 timeout_seconds=float(timeout_seconds),
-                extra_directories=caller.agent_runtime.accessible_directories(),
+                extra_directories=accessible_dirs,
                 skill_directories=caller.mounted_skill_directories(),
                 auto_compact_tokens=caller.agent_runtime.agent_config.auto_compact_tokens,
                 context_scope_root=scope_root,
+                read_only=not caller.writable,
             )
     except ToolError as error:
         if isinstance(error, EphemeralSubagentError) and error.partial_result is not None:

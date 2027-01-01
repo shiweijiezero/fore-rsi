@@ -68,7 +68,7 @@ _COLOR_OVERSIGHT = "#8b5cf6"
 _COLOR_INTERVENTION = "#ea580c"
 _COLOR_SUPERVISING = "#6366f1"
 
-_PREFERRED_CJK_FAMILIES: tuple[str, ...] = (
+_CJK_ONLY_FAMILIES: tuple[str, ...] = (
     "Noto Sans CJK SC",
     "PingFang SC",
     "Hiragino Sans GB",
@@ -82,9 +82,13 @@ _PREFERRED_CJK_FAMILIES: tuple[str, ...] = (
     "STHeiti",
     "Droid Sans Fallback",
     "Arial Unicode MS",
+)
+_PREFERRED_CJK_FAMILIES: tuple[str, ...] = (
+    *_CJK_ONLY_FAMILIES,
     "Helvetica Neue",
     "DejaVu Sans",
 )
+_WARNED_MISSING_CJK_FONT = False
 
 _CJK_FONT_GLOBS: tuple[str, ...] = (
     "*NotoSansCJK*",
@@ -98,10 +102,10 @@ _CJK_FONT_GLOBS: tuple[str, ...] = (
 )
 
 
-def _resolve_verified_cjk_fonts() -> list[str]:
+def _resolve_verified_cjk_fonts() -> tuple[list[str], bool]:
     """Discover and register real OS CJK font files with Matplotlib for zero tofu glyphs (#78)."""
     search_roots = (
-        Path.home() / ".cache_home" / "fonts",
+        Path.home() / ".cache" / "fonts",
         Path.home() / ".local" / "share" / "fonts",
         Path.home() / ".fonts",
         Path("/usr/share/fonts"),
@@ -127,7 +131,8 @@ def _resolve_verified_cjk_fonts() -> list[str]:
                                 registered_paths.add(resolved)
 
     available = {f.name for f in font_manager.fontManager.ttflist}
-    if not any(fam in available for fam in _PREFERRED_CJK_FAMILIES[:12]):
+    extra_cjk_families: list[str] = []
+    if not any(fam in available for fam in _CJK_ONLY_FAMILIES):
         # Fallback to fontconfig query on minimal Linux containers with custom font directories.
         with suppress(OSError, subprocess.SubprocessError):
             fc = subprocess.run(
@@ -145,15 +150,40 @@ def _resolve_verified_cjk_fonts() -> list[str]:
                     if fp.is_file() and fp.suffix.lower() in (".otf", ".ttf", ".ttc"):
                         with suppress(Exception):
                             font_manager.fontManager.addfont(str(fp))
+                            fam_name = font_manager.FontProperties(fname=str(fp)).get_name()
+                            if fam_name and fam_name not in extra_cjk_families:
+                                extra_cjk_families.append(fam_name)
                 available = {f.name for f in font_manager.fontManager.ttflist}
 
-    resolved = [name for name in _PREFERRED_CJK_FAMILIES if name in available]
-    return resolved if "DejaVu Sans" in resolved else [*resolved, "DejaVu Sans"]
+    has_cjk_font = bool(extra_cjk_families) or any(fam in available for fam in _CJK_ONLY_FAMILIES)
+    resolved = [
+        *extra_cjk_families,
+        *(
+            name
+            for name in _PREFERRED_CJK_FAMILIES
+            if name in available and name not in extra_cjk_families
+        ),
+    ]
+    families = resolved if "DejaVu Sans" in resolved else [*resolved, "DejaVu Sans"]
+    return families, has_cjk_font
 
 
-def render_worker_job(job: Mapping[str, Any]) -> None:
+def render_worker_job(job: Mapping[str, Any], *, has_cjk_font: bool = True) -> None:
     """Render one milestone or search chart job to PNG (+ optional SVG) atomically."""
-    is_zh = bool(job.get("is_zh", False))
+    global _WARNED_MISSING_CJK_FONT
+    requested_zh = bool(job.get("is_zh", False))
+    if requested_zh and not has_cjk_font:
+        if not _WARNED_MISSING_CJK_FONT:
+            _WARNED_MISSING_CJK_FONT = True
+            print(
+                "forersi: No CJK font found on this host; falling back to English chart labels "
+                "(install `fonts-noto-cjk` or `fonts-wqy-zenhei` to enable Chinese charts).",
+                file=sys.stderr,
+                flush=True,
+            )
+        is_zh = False
+    else:
+        is_zh = requested_zh
     dark = bool(job.get("dark_theme", False))
     pal = chart_palette(dark)
     dpi = int(job.get("dpi", 240))
@@ -167,7 +197,13 @@ def render_worker_job(job: Mapping[str, Any]) -> None:
     )
 
     fig, canvas, axis, lanes_axis = _create_figure(
-        job, pal, dpi=dpi, wide=wide, aspect=aspect, timeline=timeline if has_lanes else None
+        job,
+        pal,
+        dpi=dpi,
+        wide=wide,
+        aspect=aspect,
+        timeline=timeline if has_lanes else None,
+        is_zh=is_zh,
     )
     try:
         if job.get("kind") == "milestones":
@@ -182,11 +218,15 @@ def render_worker_job(job: Mapping[str, Any]) -> None:
 
         png_buf = io.BytesIO()
         canvas.print_png(png_buf)
-        write_private_bytes(png_path, png_buf.getvalue())
+        write_private_bytes(png_path, png_buf.getvalue(), dir_mode=AGENT_ACCESSIBLE_DIR_MODE)
         if output_svg := job.get("output_svg"):
             svg_buf = io.StringIO()
             fig.savefig(svg_buf, format="svg")
-            write_private_bytes(Path(str(output_svg)), svg_buf.getvalue().encode("utf-8"))
+            write_private_bytes(
+                Path(str(output_svg)),
+                svg_buf.getvalue().encode("utf-8"),
+                dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+            )
     finally:
         fig.clear()
 
@@ -199,8 +239,9 @@ def _create_figure(
     wide: bool,
     aspect: float | None,
     timeline: Mapping[str, Any] | None,
+    is_zh: bool | None = None,
 ) -> tuple[Figure, FigureCanvasAgg, Axes, Axes | None]:
-    is_zh = bool(job.get("is_zh", False))
+    is_zh = bool(job.get("is_zh", False)) if is_zh is None else is_zh
     metric = str(job.get("metric") or "")
     cond = str(job.get("condition") or "")
     if metric:
@@ -1022,7 +1063,7 @@ def _fmt_dur(seconds: float, *, is_zh: bool) -> str:
     return f"{fmt} 小时" if is_zh else f"{fmt}h"
 
 
-def _run_serve_loop() -> int:
+def _run_serve_loop(*, has_cjk_font: bool) -> int:
     """Serve sequential JSONL `{jobs: [...]}` batches over stdin/stdout with one-time font setup."""
     for raw_line in sys.stdin:
         stripped = raw_line.strip()
@@ -1034,7 +1075,7 @@ def _run_serve_loop() -> int:
             if isinstance(jobs, list):
                 for job in jobs:
                     if isinstance(job, Mapping):
-                        render_worker_job(job)
+                        render_worker_job(job, has_cjk_font=has_cjk_font)
             sys.stdout.write('{"ok":true}\n')
             sys.stdout.flush()
         except Exception as error:
@@ -1056,7 +1097,7 @@ def main() -> int:
         if not isinstance(raw_jobs, list) or not raw_jobs:
             return 0
         jobs = raw_jobs
-    families = _resolve_verified_cjk_fonts()
+    families, has_cjk_font = _resolve_verified_cjk_fonts()
     with (
         rc_context(
             {
@@ -1074,10 +1115,10 @@ def main() -> int:
             "ignore", message=r"Glyph .* missing from font", category=UserWarning
         )
         if serve_mode:
-            return _run_serve_loop()
+            return _run_serve_loop(has_cjk_font=has_cjk_font)
         for job in jobs:
             if isinstance(job, Mapping):
-                render_worker_job(job)
+                render_worker_job(job, has_cjk_font=has_cjk_font)
     return 0
 
 

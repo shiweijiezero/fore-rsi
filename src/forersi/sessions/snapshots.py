@@ -97,11 +97,14 @@ def snapshot_portable_session_assets(
         if source_task.is_file():
             try:
                 if not portable_task.is_file() or source_task.resolve() != portable_task.resolve():
-                    portable_task.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    portable_task.parent.mkdir(
+                        mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
+                    )
                     write_private_text(
                         portable_task,
                         source_task.read_text(encoding="utf-8"),
                         newline="\n",
+                        dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
                     )
                 _snapshot_builtin_task_data(source_task, portable_task.parent / "data")
             except OSError as error:

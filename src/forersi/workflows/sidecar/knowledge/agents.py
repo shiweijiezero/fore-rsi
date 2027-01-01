@@ -9,7 +9,6 @@ import asyncio
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 import time
 from collections.abc import Mapping, Sequence
@@ -26,6 +25,7 @@ from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
+    copy_tree_without_escaping_symlinks,
     prune_covered_directories,
     remove_directory_tree,
     write_private_text,
@@ -1345,11 +1345,11 @@ class KnowledgeWorkflowBase[
             if paired_overlay_dir is not None and paired_overlay_dir.is_dir():
                 if draft_overlay_dir.exists():
                     remove_directory_tree(draft_overlay_dir, ignore_errors=True)
-                shutil.copytree(
+                copy_tree_without_escaping_symlinks(
                     paired_overlay_dir,
                     draft_overlay_dir,
-                    symlinks=False,
                     ignore=_ignore_knowledge_noise,
+                    dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
                 )
             else:
                 if draft_overlay_dir.exists():
