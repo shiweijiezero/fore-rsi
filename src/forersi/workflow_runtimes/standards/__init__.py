@@ -27,8 +27,6 @@ PRINCIPLES_DIR = Path(__file__).resolve().parent
 
 type PrincipleTopic = Literal[
     "core",
-    "eval",
-    "oversight",
     "ui_copy",
     "code_style",
     "doc_style",

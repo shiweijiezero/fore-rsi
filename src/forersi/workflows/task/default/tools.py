@@ -279,11 +279,6 @@ class ExplorerAgent(BaseAgent):
             register_agent_tool(self.complete_reflection),
             register_agent_tool(self.set_parents),
             register_agent_tool(self.open_node),
-            *(
-                (register_agent_tool(self.submit_experiment),)
-                if workflow.has_team_experimenter()
-                else ()
-            ),
             register_agent_tool(self.submit_for_check),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)

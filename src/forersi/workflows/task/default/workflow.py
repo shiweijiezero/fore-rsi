@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.tools.tool_mcp import AgentTool
+from forersi.agent_runtimes.tools.tool_mcp import AgentTool, register_agent_tool
 from forersi.agent_runtimes.usage.store import (
     resolve_canonical_member_target,
 )
@@ -595,10 +595,18 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return task_handle
 
     def ensure_worker_pool_capacity(self) -> None:
-        """Align `ExplorerSlot` and `Experimenter` worker coroutines with current authorized capacities."""
+        """Align `ExplorerSlot` and `Experimenter` worker coroutines and live `Explorer` extra tools with quotas."""
         self.explorers.ensure_slot_capacity(self.authorized_explorer_slots())
         if self.experiments.ensure_worker_capacity(self.authorized_experimenter_slots()):
             self.save_checkpoint()
+        for slot in tuple(self.explorers.slots):
+            live_agent = slot.agent
+            if (
+                live_agent is not None
+                and not live_agent.agent_runtime.closed
+                and not live_agent.state.is_terminal
+            ):
+                live_agent.sync_extra_role_tools(self.extra_role_tools(live_agent))
 
     def should_stop_execution(self) -> bool:
         """Return `True` when shutdown, operator pause, or a terminal `TaskStop` has latched."""
@@ -1897,7 +1905,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Return workflow-injected extra MCP tools for `agent`."""
-        return super().extra_role_tools(agent)
+        extra = list(super().extra_role_tools(agent))
+        if isinstance(agent, ExplorerAgent) and self.has_team_experimenter():
+            extra.append(register_agent_tool(agent.submit_experiment))
+        return tuple(extra)
 
     def extra_subflow_workers(
         self,
