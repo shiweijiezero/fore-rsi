@@ -6,6 +6,7 @@
 import asyncio
 import sys
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import NoReturn
 
@@ -206,18 +207,36 @@ async def main(args: Sequence[str] | None = None) -> None:
                         config.pause_after_cost,
                         current_cost_usd=initial_cost,
                     )
-                    handed_off = maybe_handoff_to_gpu_terminal(
-                        inspected_target.session_name,
-                        handoff_args,
+                    written_pause_bytes = (
+                        prearmed_pause_path.read_bytes() if prearmed_pause_path.is_file() else None
                     )
-                    if not handed_off:
+
+                def _restore_prearmed_pause() -> None:
+                    with suppress(OSError):
+                        current_bytes = (
+                            prearmed_pause_path.read_bytes()
+                            if prearmed_pause_path.is_file()
+                            else None
+                        )
+                        if current_bytes != written_pause_bytes:
+                            return
                         if prior_pause_bytes is not None:
                             write_private_bytes(prearmed_pause_path, prior_pause_bytes)
                         else:
                             prearmed_pause_path.unlink(missing_ok=True)
+
+                try:
+                    handed_off = maybe_handoff_to_gpu_terminal(
+                        inspected_target.session_name,
+                        handoff_args,
+                    )
+                except BaseException:
+                    _restore_prearmed_pause()
+                    raise
                 if handed_off:
                     print(handed_off)
                     return
+                _restore_prearmed_pause()
             elif handed_off := maybe_handoff_to_gpu_terminal(
                 inspected_target.session_name,
                 handoff_args,

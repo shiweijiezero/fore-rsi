@@ -21,6 +21,7 @@ from loguru import logger
 from forersi.config import Config, session_index_path
 from forersi.sessions.location import (
     cleanup_session_agent_working_directories,
+    find_live_foreign_host_heartbeat_in_tree,
     is_relocated_session_directory,
     is_valid_terminal_session_name,
 )
@@ -206,6 +207,21 @@ async def delete_session(name: str, output_dir: Path, *, honor_binding: bool = T
     has_binding = (honor_binding and bound_dir is not None) or matches_binding
     if not (has_session_record or has_binding or session is not None):
         raise ValueError(f"Session {name!r} was not found.")
+    if (
+        foreign := await asyncio.to_thread(find_live_foreign_host_heartbeat_in_tree, session_dir)
+    ) is not None:
+        live_dir, host, pid = foreign
+        if live_dir == session_dir.resolve():
+            raise RuntimeError(
+                f"Session {name!r} is actively running on host {host!r} "
+                f"(pid={pid}); stop it on {host!r} or via "
+                f"`forersi stop --ssh {host} --session {name}` before deleting."
+            )
+        raise RuntimeError(
+            f"Subworkflow {live_dir.name!r} in session {name!r} is actively running on "
+            f"host {host!r} (pid={pid}); stop it on {host!r} or via "
+            f"`forersi stop --ssh {host} --session {name}` before deleting."
+        )
     await stop_workflow_and_terminal(name, output_dir, session, best_effort=True)
     if session is not None:
         await run_terminal(["session", "delete", "--", name], capture_output=True)

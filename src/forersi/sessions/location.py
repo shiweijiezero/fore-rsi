@@ -47,6 +47,7 @@ __all__ = [
     "discover_managed_inner_session_dirs",
     "ensure_isolated_session_cwd",
     "ensure_saved_session_agent_working_directory",
+    "find_live_foreign_host_heartbeat_in_tree",
     "is_directory_usable_for_cache",
     "is_foreign_os_path",
     "is_inside",
@@ -151,6 +152,39 @@ def clear_host_heartbeat(
         hb_path.unlink(missing_ok=True)
 
 
+def _read_live_foreign_host_heartbeat_at(
+    root: Path,
+    *,
+    local_host: str,
+    now: float,
+    ttl_seconds: float,
+) -> tuple[str, int] | None:
+    hb_path = root / WorkflowConfig.RUNTIME_DIR_NAME / HOST_HEARTBEAT_NAME
+    parsed = read_json_object(hb_path)
+    if parsed is None:
+        return None
+    remote_host = parsed.get("host")
+    remote_path = parsed.get("path")
+    remote_pid = parsed.get("pid")
+    if (
+        not isinstance(remote_host, str)
+        or not remote_host
+        or remote_host == local_host
+        or not isinstance(remote_path, str)
+        or remote_path != str(root)
+        or not isinstance(remote_pid, int)
+    ):
+        return None
+    hb_at = parsed.get("heartbeat_at")
+    if isinstance(hb_at, (int, float)) and not isinstance(hb_at, bool):
+        fresh = abs(now - float(hb_at)) <= ttl_seconds
+    else:
+        fresh = False
+        with suppress(OSError):
+            fresh = abs(now - hb_path.stat().st_mtime) <= ttl_seconds
+    return (remote_host, remote_pid) if fresh else None
+
+
 def live_foreign_host_heartbeat(
     session_directory: Path,
     *,
@@ -163,31 +197,35 @@ def live_foreign_host_heartbeat(
     local_host = current_host_name()
     now = time.time()
     for root in roots:
-        hb_path = root / WorkflowConfig.RUNTIME_DIR_NAME / HOST_HEARTBEAT_NAME
-        parsed = read_json_object(hb_path)
-        if parsed is None:
-            continue
-        remote_host = parsed.get("host")
-        remote_path = parsed.get("path")
-        remote_pid = parsed.get("pid")
         if (
-            not isinstance(remote_host, str)
-            or not remote_host
-            or remote_host == local_host
-            or not isinstance(remote_path, str)
-            or remote_path != str(root)
-            or not isinstance(remote_pid, int)
-        ):
-            continue
-        hb_at = parsed.get("heartbeat_at")
-        if isinstance(hb_at, (int, float)) and not isinstance(hb_at, bool):
-            fresh = abs(now - float(hb_at)) <= ttl_seconds
-        else:
-            fresh = False
-            with suppress(OSError):
-                fresh = abs(now - hb_path.stat().st_mtime) <= ttl_seconds
-        if fresh:
-            return (remote_host, remote_pid)
+            found := _read_live_foreign_host_heartbeat_at(
+                root, local_host=local_host, now=now, ttl_seconds=ttl_seconds
+            )
+        ) is not None:
+            return found
+    return None
+
+
+def find_live_foreign_host_heartbeat_in_tree(
+    session_directory: Path,
+    *,
+    ttl_seconds: float = HOST_HEARTBEAT_TTL_SECONDS,
+) -> tuple[Path, str, int] | None:
+    """Return `(live_dir, host, pid)` if `session_directory` or any nested `subworkflows/*` runs on another host."""
+    resolved_root = safe_expanduser(session_directory).resolve()
+    if (
+        root_foreign := live_foreign_host_heartbeat(resolved_root, ttl_seconds=ttl_seconds)
+    ) is not None:
+        return (resolved_root, root_foreign[0], root_foreign[1])
+    local_host = current_host_name()
+    now = time.time()
+    for node_dir in _iter_session_and_subworkflow_dirs(resolved_root)[1:]:
+        if (
+            sub_foreign := _read_live_foreign_host_heartbeat_at(
+                node_dir, local_host=local_host, now=now, ttl_seconds=ttl_seconds
+            )
+        ) is not None:
+            return (node_dir, sub_foreign[0], sub_foreign[1])
     return None
 
 

@@ -166,6 +166,7 @@ async def run_new_workflow(
             session_dir_existed and session_dir.is_dir() and not any(session_dir.iterdir())
         )
         runtime_dir_existed = WorkflowRunner.runtime_directory(session_dir).exists()
+        harnesses_dir_existed = WorkflowRunner.harnesses_directory(session_dir).exists()
         try:
             if config.workflow.account_pools:
                 from forersi.agent_runtimes.account_profiles import (
@@ -208,16 +209,6 @@ async def run_new_workflow(
                     )
             else:
                 await _start_terminal_server_shielded(terminal)
-            if config.workflow.account_profiles:
-                from forersi.agent_runtimes.account_profiles import (
-                    apply_cli_session_account_profiles,
-                )
-
-                apply_cli_session_account_profiles(
-                    session_dir,
-                    config.workflow.account_profiles,
-                    default_harness=config.workflow.harness_or_default,
-                )
             bound = bind_session_storage(name, config.output_dir)
             workspace_id = await terminal.prepare()
             if config.pause_after_cost is not None:
@@ -250,6 +241,7 @@ async def run_new_workflow(
                     session_dir_existed=session_dir_existed,
                     session_dir_was_empty=session_dir_was_empty,
                     runtime_dir_existed=runtime_dir_existed,
+                    harnesses_dir_existed=harnesses_dir_existed,
                 )
 
 
@@ -1105,12 +1097,13 @@ def _cleanup_failed_new_session_dir(
     session_dir_existed: bool,
     session_dir_was_empty: bool,
     runtime_dir_existed: bool,
+    harnesses_dir_existed: bool,
 ) -> None:
     """Remove freshly created harness/runtime startup residue when a new launch fails before `workflow.json`."""
     if not session_dir.is_dir():
         return
     harnesses_dir = WorkflowRunner.harnesses_directory(session_dir)
-    if harnesses_dir.exists():
+    if not harnesses_dir_existed and harnesses_dir.exists():
         remove_directory_tree(harnesses_dir, ignore_errors=True)
     runtime_dir = WorkflowRunner.runtime_directory(session_dir)
     if not runtime_dir_existed and runtime_dir.exists():
@@ -1124,9 +1117,6 @@ def _cleanup_failed_new_session_dir(
                     remove_directory_tree(entry, ignore_errors=True)
                 else:
                     entry.unlink(missing_ok=True)
-    elif not runtime_dir_existed and runtime_dir.is_dir():
-        with suppress(OSError):
-            runtime_dir.rmdir()
 
 
 async def _rollback_failed_launch(
@@ -1139,6 +1129,7 @@ async def _rollback_failed_launch(
     session_dir_existed: bool = True,
     session_dir_was_empty: bool = False,
     runtime_dir_existed: bool = True,
+    harnesses_dir_existed: bool = True,
 ) -> None:
     try:
         current = await find_terminal_session(name)
@@ -1160,6 +1151,7 @@ async def _rollback_failed_launch(
                 session_dir_existed=session_dir_existed,
                 session_dir_was_empty=session_dir_was_empty,
                 runtime_dir_existed=runtime_dir_existed,
+                harnesses_dir_existed=harnesses_dir_existed,
             )
     except (OSError, subprocess.CalledProcessError):
         logger.exception("Could not stop terminal after startup failed for {}", name)

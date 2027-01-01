@@ -29,6 +29,7 @@ from forersi.config import (
 from forersi.sessions.location import (
     cleanup_session_agent_working_directories,
     clear_host_heartbeat,
+    find_live_foreign_host_heartbeat_in_tree,
     is_directory_usable_for_cache,
     is_foreign_os_path,
     is_inside,
@@ -1748,27 +1749,20 @@ class WorkflowRunner:
                 --> prune stale git worktree entries in `<cache_dir>/repos/` (preserving shared caches)
         """
         session_dir = WorkflowRunner.session_directory(output_dir, session_name)
-        if (foreign := live_foreign_host_heartbeat(session_dir)) is not None:
+        if (foreign := find_live_foreign_host_heartbeat_in_tree(session_dir)) is not None:
+            live_dir, host, pid = foreign
+            if live_dir == session_dir.resolve():
+                raise RuntimeError(
+                    f"Session {session_name!r} is actively running on host {host!r} "
+                    f"(pid={pid}); stop it on {host!r} or via "
+                    f"`forersi stop --ssh {host} --session {session_name}` before deleting."
+                )
             raise RuntimeError(
-                f"Session {session_name!r} is actively running on host {foreign[0]!r} "
-                f"(pid={foreign[1]}); stop it on {foreign[0]!r} or via "
-                f"`forersi stop --ssh {foreign[0]} --session {session_name}` before deleting."
+                f"Subworkflow {live_dir.name!r} in session {session_name!r} is "
+                f"actively running on host {host!r} (pid={pid}); "
+                f"stop it on {host!r} or via "
+                f"`forersi stop --ssh {host} --session {session_name}` before deleting."
             )
-        sub_root = session_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-        if sub_root.is_dir():
-            with suppress(OSError):
-                for sub_entry in sorted(sub_root.iterdir()):
-                    if (
-                        sub_entry.is_dir()
-                        and not sub_entry.is_symlink()
-                        and (sub_foreign := live_foreign_host_heartbeat(sub_entry)) is not None
-                    ):
-                        raise RuntimeError(
-                            f"Subworkflow {sub_entry.name!r} in session {session_name!r} is "
-                            f"actively running on host {sub_foreign[0]!r} (pid={sub_foreign[1]}); "
-                            f"stop it on {sub_foreign[0]!r} or via "
-                            f"`forersi stop --ssh {sub_foreign[0]} --session {session_name}` before deleting."
-                        )
         await WorkflowRunner.stop_workflow_session(session_name, output_dir, best_effort=True)
         record_path = WorkflowRunner.session_record_path(output_dir, session_name)
         # Break import cycle with agent_runtimes, exploration_pool, and workspaces.
