@@ -118,9 +118,16 @@ class StateGraph[StateT: StrEnum]:
         reset_origins: frozenset[StateT],
     ) -> None:
         """Validate graph completeness, referential integrity, and clean reset origins."""
-        table: dict[StateT, StepSpec[StateT]] = (
-            dict(specs) if isinstance(specs, Mapping) else {spec.state: spec for spec in specs}
-        )
+        if isinstance(specs, Mapping):
+            table: dict[StateT, StepSpec[StateT]] = dict(specs)
+        else:
+            table = {}
+            for spec in specs:
+                if spec.state in table:
+                    raise ValueError(
+                        f"StateGraph {name!r} declares duplicate state {spec.state!r}."
+                    )
+                table[spec.state] = spec
         if not table:
             raise ValueError(f"StateGraph {name!r} cannot be empty.")
         for state_key, spec in table.items():
@@ -176,11 +183,26 @@ class StateGraph[StateT: StrEnum]:
         return TransitionRecord(previous_state=current, next_state=target, trigger=trigger)
 
 
+_DISCOVERY_SKIPPED_DIRS: frozenset[str] = frozenset(
+    {
+        "__pycache__",
+        ".git",
+        "knowledge",
+        "prompts",
+        "templates",
+        "tests",
+        "tmp",
+        "vendor",
+    }
+)
+
+
 def discover_workflow_state_graphs(
     workflow_cls: type[object],
     package_dir: Path | None,
     *,
     workflow_obj: object | None = None,
+    import_errors: list[str] | None = None,
 ) -> tuple[StateGraph[Any], ...]:
     """Discover all `StateGraph` instances declared across `workflow_cls` and opt-in resident `Coordinator`."""
     modules = []
@@ -208,17 +230,36 @@ def discover_workflow_state_graphs(
         and raw_packages
         and hasattr(sys.modules.get(raw_packages[0]), "__path__")
     ):
-        for py_file in sorted(package_dir.glob("*.py")):
-            if py_file.stem != "__init__":
-                module_name = f"{raw_packages[0]}.{py_file.stem}"
-                try:
-                    importlib.import_module(module_name)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to import workflow module {} during StateGraph discovery: {}",
-                        module_name,
-                        exc,
-                    )
+        resolved_pkg_dir = package_dir.expanduser().resolve()
+        for py_file in sorted(resolved_pkg_dir.rglob("*.py")):
+            if py_file.is_symlink():
+                continue
+            rel_parts = py_file.relative_to(resolved_pkg_dir).parts
+            if any(part in _DISCOVERY_SKIPPED_DIRS or part.startswith(".") for part in rel_parts):
+                continue
+            if py_file.name == "__init__.py":
+                if py_file.parent == resolved_pkg_dir:
+                    continue
+                mod_parts = rel_parts[:-1]
+            else:
+                mod_parts = (*rel_parts[:-1], py_file.stem)
+            if not mod_parts or not all(part.isidentifier() for part in mod_parts):
+                continue
+            module_name = f"{raw_packages[0]}.{'.'.join(mod_parts)}"
+            try:
+                importlib.import_module(module_name)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to import workflow module {} during StateGraph discovery: {}",
+                    module_name,
+                    exc,
+                )
+                if import_errors is not None:
+                    import_errors.append(f"Failed to import workflow module `{module_name}`: {exc}")
+                else:
+                    raise ImportError(
+                        f"Failed to import workflow module {module_name!r} during StateGraph discovery: {exc}"
+                    ) from exc
 
     found_by_id: dict[int, StateGraph[Any]] = {}
     ancestor_pkgs = frozenset(

@@ -75,7 +75,10 @@ async def test_headless_work_progress_app_graphs_and_live_light_theme(
         rendered_dag = exploration_graph.canvas_surface.render().plain
         assert "#0" in rendered_dag
         assert "#1" in rendered_dag
-        assert team_graph.canvas_height >= 0
+
+        await pilot.click("#team-graph-tab")
+        await pilot.pause()
+        assert team_graph.canvas_height > 0
 
         await app._handle_terminal_event(
             {

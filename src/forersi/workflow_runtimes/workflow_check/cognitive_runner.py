@@ -205,11 +205,12 @@ async def run_workflow_cognitive_check(
             f"Workflow check timed out after {timeout_seconds:g}s on `{resolved_harness}`."
         )
 
-    output_text = (
-        f"Stopped by budget cap (${cost_usd:.4f})."
-        if budget_stopped
-        else (ephemeral_result.output or "").strip()
-    )
+    raw_output = (ephemeral_result.output or "").strip()
+    if budget_stopped:
+        budget_note = f"Stopped by budget cap (${cost_usd:.4f})."
+        output_text = f"{raw_output}\n\n{budget_note}" if raw_output else budget_note
+    else:
+        output_text = raw_output
     total_input_tokens = (
         ephemeral_result.input_tokens
         + ephemeral_result.cache_read_tokens

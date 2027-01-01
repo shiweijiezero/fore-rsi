@@ -12,6 +12,7 @@ import inspect
 import json
 import sys
 import tempfile
+import threading
 import types
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -58,6 +59,7 @@ def verify_workflow_contracts(
     canonical_spec = loader.canonicalize_workflow_spec(str(workflow_spec).strip())
     prior_no_bytecode = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
+    workflow_cls: type[BaseWorkflow] | None = None
     try:
         workflow_cls = loader.load_workflow_class(canonical_spec)
         with tempfile.TemporaryDirectory(prefix="frsi-wf-check-") as temp_root:
@@ -71,6 +73,8 @@ def verify_workflow_contracts(
                 reference_workflow_specs=reference_workflow_specs,
             )
     finally:
+        if workflow_cls is not None:
+            loader.evict_dynamic_workflow_package(workflow_cls, force=True)
         sys.dont_write_bytecode = prior_no_bytecode
 
 
@@ -199,7 +203,7 @@ def verify_state_graph(
                 queue.extend(nxt for nxt in neighbors(current) if nxt not in visited)
         return visited
 
-    entry_seeds = origins | {next(iter(graph.specs))}
+    entry_seeds = {next(iter(graph.specs))}
     reached = _walk(entry_seeds, lambda state: graph.specs[state].allowed_next)
     if unreachable := states - reached:
         issues.append(f"{tag} Unreachable state(s): {sorted(map(str, unreachable))}")
@@ -416,6 +420,24 @@ def _resolve_coupled_inner_package_dir(
     return None
 
 
+def _close_workflow_sync(workflow_obj: BaseWorkflow) -> None:
+    """Synchronously close a static-check `BaseWorkflow` before tearing down its temp directory."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        with suppress(Exception):
+            asyncio.run(workflow_obj.close_workflow())
+        return
+
+    def _run_close() -> None:
+        with suppress(Exception):
+            asyncio.run(workflow_obj.close_workflow())
+
+    thread = threading.Thread(target=_run_close, daemon=True)
+    thread.start()
+    thread.join(timeout=5.0)
+
+
 def _verify_loaded_workflow(
     workflow_cls: type[BaseWorkflow],
     workflow_spec: str,
@@ -479,178 +501,197 @@ def _verify_loaded_workflow(
         )
         violations.extend(f"[{workflow_name}::hygiene] {item}" for item in hygiene.violations)
 
-    reference_names: tuple[str, ...] = ()
-    if getattr(workflow_cls, "requires_reference", False):
-        synthetic_runtime = outputs_dir / "synthetic-ref" / "runtime"
-        synthetic_runtime.mkdir(parents=True, exist_ok=True)
-        (synthetic_runtime / "workflow.json").write_text(
-            '{"session_name":"synthetic-ref","workflow_name":"task-default","state":"stopped"}\n',
-            encoding="utf-8",
-        )
-        reference_names = ("synthetic-ref",)
-
-    workflow_config = WorkflowConfig(
-        workflow_name=workflow_name,
-        task=effective_task,
-        references=reference_names,
-        skills=tuple(skills),
-        knowledge=tuple(knowledge),
-    )
-    workflow_obj = WorkflowRunner(
-        workflow_cls,
-        workflow_config,
-        f"check-{workflow_name}",
-        outputs_dir,
-        cache_dir=cache_dir,
-    ).workflow
-
-    role_schemas: dict[str, dict[str, dict[str, Any]]] = {}
-    probe_agent_config = AgentConfig()
-    for role_name, role_cls in workflow_obj.agent_roles.items():
-        lead_workgroup = (
-            getattr(workflow_obj, "lead_workgroup_name", None)
-            if getattr(workflow_obj, "lead_role_cls", None) is role_cls
-            else None
-        )
-        if role_name == "Coordinator":
-            workgroup = workflow_obj.workgroups.global_workgroup
-        elif lead_workgroup:
-            workgroup = workflow_obj.workgroups.ensure(str(lead_workgroup))
-        else:
-            workgroup_name = "knowledge" if role_name == "Knowledge" else f"{role_name.lower()}s"
-            workgroup = workflow_obj.workgroups.ensure(workgroup_name)
+    workflow_obj: BaseWorkflow | None = None
+    for reference_names in ((), ("synthetic-ref",)):
+        if reference_names:
+            synthetic_runtime = outputs_dir / "synthetic-ref" / "runtime"
+            synthetic_runtime.mkdir(parents=True, exist_ok=True)
+            (synthetic_runtime / "workflow.json").write_text(
+                '{"session_name":"synthetic-ref","workflow_name":"task-default","state":"stopped"}\n',
+                encoding="utf-8",
+            )
         try:
-            agent_instance = role_cls(
-                f"{role_name.lower()}-1",
-                workgroup,
-                probe_agent_config,
-                workflow=workflow_obj,
+            workflow_config = WorkflowConfig(
+                workflow_name=workflow_name,
+                task=effective_task,
+                references=reference_names,
+                skills=tuple(skills),
+                knowledge=tuple(knowledge),
             )
-        except Exception as error:
-            violations.append(
-                f"[{workflow_name}::{role_name}] Failed to instantiate `{role_cls.__name__}`: {error}"
+            workflow_obj = WorkflowRunner(
+                workflow_cls,
+                workflow_config,
+                f"check-{workflow_name}",
+                outputs_dir,
+                cache_dir=cache_dir,
+            ).workflow
+            break
+        except ValueError as error:
+            if reference_names or "--reference" not in str(error):
+                raise
+    assert workflow_obj is not None
+    try:
+        role_schemas: dict[str, dict[str, dict[str, Any]]] = {}
+        probe_agent_config = AgentConfig()
+        for role_name, role_cls in workflow_obj.agent_roles.items():
+            lead_workgroup = (
+                getattr(workflow_obj, "lead_workgroup_name", None)
+                if getattr(workflow_obj, "lead_role_cls", None) is role_cls
+                else None
             )
-            continue
-        schemas, issues = extract_and_lint_mcp_schemas(workflow_name, role_name, agent_instance)
-        violations.extend(issues)
-        role_schemas[role_name] = schemas
+            if role_name == "Coordinator":
+                workgroup = workflow_obj.workgroups.global_workgroup
+            elif lead_workgroup:
+                workgroup = workflow_obj.workgroups.ensure(str(lead_workgroup))
+            else:
+                workgroup_name = (
+                    "knowledge" if role_name == "Knowledge" else f"{role_name.lower()}s"
+                )
+                workgroup = workflow_obj.workgroups.ensure(workgroup_name)
+            try:
+                agent_instance = role_cls(
+                    f"{role_name.lower()}-1",
+                    workgroup,
+                    probe_agent_config,
+                    workflow=workflow_obj,
+                )
+            except Exception as error:
+                violations.append(
+                    f"[{workflow_name}::{role_name}] Failed to instantiate `{role_cls.__name__}`: {error}"
+                )
+                continue
+            schemas, issues = extract_and_lint_mcp_schemas(workflow_name, role_name, agent_instance)
+            violations.extend(issues)
+            role_schemas[role_name] = schemas
 
-    active_prompts_fn = getattr(workflow_obj, "active_prompts_dirs", None)
-    raw_prompt_dirs = (
-        active_prompts_fn() if callable(active_prompts_fn) else workflow_obj.prompts_dirs
-    )
-    prompts_dirs = tuple(
-        dict.fromkeys(Path(path).resolve() for path in raw_prompt_dirs if Path(path).is_dir())
-    )
-    prompt_env = build_prompt_environment(prompts_dirs) if prompts_dirs else None
-    uses_resident_coordinator = bool(
-        getattr(workflow_cls, "uses_resident_coordinator", False)
-        and getattr(workflow_obj, "attached_parent", None) is None
-    )
-
-    state_graphs: list[StateGraphSummary] = []
-    for graph in discover_workflow_state_graphs(
-        workflow_cls, package_dir, workflow_obj=workflow_obj
-    ):
-        role_suffix = graph.name.rpartition("/")[2].strip().lower()
-        graph_exits = {tool for spec in graph.specs.values() for tool in spec.exit_tools}
-        matched_role, matched_tools = next(
-            (
-                (name, set(tools))
-                for name, tools in role_schemas.items()
-                if name.lower() == role_suffix
-            ),
-            ("Team", None),
+        active_prompts_fn = getattr(workflow_obj, "active_prompts_dirs", None)
+        raw_prompt_dirs = (
+            active_prompts_fn() if callable(active_prompts_fn) else workflow_obj.prompts_dirs
         )
-        if matched_tools is None:
+        prompts_dirs = tuple(
+            dict.fromkeys(Path(path).resolve() for path in raw_prompt_dirs if Path(path).is_dir())
+        )
+        prompt_env = build_prompt_environment(prompts_dirs) if prompts_dirs else None
+        uses_resident_coordinator = bool(
+            getattr(workflow_cls, "uses_resident_coordinator", False)
+            and getattr(workflow_obj, "attached_parent", None) is None
+        )
+
+        state_graphs: list[StateGraphSummary] = []
+        discovery_errors: list[str] = []
+        for graph in discover_workflow_state_graphs(
+            workflow_cls,
+            package_dir,
+            workflow_obj=workflow_obj,
+            import_errors=discovery_errors,
+        ):
+            role_suffix = graph.name.rpartition("/")[2].strip().lower()
+            graph_exits = {tool for spec in graph.specs.values() for tool in spec.exit_tools}
             matched_role, matched_tools = next(
                 (
                     (name, set(tools))
                     for name, tools in role_schemas.items()
-                    if name != "Coordinator" and graph_exits and graph_exits.issubset(tools)
+                    if name.lower() == role_suffix
                 ),
                 ("Team", None),
             )
-        if (
-            matched_role == "Coordinator" or graph.name.lower().startswith("coordinator/")
-        ) and not uses_resident_coordinator:
-            continue
-        if matched_tools is not None:
-            violations.extend(verify_state_graph(graph, matched_tools, prompt_env=prompt_env))
-        else:
-            non_coord_tools = {
-                tool
-                for role_name, tools in role_schemas.items()
-                if role_name != "Coordinator"
-                for tool in tools
-            }
-            graph_issues = verify_state_graph(
-                graph,
-                non_coord_tools,
-                prompt_env=prompt_env,
-            )
-            violations.extend(graph_issues)
-            if graph_exits and not any("unregistered exit_tools" in msg for msg in graph_issues):
-                violations.append(
-                    f"[{graph.name}] StateGraph could not be matched to any single non-Coordinator role "
-                    f"(exit_tools={sorted(graph_exits)})."
+            if matched_tools is None:
+                matched_role, matched_tools = next(
+                    (
+                        (name, set(tools))
+                        for name, tools in role_schemas.items()
+                        if name != "Coordinator" and graph_exits and graph_exits.issubset(tools)
+                    ),
+                    ("Team", None),
                 )
-        steps = tuple(
-            (
-                str(state),
-                spec.template or "",
-                tuple(sorted(spec.exit_tools)),
-                tuple(map(str, spec.allowed_next)),
+            if (
+                matched_role == "Coordinator" or graph.name.lower().startswith("coordinator/")
+            ) and not uses_resident_coordinator:
+                continue
+            if matched_tools is not None:
+                violations.extend(verify_state_graph(graph, matched_tools, prompt_env=prompt_env))
+            else:
+                non_coord_tools = {
+                    tool
+                    for role_name, tools in role_schemas.items()
+                    if role_name != "Coordinator"
+                    for tool in tools
+                }
+                graph_issues = verify_state_graph(
+                    graph,
+                    non_coord_tools,
+                    prompt_env=prompt_env,
+                    check_orphan_submits=False,
+                )
+                violations.extend(graph_issues)
+                if graph_exits and not any(
+                    "unregistered exit_tools" in msg for msg in graph_issues
+                ):
+                    violations.append(
+                        f"[{graph.name}] StateGraph could not be matched to any single non-Coordinator role "
+                        f"(exit_tools={sorted(graph_exits)})."
+                    )
+            steps = tuple(
+                (
+                    str(state),
+                    spec.template or "",
+                    tuple(sorted(spec.exit_tools)),
+                    tuple(map(str, spec.allowed_next)),
+                )
+                for state, spec in graph.specs.items()
             )
-            for state, spec in graph.specs.items()
-        )
-        state_graphs.append(
-            StateGraphSummary(
-                graph_name=graph.name,
-                role_name=matched_role,
-                reset_origins=tuple(map(str, graph.reset_origins)),
-                steps=steps,
+            state_graphs.append(
+                StateGraphSummary(
+                    graph_name=graph.name,
+                    role_name=matched_role,
+                    reset_origins=tuple(map(str, graph.reset_origins)),
+                    steps=steps,
+                )
             )
+        violations.extend(f"[{workflow_name}::state_graph] {err}" for err in discovery_errors)
+
+        templates_checked, template_violations = verify_workflow_templates(
+            workflow_name, prompts_dirs
         )
+        violations.extend(template_violations)
 
-    templates_checked, template_violations = verify_workflow_templates(workflow_name, prompts_dirs)
-    violations.extend(template_violations)
+        source_dirs: list[Path] = (
+            [package_dir.resolve()] if (package_dir and package_dir.is_dir()) else []
+        )
+        for base_cls in inspect.getmro(type(workflow_obj)):
+            if base_cls not in (object, BaseWorkflow) and getattr(
+                base_cls, "__module__", ""
+            ).startswith("forersi.workflows."):
+                with suppress(OSError, TypeError):
+                    if (source_file := inspect.getsourcefile(base_cls)) and Path(
+                        source_file
+                    ).resolve().parent.is_dir():
+                        source_dirs.append(Path(source_file).resolve().parent)
+        for companion_role in sorted(map(str, getattr(workflow_obj, "companion_role_names", ()))):
+            sidecar_name = loader.companion_sidecar_workflow_name(companion_role)
+            if sidecar_name and sidecar_name in builtins:
+                source_dirs.append(builtins[sidecar_name].package_dir.resolve())
+        if inner_dir := _resolve_coupled_inner_package_dir(
+            workflow_cls,
+            task_text=task_text,
+            builtins=builtins,
+            reference_workflow_specs=reference_workflow_specs,
+        ):
+            source_dirs.append(inner_dir)
+        source_dirs.extend(prompts_dirs)
+        source_dirs.append(Path(__file__).resolve().parents[1] / "standards")
 
-    source_dirs: list[Path] = (
-        [package_dir.resolve()] if (package_dir and package_dir.is_dir()) else []
-    )
-    for base_cls in inspect.getmro(type(workflow_obj)):
-        if base_cls not in (object, BaseWorkflow) and getattr(
-            base_cls, "__module__", ""
-        ).startswith("forersi.workflows."):
-            with suppress(OSError, TypeError):
-                if (source_file := inspect.getsourcefile(base_cls)) and Path(
-                    source_file
-                ).resolve().parent.is_dir():
-                    source_dirs.append(Path(source_file).resolve().parent)
-    for companion_role in sorted(map(str, getattr(workflow_obj, "companion_role_names", ()))):
-        sidecar_name = loader.companion_sidecar_workflow_name(companion_role)
-        if sidecar_name and sidecar_name in builtins:
-            source_dirs.append(builtins[sidecar_name].package_dir.resolve())
-    if inner_dir := _resolve_coupled_inner_package_dir(
-        workflow_cls,
-        task_text=task_text,
-        builtins=builtins,
-        reference_workflow_specs=reference_workflow_specs,
-    ):
-        source_dirs.append(inner_dir)
-    source_dirs.extend(prompts_dirs)
-    source_dirs.append(Path(__file__).resolve().parents[1] / "standards")
-
-    return WorkflowCheckBundle(
-        workflow_spec=workflow_spec,
-        workflow_name=workflow_name,
-        package_dir=package_dir,
-        source_dirs=_collapse_nested_directories(source_dirs),
-        source_files=(single_source_file,) if single_source_file is not None else (),
-        templates_checked=templates_checked,
-        mcp_schemas=role_schemas,
-        state_graphs=tuple(state_graphs),
-        violations=tuple(dict.fromkeys(violations)),
-        task_path=user_task_path,
-    )
+        return WorkflowCheckBundle(
+            workflow_spec=workflow_spec,
+            workflow_name=workflow_name,
+            package_dir=package_dir,
+            source_dirs=_collapse_nested_directories(source_dirs),
+            source_files=(single_source_file,) if single_source_file is not None else (),
+            templates_checked=templates_checked,
+            mcp_schemas=role_schemas,
+            state_graphs=tuple(state_graphs),
+            violations=tuple(dict.fromkeys(violations)),
+            task_path=user_task_path,
+        )
+    finally:
+        _close_workflow_sync(workflow_obj)

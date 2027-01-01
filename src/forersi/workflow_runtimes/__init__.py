@@ -11,10 +11,9 @@ from forersi.workflow_runtimes.handoffs.prompt_filters import register_workflow_
 register_workflow_prompt_extensions()
 
 if TYPE_CHECKING:
+    from forersi.agent_runtimes.usage.pricing import ModelPricing, PricingTier
     from forersi.agent_runtimes.usage.summary import (
         MemberUsage,
-        ModelPricing,
-        PricingTier,
         SessionUsageSummary,
         TokenUsage,
         collect_session_usage,
@@ -182,9 +181,9 @@ LAZY_EXPORTS = {
     "MessagePriority": "forersi.workflow_runtimes.mailbox:MessagePriority",
     "MessageStatus": "forersi.workflow_runtimes.mailbox:MessageStatus",
     "MetricTarget": "forersi.workflow_runtimes.evaluation.report:MetricTarget",
-    "ModelPricing": "forersi.agent_runtimes.usage.summary:ModelPricing",
+    "ModelPricing": "forersi.agent_runtimes.usage.pricing:ModelPricing",
     "PendingHandoff": "forersi.workflow_runtimes.handoffs.briefing:PendingHandoff",
-    "PricingTier": "forersi.agent_runtimes.usage.summary:PricingTier",
+    "PricingTier": "forersi.agent_runtimes.usage.pricing:PricingTier",
     "Quota": "forersi.workflow_runtimes.agent_scheduler:Quota",
     "ReferenceBenchmark": "forersi.workflow_runtimes.exploration_pool.task:ReferenceBenchmark",
     "ReferenceSession": "forersi.workflow_runtimes.base_workflow:ReferenceSession",

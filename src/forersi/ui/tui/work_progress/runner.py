@@ -156,6 +156,8 @@ def enclosing_viewer_pane_alive(
     """Return `True` while the owning terminal server, PTY, and single-viewer lock stay valid."""
     from forersi.ui.tui.tui_runner import active_terminal_session_name
 
+    if _SHUTDOWN_SIGNAL_RECEIVED:
+        return False
     if require_tty and not (os.isatty(0) and os.isatty(1)):
         return False
     if not in_managed_pane:
@@ -180,16 +182,30 @@ def run_embedded_page() -> None:
     from forersi.ui.tui.work_progress.app import WorkProgressApp
     from forersi.ui.tui.work_progress.runtime import resolve_active_progress_runtime
 
+    global _SHUTDOWN_SIGNAL_RECEIVED
+    _SHUTDOWN_SIGNAL_RECEIVED = False
     configure_utf8_stdio()
     (session_name,) = sys.argv[1:]
     os.environ.pop("TEXTUAL_ALLOW_SIGNALS", None)
 
+    active_app: WorkProgressApp | None = None
+
     def _on_shutdown(_signum: int, _frame: object) -> None:
         global _SHUTDOWN_SIGNAL_RECEIVED
         _SHUTDOWN_SIGNAL_RECEIVED = True
-        raise SystemExit(0)
+        app_ref = active_app
+        if app_ref is not None:
+            loop = getattr(app_ref, "_loop", None)
+            if loop is not None and not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(app_ref.exit, None)
 
-    for sig in (signal.SIGTERM, *([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])):
+    shutdown_signals = [signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        shutdown_signals.append(signal.SIGHUP)
+    if hasattr(signal, "SIGBREAK"):
+        shutdown_signals.append(signal.SIGBREAK)
+    for sig in shutdown_signals:
         with suppress(OSError, ValueError):
             signal.signal(sig, _on_shutdown)
 
@@ -216,7 +232,11 @@ def run_embedded_page() -> None:
         started_at = time.monotonic()
         try:
             app = WorkProgressApp(session_dir)
-            result = app.run()
+            active_app = app
+            try:
+                result = app.run()
+            finally:
+                active_app = None
         except SystemExit:
             break
         except (ValidationError, sqlite3.Error):

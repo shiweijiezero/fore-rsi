@@ -11,6 +11,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from loguru import logger
 from pydantic import BaseModel, ConfigDict
 
 from forersi.agent_runtimes import canonical_harness_name
@@ -369,9 +370,13 @@ class Workgroup:
                     coalesce_key=clean_key,
                 )
             else:
-                self.saved_inboxes.setdefault(agent_name, []).append(
-                    {"sender": str(entry["sender"]), "message": str(entry["message"])}
-                )
+                item: dict[str, object] = {
+                    "sender": str(entry["sender"]),
+                    "message": str(entry["message"]),
+                }
+                if entry.get("urgent"):
+                    item["urgent"] = True
+                self.saved_inboxes.setdefault(agent_name, []).append(item)
 
     def has_active_members(self, roles: Sequence[type[BaseAgent]] = ()) -> bool:
         """Return whether every required role (or existing member) is live and non-dormant."""
@@ -388,7 +393,7 @@ class Workgroup:
             not agent.state.is_terminal for agent in agents_snapshot
         )
 
-    _CLOSE_MEMBERS_LOCK_TIMEOUT_SECONDS = 5.0
+    _MEMBER_CLOSE_TIMEOUT_SECONDS = 30.0
 
     async def reactivate_members(self, workflow: BaseWorkflow) -> bool:
         """Reactivate dormant `RETIRED` or quota-recovered `is_paused_like` members in place."""
@@ -417,13 +422,8 @@ class Workgroup:
             return self.has_active_members()
 
     async def close_members(self, *, retire: bool = True) -> None:
-        """Close all active members concurrently, recording retired history only when `retire=True`."""
-        acquired = False
-        with suppress(TimeoutError):
-            async with asyncio.timeout(self._CLOSE_MEMBERS_LOCK_TIMEOUT_SECONDS):
-                await self._lifecycle_lock.acquire()
-                acquired = True
-        try:
+        """Close all active members concurrently under `_lifecycle_lock`, recording history only if `retire=True`."""
+        async with self._lifecycle_lock:
             members = tuple(self.agents.values())
             if not members:
                 return
@@ -434,9 +434,6 @@ class Workgroup:
             for result in results:
                 if isinstance(result, BaseException):
                     raise result
-        finally:
-            if acquired:
-                self._lifecycle_lock.release()
 
     async def discard_member(
         self,
@@ -472,10 +469,18 @@ class Workgroup:
                 self.saved_member_names.remove(agent.agent_name)
         prior_files = agent.agent_runtime.conversation_files()
         try:
-            await agent.close(retire=record_retired)
-        finally:
             try:
-                still_owner = self.agents.get(agent.agent_name) is agent
+                async with asyncio.timeout(self._MEMBER_CLOSE_TIMEOUT_SECONDS):
+                    await agent.close(retire=record_retired)
+            except TimeoutError:
+                logger.warning(
+                    "Timed out after {:.1f}s closing member {}; continuing teardown.",
+                    self._MEMBER_CLOSE_TIMEOUT_SECONDS,
+                    agent.get_full_name(),
+                )
+        finally:
+            still_owner = self.agents.get(agent.agent_name) is agent
+            try:
                 # Pending messages already live durably in `mailbox.sqlite3` by `logical_seat`;
                 # simply release any remaining `IN_FLIGHT` claim tokens cleanly without double-copying.
                 agent.release_inflight_mailbox_claims()
@@ -493,9 +498,9 @@ class Workgroup:
                             self.workgroup_name,
                             agent.agent_name,
                         )
+            finally:
                 if self.agents.get(agent.agent_name) is agent:
                     self.agents.pop(agent.agent_name, None)
-            finally:
                 self._closing_agents.discard(agent_id)
 
     async def discard_failed_members(

@@ -1085,9 +1085,12 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             WorkflowConfig(workflow_name="task-default"),
             sess_dir / "bad-sub",
         )
-        assert isinstance(bad_wf, forersi.TaskDefaultWorkflow)
-        with pytest.raises(TemplateError):
-            bad_wf.render_role_prompt("explorer/broken.j2")
+        try:
+            assert isinstance(bad_wf, forersi.TaskDefaultWorkflow)
+            with pytest.raises(TemplateError):
+                bad_wf.render_role_prompt("explorer/broken.j2")
+        finally:
+            await bad_wf.close_workflow()
 
         write_private_text(wf.target_profile_path, "# Target Profile\n")
         wf.save_checkpoint()
