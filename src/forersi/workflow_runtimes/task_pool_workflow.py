@@ -850,10 +850,6 @@ class TaskPoolWorkflow(BaseWorkflow):
             run_resident_coordinator_loop(self, coordinator)
         )
 
-    def clear_pending_closeout_request(self) -> bool:
-        """Clear any persisted closeout verification request superseded by a task revision."""
-        return False
-
     def emit_coordinator_event(
         self,
         *,
@@ -911,23 +907,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         ):
             self.coordinator_wake_event.set()
 
-    def has_pending_closeout_request(self) -> bool:
-        """Return `True` when a candidate closeout audit is persisted and awaiting Coordinator sign-off."""
-        return False
-
-    def pending_closeout_candidate_id(self) -> str | None:
-        """Return the exploration item ID currently awaiting `VERIFY_CLOSEOUT`, if any."""
-        return None
-
-    def describe_pending_closeout_request(self) -> str:
-        """Describe a persisted closeout audit request after `forersi resume`."""
-        cid = self.pending_closeout_candidate_id()
-        return (
-            f"Resumed closeout audit for candidate `#{cid}`; verify deliverables against `operator_intent.md`."
-            if cid
-            else "Resumed session closeout audit; verify deliverables against `operator_intent.md`."
-        )
-
     def build_coordinator_candidate_context(self, candidate_id: str | None) -> str:
         """Format concise primary path pointers for `candidate_id` on `Coordinator` turns."""
         if not candidate_id:
@@ -983,29 +962,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         )
         if event_ids:
             self.record_settled_coordinator_events(event_ids)
-
-    async def apply_coordinator_closeout_verdict(
-        self,
-        *,
-        approved: bool,
-        summary: str,
-        followup_directions: Sequence[str] = (),
-    ) -> dict[str, object]:
-        """Settle `VERIFY_CLOSEOUT` by executing deferred closeout hooks + `TaskStop` or resuming work."""
-        _ = followup_directions
-        if approved and self.task.recorded_stop is None:
-            rev = self.task.current_task
-            self.task.record_stop(
-                TaskStop(
-                    cause="condition",
-                    reason="Coordinator verified final closeout",
-                    revision_number=rev.revision_number if rev is not None else 1,
-                    evidence=summary,
-                )
-            )
-        self._record_active_coordinator_event_ids()
-        self.save_checkpoint()
-        return {"approved": approved, "summary": summary}
 
     def notify_intent_ambiguity(self, note: str, *, source: str = "sidecar-watchdog") -> None:
         """Deliver a non-blocking task-requirement ambiguity or shared-constraint escalation to `Coordinator`."""
@@ -1622,18 +1578,7 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     def live_protected_workspace_ids(self) -> set[str]:
         """Return candidate IDs whose checkouts are actively bound to runtime tasks or hooks."""
-        protected: set[str] = set()
-        pending_closeout = getattr(self, "pending_closeout_candidate_id", None)
-        if callable(pending_closeout) and (cid := pending_closeout()):
-            protected.add(str(cid))
-        active_closeout_cid = (
-            getattr(self.coordinator, "active_closeout_candidate_id", None)
-            if self.coordinator is not None
-            else None
-        )
-        if active_closeout_cid:
-            protected.add(str(active_closeout_cid))
-        return protected
+        return set()
 
     def request_workspace_reclamation(self) -> None:
         """Schedule single-flight coalesced background reclamation of settled workspaces (thread-safe)."""

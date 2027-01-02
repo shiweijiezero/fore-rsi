@@ -46,6 +46,7 @@ from forersi.workflow_runtimes.evaluation.metrics import (
 )
 from forersi.workflow_runtimes.evaluation.report import (
     PRIVATE_EVAL_CONTAINER_NAME,
+    classify_experiment_result_metric_status,
     read_private_eval_hidden_detail_paths,
     resolve_existing_private_eval_directory,
 )
@@ -377,12 +378,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         ]
         if not metrics_list and it.experiment_results:
             for exp_rec in it.experiment_results:
-                rec_status = (
-                    "reference"
-                    if exp_rec.kind != "canonical"
-                    or any(v is False for v in exp_rec.checks.values())
-                    else "valid"
-                )
+                rec_status = classify_experiment_result_metric_status(exp_rec)
                 for mk, mv in exp_rec.metrics.items():
                     metrics_list.append(
                         (f"{exp_rec.label}:{mk}" if exp_rec.label else mk, mv, rec_status)

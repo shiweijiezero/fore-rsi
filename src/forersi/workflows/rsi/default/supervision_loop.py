@@ -175,7 +175,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     no_pending_interrupts = not (
         workflow.checkpoint.pending_wake_reasons
         or workflow.checkpoint.pending_feedback
-        or workflow.checkpoint.pending_closeout_due
         or workflow.has_pending_lead_wakeup()
     )
     if bootstrap_mode == "sleep":
@@ -199,21 +198,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     feedback, workflow.checkpoint.pending_feedback = workflow.checkpoint.pending_feedback, None
     last_pre_paused_alert: tuple[str, ...] | None = None
     if feedback is not None:
-        workflow.save_checkpoint()
-
-    if workflow.checkpoint.pending_closeout_due:
-        approved, resumed_fb = await workflow.await_coordinator_closeout_verdict(
-            candidate_id=workflow.checkpoint.pending_closeout_candidate_id,
-            stop_condition=workflow.checkpoint.pending_closeout_stop_condition,
-            evidence=workflow.checkpoint.pending_closeout_evidence or "Resumed RSI closeout.",
-            summary=workflow.describe_pending_closeout_request(),
-        )
-        if approved:
-            return True
-        queued_fb, workflow.checkpoint.pending_feedback = workflow.checkpoint.pending_feedback, None
-        wake_reasons = _drain_wake_reasons(workflow, ("coordinator_closeout_rejected",))
-        feedback = _merge_feedback(feedback, queued_fb, resumed_fb)
-        state = RsiStep.SUPERVISE
         workflow.save_checkpoint()
 
     while not (
@@ -1310,7 +1294,6 @@ async def _bootstrap_inner_zero_token(workflow: RsiDefaultWorkflow) -> str | Non
         not workflow.exploration_pool.is_empty()
         or ckpt.active_inner_session
         or ckpt.managed_inner_sessions
-        or ckpt.pending_closeout_due
         or workflow.task.current_task is None
     ):
         return None

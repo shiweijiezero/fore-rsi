@@ -50,7 +50,6 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_mod
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_loop import (
     CoordinatorStep,
-    clear_coordinator_events,
     write_coordinator_register,
 )
 from forersi.workflow_runtimes.exploration_pool.task import (
@@ -1636,22 +1635,6 @@ async def commit_coordinator_task_submission(
             workflow.can_clear_task_stop = False
     except ValueError as error:
         raise ToolError(f"Task declaration was not accepted: {error}") from error
-    task_scope_changed = previous is not None and (
-        revision.task_submission.goal.strip() != previous.task_submission.goal.strip()
-        or list(revision.task_submission.constraints.stop_conditions)
-        != list(previous.task_submission.constraints.stop_conditions)
-        or _raw_comment_items(revision.task_submission.task_comments)
-        != _raw_comment_items(previous.task_submission.task_comments)
-        or dict(revision.task_submission.constraints.common_constraints)
-        != dict(previous.task_submission.constraints.common_constraints)
-    )
-    if task_scope_changed or was_reparse:
-        await asyncio.to_thread(
-            clear_coordinator_events,
-            workflow.session_directory,
-            kind="closeout_request",
-        )
-        workflow.clear_pending_closeout_request()
     await asyncio.to_thread(
         record_task_submission_intent,
         workflow.session_directory,

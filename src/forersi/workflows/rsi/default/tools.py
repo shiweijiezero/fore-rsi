@@ -660,11 +660,7 @@ class SupervisorAgent(BaseAgent):
         return ()
 
     def has_inflight_external_wait(self) -> bool:
-        return (
-            self.awaiting_blind_check
-            or bool(self.workflow.checkpoint.pending_closeout_due)
-            or self.workflow.has_live_running_inner_session()
-        )
+        return self.awaiting_blind_check or self.workflow.has_live_running_inner_session()
 
     async def prepare_managed_inner_session(
         self,

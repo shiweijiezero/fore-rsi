@@ -45,7 +45,6 @@ from forersi.workflow_runtimes._run_settlement import (
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
-from forersi.workflow_runtimes.coordinator_agent import record_operator_intent
 from forersi.workflow_runtimes.evaluation.report import (
     ExperimentResultRecord,
     private_eval_directory_for_session,
@@ -757,10 +756,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return
         cond = getattr(stop_confirmation, "stop_condition", None)
         ev = getattr(stop_confirmation, "reason", None) or reason
-        self.checkpoint.pending_closeout_candidate_id = None
-        self.checkpoint.pending_closeout_due = False
-        self.checkpoint.pending_stop_condition = None
-        self.checkpoint.pending_stop_evidence = None
         await self.knowledge_live_sidecar.flush_tail_before_closeout()
         rev = self.task.current_task
         self.task.record_stop(
@@ -1242,43 +1237,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if snapshot is not None:
             await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
 
-    def clear_pending_closeout_request(self) -> bool:
-        """Clear persisted closeout flags when a task revision supersedes closeout."""
-        had_pending = (
-            self.checkpoint.pending_closeout_candidate_id is not None
-            or self.checkpoint.pending_stop_condition is not None
-            or self.checkpoint.pending_stop_evidence is not None
-        )
-        if not had_pending:
-            return False
-        self.checkpoint.pending_closeout_candidate_id = None
-        self.checkpoint.pending_stop_condition = None
-        self.checkpoint.pending_stop_evidence = None
-        self.save_checkpoint()
-        return True
-
-    def has_pending_closeout_request(self) -> bool:
-        """Return `True` when a promoted candidate is awaiting `VERIFY_CLOSEOUT` sign-off."""
-        return bool(
-            (self.checkpoint.pending_closeout_due or self.checkpoint.pending_closeout_candidate_id)
-            and self.task.recorded_stop is None
-        )
-
-    def pending_closeout_candidate_id(self) -> str | None:
-        """Return the exploration item ID currently awaiting `VERIFY_CLOSEOUT`, if any."""
-        return self.checkpoint.pending_closeout_candidate_id
-
-    def describe_pending_closeout_request(self) -> str:
-        """Describe a persisted closeout audit request after `forersi resume`."""
-        cid = self.checkpoint.pending_closeout_candidate_id
-        cond = (self.checkpoint.pending_stop_condition or "").strip()
-        ev = (self.checkpoint.pending_stop_evidence or "").strip()
-        if cond:
-            prefix = f"Candidate `#{cid}` stop condition `{cond}`: "
-        else:
-            prefix = f"Candidate `#{cid}` closeout verification: "
-        return prefix + (ev or "Verify deliverables on disk against `operator_intent.md`.")
-
     def enqueue_coordinator_followup_directions(
         self,
         directions: Sequence[str],
@@ -1299,82 +1257,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 self.checkpoint.requested_directions.append(direction)
         _ = source_summary
         self.explorers.wake_all()
-
-    async def apply_coordinator_closeout_verdict(
-        self,
-        *,
-        approved: bool,
-        summary: str,
-        followup_directions: Sequence[str] = (),
-    ) -> dict[str, object]:
-        """Execute `TaskStop` on `approved=True`, or resume slots on `False`."""
-        pending_cid = self.checkpoint.pending_closeout_candidate_id
-        verified_cid = (
-            getattr(self.coordinator, "active_closeout_candidate_id", None)
-            if self.coordinator is not None
-            else None
-        )
-        cid = verified_cid or pending_cid
-        stop_cond = self.checkpoint.pending_stop_condition
-        prior_evidence = (self.checkpoint.pending_stop_evidence or "").strip()
-
-        if approved:
-            await self.knowledge_live_sidecar.flush_tail_before_closeout()
-            if self.task.recorded_stop is None:
-                rev = self.task.current_task
-                matches_pending = (
-                    verified_cid is None or pending_cid is None or pending_cid == verified_cid
-                )
-                merged_evidence = (
-                    f"{prior_evidence}\nCoordinator closeout verification: {summary}".strip()
-                    if (matches_pending and prior_evidence)
-                    else summary
-                )
-                self.task.record_stop(
-                    TaskStop(
-                        cause="condition",
-                        reason=(
-                            (stop_cond if matches_pending else None)
-                            or "Coordinator verified final closeout"
-                        ),
-                        revision_number=rev.revision_number if rev is not None else 1,
-                        evidence=merged_evidence,
-                    )
-                )
-            self.checkpoint.pending_closeout_candidate_id = None
-            self.checkpoint.pending_closeout_due = False
-            self.checkpoint.pending_stop_condition = None
-            self.checkpoint.pending_stop_evidence = None
-            self._record_active_coordinator_event_ids()
-            self.save_checkpoint()
-            return {"approved": True, "candidate_id": cid, "summary": summary}
-
-        preserve_newer_pending = (
-            verified_cid is not None and pending_cid is not None and pending_cid != verified_cid
-        )
-        if not preserve_newer_pending:
-            self.checkpoint.pending_closeout_candidate_id = None
-            self.checkpoint.pending_closeout_due = False
-            self.checkpoint.pending_stop_condition = None
-            self.checkpoint.pending_stop_evidence = None
-        cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()] or [summary]
-        self.enqueue_coordinator_followup_directions(cleaned_dirs, source_summary=summary)
-        await asyncio.to_thread(
-            record_operator_intent,
-            self.session_directory,
-            source="Coordinator closeout follow-up",
-            note=(
-                f"Hold off on closing out `#{cid or '?'}`: items still open:\n{summary}\n"
-                + "\n".join(f"- {d}" for d in cleaned_dirs)
-            ),
-        )
-        await self.relay_operator_intent_update(
-            f"Hold off on closing out `#{cid or '?'}`: items still open:\n{summary}",
-            sender="coordinator",
-        )
-        self._record_active_coordinator_event_ids()
-        self.save_checkpoint()
-        return {"approved": False, "candidate_id": cid, "followup_directions": cleaned_dirs}
 
     def restore_saved_state(self) -> None:
         """Restore `checkpoint.json`, member counters, retired transcripts, and subflow drivers."""

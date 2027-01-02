@@ -88,7 +88,6 @@ _MAX_ESCALATION_TURN_RETRIES = 3
 type CoordinatorEventKind = Literal[
     "intent_notice",
     "escalation_request",
-    "closeout_request",
 ]
 
 
@@ -726,40 +725,6 @@ async def run_resident_coordinator_loop(
                     already_settled,
                 )
                 pending_events = [ev for ev in pending_events if ev.event_id not in settled_ids]
-
-        # 0b. Zero-token direct closeout pass-through: blind Checker `stop_confirmation` settles
-        #     the session directly without a second Coordinator approval gate (`VERIFY_CLOSEOUT` removed).
-        closeout_events = [ev for ev in pending_events if ev.kind == "closeout_request"]
-        closeout_due = workflow.has_pending_closeout_request()
-        if closeout_events or closeout_due:
-            closeout_ids = [ev.event_id for ev in closeout_events]
-            summary = (
-                closeout_events[-1].summary
-                if closeout_events
-                else workflow.describe_pending_closeout_request()
-            )
-            if closeout_due or workflow.task.recorded_stop is None:
-                await workflow.apply_coordinator_closeout_verdict(
-                    approved=True,
-                    summary=summary,
-                )
-            if closeout_ids:
-                workflow.record_settled_coordinator_events(closeout_ids)
-                await asyncio.to_thread(
-                    ack_coordinator_events,
-                    workflow.session_directory,
-                    closeout_ids,
-                )
-            coordinator.deliver_inbox_message(
-                f"Session reached blind-Checker closeout and stopped: {summary}",
-                sender="blind-checker",
-                coalesce_key="final_closeout_summary",
-            )
-            workflow.save_checkpoint()
-            await _safe_write_coordinator_register(workflow, active_state=state)
-            if workflow.task.should_stop:
-                return
-            pending_events = [ev for ev in pending_events if ev.kind != "closeout_request"]
 
         # 1. Drain zero-token `intent_notice` events immediately without interrupting the operator.
         if any(ev.kind == "intent_notice" for ev in pending_events):

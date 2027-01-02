@@ -31,7 +31,7 @@ Native `git diff --quiet` confirmed zero code changes against the declared base 
 
 ### Submit Verdict
 
-Call `{{ tool }}` directly (1–2 brief lead-in lines max) following the 4-tier rules in your system prompt (`retire`, `reference`, or `revise`; zero `.private_eval` paths, hidden items, or raw answers in `feedback` or `reason`).
+Call `{{ tool }}` directly (1–2 brief lead-in lines max) following the 4-tier rules in your system prompt (`retire`, `reference`, or `revise`; zero `.private_eval` paths, hidden items, or raw answers in `feedback` or `reason`). Populate `inspected_files` with the actual file paths you read firsthand, and include `verified_reusable_contributions` or `watchdog_escalation` when applicable.
 {% else %}
 ### Step 1: Healthy Expectation & Primary Evidence (Inspect Completely Before Step 2)
 
@@ -62,5 +62,5 @@ Call `{{ tool }}` directly (1–2 brief lead-in lines max) following the 4-tier 
 
 Call `{{ tool }}` directly (1–2 brief lead-in lines max) following the 4-tier rules in your system prompt:
 - Anchors: `#0` -> `mature`/`revise`; `diagnostic`/`early_stopped` -> never `mature`; parity-checked trunk slimming -> `mature`, non-trunk decoupling -> `reference`; protect clean runnable Gen-1 new-paradigm foundations proving real activation and bottleneck headroom as `reference` even if initial overall score starts below `#0`.
-- Privacy & closeout: keep `feedback` and `reason` free of `.private_eval` paths, hidden items, and raw answers; supply `stop_confirmation` only with `mature`, verbatim-matching one single declared `stop_conditions` entry.
+- Privacy, structured fields & closeout: keep `feedback` and `reason` free of `.private_eval` paths, hidden items, and raw answers; populate `inspected_files` with the actual file paths you inspected firsthand, and fill `verified_reusable_contributions` or `watchdog_escalation` as needed; supply `stop_confirmation` only with `mature`, verbatim-matching one single declared `stop_conditions` entry.
 {% endif %}{% block extra_publication_verification_guidance %}{% endblock %}

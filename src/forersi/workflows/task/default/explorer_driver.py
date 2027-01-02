@@ -172,7 +172,7 @@ class ExplorerPoolDriver:
         over_cap = paused_by_zero_quota or (
             idle and slot.slot_index >= desired and not (has_mail and slot.slot_index < auth)
         )
-        if not (over_cap or (wf.has_pending_closeout_request() and idle)):
+        if not over_cap:
             return False
 
         if idle and self._return_direction(slot):
@@ -500,6 +500,7 @@ class ExplorerPoolDriver:
             is_baseline=is_base,
             author_claim_headline=pending.summary,
             submission_token=pending.submission_token,
+            reusable_contributions=pending.reusable_contributions or (),
         )
         try:
             check, c_name, c_model = await wf.checker_sidecar.review_publication(
@@ -604,7 +605,7 @@ class ExplorerPoolDriver:
         with suppress(FileNotFoundError):
             live_item = pool.get(eid)
         externally_settled = live_item is None or live_item.status in SETTLED_EXPLORATION_STATUSES
-        checker_verified_reusable = getattr(verdict, "reusable_contributions", None)
+        checker_verified_reusable = verdict.verified_reusable_contributions
         verified_reusable_list = (
             [
                 " ".join(str(entry).split())
