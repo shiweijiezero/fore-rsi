@@ -51,9 +51,11 @@ __all__ = [
     "ROLE_NOUNS_ZH",
     "FileUsageSnapshot",
     "IncrementalFileLedger",
+    "IncrementalTranscriptTail",
     "MemberAccumulator",
     "MemberUsage",
     "PromptTokenTrace",
+    "TailReadChunk",
     "TokenUsage",
     "add_member_usage",
     "can_use_claude_transcript_link",
@@ -128,14 +130,18 @@ ROLE_NOUNS_ZH: dict[str, str] = {
 
 MAX_CACHED_TRANSCRIPTS = 1_024
 MAX_CACHED_MEMBERS = 2_048
-JSONL_CACHE_LOCK = threading.Lock()
-FILE_STATE_LOCKS: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))
+MAX_CACHED_CHECKPOINTS = 256
+JSONL_CACHE_LOCK = threading.RLock()
 MIRROR_TARGET_LOCKS: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))
 INCREMENTAL_FILE_STATE_CACHE: OrderedDict[
     tuple[Path, tuple[object, ...]],
     tuple[int, int, int, IncrementalFileLedger, FileUsageSnapshot],
 ] = OrderedDict()
 MEMBER_USAGE_CACHE: OrderedDict[tuple[object, ...], MemberUsage | None] = OrderedDict()
+_CHECKPOINT_RETIRED_LOCK = threading.RLock()
+_CHECKPOINT_RETIRED_CACHE: OrderedDict[Path, tuple[tuple[int, int], dict[str, tuple[str, ...]]]] = (
+    OrderedDict()
+)
 
 
 def parse_usage_timestamp_seconds(raw: object) -> float | None:
@@ -228,19 +234,6 @@ class TokenUsage:
             cost_usd=self.cost_usd + other.cost_usd,
             priced_tokens=self.priced_tokens + other.priced_tokens,
             unpriced_tokens=self.unpriced_tokens + other.unpriced_tokens,
-        )
-
-    def subtract(self, earlier: TokenUsage) -> TokenUsage:
-        """Return the non-negative component-wise delta `self - earlier`."""
-        return TokenUsage(
-            turns=max(0, self.turns - earlier.turns),
-            input_tokens=max(0, self.input_tokens - earlier.input_tokens),
-            cache_read_tokens=max(0, self.cache_read_tokens - earlier.cache_read_tokens),
-            cache_write_tokens=max(0, self.cache_write_tokens - earlier.cache_write_tokens),
-            output_tokens=max(0, self.output_tokens - earlier.output_tokens),
-            cost_usd=max(0.0, self.cost_usd - earlier.cost_usd),
-            priced_tokens=max(0, self.priced_tokens - earlier.priced_tokens),
-            unpriced_tokens=max(0, self.unpriced_tokens - earlier.unpriced_tokens),
         )
 
     def merge_max(self, other: TokenUsage) -> TokenUsage:
@@ -473,13 +466,16 @@ class MemberAccumulator:
 
 
 class IncrementalFileLedger:
-    """Per-transcript incremental state updated strictly on newly appended JSONL lines."""
+    """Per-transcript replace-by-key incremental state updated strictly on newly appended JSONL lines."""
 
     __slots__ = (
+        "appended_by_model",
         "by_model",
         "calls_by_key",
+        "calls_by_label",
         "conversation_key",
         "current_model",
+        "dirty_labels",
         "frozen_seen_events",
         "frozen_seen_events_len",
         "harness",
@@ -491,6 +487,7 @@ class IncrementalFileLedger:
         "seen_events",
         "subagent_id_set",
         "subagent_ids",
+        "upserted_by_model",
     )
 
     def __init__(
@@ -508,6 +505,10 @@ class IncrementalFileLedger:
         self.by_model: dict[str, TokenUsage] = {}
         self.model_order: list[str] = []
         self.calls_by_key: dict[object, tuple[str, TokenUsage]] = {}
+        self.calls_by_label: dict[str, dict[object, TokenUsage]] = {}
+        self.upserted_by_model: dict[str, TokenUsage] = {}
+        self.appended_by_model: dict[str, TokenUsage] = {}
+        self.dirty_labels: set[str] = set()
         self.prompt_tracker = PromptTracker()
         self.subagent_ids: list[str] = []
         self.subagent_id_set: set[str] = set()
@@ -534,7 +535,7 @@ class IncrementalFileLedger:
         track_root_model: bool = True,
         timestamp_seconds: float | None = None,
     ) -> None:
-        """Insert or replace one streaming API call in O(1), adjusting per-model totals in place."""
+        """Insert or replace one streaming API call by key in O(1) without delta subtraction."""
         if prompt_tokens > 0:
             self.prompt_tracker.record_call(
                 call_key,
@@ -566,22 +567,29 @@ class IncrementalFileLedger:
         prior = self.calls_by_key.get(call_key)
         if prior == built:
             return
-        if prior is not None:
-            prior_label, prior_usage = prior
-            remaining = self.by_model[prior_label].subtract(prior_usage)
-            if remaining.turns == 0 and remaining.total_tokens == 0 and remaining.cost_usd <= 1e-12:
-                del self.by_model[prior_label]
-                if prior_label in self.model_order:
-                    self.model_order.remove(prior_label)
-            else:
-                self.by_model[prior_label] = remaining
         label, call_usage = built
+        if prior is not None:
+            prior_label, _ = prior
+            prior_bucket = self.calls_by_label.get(prior_label)
+            if prior_bucket is not None:
+                prior_bucket.pop(call_key, None)
+                if not prior_bucket:
+                    del self.calls_by_label[prior_label]
+            self.dirty_labels.add(prior_label)
         self.calls_by_key[call_key] = built
-        if label not in self.by_model:
+        bucket = self.calls_by_label.setdefault(label, {})
+        bucket[call_key] = call_usage
+        if label not in self.model_order:
             self.model_order.append(label)
-            self.by_model[label] = call_usage
+        if prior is None and label not in self.dirty_labels:
+            # Fast O(1) append for first-seen streaming call keys; replacements sum cleanly on snapshot.
+            prev_upserted = self.upserted_by_model.get(label)
+            self.upserted_by_model[label] = (
+                call_usage if prev_upserted is None else prev_upserted.add(call_usage)
+            )
+            self._sync_model_total(label)
         else:
-            self.by_model[label] = self.by_model[label].add(call_usage)
+            self.dirty_labels.add(label)
 
     def append_call(
         self,
@@ -627,11 +635,43 @@ class IncrementalFileLedger:
         ):
             self.current_model = clean_model
         label, call_usage = built
-        if label not in self.by_model:
+        if label not in self.model_order:
             self.model_order.append(label)
-            self.by_model[label] = call_usage
+        prev_appended = self.appended_by_model.get(label)
+        self.appended_by_model[label] = (
+            call_usage if prev_appended is None else prev_appended.add(call_usage)
+        )
+        if label not in self.dirty_labels:
+            self._sync_model_total(label)
+
+    def _sync_model_total(self, label: str) -> None:
+        upserted = self.upserted_by_model.get(label)
+        appended = self.appended_by_model.get(label)
+        if upserted is not None and appended is not None:
+            self.by_model[label] = upserted.add(appended)
+        elif upserted is not None:
+            self.by_model[label] = upserted
+        elif appended is not None:
+            self.by_model[label] = appended
         else:
-            self.by_model[label] = self.by_model[label].add(call_usage)
+            self.by_model.pop(label, None)
+            if label in self.model_order:
+                self.model_order.remove(label)
+
+    def _flush_dirty_labels(self) -> None:
+        if not self.dirty_labels:
+            return
+        for label in self.dirty_labels:
+            bucket = self.calls_by_label.get(label)
+            if bucket:
+                total = TokenUsage()
+                for call_usage in bucket.values():
+                    total = total.add(call_usage)
+                self.upserted_by_model[label] = total
+            else:
+                self.upserted_by_model.pop(label, None)
+            self._sync_model_total(label)
+        self.dirty_labels.clear()
 
     def add_subagent_ids(self, raw_ids: Sequence[str]) -> None:
         """Record unique lowercase descendant subagent conversation IDs discovered in this file."""
@@ -643,6 +683,7 @@ class IncrementalFileLedger:
 
     def snapshot(self) -> FileUsageSnapshot:
         """Return an immutable `FileUsageSnapshot` of all committed records in this ledger."""
+        self._flush_dirty_labels()
         if len(self.seen_events) != self.frozen_seen_events_len:
             self.frozen_seen_events = frozenset(self.seen_events)
             self.frozen_seen_events_len = len(self.seen_events)
@@ -660,6 +701,7 @@ class IncrementalFileLedger:
 
     def clone_for_transient_tail(self) -> IncrementalFileLedger:
         """Clone ledger state when folding a non-newline-terminated EOF line without mutating cache."""
+        self._flush_dirty_labels()
         copied = IncrementalFileLedger(
             self.harness,
             self.pricing_overrides,
@@ -669,6 +711,11 @@ class IncrementalFileLedger:
         copied.by_model = dict(self.by_model)
         copied.model_order = list(self.model_order)
         copied.calls_by_key = dict(self.calls_by_key)
+        copied.calls_by_label = {
+            label: dict(bucket) for label, bucket in self.calls_by_label.items()
+        }
+        copied.upserted_by_model = dict(self.upserted_by_model)
+        copied.appended_by_model = dict(self.appended_by_model)
         copied.prompt_tracker = self.prompt_tracker.clone()
         copied.subagent_ids = list(self.subagent_ids)
         copied.subagent_id_set = set(self.subagent_id_set)
@@ -861,6 +908,231 @@ class PromptTracker:
         return copied
 
 
+@dataclass(frozen=True, slots=True)
+class TailReadChunk:
+    """Immutable `O(delta_bytes)` read result from `IncrementalTranscriptTail`."""
+
+    ino: int = 0
+    mtime_ns: int = 0
+    size: int = 0
+    start_offset: int = 0
+    committed_offset: int = 0
+    complete_bytes: bytes = b""
+    trailing_bytes: bytes = b""
+    reset: bool = False
+    unchanged: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class _TailCursor:
+    """Committed `(ino, mtime_ns, size, committed_offset)` bookmark for one tracked transcript."""
+
+    ino: int
+    mtime_ns: int
+    size: int
+    committed_offset: int
+
+
+class IncrementalTranscriptTail:
+    """Thread-safe `O(delta_bytes)` incremental tail reader with `RLock` and bounded LRU eviction.
+
+    Tracks `(inode, size, mtime_ns, committed_offset)` per `(resolved_path, extra_key)` and reads
+    only newly appended bytes after the last newline boundary. Truncation, inode replacement, or
+    rotation automatically resets `start_offset` to `0` (`reset=True`).
+    """
+
+    def __init__(self, *, max_entries: int = MAX_CACHED_TRANSCRIPTS) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._lock = threading.RLock()
+        self._stripe_locks: tuple[threading.RLock, ...] = tuple(
+            threading.RLock() for _ in range(64)
+        )
+        self._cursors: OrderedDict[tuple[Path, object], _TailCursor] = OrderedDict()
+
+    @property
+    def lock(self) -> threading.RLock:
+        """Expose the internal `RLock` for callers pairing derived per-file state atomically."""
+        return self._lock
+
+    def stripe_lock_for(self, cache_key: tuple[Path, object]) -> threading.RLock:
+        """Return the striped per-key `RLock` serializing concurrent reads of the same file."""
+        return self._stripe_locks[hash(cache_key) % len(self._stripe_locks)]
+
+    def peek_cursor(self, path: Path, *, key: object = None) -> tuple[int, int, int, int] | None:
+        """Return `(ino, mtime_ns, size, committed_offset)` if cached, else `None`."""
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return None
+        cache_key = (resolved, key)
+        with self._lock:
+            cursor = self._cursors.get(cache_key)
+            if cursor is None:
+                return None
+            self._cursors.move_to_end(cache_key)
+            return (cursor.ino, cursor.mtime_ns, cursor.size, cursor.committed_offset)
+
+    def read_delta(
+        self,
+        path: Path,
+        *,
+        key: object = None,
+        strict_io: bool = False,
+    ) -> TailReadChunk:
+        """Read strictly newly appended bytes since the last committed newline offset.
+
+        Returns `unchanged=True` with zero `open()`/`read()` calls when `(ino, mtime_ns, size)`
+        matches the committed bookmark and no trailing incomplete line remains.
+        """
+        try:
+            resolved = path.resolve()
+            file_stat = resolved.stat()
+        except OSError:
+            if strict_io:
+                raise
+            return TailReadChunk()
+
+        cache_key = (resolved, key)
+        with self._lock:
+            cursor = self._cursors.get(cache_key)
+            if (
+                cursor is not None
+                and cursor.ino == file_stat.st_ino
+                and cursor.mtime_ns == file_stat.st_mtime_ns
+                and cursor.size == file_stat.st_size
+                and cursor.committed_offset == file_stat.st_size
+            ):
+                self._cursors.move_to_end(cache_key)
+                return TailReadChunk(
+                    ino=cursor.ino,
+                    mtime_ns=cursor.mtime_ns,
+                    size=cursor.size,
+                    start_offset=cursor.committed_offset,
+                    committed_offset=cursor.committed_offset,
+                    complete_bytes=b"",
+                    trailing_bytes=b"",
+                    reset=False,
+                    unchanged=True,
+                )
+
+        with self.stripe_lock_for(cache_key):
+            try:
+                with resolved.open("rb") as stream:
+                    open_stat = os.fstat(stream.fileno())
+                    with self._lock:
+                        cursor = self._cursors.get(cache_key)
+                        if (
+                            cursor is not None
+                            and cursor.ino == open_stat.st_ino
+                            and cursor.mtime_ns == open_stat.st_mtime_ns
+                            and cursor.size == open_stat.st_size
+                            and cursor.committed_offset == open_stat.st_size
+                        ):
+                            self._cursors.move_to_end(cache_key)
+                            return TailReadChunk(
+                                ino=cursor.ino,
+                                mtime_ns=cursor.mtime_ns,
+                                size=cursor.size,
+                                start_offset=cursor.committed_offset,
+                                committed_offset=cursor.committed_offset,
+                                complete_bytes=b"",
+                                trailing_bytes=b"",
+                                reset=False,
+                                unchanged=True,
+                            )
+
+                    if (
+                        cursor is not None
+                        and open_stat.st_ino != 0
+                        and cursor.ino == open_stat.st_ino
+                        and open_stat.st_size >= cursor.committed_offset
+                    ):
+                        start_offset = cursor.committed_offset
+                        reset = False
+                    else:
+                        start_offset = 0
+                        reset = True
+
+                    if start_offset > 0:
+                        stream.seek(start_offset)
+                    chunk = stream.read()
+                    end_stat = os.fstat(stream.fileno())
+                    if end_stat.st_size < start_offset:
+                        start_offset = 0
+                        reset = True
+                        stream.seek(0)
+                        chunk = stream.read()
+                        end_stat = os.fstat(stream.fileno())
+            except OSError:
+                if strict_io:
+                    raise
+                return TailReadChunk()
+
+            # Never report `size=end_stat.st_size` if bytes were appended between `stream.read()`
+            # and `os.fstat()`; reporting `read_end_offset` ensures outer `(ino, mtime_ns, size)`
+            # caches never claim to cover unread trailing bytes.
+            read_end_offset = start_offset + len(chunk)
+            if end_stat.st_size == read_end_offset:
+                reported_size = end_stat.st_size
+                reported_mtime_ns = end_stat.st_mtime_ns
+            else:
+                reported_size = read_end_offset
+                reported_mtime_ns = open_stat.st_mtime_ns
+
+            last_nl = chunk.rfind(b"\n")
+            if last_nl >= 0:
+                complete_bytes = chunk[: last_nl + 1]
+                trailing_bytes = chunk[last_nl + 1 :]
+                committed_offset = start_offset + len(complete_bytes)
+            else:
+                complete_bytes = b""
+                trailing_bytes = chunk
+                committed_offset = start_offset
+
+            new_cursor = _TailCursor(
+                ino=end_stat.st_ino,
+                mtime_ns=reported_mtime_ns,
+                size=reported_size,
+                committed_offset=committed_offset,
+            )
+            with self._lock:
+                self._cursors[cache_key] = new_cursor
+                self._cursors.move_to_end(cache_key)
+                while len(self._cursors) > self._max_entries:
+                    self._cursors.popitem(last=False)
+
+            return TailReadChunk(
+                ino=end_stat.st_ino,
+                mtime_ns=reported_mtime_ns,
+                size=reported_size,
+                start_offset=start_offset,
+                committed_offset=committed_offset,
+                complete_bytes=complete_bytes,
+                trailing_bytes=trailing_bytes,
+                reset=reset,
+                unchanged=False,
+            )
+
+    def forget(self, path: Path, *, key: object = None) -> None:
+        """Remove a tracked `(path, key)` cursor from the bounded LRU."""
+        with suppress(OSError):
+            resolved = path.resolve()
+            with self._lock:
+                self._cursors.pop((resolved, key), None)
+
+    def clear(self) -> None:
+        """Clear all cached cursors."""
+        with self._lock:
+            self._cursors.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._cursors)
+
+
+_JSONL_LEDGER_TAIL = IncrementalTranscriptTail(max_entries=MAX_CACHED_TRANSCRIPTS)
+
+
 def update_incremental_jsonl_ledger(
     path: Path,
     *,
@@ -875,11 +1147,11 @@ def update_incremental_jsonl_ledger(
     """Incrementally fold only newly appended bytes of `path` into a cached `FileUsageSnapshot`.
 
     Read & cache flow:
-        stat(path) --> O(1) cache hit when `(ino, mtime_ns, size)` matches committed offset
+        stat(path) --> O(1) cache hit when `(ino, mtime_ns, size)` matches committed snapshot
             |
             v (on growth / new inode / truncation)
-        striped per-file lock --> seek committed offset --> parse complete lines only
-            --> fold into `IncrementalFileLedger` in O(delta) --> store immutable snapshot
+        `IncrementalTranscriptTail` striped lock --> seek committed offset (`O(delta_bytes)`)
+            --> parse complete lines into `IncrementalFileLedger` --> store immutable snapshot
             --> fold any non-newline-terminated EOF JSON line onto a transient clone
     """
     try:
@@ -902,79 +1174,39 @@ def update_incremental_jsonl_ledger(
             INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
             return cached[4]
 
-    file_lock = FILE_STATE_LOCKS[hash(cache_key) % len(FILE_STATE_LOCKS)]
-    with file_lock:
-        try:
-            with resolved.open("rb") as stream:
-                file_stat = os.fstat(stream.fileno())
-                with JSONL_CACHE_LOCK:
-                    cached = INCREMENTAL_FILE_STATE_CACHE.get(cache_key)
-                    if (
-                        cached is not None
-                        and cached[0] == file_stat.st_ino
-                        and cached[1] == file_stat.st_mtime_ns
-                        and cached[2] == file_stat.st_size
-                    ):
-                        INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
-                        return cached[4]
+    with _JSONL_LEDGER_TAIL.stripe_lock_for(cache_key):
+        with JSONL_CACHE_LOCK:
+            prior_cached = INCREMENTAL_FILE_STATE_CACHE.get(cache_key)
+            if (
+                prior_cached is not None
+                and prior_cached[0] == file_stat.st_ino
+                and prior_cached[1] == file_stat.st_mtime_ns
+                and prior_cached[2] == file_stat.st_size
+            ):
+                INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
+                return prior_cached[4]
 
-                if (
-                    cached is not None
-                    and file_stat.st_ino != 0
-                    and cached[0] == file_stat.st_ino
-                    and file_stat.st_size >= cached[2]
-                ):
-                    start_offset = cached[2]
-                    ledger = cached[3]
-                else:
-                    start_offset = 0
-                    ledger = IncrementalFileLedger(
-                        harness,
-                        pricing_overrides,
-                        initial_model=initial_model,
-                        conversation_key=conversation_key or f"{harness}:{file_stat.st_ino}",
-                    )
+        # Keep `prior_cached` in a local reference across `read_delta` so concurrent LRU eviction
+        # on another stripe cannot wipe our base ledger mid-read; if absent, force a full replay.
+        if prior_cached is None:
+            _JSONL_LEDGER_TAIL.forget(resolved, key=state_key)
 
-                if start_offset > 0:
-                    stream.seek(start_offset)
-                chunk = stream.read()
-                end_stat = os.fstat(stream.fileno())
-                if end_stat.st_size < start_offset:
-                    start_offset = 0
-                    ledger = IncrementalFileLedger(
-                        harness,
-                        pricing_overrides,
-                        initial_model=initial_model,
-                        conversation_key=conversation_key or f"{harness}:{end_stat.st_ino}",
-                    )
-                    stream.seek(0)
-                    chunk = stream.read()
-                    end_stat = os.fstat(stream.fileno())
-        except OSError:
-            if strict_io:
-                raise
+        delta = _JSONL_LEDGER_TAIL.read_delta(resolved, key=state_key, strict_io=strict_io)
+        if delta.ino == 0 and delta.size == 0 and delta.unchanged:
             return FileUsageSnapshot()
 
-        if not chunk:
-            snapshot = ledger.snapshot()
-            with JSONL_CACHE_LOCK:
-                INCREMENTAL_FILE_STATE_CACHE[cache_key] = (
-                    end_stat.st_ino,
-                    end_stat.st_mtime_ns,
-                    start_offset,
-                    ledger,
-                    snapshot,
-                )
-                INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
-                while len(INCREMENTAL_FILE_STATE_CACHE) > MAX_CACHED_TRANSCRIPTS:
-                    INCREMENTAL_FILE_STATE_CACHE.popitem(last=False)
-            return snapshot
+        if prior_cached is not None and not delta.reset:
+            ledger = prior_cached[3]
+        else:
+            ledger = IncrementalFileLedger(
+                harness,
+                pricing_overrides,
+                initial_model=initial_model,
+                conversation_key=conversation_key or f"{harness}:{delta.ino}",
+            )
 
-        last_newline = chunk.rfind(b"\n")
-        if last_newline >= 0:
-            complete_bytes = chunk[: last_newline + 1]
-            new_offset = start_offset + len(complete_bytes)
-            for raw_line in complete_bytes.decode("utf-8", errors="replace").splitlines():
+        if delta.complete_bytes:
+            for raw_line in delta.complete_bytes.decode("utf-8", errors="replace").splitlines():
                 stripped = raw_line.strip()
                 if not stripped:
                     continue
@@ -985,23 +1217,10 @@ def update_incremental_jsonl_ledger(
                 if isinstance(parsed, dict):
                     ledger.line_index += 1
                     apply_record(ledger, parsed)
-            committed_snapshot = ledger.snapshot()
-            with JSONL_CACHE_LOCK:
-                INCREMENTAL_FILE_STATE_CACHE[cache_key] = (
-                    end_stat.st_ino,
-                    end_stat.st_mtime_ns,
-                    new_offset,
-                    ledger,
-                    committed_snapshot,
-                )
-                INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
-                while len(INCREMENTAL_FILE_STATE_CACHE) > MAX_CACHED_TRANSCRIPTS:
-                    INCREMENTAL_FILE_STATE_CACHE.popitem(last=False)
-            tail = chunk[last_newline + 1 :].strip()
-        else:
-            committed_snapshot = ledger.snapshot()
-            tail = chunk.strip()
 
+        committed_snapshot = ledger.snapshot()
+        returned_snapshot = committed_snapshot
+        tail = delta.trailing_bytes.strip()
         if tail:
             try:
                 tail_parsed = json.loads(tail.decode("utf-8", errors="replace"))
@@ -1011,8 +1230,21 @@ def update_incremental_jsonl_ledger(
                 transient = ledger.clone_for_transient_tail()
                 transient.line_index += 1
                 apply_record(transient, tail_parsed)
-                return transient.snapshot()
-        return committed_snapshot
+                returned_snapshot = transient.snapshot()
+
+        with JSONL_CACHE_LOCK:
+            INCREMENTAL_FILE_STATE_CACHE[cache_key] = (
+                delta.ino,
+                delta.mtime_ns,
+                delta.size,
+                ledger,
+                returned_snapshot,
+            )
+            INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
+            while len(INCREMENTAL_FILE_STATE_CACHE) > MAX_CACHED_TRANSCRIPTS:
+                evicted_key, _ = INCREMENTAL_FILE_STATE_CACHE.popitem(last=False)
+                _JSONL_LEDGER_TAIL.forget(evicted_key[0], key=evicted_key[1])
+        return returned_snapshot
 
 
 def mirror_transcript_file(source: Path, target: Path) -> bool:
@@ -1423,29 +1655,50 @@ def merge_codex_rollout_files(
 
 
 def read_checkpoint_retired_records(session_directory: Path) -> dict[str, tuple[str, ...]]:
-    """Read `retired_records` (`member_key -> raw_paths`) from `runtime/workflow/checkpoint.json`."""
+    """Read `retired_records` (`member_key -> raw_paths`) from `checkpoint.json` with `(mtime_ns, size)` caching."""
     checkpoint_path = (
         session_directory
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         / "checkpoint.json"
     )
-    if not checkpoint_path.is_file():
+    try:
+        resolved = checkpoint_path.resolve()
+    except OSError:
+        resolved = checkpoint_path
+    sig = stat_sig(resolved)
+    if sig is None:
+        with _CHECKPOINT_RETIRED_LOCK:
+            _CHECKPOINT_RETIRED_CACHE.pop(resolved, None)
         return {}
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        raw_checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-        retired = (
-            raw_checkpoint.get("retired_records") if isinstance(raw_checkpoint, dict) else None
-        )
-        if isinstance(retired, dict):
-            return {
-                str(member_key): tuple(
-                    str(path) for path in paths if isinstance(path, str) and path
-                )
-                for member_key, paths in retired.items()
-                if isinstance(member_key, str) and isinstance(paths, list)
-            }
-    return {}
+    with _CHECKPOINT_RETIRED_LOCK:
+        cached = _CHECKPOINT_RETIRED_CACHE.get(resolved)
+        if cached is not None and cached[0] == sig:
+            _CHECKPOINT_RETIRED_CACHE.move_to_end(resolved)
+            return dict(cached[1])
+    try:
+        with resolved.open("rb") as handle:
+            file_stat = os.fstat(handle.fileno())
+            raw_bytes = handle.read()
+        raw_checkpoint = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        # Never poison the cache with `{}` on transient lock/rename/partial-write errors.
+        return {}
+    read_sig = (file_stat.st_mtime_ns, file_stat.st_size)
+    parsed: dict[str, tuple[str, ...]] = {}
+    retired = raw_checkpoint.get("retired_records") if isinstance(raw_checkpoint, dict) else None
+    if isinstance(retired, dict):
+        parsed = {
+            str(member_key): tuple(str(path) for path in paths if isinstance(path, str) and path)
+            for member_key, paths in retired.items()
+            if isinstance(member_key, str) and isinstance(paths, list)
+        }
+    with _CHECKPOINT_RETIRED_LOCK:
+        _CHECKPOINT_RETIRED_CACHE[resolved] = (read_sig, parsed)
+        _CHECKPOINT_RETIRED_CACHE.move_to_end(resolved)
+        while len(_CHECKPOINT_RETIRED_CACHE) > MAX_CACHED_CHECKPOINTS:
+            _CHECKPOINT_RETIRED_CACHE.popitem(last=False)
+    return dict(parsed)
 
 
 def build_normalized_call_usage(

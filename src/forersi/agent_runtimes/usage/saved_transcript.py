@@ -32,6 +32,7 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.usage.store import (
     AGENT_NUMBER_SUFFIX_RE,
     BUILTIN_ROLE_NAMES,
+    IncrementalTranscriptTail,
     can_use_claude_transcript_link,
     decode_member_entry,
     encode_member_stem,
@@ -2112,8 +2113,12 @@ def transcript_files_have_substantive_work(paths: Sequence[Path]) -> bool:
     return False
 
 
-_TRANSCRIPT_TOOL_COUNT_CACHE: dict[Path, tuple[int, int, int, int, int, int, int, int]] = {}
 _MAX_TRANSCRIPT_TOOL_COUNT_CACHE_ENTRIES = 1024
+_TOOL_COUNT_TAIL = IncrementalTranscriptTail(max_entries=_MAX_TRANSCRIPT_TOOL_COUNT_CACHE_ENTRIES)
+_TOOL_COUNT_CACHE_LOCK = threading.RLock()
+_TRANSCRIPT_TOOL_COUNT_CACHE: OrderedDict[Path, tuple[int, int, int, int, int, int, int]] = (
+    OrderedDict()
+)
 
 
 def _iter_line_tool_calls(lines: Sequence[str]) -> Iterator[tuple[str, object]]:
@@ -2199,67 +2204,81 @@ def _count_tool_calls_in_text(text: str) -> tuple[int, int]:
 
 
 def _count_transcript_file_tool_breakdown(resolved: Path) -> tuple[int, int]:
-    """Incrementally count `(total, non_mcp)` tool calls per JSONL file by `(ino, mtime_ns, size)`."""
+    """Incrementally count `(total, non_mcp)` tool calls per JSONL file via `IncrementalTranscriptTail`."""
     try:
         st = resolved.stat()
     except OSError:
-        _TRANSCRIPT_TOOL_COUNT_CACHE.pop(resolved, None)
+        with _TOOL_COUNT_CACHE_LOCK:
+            _TRANSCRIPT_TOOL_COUNT_CACHE.pop(resolved, None)
+        _TOOL_COUNT_TAIL.forget(resolved)
         return 0, 0
-    cached = _TRANSCRIPT_TOOL_COUNT_CACHE.get(resolved)
-    if (
-        cached is not None
-        and cached[0] == st.st_ino
-        and cached[1] == st.st_mtime_ns
-        and cached[2] == st.st_size
-    ):
-        return cached[6], cached[7]
-    if cached is not None and cached[0] == st.st_ino and st.st_size >= cached[3]:
-        start_offset = cached[3]
-        base_total, base_non_mcp = cached[4], cached[5]
-    else:
-        start_offset = 0
-        base_total, base_non_mcp = 0, 0
-    try:
-        with resolved.open("rb") as fh:
-            if start_offset:
-                fh.seek(start_offset)
-            chunk = fh.read()
-    except OSError:
-        return base_total, base_non_mcp
-    last_nl = chunk.rfind(b"\n")
-    if last_nl != -1:
-        committed_bytes = chunk[: last_nl + 1]
-        trailing_bytes = chunk[last_nl + 1 :]
-        dt, dn = _count_tool_calls_in_text(committed_bytes.decode("utf-8", errors="replace"))
-        base_total += dt
-        base_non_mcp += dn
-        committed_offset = start_offset + last_nl + 1
-    else:
-        trailing_bytes = chunk
-        committed_offset = start_offset
-    tt, tn = (
-        _count_tool_calls_in_text(trailing_bytes.decode("utf-8", errors="replace"))
-        if trailing_bytes
-        else (0, 0)
-    )
-    total = base_total + tt
-    non_mcp = base_non_mcp + tn
-    if (
-        len(_TRANSCRIPT_TOOL_COUNT_CACHE) >= _MAX_TRANSCRIPT_TOOL_COUNT_CACHE_ENTRIES
-        and resolved not in _TRANSCRIPT_TOOL_COUNT_CACHE
-    ):
-        _TRANSCRIPT_TOOL_COUNT_CACHE.clear()
-    _TRANSCRIPT_TOOL_COUNT_CACHE[resolved] = (
-        st.st_ino,
-        st.st_mtime_ns,
-        st.st_size,
-        committed_offset,
-        base_total,
-        base_non_mcp,
-        total,
-        non_mcp,
-    )
-    return total, non_mcp
+
+    with _TOOL_COUNT_CACHE_LOCK:
+        cached = _TRANSCRIPT_TOOL_COUNT_CACHE.get(resolved)
+        if (
+            cached is not None
+            and cached[0] == st.st_ino
+            and cached[1] == st.st_mtime_ns
+            and cached[2] == st.st_size
+        ):
+            _TRANSCRIPT_TOOL_COUNT_CACHE.move_to_end(resolved)
+            return cached[5], cached[6]
+
+    with _TOOL_COUNT_TAIL.stripe_lock_for((resolved, None)):
+        with _TOOL_COUNT_CACHE_LOCK:
+            prior_cached = _TRANSCRIPT_TOOL_COUNT_CACHE.get(resolved)
+            if (
+                prior_cached is not None
+                and prior_cached[0] == st.st_ino
+                and prior_cached[1] == st.st_mtime_ns
+                and prior_cached[2] == st.st_size
+            ):
+                _TRANSCRIPT_TOOL_COUNT_CACHE.move_to_end(resolved)
+                return prior_cached[5], prior_cached[6]
+
+        # Hold `prior_cached` locally across `read_delta` so concurrent eviction on another stripe
+        # cannot wipe base counts; if absent, forget the tail cursor to force a clean byte-0 replay.
+        if prior_cached is None:
+            _TOOL_COUNT_TAIL.forget(resolved)
+
+        delta = _TOOL_COUNT_TAIL.read_delta(resolved)
+        if delta.ino == 0 and delta.size == 0 and delta.unchanged:
+            return 0, 0
+
+        if prior_cached is not None and not delta.reset:
+            base_total, base_non_mcp = prior_cached[3], prior_cached[4]
+        else:
+            base_total, base_non_mcp = 0, 0
+
+        if delta.complete_bytes:
+            dt, dn = _count_tool_calls_in_text(
+                delta.complete_bytes.decode("utf-8", errors="replace")
+            )
+            base_total += dt
+            base_non_mcp += dn
+        tt, tn = (
+            _count_tool_calls_in_text(delta.trailing_bytes.decode("utf-8", errors="replace"))
+            if delta.trailing_bytes
+            else (0, 0)
+        )
+        total = base_total + tt
+        non_mcp = base_non_mcp + tn
+
+        with _TOOL_COUNT_CACHE_LOCK:
+            _TRANSCRIPT_TOOL_COUNT_CACHE[resolved] = (
+                delta.ino,
+                delta.mtime_ns,
+                delta.size,
+                base_total,
+                base_non_mcp,
+                total,
+                non_mcp,
+            )
+            _TRANSCRIPT_TOOL_COUNT_CACHE.move_to_end(resolved)
+            while len(_TRANSCRIPT_TOOL_COUNT_CACHE) > _MAX_TRANSCRIPT_TOOL_COUNT_CACHE_ENTRIES:
+                evicted_path, _ = _TRANSCRIPT_TOOL_COUNT_CACHE.popitem(last=False)
+                _TOOL_COUNT_TAIL.forget(evicted_path)
+        return total, non_mcp
 
 
 def count_member_tool_breakdown(

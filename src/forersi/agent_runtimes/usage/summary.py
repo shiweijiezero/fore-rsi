@@ -79,12 +79,13 @@ __all__ = [
     "collect_live_session_components",
     "collect_session_usage",
     "collect_single_member_usage",
+    "collect_subworkflow_usage_components",
     "encode_member_stem",
     "estimate_call_cost",
-    "fold_same_pool_subworkflow_by_node",
     "format_model_rate",
     "format_token_count",
     "format_usd",
+    "is_same_pool_node_sidecar",
     "latest_member_prompt_tokens",
     "normalize_harness_usage_map",
     "normalize_short_harness",
@@ -102,7 +103,7 @@ __all__ = [
 _SAME_POOL_NODE_SIDECAR_WORKFLOWS: frozenset[str] = frozenset({"sidecar-checker"})
 
 
-def _is_same_pool_node_sidecar(name: str, workflow_name: str = "") -> bool:
+def is_same_pool_node_sidecar(name: str, workflow_name: str = "") -> bool:
     """Return whether an attached subworkflow shares the parent's exploration-pool `#ID` namespace."""
     return (
         name.strip().lower() in _SAME_POOL_NODE_SIDECAR_WORKFLOWS
@@ -110,27 +111,25 @@ def _is_same_pool_node_sidecar(name: str, workflow_name: str = "") -> bool:
     )
 
 
-def fold_same_pool_subworkflow_by_node(
-    sub_name: str,
-    workflow_name: str,
-    sub_by_node: Mapping[str, TokenUsage],
-    *,
-    by_node: dict[str, TokenUsage],
-    watermarks: dict[str, TokenUsage],
-) -> None:
-    """Fold same-pool sidecar `by_node` totals into `by_node` via monotonic `subworkflow_node/` watermarks."""
-    if not sub_by_node or not _is_same_pool_node_sidecar(sub_name, workflow_name):
-        return
-    for raw_nid, sub_node_usage in sub_by_node.items():
-        nid = str(raw_nid).strip()
-        if not nid:
-            continue
-        node_wm_key = f"subworkflow_node/{sub_name}/{nid}"
-        prior_wm = watermarks.get(node_wm_key, TokenUsage())
-        delta = sub_node_usage.subtract(prior_wm)
-        if delta.total_tokens > 0 or delta.cost_usd > 0.0:
-            watermarks[node_wm_key] = prior_wm.add(delta)
-            by_node[nid] = by_node.get(nid, TokenUsage()).add(delta)
+def _usage_remainder(total: TokenUsage, deducted: TokenUsage) -> TokenUsage:
+    """Return non-negative `total - deducted` preserving `priced_tokens + unpriced_tokens == total_tokens`."""
+    rem_in = max(0, total.input_tokens - deducted.input_tokens)
+    rem_cr = max(0, total.cache_read_tokens - deducted.cache_read_tokens)
+    rem_cw = max(0, total.cache_write_tokens - deducted.cache_write_tokens)
+    rem_out = max(0, total.output_tokens - deducted.output_tokens)
+    rem_total = rem_in + rem_cr + rem_cw + rem_out
+    rem_unpriced = min(rem_total, max(0, total.unpriced_tokens - deducted.unpriced_tokens))
+    rem_priced = max(0, rem_total - rem_unpriced)
+    return TokenUsage(
+        turns=max(0, total.turns - deducted.turns),
+        input_tokens=rem_in,
+        cache_read_tokens=rem_cr,
+        cache_write_tokens=rem_cw,
+        output_tokens=rem_out,
+        cost_usd=max(0.0, total.cost_usd - deducted.cost_usd),
+        priced_tokens=rem_priced,
+        unpriced_tokens=rem_unpriced,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,8 +153,10 @@ class SessionUsageSummary:
     by_node: dict[str, TokenUsage] = field(default_factory=dict)
     member_watermarks: dict[str, TokenUsage] = field(default_factory=dict)
     pending_prenode_by_seat: dict[str, TokenUsage] = field(default_factory=dict)
+    subworkflow_by_node: dict[str, dict[str, TokenUsage]] = field(default_factory=dict)
     members: tuple[MemberUsage, ...] = ()
     sealed_members: tuple[MemberUsage, ...] = ()
+    live_members: tuple[MemberUsage, ...] = ()
     unpriced_models: tuple[str, ...] = ()
     active_seconds: float | None = None
     experiment_seconds: int = 0
@@ -197,8 +198,16 @@ class SessionUsageSummary:
             payload["pending_prenode_by_seat"] = {
                 seat: usage.to_dict() for seat, usage in self.pending_prenode_by_seat.items()
             }
+        if self.subworkflow_by_node:
+            payload["subworkflow_by_node"] = {
+                sub_name: {nid: usage.to_dict() for nid, usage in node_map.items()}
+                for sub_name, node_map in self.subworkflow_by_node.items()
+                if node_map
+            }
         if self.sealed_members:
             payload["sealed_members"] = [member.to_dict() for member in self.sealed_members]
+            if self.live_members:
+                payload["live_members"] = [member.to_dict() for member in self.live_members]
         return payload
 
     @classmethod
@@ -222,6 +231,20 @@ class SessionUsageSummary:
             if isinstance(raw_sealed, list)
             else ()
         )
+        raw_live = raw.get("live_members")
+        live_members = (
+            tuple(MemberUsage.from_dict(entry) for entry in raw_live if isinstance(entry, Mapping))
+            if isinstance(raw_live, list)
+            else ()
+        )
+        raw_sub_by_node = raw.get("subworkflow_by_node")
+        subworkflow_by_node: dict[str, dict[str, TokenUsage]] = {}
+        if isinstance(raw_sub_by_node, Mapping):
+            for sub_name, raw_node_map in raw_sub_by_node.items():
+                if isinstance(sub_name, str) and sub_name:
+                    parsed_map = parse_usage_map(raw_node_map)
+                    if parsed_map:
+                        subworkflow_by_node[sub_name] = parsed_map
         raw_unpriced = raw.get("unpriced_models")
         unpriced = (
             tuple(str(m) for m in raw_unpriced if isinstance(m, str) and m)
@@ -251,13 +274,81 @@ class SessionUsageSummary:
             by_node=parse_usage_map(raw.get("by_node")),
             member_watermarks=parse_usage_map(raw.get("member_watermarks")),
             pending_prenode_by_seat=parse_usage_map(raw.get("pending_prenode_by_seat")),
+            subworkflow_by_node=subworkflow_by_node,
             members=members,
             sealed_members=sealed_members,
+            live_members=live_members,
             unpriced_models=unpriced,
             active_seconds=active_seconds,
             experiment_seconds=max(0, int_field(raw, "experiment_seconds")),
             experiment_unit_seconds=max(0, int_field(raw, "experiment_unit_seconds")),
         )
+
+
+def collect_subworkflow_usage_components(
+    session_directory: Path,
+    *,
+    custom_pricing: Mapping[str, ModelPricing] | None = None,
+    prefer_saved: bool = True,
+) -> tuple[list[SubworkflowUsageComponent], int, int]:
+    """Read attached subworkflow usage components without scanning sidecar dirs when `usage.json` exists.
+
+    When `prefer_saved=True`, reads each child subworkflow's `<sub_dir>/runtime/usage.json` via
+    `(mtime_ns, size)` caching (`read_saved_session_usage`) and falls back to a full transcript
+    scan only when `usage.json` has not been written yet while live harness transcripts exist.
+    """
+    session_dir = session_directory.resolve()
+    from forersi.workflow_runtimes.subworkflows import (
+        discover_session_subworkflows,
+        subworkflows_directory,
+        subworkflows_record_path,
+    )
+
+    subworkflows: list[SubworkflowUsageComponent] = []
+    exp_seconds = 0
+    exp_unit_seconds = 0
+    if not (
+        subworkflows_directory(session_dir).is_dir()
+        or subworkflows_record_path(session_dir).is_file()
+    ):
+        return subworkflows, 0, 0
+
+    pricing_overrides = load_pricing_overrides() if custom_pricing is None else dict(custom_pricing)
+    for binding in discover_session_subworkflows(session_dir):
+        if binding.directory == session_dir or not binding.directory.is_dir():
+            continue
+        sub_summary: SessionUsageSummary | None = None
+        if prefer_saved:
+            sub_summary = read_saved_session_usage(binding.directory)
+            if sub_summary is None:
+                sub_harnesses = (
+                    binding.directory
+                    / WorkflowConfig.RUNTIME_DIR_NAME
+                    / WorkflowConfig.HARNESSES_DIR_NAME
+                )
+                if sub_harnesses.is_dir():
+                    sub_summary = collect_session_usage(
+                        binding.directory,
+                        custom_pricing=pricing_overrides,
+                    )
+                else:
+                    sub_summary = SessionUsageSummary()
+        else:
+            sub_summary = collect_session_usage(
+                binding.directory,
+                custom_pricing=pricing_overrides,
+            )
+        exp_seconds += sub_summary.experiment_seconds
+        exp_unit_seconds += sub_summary.experiment_unit_seconds
+        subworkflows.append(
+            SubworkflowUsageComponent(
+                name=binding.name,
+                node_id=binding.node_id,
+                summary=sub_summary,
+                workflow_name=binding.workflow_name,
+            )
+        )
+    return subworkflows, exp_seconds, exp_unit_seconds
 
 
 def collect_live_session_components(
@@ -266,6 +357,7 @@ def collect_live_session_components(
     role_names: Iterable[str] | None = None,
     items: Sequence[ExplorationItem] | None = None,
     custom_pricing: Mapping[str, ModelPricing] | None = None,
+    prefer_saved_subworkflows: bool = False,
 ) -> tuple[list[MemberUsage], list[SubworkflowUsageComponent], int, int]:
     """Scan raw live native member transcripts and nested subworkflows without mutating saved state."""
     session_dir = session_directory.resolve()
@@ -319,34 +411,13 @@ def collect_live_session_components(
                 own_items = ExplorationPool(session_dir, read_only=True).list()
     exp_seconds, exp_unit_seconds = sum_experiment_compute(own_items, None)
 
-    from forersi.workflow_runtimes.subworkflows import (
-        discover_session_subworkflows,
-        subworkflows_directory,
-        subworkflows_record_path,
+    subworkflows, sub_exp_secs, sub_exp_unit_secs = collect_subworkflow_usage_components(
+        session_dir,
+        custom_pricing=pricing_overrides,
+        prefer_saved=prefer_saved_subworkflows,
     )
-
-    subworkflows: list[SubworkflowUsageComponent] = []
-    if (
-        subworkflows_directory(session_dir).is_dir()
-        or subworkflows_record_path(session_dir).is_file()
-    ):
-        for binding in discover_session_subworkflows(session_dir):
-            if binding.directory == session_dir or not binding.directory.is_dir():
-                continue
-            sub_summary = collect_session_usage(
-                binding.directory,
-                custom_pricing=pricing_overrides,
-            )
-            exp_seconds += sub_summary.experiment_seconds
-            exp_unit_seconds += sub_summary.experiment_unit_seconds
-            subworkflows.append(
-                SubworkflowUsageComponent(
-                    name=binding.name,
-                    node_id=binding.node_id,
-                    summary=sub_summary,
-                    workflow_name=binding.workflow_name,
-                )
-            )
+    exp_seconds += sub_exp_secs
+    exp_unit_seconds += sub_exp_unit_secs
     return live_members, subworkflows, exp_seconds, exp_unit_seconds
 
 
@@ -438,8 +509,12 @@ def collect_session_usage(
             if effective_live is not None
             and (
                 prior is None
-                or (effective_live.usage.total_tokens, effective_live.usage.cost_usd)
-                >= (prior.usage.total_tokens, prior.usage.cost_usd)
+                or (
+                    effective_live.usage.total_tokens,
+                    effective_live.usage.priced_tokens,
+                    effective_live.usage.cost_usd,
+                )
+                >= (prior.usage.total_tokens, prior.usage.priced_tokens, prior.usage.cost_usd)
             )
             else prior
         )
@@ -467,9 +542,36 @@ def collect_session_usage(
             with suppress(OSError, sqlite3.Error, ValueError):
                 own_items = ExplorationPool(session_dir, read_only=True).list()
     exp_seconds, exp_unit_seconds = sum_experiment_compute(own_items, None)
-    resolved_by_node = (
+    resolved_sub_by_node: dict[str, dict[str, TokenUsage]] = (
+        {
+            sub_name: dict(node_map)
+            for sub_name, node_map in saved.subworkflow_by_node.items()
+            if node_map
+        }
+        if saved is not None
+        else {}
+    )
+    if saved is not None and not resolved_sub_by_node and saved.member_watermarks:
+        for wm_key, wm_usage in saved.member_watermarks.items():
+            if wm_key.startswith("subworkflow_node/") and (
+                wm_usage.total_tokens > 0 or wm_usage.cost_usd > 0.0
+            ):
+                parts = wm_key.split("/", 2)
+                if len(parts) == 3 and parts[1] and parts[2]:
+                    resolved_sub_by_node.setdefault(parts[1], {})[parts[2]] = wm_usage
+    saved_by_node = (
         dict(by_node) if by_node is not None else (dict(saved.by_node) if saved is not None else {})
     )
+    prior_sub_totals_by_node: dict[str, TokenUsage] = defaultdict(TokenUsage)
+    for node_map in resolved_sub_by_node.values():
+        for nid, sub_usage in node_map.items():
+            prior_sub_totals_by_node[nid] = prior_sub_totals_by_node[nid].add(sub_usage)
+    base_by_node: dict[str, TokenUsage] = {}
+    for nid, node_usage in saved_by_node.items():
+        deducted = prior_sub_totals_by_node.get(nid)
+        rem = _usage_remainder(node_usage, deducted) if deducted is not None else node_usage
+        if rem.total_tokens > 0 or rem.cost_usd > 0.0:
+            base_by_node[nid] = rem
     resolved_watermarks = (
         dict(member_watermarks)
         if member_watermarks is not None
@@ -486,7 +588,7 @@ def collect_session_usage(
         or subworkflows_record_path(session_dir).is_file()
     )
     if has_subworkflows:
-        existing_member_keys = {(m.workgroup, m.agent, m.harness) for m in merged_members}
+        merged_by_key = {(m.workgroup, m.agent, m.harness): m for m in merged_members}
         for binding in discover_session_subworkflows(session_dir):
             if binding.directory == session_dir or not binding.directory.is_dir():
                 continue
@@ -499,66 +601,40 @@ def collect_session_usage(
             for sub_member in sub_summary.members:
                 prefixed_wg = f"{binding.name}/{sub_member.workgroup}"
                 sub_key = (prefixed_wg, sub_member.agent, sub_member.harness)
-                if sub_key in existing_member_keys:
-                    merged_members = [
-                        replace(sub_member, workgroup=prefixed_wg)
-                        if (m.workgroup, m.agent, m.harness) == sub_key
-                        and sub_member.usage.total_tokens >= m.usage.total_tokens
-                        else m
-                        for m in merged_members
-                    ]
-                else:
-                    existing_member_keys.add(sub_key)
-                    merged_members.append(replace(sub_member, workgroup=prefixed_wg))
+                existing_member = merged_by_key.get(sub_key)
+                if existing_member is None or (
+                    sub_member.usage.total_tokens,
+                    sub_member.usage.priced_tokens,
+                    sub_member.usage.cost_usd,
+                ) >= (
+                    existing_member.usage.total_tokens,
+                    existing_member.usage.priced_tokens,
+                    existing_member.usage.cost_usd,
+                ):
+                    merged_by_key[sub_key] = replace(sub_member, workgroup=prefixed_wg)
             if binding.node_id and (
                 sub_summary.total.total_tokens > 0 or sub_summary.total.cost_usd > 0.0
             ):
-                legacy_wm_key = f"subworkflow/{binding.name}"
-                if sub_summary.members:
-                    legacy_prior = resolved_watermarks.pop(legacy_wm_key, None)
-                    covered_member_wms = TokenUsage()
-                    per_member_delta = TokenUsage()
-                    for sub_member in sub_summary.members:
-                        prefixed_wg = f"{binding.name}/{sub_member.workgroup}"
-                        norm_h = (
-                            sub_member.harness
-                            if sub_member.harness.startswith("ephemeral:")
-                            else normalize_short_harness(sub_member.harness)
-                        )
-                        member_wm_key = f"{prefixed_wg}/{sub_member.agent}/{norm_h}"
-                        prior_member_wm = resolved_watermarks.get(member_wm_key, TokenUsage())
-                        covered_member_wms = covered_member_wms.add(prior_member_wm)
-                        member_delta = sub_member.usage.subtract(prior_member_wm)
-                        if member_delta.total_tokens > 0 or member_delta.cost_usd > 0.0:
-                            per_member_delta = per_member_delta.add(member_delta)
-                            resolved_watermarks[member_wm_key] = prior_member_wm.add(member_delta)
-                    if legacy_prior is not None:
-                        remaining_legacy = legacy_prior.subtract(covered_member_wms)
-                        if remaining_legacy.total_tokens > 0 or remaining_legacy.cost_usd > 0.0:
-                            per_member_delta = per_member_delta.subtract(remaining_legacy)
-                    if per_member_delta.total_tokens > 0 or per_member_delta.cost_usd > 0.0:
-                        resolved_by_node[binding.node_id] = resolved_by_node.get(
-                            binding.node_id, TokenUsage()
-                        ).add(per_member_delta)
-                else:
-                    prior_wm = resolved_watermarks.get(legacy_wm_key, TokenUsage())
-                    delta = sub_summary.total.subtract(prior_wm)
-                    if delta.total_tokens > 0 or delta.cost_usd > 0.0:
-                        resolved_by_node[binding.node_id] = resolved_by_node.get(
-                            binding.node_id, TokenUsage()
-                        ).add(delta)
-                        resolved_watermarks[legacy_wm_key] = prior_wm.add(delta)
-            elif not binding.node_id and sub_summary.by_node:
-                fold_same_pool_subworkflow_by_node(
-                    binding.name,
-                    binding.workflow_name,
-                    sub_summary.by_node,
-                    by_node=resolved_by_node,
-                    watermarks=resolved_watermarks,
-                )
+                resolved_sub_by_node[binding.name] = {binding.node_id: sub_summary.total}
+            elif (
+                not binding.node_id
+                and sub_summary.by_node
+                and is_same_pool_node_sidecar(binding.name, binding.workflow_name)
+            ):
+                resolved_sub_by_node[binding.name] = {
+                    str(nid).strip(): u
+                    for nid, u in sub_summary.by_node.items()
+                    if str(nid).strip() and (u.total_tokens > 0 or u.cost_usd > 0.0)
+                }
+        merged_members = list(merged_by_key.values())
     if saved is not None and not has_subworkflows:
         exp_seconds = max(exp_seconds, saved.experiment_seconds)
         exp_unit_seconds = max(exp_unit_seconds, saved.experiment_unit_seconds)
+
+    resolved_by_node: dict[str, TokenUsage] = dict(base_by_node)
+    for node_map in resolved_sub_by_node.values():
+        for nid, sub_usage in node_map.items():
+            resolved_by_node[nid] = resolved_by_node.get(nid, TokenUsage()).add(sub_usage)
 
     # Stage 4: Aggregate totals by role and model, and resolve runtime/experiment durations.
     return build_session_usage_summary(
@@ -566,7 +642,9 @@ def collect_session_usage(
         by_node=resolved_by_node,
         member_watermarks=resolved_watermarks,
         pending_prenode_by_seat=saved.pending_prenode_by_seat if saved is not None else None,
+        subworkflow_by_node=resolved_sub_by_node,
         sealed_members=saved.sealed_members if saved is not None else (),
+        live_members=saved.live_members if saved is not None else (),
         active_seconds=resolved_active,
         experiment_seconds=exp_seconds,
         experiment_unit_seconds=exp_unit_seconds,
@@ -649,7 +727,9 @@ def build_session_usage_summary(
     by_node: Mapping[str, TokenUsage] | None = None,
     member_watermarks: Mapping[str, TokenUsage] | None = None,
     pending_prenode_by_seat: Mapping[str, TokenUsage] | None = None,
+    subworkflow_by_node: Mapping[str, Mapping[str, TokenUsage]] | None = None,
     sealed_members: Sequence[MemberUsage] = (),
+    live_members: Sequence[MemberUsage] = (),
     active_seconds: float | None = None,
     experiment_seconds: int = 0,
     experiment_unit_seconds: int = 0,
@@ -675,8 +755,9 @@ def build_session_usage_summary(
         prior = deduped_by_key.get(key)
         if prior is None or (
             normalized_candidate.usage.total_tokens,
+            normalized_candidate.usage.priced_tokens,
             normalized_candidate.usage.cost_usd,
-        ) >= (prior.usage.total_tokens, prior.usage.cost_usd):
+        ) >= (prior.usage.total_tokens, prior.usage.priced_tokens, prior.usage.cost_usd):
             deduped_by_key[key] = normalized_candidate
     ordered_members = sorted(
         deduped_by_key.values(), key=lambda m: (m.workgroup, m.agent, m.harness)
@@ -700,6 +781,16 @@ def build_session_usage_summary(
         for seat, usage in (pending_prenode_by_seat or {}).items()
         if seat and (usage.total_tokens > 0 or usage.cost_usd > 0.0)
     }
+    clean_sub_by_node = {
+        sub_name: {
+            nid: usage
+            for nid, usage in node_map.items()
+            if nid and (usage.total_tokens > 0 or usage.cost_usd > 0.0)
+        }
+        for sub_name, node_map in (subworkflow_by_node or {}).items()
+        if sub_name
+    }
+    clean_sub_by_node = {k: v for k, v in clean_sub_by_node.items() if v}
     return SessionUsageSummary(
         total=total,
         by_role=sort_usage_map(by_role),
@@ -708,8 +799,10 @@ def build_session_usage_summary(
         by_node=sort_usage_map(dict(by_node or {})),
         member_watermarks=dict(member_watermarks or {}),
         pending_prenode_by_seat=clean_pending_prenode,
+        subworkflow_by_node=clean_sub_by_node,
         members=tuple(ordered_members),
         sealed_members=tuple(sealed_members),
+        live_members=tuple(live_members),
         unpriced_models=tuple(sorted(unpriced_models)),
         active_seconds=active_seconds,
         experiment_seconds=experiment_seconds,
@@ -722,7 +815,7 @@ def session_overhead_usage(summary: SessionUsageSummary) -> TokenUsage:
     attributed = TokenUsage()
     for node_usage in summary.by_node.values():
         attributed = attributed.add(node_usage)
-    return summary.total.subtract(attributed)
+    return _usage_remainder(summary.total, attributed)
 
 
 def latest_member_prompt_tokens(

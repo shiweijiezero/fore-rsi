@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from collections import OrderedDict
@@ -36,11 +37,56 @@ __all__ = [
     "collect_codex_members",
     "collect_single_codex_member",
     "discover_codex_history_members",
+    "invalidate_codex_session_rows_cache",
     "latest_codex_prompt_tokens",
 ]
 
 MAX_CACHED_CODEX_MEMBER_ROLLOUTS = 1024
-CODEX_MEMBER_ROLLOUT_LOCK = threading.Lock()
+MAX_CACHED_CODEX_SESSION_INDEXES = 64
+CODEX_MEMBER_ROLLOUT_LOCK = threading.RLock()
+
+type FileInoSig = tuple[int, int, int] | None
+type WalFileSig = tuple[int, int, int, bytes] | None
+type IndexDbSig = tuple[FileInoSig, WalFileSig, FileInoSig]
+type MemberThreadRowsSig = tuple[tuple[str, str, str, str, str], ...]
+
+
+def _file_ino_sig(path: Path) -> FileInoSig:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _wal_file_sig(path: Path) -> WalFileSig:
+    """Read `(st_ino, st_mtime_ns, st_size, wal_header_32b)` so WAL salt/checkpoint resets always invalidate."""
+    try:
+        with path.open("rb") as fh:
+            file_stat = os.fstat(fh.fileno())
+            header = fh.read(32)
+    except OSError:
+        return None
+    return (file_stat.st_ino, file_stat.st_mtime_ns, file_stat.st_size, header)
+
+
+def _index_db_signature(index_path: Path) -> IndexDbSig:
+    return (
+        _file_ino_sig(index_path),
+        _wal_file_sig(Path(f"{index_path}-wal")),
+        _file_ino_sig(Path(f"{index_path}-shm")),
+    )
+
+
+def invalidate_codex_session_rows_cache(session_dir: Path | None = None) -> None:
+    """Evict cached per-session Codex SQLite row snapshots after writes to `sessions.sqlite3`."""
+    with CODEX_MEMBER_ROLLOUT_LOCK:
+        if session_dir is None:
+            _CODEX_SESSION_ROWS_CACHE.clear()
+        else:
+            _CODEX_SESSION_ROWS_CACHE.pop(session_dir, None)
+            with suppress(OSError):
+                _CODEX_SESSION_ROWS_CACHE.pop(session_dir.resolve(), None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,11 +95,8 @@ class CachedCodexMemberRollouts:
 
     codex_dir_sig: tuple[int, int] | None
     meta_file_sigs: tuple[tuple[Path, tuple[int, int] | None], ...]
-    index_db_sig: tuple[
-        tuple[int, int] | None,
-        tuple[int, int] | None,
-        tuple[int, int] | None,
-    ]
+    index_db_sig: IndexDbSig
+    member_rows_sig: MemberThreadRowsSig
     mirrored_dir_exists: bool
     mirrored_tree_sig: tuple[tuple[Path, int, int, int], ...]
     native_watched_dirs: tuple[tuple[Path, bool, tuple[tuple[Path, int, int, int], ...]], ...]
@@ -64,6 +107,66 @@ class CachedCodexMemberRollouts:
 CODEX_MEMBER_ROLLOUT_CACHE: OrderedDict[tuple[Path, Path], CachedCodexMemberRollouts] = (
     OrderedDict()
 )
+# Per-session snapshot of this session's Codex SQLite rows keyed by `(session_dir, index_db_sig)`,
+# preventing global `sessions.sqlite3` writes from unrelated sessions or sibling seats from
+# invalidating unchanged members' rollout lists.
+_CODEX_SESSION_ROWS_CACHE: OrderedDict[Path, tuple[IndexDbSig, dict[str, MemberThreadRowsSig]]] = (
+    OrderedDict()
+)
+
+
+def _snapshot_session_codex_member_rows(
+    session_dir: Path,
+    index_db_sig: IndexDbSig,
+    *,
+    force_refresh: bool = False,
+) -> dict[str, MemberThreadRowsSig] | None:
+    """Return `{canonical_stem: sorted_row_tuples}` for `session_dir` cached by `index_db_sig`."""
+    if not force_refresh:
+        with CODEX_MEMBER_ROLLOUT_LOCK:
+            cached = _CODEX_SESSION_ROWS_CACHE.get(session_dir)
+            if cached is not None and cached[0] == index_db_sig:
+                _CODEX_SESSION_ROWS_CACHE.move_to_end(session_dir)
+                return cached[1]
+
+    from forersi.agent_runtimes.codex.threads import open_thread_index
+
+    grouped: dict[str, list[tuple[str, str, str, str, str]]] = {}
+    session_str = str(session_dir)
+    try:
+        with open_thread_index() as index:
+            for table_name in ("codex_thread_history", "codex_threads", "codex_subagent_threads"):
+                with closing(
+                    index.execute(
+                        f"SELECT member, thread_id, codex_home, sqlite_home FROM {table_name} "
+                        "WHERE workflow = ? ORDER BY rowid ASC",
+                        (session_str,),
+                    )
+                ) as cursor:
+                    for member_col, thread_id, codex_home, sqlite_home in cursor.fetchall():
+                        member_str = str(member_col or "")
+                        if not member_str:
+                            continue
+                        stem = member_str.split(".", 1)[0]
+                        grouped.setdefault(stem, []).append(
+                            (
+                                table_name,
+                                member_str,
+                                str(thread_id or ""),
+                                str(codex_home or ""),
+                                str(sqlite_home or ""),
+                            )
+                        )
+    except (OSError, sqlite3.Error):
+        return None
+
+    frozen_map = {stem: tuple(rows) for stem, rows in grouped.items()}
+    with CODEX_MEMBER_ROLLOUT_LOCK:
+        _CODEX_SESSION_ROWS_CACHE[session_dir] = (index_db_sig, frozen_map)
+        _CODEX_SESSION_ROWS_CACHE.move_to_end(session_dir)
+        while len(_CODEX_SESSION_ROWS_CACHE) > MAX_CACHED_CODEX_SESSION_INDEXES:
+            _CODEX_SESSION_ROWS_CACHE.popitem(last=False)
+    return frozen_map
 
 
 def collect_codex_members(
@@ -141,16 +244,13 @@ def collect_single_codex_member(
     entry = codex_dir / f"{member_stem}.id"
     mirrored_sessions_dir = codex_dir / "sessions"
     index_path = session_index_path()
-    index_db_sig = (
-        stat_sig(index_path),
-        stat_sig(Path(f"{index_path}-wal")),
-        stat_sig(Path(f"{index_path}-shm")),
-    )
+    index_db_sig = _index_db_signature(index_path)
     codex_dir_sig = stat_sig(codex_dir)
     resolution_key = (session_dir, entry)
 
     parent_list: list[Path] | None = None
     subagent_list: list[Path] | None = None
+    current_member_rows_sig: MemberThreadRowsSig | None = None
     with CODEX_MEMBER_ROLLOUT_LOCK:
         cached_rollouts = CODEX_MEMBER_ROLLOUT_CACHE.get(resolution_key)
         if cached_rollouts is not None:
@@ -158,7 +258,6 @@ def collect_single_codex_member(
     if (
         cached_rollouts is not None
         and cached_rollouts.codex_dir_sig == codex_dir_sig
-        and cached_rollouts.index_db_sig == index_db_sig
         and mirrored_sessions_dir.is_dir() == cached_rollouts.mirrored_dir_exists
         and (
             not cached_rollouts.mirrored_dir_exists
@@ -173,8 +272,22 @@ def collect_single_codex_member(
             for watch_dir, existed, tree_sig in cached_rollouts.native_watched_dirs
         )
     ):
-        parent_list = list(cached_rollouts.parent_list)
-        subagent_list = list(cached_rollouts.subagent_list)
+        if cached_rollouts.index_db_sig == index_db_sig:
+            parent_list = list(cached_rollouts.parent_list)
+            subagent_list = list(cached_rollouts.subagent_list)
+        else:
+            # Global `sessions.sqlite3` changed (often from another session or sibling seat):
+            # check this session's single cached snapshot instead of invalidating all members.
+            session_rows = _snapshot_session_codex_member_rows(session_dir, index_db_sig)
+            if session_rows is not None:
+                current_member_rows_sig = session_rows.get(member_stem, ())
+                if current_member_rows_sig == cached_rollouts.member_rows_sig:
+                    refreshed = replace(cached_rollouts, index_db_sig=index_db_sig)
+                    with CODEX_MEMBER_ROLLOUT_LOCK:
+                        CODEX_MEMBER_ROLLOUT_CACHE[resolution_key] = refreshed
+                        CODEX_MEMBER_ROLLOUT_CACHE.move_to_end(resolution_key)
+                    parent_list = list(cached_rollouts.parent_list)
+                    subagent_list = list(cached_rollouts.subagent_list)
 
     if parent_list is None or subagent_list is None:
         mirrored_exists = mirrored_sessions_dir.is_dir()
@@ -265,10 +378,18 @@ def collect_single_codex_member(
                 )
                 for watch_dir in sorted(native_roots)
             )
+            fresh_index_db_sig = _index_db_signature(index_path)
+            session_rows = _snapshot_session_codex_member_rows(
+                session_dir, fresh_index_db_sig, force_refresh=True
+            )
+            current_member_rows_sig = (
+                session_rows.get(member_stem, ()) if session_rows is not None else ()
+            )
             new_cached = CachedCodexMemberRollouts(
                 codex_dir_sig=codex_dir_sig,
                 meta_file_sigs=tuple((p, stat_sig(p)) for p in dict.fromkeys(meta_files)),
-                index_db_sig=index_db_sig,
+                index_db_sig=fresh_index_db_sig,
+                member_rows_sig=current_member_rows_sig,
                 mirrored_dir_exists=mirrored_exists,
                 mirrored_tree_sig=(
                     snapshot_codex_dir_tree_sig(mirrored_sessions_dir, include_zst=False)
