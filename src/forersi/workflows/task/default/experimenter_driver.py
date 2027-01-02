@@ -53,6 +53,7 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.utils.process import (
     BACKGROUND_PROCESS_FLAGS,
+    is_pid_alive,
     process_create_time,
     terminate_process_tree,
 )
@@ -796,7 +797,7 @@ class ExperimenterDriver:
             return {"seat": logical_seat, "scheduled": False}
 
         now_mono = time.monotonic()
-        already_exited_pids = [pid for pid in clean_pids if not _is_pid_alive(pid)]
+        already_exited_pids = [pid for pid in clean_pids if not is_pid_alive(pid)]
         done_entries = tuple((p, _path_sentinel_sig_or_none(p)) for p in clean_done_paths)
         seconds = max(1.0, float(wake_after_seconds)) if wake_after_seconds > 0 else None
         wake_at = (
@@ -2033,17 +2034,6 @@ def _path_sentinel_sig_or_none(path: Path) -> tuple[int, int, int] | None:
     return None
 
 
-def _is_pid_alive(pid: int) -> bool:
-    if pid <= 1:
-        return False
-    try:
-        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
-    except psutil.NoSuchProcess:
-        return False
-    except psutil.Error:
-        return True
-
-
 def _done_path_triggered(path: Path, initial_sig: tuple[int, int, int] | None) -> str | None:
     current_sig = _path_sentinel_sig_or_none(path)
     if current_sig is None:
@@ -2061,7 +2051,7 @@ def _done_path_triggered(path: Path, initial_sig: tuple[int, int, int] | None) -
 
 def _check_timer_watch_triggered(timer: _CheckinTimer) -> str | None:
     for pid in timer.watch_pids:
-        if pid > 1 and not _is_pid_alive(pid):
+        if pid > 1 and not is_pid_alive(pid):
             return f"Watched background process PID {pid} exited."
     for path, initial_sig in timer.watch_done_paths:
         if (reason := _done_path_triggered(path, initial_sig)) is not None:

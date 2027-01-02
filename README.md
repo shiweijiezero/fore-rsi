@@ -17,22 +17,24 @@ ForeRSI is an open-source CLI and built-in terminal workspace that coordinates y
 
 ## Quick start
 
-Install ForeRSI with [uv](https://docs.astral.sh/uv/) (Python 3.13 isolated tool environment, registering `forersi`, `fore-rsi`, and `frsi`):
+Go from install to a running agent team in three steps:
+
+1. Install ForeRSI with [uv](https://docs.astral.sh/uv/) (Python 3.13 isolated tool environment, registering `forersi`, `fore-rsi`, and `frsi`):
 
 ```bash
 uv tool install --python 3.13 forersi
 ```
 
-Run the bundled CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) starter from any directory with no GPU or dataset signup (omitting `--workflow` uses default two-layer `rsi-default`; pass `--workflow task-default` for a 10-minute single-layer run), or start directly inside your own Git repository without a task file:
+2. Run the bundled CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) starter from any directory using single-layer `task-default` (no GPU or dataset signup; omit `--workflow` on multi-hour runs to enable two-layer `rsi-default`), or launch directly inside your own Git repository without a task file:
 
 ```bash
-forersi --session house-prices --task house-prices-cpu
+forersi --session house-prices --workflow task-default --task house-prices-cpu
 forersi --session my-task --harness claude
 ```
 
-ForeRSI installs missing agent CLIs, guides terminal sign-in when needed, and opens the agent panes beside `Work progress`. When `--harness` is omitted, ForeRSI auto-detects the first installed and signed-in CLI across `agy`, `claude`, `codex`, and `pi` (falling back to `pi`). Pass `--harness` and `--model` to override (`agy` defaults to `gemini-4-neon` at `high` effort; `claude`, `codex`, and `pi` use their native CLI default models at `medium` effort).
+3. Watch live progress in `Work progress`, press `Ctrl+B` then `q` to detach while the team keeps running in the background, or press `Ctrl+C` twice to stop cleanly and save checkpoints.
 
-Backends without built-in web fetch (`agy` and `pi`) automatically share one session-scoped headless browser via `@playwright/mcp` whenever Node.js is available. ForeRSI installs it once into its local state cache and reuses system Chrome, Chromium, Edge, Brave, or Playwright Chromium; pre-install `npm install -g @playwright/mcp` for instant offline or HPC startup.
+ForeRSI installs missing agent CLIs, guides terminal sign-in when needed, and auto-detects the first installed and signed-in CLI across `agy`, `claude`, `codex`, and `pi` (falling back to `pi`) when `--harness` is omitted. For backend sign-in, headless web browsing (`@playwright/mcp` on `agy` and `pi`), and custom model overrides, see [Configure agent backends](docs/guide.md#configure-agent-backends).
 
 <details>
 <summary>More install options (pip, editable source build, update, HTTP proxy)</summary>
@@ -155,7 +157,7 @@ SESSION       WORKFLOW     WORKFLOW_STATE  TERMINAL_SERVER
 house-prices  rsi-default  running         running
 ```
 
-When a runtime, USD (default `$80`), or token budget cap pauses a session, reopen `forersi --session house-prices` and click `[+2h & Resume]` or `[+$80 & Resume]` in the top alert bar (or press `b` to edit budgets). Pass `--ssh <host>` to stream a remote server's live session into your local terminal workspace, `--pause-after-cost <USD>` to pause automatically after an incremental spend window, or `--reference house-prices` to start a fresh round inheriting prior frontier nodes read-only.
+When a configured runtime, USD (no hard USD cap by default unless set via `--budget`), or token budget cap pauses a session, reopen `forersi --session house-prices` and click `[+2h & Resume]` or `[+$80 & Resume]` in the top alert bar (or press `b` to edit budgets). Pass `--ssh <host>` to stream a remote server's live session into your local terminal workspace, `--pause-after-cost <USD>` to pause automatically after an incremental spend window, or `--reference house-prices` to start a fresh round inheriting prior frontier nodes read-only.
 
 Before launching a long run, run `forersi check` to verify workflow state graphs, tool schemas, and templates with a sub-second 0-token static check or a read-only source walkthrough (see [CLI Reference](docs/cli.md) for `--timeout` and `--budget` flags):
 
@@ -192,8 +194,8 @@ Six built-in roles divide that work:
 | Explorer | Exploration pool | Studies external primary sources and mounted knowledge, probes hypotheses in isolated workspaces, and concludes branches from measurements |
 | Checker | Blind verification | Independently checks baselines, code edits, evaluation parity, and stop conditions in a fresh context |
 | Experimenter | Experiment pool | Owns evaluation infrastructure, schedules fair concurrent batches to saturate shared hardware slots, researches faster evaluation/serving practices, and confirms processes and devices are released |
-| Watchdog | Session oversight | Wakes on physical progress anomalies to check raw diffs and exit codes, steer active slots with objective facts, and repair invalid pool records |
-| Knowledge | Knowledge pool | Synthesizes empirical trajectories and primary sources into verified, self-contained Markdown cards, maintains them continuously at write time, and scouts uncovered primary bottlenecks non-blockingly |
+| Watchdog | Session oversight | Wakes on physical progress anomalies to check raw diffs and exit codes, steer healthy slots, reset drifted turns with clean handoff briefings, and repair invalid pool records |
+| Knowledge | Knowledge pool | Synthesizes empirical trajectories and primary sources into verified structured Markdown cards (`TL;DR` + sections as needed), prunes disproved claims at write time, and scouts uncovered primary bottlenecks non-blockingly |
 
 ### Built-in workflows and sidecars
 
@@ -211,7 +213,7 @@ Every built-in workflow shares the same scheduler, pane manager, and exploration
 | `sidecar-knowledge-survey` | Reusable sidecar | Surveys upstream source repositories, papers, and issue histories into a verified domain knowledge package |
 | Local directory or Python target | Custom workflow | Custom Python workflow package, script file, or `module:ClassName` built on top-level `forersi` exports |
 
-See [Custom Workflows](docs/workflows.md) for the built-in workflow package map and the complete custom workflow tutorial.
+Infrastructure-layer repository maintenance now runs via the `.agents/skills/forersi-maintain/SKILL.md` skill rather than a separate Python workflow. See [Custom Workflows](docs/workflows.md) for the built-in workflow package map and the complete custom workflow tutorial.
 
 ## Documentation
 

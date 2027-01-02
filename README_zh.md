@@ -17,22 +17,24 @@ ForeRSI 是一个开源命令行工具与内置终端工作区，把本机已安
 
 ## 快速开始
 
-使用 [uv](https://docs.astral.sh/uv/) 一行安装 ForeRSI（自动配置独立 Python 3.13 环境并注册 `forersi`、`fore-rsi` 与 `frsi`）：
+三步跑通第一个多 Agent 协作会话：
+
+1. 使用 [uv](https://docs.astral.sh/uv/) 一行安装 ForeRSI（自动配置独立 Python 3.13 环境并注册 `forersi`、`fore-rsi` 与 `frsi`）：
 
 ```bash
 uv tool install --python 3.13 forersi
 ```
 
-安装后可在任意目录直接运行内置 CPU [房价回归预测](tasks/kaggle/house-prices-cpu_zh.md)示例（免 GPU、免克隆、免手动下载；省略 `--workflow` 默认走双层 `rsi-default`，加 `--workflow task-default` 可跑 10 分钟单层直跑模式），或进入你的任意 Git 仓库省略 `--task` 直接对话启动：
+2. 在任意目录用单层 `task-default` 运行内置 CPU [房价回归预测](tasks/kaggle/house-prices-cpu_zh.md)示例（免 GPU、免克隆、免手动下载；多小时长跑可省略 `--workflow` 启用双层 `rsi-default`），或进入自有 Git 仓库省略 `--task` 直接对话启动：
 
 ```bash
-forersi --session house-prices --task house-prices-cpu_zh
+forersi --session house-prices --workflow task-default --task house-prices-cpu_zh
 forersi --session my-task --harness claude
 ```
 
-若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录，随后打开成员窗格与 `Work progress` 界面。省略 `--harness` 时，ForeRSI 按 `agy`、`claude`、`codex`、`pi` 的顺序自动选用首个已安装且已登录的 CLI（若均未就绪则回退到 `pi`）；通过 `--harness` 与 `--model` 可手动指定（`agy` 默认使用 `gemini-4-neon` 与 `high` 推理强度，`claude`、`codex` 与 `pi` 沿用各自 CLI 的原生默认模型与 `medium` 推理强度）。
+3. 在 `Work progress` 界面实时查看探索与评测进展；先按 `Ctrl+B` 松开再按 `q` 退回后台继续运行，或连按两次 `Ctrl+C` 安全停止并保存断点。
 
-没有内置网页抓取能力的后端（`agy` 与 `pi`）在装有 Node.js 时会自动共享一个会话级无头 `@playwright/mcp` 浏览器。ForeRSI 首次使用时会自动将其安装到本地状态缓存，并复用系统 Chrome、Chromium、Edge、Brave 或 Playwright Chromium；离线或 HPC 环境可提前运行 `npm install -g @playwright/mcp` 实现秒级启动。
+若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录；省略 `--harness` 时按 `agy`、`claude`、`codex`、`pi` 顺序选用首个已就绪 CLI（均未就绪则回退到 `pi`）。后端登录、无头网页抓取（`agy` 与 `pi` 自动复用的 `@playwright/mcp`）与模型参数覆写详见[配置 Agent 后端](docs/guide_zh.md#配置-agent-后端)。
 
 <details>
 <summary>更多安装方式（pip、源码可编辑安装、更新卸载与 HTTP 代理）</summary>
@@ -155,7 +157,7 @@ SESSION       WORKFLOW     WORKFLOW_STATE  TERMINAL_SERVER
 house-prices  rsi-default  running         running
 ```
 
-当会话因触达时长、美元（默认 `$80`）或 Token 预算上限暂停时，执行 `forersi --session house-prices` 打开面板点击顶部提示栏的 `[+2h 并恢复]` 或 `[+$80 并恢复]`（或按 `b` 修改预算上限）。传入 `--ssh <主机>` 可将远端服务器上的运行会话流式渲染到本机终端工作区，传入 `--pause-after-cost <美元>` 可按增量花费自动暂停复核，传入 `--reference house-prices` 可开启新一轮会话并只读继承上一轮已验证的前沿节点。
+当会话因触达配置的时长、美元（默认无硬美元上限，按需通过 `--budget` 指定）或 Token 预算上限暂停时，执行 `forersi --session house-prices` 打开面板点击顶部提示栏的 `[+2h 并恢复]` 或 `[+$80 并恢复]`（或按 `b` 修改预算上限）。传入 `--ssh <主机>` 可将远端服务器上的运行会话流式渲染到本机终端工作区，传入 `--pause-after-cost <美元>` 可按增量花费自动暂停复核，传入 `--reference house-prices` 可开启新一轮会话并只读继承上一轮已验证的前沿节点。
 
 正式启动长任务前，可用 `forersi check` 做半秒级零 Token 静态检查或只读源码走查，核对工作流状态图、工具签名与模板（`--timeout` 与 `--budget` 参数见 [CLI 参考](docs/cli_zh.md)）：
 
@@ -192,8 +194,8 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 | Explorer | 探索池 | 调研外部一手源码与已挂载知识，在独立工作区用探针核验假设，对照测量数据结项 |
 | Checker | 独立审查 | 在全新上下文中独立核对基线、代码改动、评测一致性与任务结束条件 |
 | Experimenter | 实验池 | 主动演进评测基建、统筹全局需求调度以打满共享硬件槽位、按需调研高效评测与复用方案，并核实进程与设备清理干净 |
-| Watchdog | 全程巡检 | 在物理进度异常时唤醒，核对代码改动与退出码，向在跑槽位同步客观事实与偏航纠偏，并修正无效测量记录 |
-| Knowledge | 知识池 | 基于一手源码与实验轨迹提炼经核验、脱离会话可读的纯 Markdown 知识卡，写时持续园丁式维护并异步主动拓荒未覆盖主瓶颈 |
+| Watchdog | 全程巡检 | 在物理进度异常时唤醒，核对代码改动与退出码，向健康槽位同步客观事实，打断跑偏回合以干净交接书重开，并修正无效测量记录 |
+| Knowledge | 知识池 | 基于一手源码与实验轨迹直接整理结构化 Markdown 知识卡片（`TL;DR` 加按需正文小节），写时原地修订或删除已被推翻的旧结论，并异步主动拓荒未覆盖主瓶颈 |
 
 ### 内置工作流与通用子工作流
 
@@ -211,7 +213,7 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 | `sidecar-knowledge-survey` | 通用子工作流 | 交叉调研外部开源源码、完整论文与 Issue 历史，经本地探针验真后构建领域知识包 |
 | 本地目录或 Python 目标 | 自定义工作流 | 基于顶层 `forersi` SDK 编写的工作流目录、脚本路径或模块类路径 |
 
-内置工作流目录结构与编写自定义工作流的完整教程见[自定义工作流](docs/workflows_zh.md)。
+基础设施层的仓库自维护已迁至 `.agents/skills/forersi-maintain/SKILL.md` 技能，不再作为独立 Python 工作流运行。内置工作流目录结构与编写自定义工作流的完整教程见[自定义工作流](docs/workflows_zh.md)。
 
 ## 文档导航
 

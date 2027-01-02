@@ -34,6 +34,7 @@ from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
 
 WORKFLOW_DIR = Path(__file__).resolve().parent
 
+
 class DomainTaskWorkflow(TaskDefaultWorkflow):
     workflow_name = "task-domain"
     knowledge: ClassVar[tuple[str | Path, ...]] = ("general", "domain-kb")

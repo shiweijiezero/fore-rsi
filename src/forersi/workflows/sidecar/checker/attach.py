@@ -905,6 +905,7 @@ class AttachedCheckerSidecar:
                     SidecarCheckerWorkflow,
                     task=submission,
                     name=ATTACHED_SIDECAR_NAME,
+                    skills=(),
                     resume=True if existing_record.is_file() else None,
                     configure_workflow=configure,
                 )

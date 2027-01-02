@@ -2301,6 +2301,9 @@ html[lang="zh-CN"] .qs-copy h2 {
     padding: 0 8px;
     font-size: 11.5px;
   }
+  .qs-tabs .q-tab:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
   .qs-pre {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
@@ -2339,9 +2342,6 @@ html[lang="zh-CN"] .qs-copy h2 {
     display: inline-flex;
     align-items: center;
   }
-}
-
-@media (max-width: 639px) {
   .table-wrap {
     overflow-x: visible;
   }

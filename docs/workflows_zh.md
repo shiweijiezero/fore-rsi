@@ -28,6 +28,8 @@ ForeRSI 的工作流就是普通的 Python 类。你可以直接在命令行运�
 | 通用子工作流 | `sidecar-knowledge-distill` | 从 `--reference` 历史会话提炼可迁移机制与边界，合入持久知识包 | [sidecar/knowledge/distill/README.md](../src/forersi/workflows/sidecar/knowledge/distill/README.md) |
 | 通用子工作流 | `sidecar-knowledge-survey` | 交叉核验外部开源仓库、完整论文与 Issue 历史，构建领域知识包 | [sidecar/knowledge/survey/README.md](../src/forersi/workflows/sidecar/knowledge/survey/README.md) |
 
+基础设施层的仓库自维护已迁至 `.agents/skills/forersi-maintain/SKILL.md` 技能，不再作为内置 Python 工作流运行。
+
 ## 工作流怎么跑起来
 
 一个工作流通过三个核心部件调度底层的原生 Agent CLI：
@@ -119,8 +121,8 @@ class ReviewWorkflow(BaseWorkflow):
             workspace_id=workspace_id,
             is_entry_agent=False,
         )
-        task_text = self.config.task or "the user request"
-        prompt = f"Implement {task_text} and call submit_draft."
+        task_target = self.config.task or "the user request"
+        prompt = f"Implement {task_target} and call submit_draft."
         review_log = self.session_directory / "latest_review.md"
 
         for _ in range(self.config.max_attempts):
@@ -202,29 +204,29 @@ super().__init__(
 - `self.workflow_runtime_directory`：工作流内部断点文件，位于 `<session>/runtime/workflow/`（同级会话隔离的 `self.research_directory` 位于 `<session>/runtime/research/{literature,repos}`，存放本场下载的外部论文原文与克隆代码仓，随会话删除自动清理）。
 - `self.shared_cache`：跨会话复用的重型宿主机基建缓存（`SharedCache.envs_dir` 虚拟环境、模型权重、数据集、`SharedCache.workflow_dir(name)` 编译/JIT 缓存，以及断网模式可选预置目录）。运行 `forersi delete` 只删除会话与隔离工作目录，保留 `self.shared_cache`。
 
-默认情况下，各角色终端在 ForeRSI 状态目录下的独立 `self.agent_working_directory` 启动，避免外层仓库的 `AGENTS.md` 或 `CLAUDE.md` 混入任务上下文，而 `self.working_directory` 保留宿主启动目录。只有自定义工作流本身用于维护启动仓库并继承其规则时，才设置 `binds_launch_repository_cwd = True`。
+默认情况下，各角色终端在 ForeRSI 状态目录下的独立 `self.agent_working_directory` 启动，避免外层仓库的 `AGENTS.md` 或 `CLAUDE.md` 混入任务上下文，而 `self.working_directory` 保留宿主启动目录。只有自定义工作流本身用于直接维护启动仓库并继承其规则时，才设置 `binds_launch_repository_cwd = True`。
 
 跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮传路径，不要粘贴整段聊天记录。回环 MCP 工具、`delegate_subagent` 与 Pi 原生钩子会自动折叠超过 16 KB 的输出，并将完整原始日志保存到 `<session>/runtime/tool_outputs/`（保留最多 128 个文件或 64 MB）；Codex、Claude Code 与 Antigravity 配合各自原生 CLI 的终端限长。
 
 ### 上下文压缩与席位换班
 
-工作单元在干净边界结清时，通过 `forersi.workflow_runtimes.handoffs.briefing` 中的 `check_boundary_rotation_due(agent)` 检查是否达到换班水位，达到后调用 `await retire_agent_onto_successor_seat(agent, reason=reason)` 切到继任席位。ForeRSI 满 512K Token 自动压缩，在未压缩和第 1 次压缩后保留热对话窗口以命中 KV 缓存，绝不因 TTL 过期中途切窗。
+工作单元在干净边界结清时，通过 `forersi.workflow_runtimes.handoffs.briefing` 中的 `check_boundary_rotation_due(agent)` 检查是否达到换班水位，达到后调用 `await retire_agent_onto_successor_seat(agent, reason=reason)` 切到继任席位。ForeRSI 满 512K Token 自动压缩，在前期压缩后继续保留热对话窗口以命中 KV 缓存，绝不因 TTL 过期中途切窗。
 
-只有满 2 次自动压缩且上下文回涨达到 55% 水位时，席位才会带着无损原始档案切换到 `-2`、`-3` 继任席位。席位换班与候选方案未采纳完全解耦，活跃节点、工作树与在途实验始终绑定逻辑席位名。
+`Explorer` 仅在满 3 次自动压缩进入 `REFLECT` 时干净换班；其余有状态角色（`Coordinator`、`Experimenter`、`Supervisor`、`Watchdog`、`Knowledge`）则在满 4 次自动压缩且上下文回涨达到 55% 水位（满 5 次强制触发）时切换到 `-2`、`-3` 继任席位。席位换班与候选方案未采纳完全解耦，活跃节点、工作树与在途实验始终绑定逻辑席位名。
 
-首轮、边界换班、跨模型配额切换与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一去重交接块。同模型原地换号与 `preempt_steer` 保持在途会话不重注首轮交接，`Checker` 始终保持零历史白纸：
+首轮、水位换班、跨模型配额切换与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一去重交接块。同模型原地换号与 `preempt_steer` 保持在途会话不重注首轮交接，`Checker` 始终保持零历史白纸，`kick_and_respawn` 隔离偏航推理：
 
 | 切换时机 | `<session>/runtime/` 下的持久化档案 | 自动继承内容 |
 | --- | --- | --- |
 | 同窗自动压缩（未达换班水位） | `harnesses/` 下本班完整原始记录 + `workflow/heritage/<workgroup>--<seat_base>_index.md` | 不改系统前缀、保留 KV 缓存；下回合队尾单一自然语言提示其重读过滤纯文字视图、本班完整原文、`operator_intent.md` 与现场工作区路径 |
-| 干净边界换班与跨模型配额切换 | `harnesses/` 下最近 3 班原始记录 + `workflow/heritage/<workgroup>--<seat_base>_index.md` | 直读最近 3 班过滤视图与完整无损原始对话档案，按目录索引翻阅更早班次，配合单一去重且小于 12 KB 的现场磁盘锚点 |
+| 水位换班（`Explorer` 满 3 次压缩 `REFLECT`，其他角色满 4 次压缩 55% / 5 次强切）或跨模型配额切换 | `harnesses/` 下最近 3 班原始记录 + `workflow/heritage/<workgroup>--<seat_base>_index.md` | 直读最近 3 班过滤视图与完整无损原始对话档案，按目录索引翻阅更早班次，配合单一去重且小于 12 KB 的现场磁盘锚点 |
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 
 如果任务符合多路并行探索、实验评测与审查晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池，用少量代码叠加领域提示词、知识包与提交校验：
 
 - 5 步非线性 `Explorer` 状态图：覆盖 `STUDY`、`REFLECT`、`WORK`、`AWAIT_EXPERIMENT` 与 `BLIND_CHECK`，支持从 `WORK`、`STUDY` 或 `REFLECT`（已开节点时）进入 `BLIND_CHECK` 结算。各分支在只读 `STUDY`/`REFLECT` 调研后直接调用 `open_node` 从任意已结算父节点（`#0`、前沿成熟节点、历史节点、多父合流或空仓起点）开出独立工作区进入 `WORK`，退役导出 `workspace.patch` 后自动回收大体积目录。
-- 双源一手调研与错卡即时修订：结合会话隔离的 `runtime/research/{repos,literature}`（以及可选离线预置的 `SharedCache`）外部源码论文与已挂载 `knowledge/` 卡片及可选附属文件。全角色将卡片、技能、论文、第三方库与前序结论都视为带前提的可证伪假设；一旦结算节点证伪已引用卡片，`sidecar-knowledge-live` 立即异步唤醒审慎界定前提、原地修订或淘汰。
+- 双源一手调研与错卡即时修订：结合会话隔离的 `runtime/research/{repos,literature}`（以及可选离线预置的 `SharedCache`）外部源码论文与已挂载 `knowledge/` 卡片（纯文本 `<topic>/<slug>.md` 或目录卡 `<topic>/<slug>/<slug>.md` 及可选附属文件）。全角色将卡片、技能、论文、第三方库与前序结论都视为带前提的可证伪假设；一旦结算节点证伪已引用卡片，`sidecar-knowledge-live` 立即异步唤醒审慎界定前提、原地修订或淘汰。
 - 第一性建模与干净重构并重：平等支持直面问题结构与错例的原创建模、从干净父节点或 `#0` 做大减法重建、跨分支合流互补收益与无锁 `STUDY` 调研。`WORK` 中低成本验证关键假设、通过 `submit_experiment` 提交待测问题、通读原始日志与 `artifacts/`，最终经独立 `Checker` 写下官方结论。
 - 单一 SQLite 谱系投影：`ExplorationPool` 基于 `lineage.sqlite3` 生成 8 KB 以内的 `record.md`，并将全树因果总览表投影到 `explorations/exploration_map.md`。
 
@@ -282,7 +284,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 ### 评测编排与垫脚石晋级
 
-每个 `Explorer` 槽位先在只读 `STUDY`（或 `REFLECT`）调研并确定方向，再直接调用 `open_node` 创建真实 `#N`（`status="exploring"`）与干净的数字目录 `workspaces/<N>/`（兼容既有 `<N>-<slug>/` 工作区）进入 `WORK`。探索者可直接从 `workspaces/` 下任意已结项父节点拷贝或合并文件，在结项前随时按需调用 `set_parents(parent_exploration_ids=[...])` 更新父节点元数据（仅改元数据、不自动克隆文件），通过 `submit_experiment` 提交评测并通过 `submit_for_check` 交由独立 `Checker` 结算。
+每个有资格启动的 `Explorer` 槽位在 `STUDY` 或 `REFLECT` 中调用 `open_node` 开启真实 `#N` 与干净的数字目录 `workspaces/<N>/`（兼容既有 `<N>-<slug>/` 工作区）并直接进入 `WORK`。探索者可从 `workspaces/` 下任意已结项父节点拷贝或合并文件，在结项前随时按需调用 `set_parents(parent_exploration_ids=[...])` 更新父节点元数据（仅改元数据、不自动克隆文件），通过 `submit_experiment` 提交剖析或正式评测，再通过 `submit_for_check` 交由独立 `Checker` 结算。
 
 评测编排、并发批跑与后台盯防归口给 `Experimenter`。每个席位在各自的 `runtime/eval/workers/<seat>/` 目录维护脚本与日志（写隔离、同伴可读且可直发消息），通过 `list_experiment_queue()` 查看全队列，按实况单跑、并发批跑或先快筛后全量，长跑期间用 `schedule_checkin` 定时自查，空闲时零 Token 休眠。
 
@@ -300,7 +302,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 `knowledge/` 与 `local/knowledge/` 下的知识包由递归 `index.md` 和双形态纯 Markdown 卡片组成：纯文字卡为 `<topic>/<slug>.md`（普通源码/文献链接写在 `## 参考资料`），真正附带可复用代码、脚本、模板、配置、图表或示例子目录（`.py`/`.sh`/`.j2`/`examples/...`）的卡为文件夹打包卡 `<topic>/<slug>/<slug>.md`，私有叠加文件放 `local/knowledge/<pkg>/<topic>/<slug>/`（见[知识库说明](../knowledge/README_zh.md)）。
 
-在运行期整理、提纯精编与外部调研模式下，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片。卡片以 `# 标题` 加 `TL;DR` 摘要开头（自动提取写入递归 `index.md`），必留 `背景与动机` 并按需书写 `效果`、`适用场景与边界` 等章节（没内容直接跳过），原生支持纯文字单文件卡与文件夹打包卡双形态结构。
+在运行期整理、提纯精编与外部调研模式下，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片。`knowledge-1` 直接原地编辑目标 `knowledge/`（卡片以 `# 标题` 加 `TL;DR` 摘要开头并按需跳过空节）并调用 `submit_knowledge_turn` 校验路径与相对链接、原子重建各级 `index.md`。
 
 ForeRSI 将已挂载知识包及本地叠加文件快照到 `<session>/runtime/knowledge/`，与运行期由 `sidecar-knowledge-live` 维护的 `<session>/knowledge/` 分开存放：
 

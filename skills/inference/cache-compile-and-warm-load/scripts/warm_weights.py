@@ -1,37 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
-# Adapted from weight-loading verification and state-reuse patterns in
-# InferMatrixLab/InferRSI (Apache-2.0), foundation-model-stack/fastsafetensors
-# (Apache-2.0), and sgl-project/sglang weight_cache (Apache-2.0).
+# Adapted from InferMatrixLab/InferRSI, foundation-model-stack/fastsafetensors,
+# and sgl-project/sglang weight_cache (Apache-2.0).
 
-"""Checkpoint shard verifier, Host-RAM PageCache pre-warmer, and GPU IPC weight daemon manager.
-
-Eliminates repeated multi-minute cold disk reads and startup stalls across optimization trials:
-  1. `verify-shards`: Validates `*.safetensors.index.json` `weight_map` completeness, separating
-     in-flight `.incomplete` downloads from missing shards or unindexed files.
-  2. `prewarm-pagecache`: Checks reclaimable host DRAM (`/proc/meminfo` `MemAvailable` on Linux or
-     `vm_stat` / `os.sysconf` on POSIX hosts), hints `POSIX_FADV_WILLNEED`, and streams checkpoint
-     shards in parallel 16 MiB sequential reads into OS PageCache.
-  3. `sglang-daemon`: Spawns, health-checks, reuses, or stops SGLang's zero-copy IPC
-     `sglang.srt.weight_cache.daemon` across matching `(model, tp, dp, pp, ep, dtype, quant)` runs.
-  4. `vllm-daemon`: Spawns, tracks, or stops `vllm preload` daemons for `--load-format ipc_cache`.
-
-Zero third-party dependencies; compatible with Python 3.10+.
-"""
+"""Checkpoint shard verifier, Linux Host-RAM PageCache pre-warmer, and GPU IPC daemon manager."""
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
 import glob
+import hashlib
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
 import sys
 import time
-import zlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -40,148 +28,207 @@ __all__ = [
     "manage_sglang_daemon",
     "manage_vllm_daemon",
     "prewarm_checkpoint_pagecache",
+    "read_host_meminfo",
     "verify_safetensors_shards",
 ]
 
-CHUNK_BYTES = 16 * 1024 * 1024
-CHECKPOINT_PATTERNS = ("*.safetensors", "*.bin", "*.pt")
+_CHUNK_BYTES = 16 * 1024 * 1024
+_WEIGHT_PATS = ("*.safetensors", "*.bin", "*.pt")
+_VLLM_READY_RE = re.compile(
+    r"(?:^|\b)(?:(?:ipc|preload|weight[\s_-]*cache|daemon|server)\b[^\n]{0,80}"
+    r"\b(?:ready|listening)|ready to serve|listening on)\b",
+    re.IGNORECASE,
+)
 
 
-def verify_safetensors_shards(model_path: Path) -> dict[str, Any]:
-    """Verify structural shard completeness against `*.safetensors.index.json` `weight_map`."""
-    resolved = model_path.resolve()
+def _default_state_dir() -> Path:
+    return Path(f"/tmp/forersi-wc-{int(getattr(os, 'getuid', lambda: 0)())}")
+
+
+def _host_token() -> str:
+    raw = socket.gethostname() or "localhost"
+    return "".join(c if c.isalnum() or c in "-_." else "_" for c in raw) or "localhost"
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _discover_shards(resolved: Path) -> tuple[dict[str, Any], list[Path]]:
     if not resolved.is_dir():
-        return {"ok": False, "reason": f"Model directory not found: {resolved}"}
-
+        return {"ok": False, "reason": f"Model directory not found: {resolved}"}, []
     incomplete = sorted(p.name for p in resolved.rglob("*.incomplete") if p.is_file())
-    index_files = sorted(resolved.glob("*.safetensors.index.json"))
-    present_safetensors = {
-        p.name: p.stat().st_size for p in sorted(resolved.glob("*.safetensors")) if p.is_file()
-    }
-
-    if index_files:
-        idx_fp = index_files[0]
-        raw = json.loads(idx_fp.read_text(encoding="utf-8"))
-        weight_map = raw.get("weight_map") if isinstance(raw, dict) else None
-        if not isinstance(weight_map, dict) or not weight_map:
-            return {"ok": False, "index_file": idx_fp.name, "reason": "Empty or invalid weight_map"}
-        expected_shards = sorted({str(v) for v in weight_map.values() if v})
-        missing = [name for name in expected_shards if not (resolved / name).is_file()]
-        zero_byte = [
-            name
-            for name in expected_shards
-            if (resolved / name).is_file() and (resolved / name).stat().st_size == 0
-        ]
-        total_bytes = sum(
-            (resolved / name).stat().st_size
-            for name in expected_shards
-            if (resolved / name).is_file()
-        )
-        ok = not missing and not zero_byte and not incomplete
-        return {
+    if indices := sorted(resolved.glob("*.safetensors.index.json")):
+        idx_fp = indices[0]
+        try:
+            raw = json.loads(idx_fp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return {"ok": False, "indexed": True, "index_file": idx_fp.name, "reason": str(exc)}, []
+        wmap = raw.get("weight_map") if isinstance(raw, dict) else None
+        if not isinstance(wmap, dict) or not wmap:
+            return {"ok": False, "indexed": True, "reason": "Empty or invalid weight_map"}, []
+        expected = sorted({str(v) for v in wmap.values() if v})
+        present, missing, zero = [], [], []
+        for rel in expected:
+            rel_path = Path(rel)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                missing.append(rel)
+                continue
+            # Lexical containment check without dereferencing symlinks (preserves HF Hub blob links).
+            fp = Path(os.path.normpath(resolved / rel_path))
+            if not fp.is_relative_to(resolved) or not fp.is_file():
+                missing.append(rel)
+            elif fp.stat().st_size == 0:
+                zero.append(rel)
+            else:
+                present.append(fp)
+        gib = round(sum(p.stat().st_size for p in present) / (1024**3), 3)
+        ok = not missing and not zero and not incomplete
+        rep = {
             "ok": ok,
             "indexed": True,
             "index_file": idx_fp.name,
-            "expected_shards": len(expected_shards),
-            "present_shards": len(expected_shards) - len(missing),
-            "tensor_entries": len(weight_map),
-            "total_gib": round(total_bytes / (1024**3), 3),
+            "expected_shards": len(expected),
+            "present_shards": len(present),
+            "total_gib": gib,
             "missing_shards": missing,
-            "zero_byte_shards": zero_byte,
+            "zero_byte_shards": zero,
             "in_flight_incomplete": incomplete,
         }
+        return rep, present
 
-    all_weights: list[Path] = []
-    for pattern in CHECKPOINT_PATTERNS:
-        all_weights.extend(sorted(resolved.glob(pattern)))
-    seen: set[Path] = set()
-    unique = [p for p in all_weights if p.is_file() and not (p in seen or seen.add(p))]
-    zero_byte = [p.name for p in unique if p.stat().st_size == 0]
-    total_bytes = sum(p.stat().st_size for p in unique)
-    ok = bool(unique) and not zero_byte and not incomplete
-    return {
-        "ok": ok,
+    files = sorted({p for pat in _WEIGHT_PATS for p in resolved.glob(pat) if p.is_file()})
+    zero = [p.name for p in files if p.stat().st_size == 0]
+    gib = round(sum(p.stat().st_size for p in files) / (1024**3), 3)
+    rep = {
+        "ok": bool(files) and not zero and not incomplete,
         "indexed": False,
-        "present_shards": len(unique),
-        "safetensors_shards": len(present_safetensors),
-        "total_gib": round(total_bytes / (1024**3), 3),
-        "zero_byte_shards": zero_byte,
+        "present_shards": len(files),
+        "total_gib": gib,
+        "zero_byte_shards": zero,
         "in_flight_incomplete": incomplete,
-        **(
-            {}
-            if unique
-            else {"reason": f"No weight files matching {CHECKPOINT_PATTERNS} in {resolved}"}
-        ),
     }
+    if not files:
+        rep["reason"] = f"No weight files matching {_WEIGHT_PATS} in {resolved}"
+    return rep, files
+
+
+def verify_safetensors_shards(model_path: Path) -> dict[str, Any]:
+    """Verify shard completeness against `*.safetensors.index.json` or standalone weight files."""
+    return _discover_shards(model_path.resolve())[0]
+
+
+def read_host_meminfo() -> dict[str, int]:
+    """Parse Linux `/proc/meminfo` into bytes (returns `{}` on non-Linux hosts)."""
+    fp = Path("/proc/meminfo")
+    if not fp.is_file():
+        return {}
+    out: dict[str, int] = {}
+    for line in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if ":" in line:
+            k, rest = line.split(":", 1)
+            parts = rest.strip().split()
+            if parts and parts[0].isdigit():
+                mult = 1024 if len(parts) > 1 and parts[1].lower() == "kb" else 1
+                out[k.strip()] = int(parts[0]) * mult
+    return out
 
 
 def prewarm_checkpoint_pagecache(
-    model_path: Path,
-    *,
-    threads: int = 12,
-    min_headroom_ratio: float = 1.30,
-    force: bool = False,
+    model_path: Path, *, threads: int = 12, min_headroom_ratio: float = 1.30, force: bool = False
 ) -> dict[str, Any]:
-    """Fault checkpoint weight files into Host-RAM PageCache via sequential parallel reads.
+    """Fault verified checkpoint shards into Host-RAM PageCache via parallel sequential reads."""
+    check, shards = _discover_shards(model_path.resolve())
+    if not check.get("ok"):
+        return {"ok": False, "skipped": True, "shard_check": check}
+    avail = read_host_meminfo().get("MemAvailable", 0)
+    req = int(sum(p.stat().st_size for p in shards) * min_headroom_ratio)
+    if not force and avail > 0 and avail < req:
+        msg = f"Insufficient Linux MemAvailable ({avail / 1024**3:.1f} < {req / 1024**3:.1f} GiB)"
+        return {"ok": True, "skipped": True, "reason": msg}
+    t0 = time.monotonic()
 
-    Prewarm flow:
-        verify_safetensors_shards --> inspect host available RAM (unless --force)
-                                  --> skip safely if reclaimable RAM < total_bytes * headroom
-                                  --> parallel POSIX_FADV_WILLNEED + 16 MiB sequential os.read
-                                  --> return byte total, duration, and effective GiB/s
-    """
-    resolved = model_path.resolve()
-    shard_check = verify_safetensors_shards(resolved)
-    if not shard_check.get("ok"):
-        return {"ok": False, "skipped": True, "shard_check": shard_check}
-
-    shards: list[Path] = []
-    for pattern in CHECKPOINT_PATTERNS:
-        shards.extend(sorted(resolved.glob(pattern)))
-    seen: set[Path] = set()
-    unique_shards = [p for p in shards if p.is_file() and not (p in seen or seen.add(p))]
-
-    total_bytes = sum(p.stat().st_size for p in unique_shards)
-    mem_info = read_host_meminfo()
-    avail_bytes = mem_info.get("MemAvailable", 0)
-    required_bytes = int(total_bytes * min_headroom_ratio)
-    if not force and avail_bytes > 0 and avail_bytes < required_bytes:
-        return {
-            "ok": True,
-            "skipped": True,
-            "reason": (
-                f"Insufficient host MemAvailable ({avail_bytes / (1024**3):.1f} GiB < "
-                f"required {required_bytes / (1024**3):.1f} GiB for {total_bytes / (1024**3):.1f} GiB model)"
-            ),
-            "shmem_gib": round(mem_info.get("Shmem", 0) / (1024**3), 2),
-        }
-
-    started = time.monotonic()
-
-    def read_shard(shard: Path) -> int:
-        read_total = 0
-        fd = os.open(str(shard), os.O_RDONLY)
+    def _read(shard: Path) -> int:
+        n, fd = 0, os.open(str(shard), os.O_RDONLY)
         try:
             if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED"):
                 os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
-            while chunk := os.read(fd, CHUNK_BYTES):
-                read_total += len(chunk)
+            while chunk := os.read(fd, _CHUNK_BYTES):
+                n += len(chunk)
         finally:
             os.close(fd)
-        return read_total
+        return n
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, threads)) as pool:
-        bytes_read = sum(pool.map(read_shard, unique_shards))
-
-    elapsed = max(1e-4, time.monotonic() - started)
+        gib = sum(pool.map(_read, shards)) / (1024**3)
+    dt = max(1e-4, time.monotonic() - t0)
     return {
         "ok": True,
         "skipped": False,
-        "files": len(unique_shards),
-        "gib_warmed": round(bytes_read / (1024**3), 2),
-        "elapsed_seconds": round(elapsed, 2),
-        "bandwidth_gib_s": round((bytes_read / (1024**3)) / elapsed, 2),
+        "files": len(shards),
+        "gib_warmed": round(gib, 2),
+        "elapsed_seconds": round(dt, 2),
+        "bandwidth_gib_s": round(gib / dt, 2),
     }
+
+
+def _prepare_start(
+    engine: str,
+    action: str,
+    state_dir: Path,
+    model_path: Path | None,
+    base_gpu_id: int | None,
+    sig_fields: dict[str, Any],
+) -> tuple[dict[str, Any] | None, Path, str, int, Path, str]:
+    sdir, host = state_dir.resolve(), _host_token()
+    sdir.mkdir(parents=True, exist_ok=True)
+    if action in ("stop", "status"):
+        return _query_daemons(engine, action, sdir, host, base_gpu_id), sdir, host, 0, sdir, ""
+    if model_path is None:
+        raise ValueError(f"--model-path is required for {engine}-daemon start")
+    gpu0, model = 0 if base_gpu_id is None else int(base_gpu_id), model_path.resolve()
+    meta_fp = sdir / f"{engine}_weight_cache_{host}_gpu{gpu0}.json"
+    sig = _sig(engine=engine, model=model, gpu0=gpu0, **sig_fields)
+    if (cur := _inspect_meta(meta_fp)).get("alive") and cur.get("signature") == sig:
+        return {"ok": True, "reused": True, "ready": True, **cur}, sdir, host, gpu0, meta_fp, sig
+    _stop_meta(meta_fp)
+    return None, sdir, host, gpu0, meta_fp, sig
+
+
+def _spawn_and_wait(
+    cmds_logs: list[tuple[list[str], Path]],
+    env: dict[str, str],
+    timeout_s: float,
+    ready_fn: Callable[[], bool],
+) -> tuple[bool, list[int], str]:
+    procs = []
+    for cmd, log_fp in cmds_logs:
+        with log_fp.open("wb") as fh:
+            procs.append(
+                subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            )
+    pids, deadline = [p.pid for p in procs], time.monotonic() + max(0.5, float(timeout_s))
+    while time.monotonic() < deadline:
+        if exited := [p.returncode for p in procs if p.poll() is not None]:
+            for pid in pids:
+                _kill_pg(pid)
+            return False, [], f"exited early (rc={exited[0]})"
+        if ready_fn():
+            return True, pids, ""
+        time.sleep(0.25)
+    for pid in pids:
+        _kill_pg(pid)
+    return False, [], f"not ready within {timeout_s}s"
 
 
 def manage_sglang_daemon(
@@ -197,70 +244,55 @@ def manage_sglang_daemon(
     dtype: str = "auto",
     quantization: str = "",
     enable_dp_attention: bool = False,
-    base_gpu_id: int = 0,
+    base_gpu_id: int | None = None,
     timeout_seconds: float = 240.0,
-    idle_ttl_seconds: float = 3600.0,
 ) -> dict[str, Any]:
-    """Start, reuse, inspect, or stop SGLang's zero-copy IPC `weight_cache.daemon`."""
-    state_dir = state_dir.resolve()
-    state_dir.mkdir(parents=True, exist_ok=True)
-    host = _host_token()
-    meta_file = state_dir / f"sglang_weight_cache_{host}_gpu{base_gpu_id}.json"
-
-    if action == "stop":
-        return stop_tracked_daemons(meta_file)
-    if action == "status":
-        return inspect_tracked_daemons(meta_file)
-    if model_path is None:
-        raise ValueError("--model-path is required for sglang-daemon start")
-
-    resolved_model = model_path.resolve()
-    compat_ok, compat_reason = check_sglang_ipc_quant_allowlist(resolved_model, quantization)
-    if not compat_ok:
-        return {"ok": False, "supported": False, "reason": compat_reason}
-
-    signature = compute_topology_signature(
-        engine="sglang",
-        model_path=resolved_model,
-        tp=tp_size,
-        dp=dp_size,
-        pp=pp_size,
-        ep=ep_size,
-        dtype=dtype,
-        quantization=quantization,
-        dp_attn=enable_dp_attention,
-        base_gpu=base_gpu_id,
+    """Start, reuse, inspect, or stop SGLang `sglang.srt.weight_cache.daemon`."""
+    if action == "start" and model_path is not None:
+        ok_q, q_msg = _check_sglang_quant(model_path.resolve(), quantization)
+        if not ok_q:
+            return {"ok": False, "supported": False, "reason": q_msg}
+    early, sdir, host, gpu0, meta_fp, sig = _prepare_start(
+        "sglang",
+        action,
+        state_dir,
+        model_path,
+        base_gpu_id,
+        dict(
+            tp=tp_size,
+            dp=dp_size,
+            pp=pp_size,
+            ep=ep_size,
+            dt=dtype,
+            q=quantization,
+            dpa=enable_dp_attention,
+        ),
     )
-    existing = inspect_tracked_daemons(meta_file)
-    if existing.get("alive") and existing.get("signature") == signature:
-        touch_daemon_activity(meta_file, idle_ttl_seconds=idle_ttl_seconds)
-        return {"ok": True, "reused": True, **existing}
+    if early is not None:
+        return early
+    assert model_path is not None
+    model = model_path.resolve()
 
-    stop_tracked_daemons(meta_file)
-
-    sock_prefix = str(state_dir / f"sgl_wc_{host}_gpu{base_gpu_id}_{signature}")
-    sock_tpl = f"{sock_prefix}_{{device_uuid}}.sock"
-    ready_tpl = f"{sock_prefix}_{{device_uuid}}.ready"
-    for stale in glob.glob(f"{sock_prefix}_*"):
-        Path(stale).unlink(missing_ok=True)
-
-    env = os.environ.copy()
-    env["SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE"] = sock_tpl
-    env["SGLANG_WEIGHT_CACHE_READY_TEMPLATE"] = ready_tpl
-
+    # Local short AF_UNIX path under /tmp/forersi-wc-<uid>/ (<108B, off NFS).
+    sock_dir = _default_state_dir()
+    sock_dir.mkdir(parents=True, exist_ok=True)
+    prefix = str(sock_dir / f"sgl_{sig}")
+    for p in glob.glob(f"{prefix}_*"):
+        Path(p).unlink(missing_ok=True)
+    c_env = {
+        "SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE": f"{prefix}_{{device_uuid}}.sock",
+        "SGLANG_WEIGHT_CACHE_READY_TEMPLATE": f"{prefix}_{{device_uuid}}.ready",
+    }
     groups = 1 if enable_dp_attention else max(1, dp_size)
-    gpus_per_group = max(1, tp_size) * max(1, pp_size)
-    expected_ranks = groups * gpus_per_group
-    pids: list[int] = []
-    procs: list[subprocess.Popen[bytes]] = []
-
-    common_flags = [
+    daemon_dp = dp_size if enable_dp_attention else 1
+    gpus_per = max(1, tp_size) * max(1, pp_size)
+    flags = [
         "--model-path",
-        str(resolved_model),
+        str(model),
         "--tp-size",
         str(tp_size),
         "--dp-size",
-        str(dp_size),
+        str(daemon_dp),
         "--pp-size",
         str(pp_size),
         "--ep-size",
@@ -271,69 +303,48 @@ def manage_sglang_daemon(
         "--force",
     ]
     if quantization:
-        common_flags.extend(["--quantization", quantization])
+        flags += ["--quantization", quantization]
     if enable_dp_attention:
-        common_flags.append("--enable-dp-attention")
-
-    for group_idx in range(groups):
-        group_gpu = base_gpu_id + group_idx * gpus_per_group
-        log_fp = state_dir / f"sglang_wc_{host}_gpu{base_gpu_id}_group{group_idx}.log"
-        with log_fp.open("wb") as log_handle:
-            proc = subprocess.Popen(
-                [
-                    python_bin,
-                    "-m",
-                    "sglang.srt.weight_cache.daemon",
-                    *common_flags,
-                    "--base-gpu-id",
-                    str(group_gpu),
-                ],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        procs.append(proc)
-        pids.append(proc.pid)
-
-    deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        if any(p.poll() is not None for p in procs):
-            break
-        if len(glob.glob(f"{sock_prefix}_*.ready")) >= expected_ranks:
-            record = {
-                "engine": "sglang",
-                "host": host,
-                "base_gpu_id": base_gpu_id,
-                "signature": signature,
-                "pids": pids,
-                "socket_prefix": sock_prefix,
-                "expected_ranks": expected_ranks,
-                "client_env": {
-                    "SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE": sock_tpl,
-                    "SGLANG_WEIGHT_CACHE_READY_TEMPLATE": ready_tpl,
-                },
-                "client_flags": ["--weight-cache-mode", "client"],
-                "last_used_at": time.time(),
-                "idle_ttl_seconds": idle_ttl_seconds,
-            }
-            meta_file.write_text(json.dumps(record, indent=2), encoding="utf-8")
-            spawn_idle_ttl_reaper(meta_file, idle_ttl_seconds)
-            return {"ok": True, "reused": False, "alive": True, **record}
-        time.sleep(0.25)
-
-    for pid in pids:
-        kill_process_group(pid)
-    for stale in glob.glob(f"{sock_prefix}_*"):
-        Path(stale).unlink(missing_ok=True)
-    return {
-        "ok": False,
-        "error": (
-            f"sglang.srt.weight_cache.daemon failed or timed out; inspect "
-            f"{state_dir}/sglang_wc_{host}_gpu{base_gpu_id}_group*.log"
-        ),
+        flags.append("--enable-dp-attention")
+    cmds = [
+        (
+            [
+                python_bin,
+                "-m",
+                "sglang.srt.weight_cache.daemon",
+                *flags,
+                "--base-gpu-id",
+                str(gpu0 + i * gpus_per),
+            ],
+            sdir / f"sglang_wc_{host}_gpu{gpu0}_g{i}.log",
+        )
+        for i in range(groups)
+    ]
+    ok, pids, err = _spawn_and_wait(
+        cmds,
+        {**os.environ, **c_env},
+        timeout_seconds,
+        lambda: len(glob.glob(f"{prefix}_*.ready")) >= groups * gpus_per,
+    )
+    if not ok:
+        for p in glob.glob(f"{prefix}_*"):
+            Path(p).unlink(missing_ok=True)
+        return {
+            "ok": False,
+            "error": f"sglang daemon {err}; inspect {sdir}/sglang_wc_{host}_gpu{gpu0}_g*.log",
+        }
+    rec = {
+        "engine": "sglang",
+        "host": host,
+        "base_gpu_id": gpu0,
+        "signature": sig,
+        "pids": pids,
+        "socket_prefix": prefix,
+        "client_env": c_env,
+        "client_flags": ["--weight-cache-mode", "client"],
     }
+    _atomic_write_json(meta_fp, rec)
+    return {"ok": True, "reused": False, "alive": True, **rec}
 
 
 def manage_vllm_daemon(
@@ -346,48 +357,39 @@ def manage_vllm_daemon(
     pp_size: int = 1,
     dtype: str = "auto",
     quantization: str = "",
-    base_gpu_id: int = 0,
-    extra_args: list[str] | None = None,
-    ready_wait_seconds: float = 15.0,
-    idle_ttl_seconds: float = 3600.0,
+    base_gpu_id: int | None = None,
+    ready_wait_seconds: float = 60.0,
 ) -> dict[str, Any]:
     """Start, reuse, inspect, or stop `vllm preload` daemons for `--load-format ipc_cache`."""
-    state_dir = state_dir.resolve()
-    state_dir.mkdir(parents=True, exist_ok=True)
-    host = _host_token()
-    meta_file = state_dir / f"vllm_weight_cache_{host}_gpu{base_gpu_id}.json"
-
-    if action == "stop":
-        return stop_tracked_daemons(meta_file)
-    if action == "status":
-        return inspect_tracked_daemons(meta_file)
-    if model_path is None:
-        raise ValueError("--model-path is required for vllm-daemon start")
-
-    resolved_model = model_path.resolve()
-    signature = compute_topology_signature(
-        engine="vllm",
-        model_path=resolved_model,
-        tp=tp_size,
-        dp=1,
-        pp=pp_size,
-        ep=1,
-        dtype=dtype,
-        quantization=quantization,
-        dp_attn=False,
-        base_gpu=base_gpu_id,
+    early, sdir, host, gpu0, meta_fp, sig = _prepare_start(
+        "vllm",
+        action,
+        state_dir,
+        model_path,
+        base_gpu_id,
+        dict(tp=tp_size, pp=pp_size, dt=dtype, q=quantization),
     )
-    existing = inspect_tracked_daemons(meta_file)
-    if existing.get("alive") and existing.get("signature") == signature:
-        touch_daemon_activity(meta_file, idle_ttl_seconds=idle_ttl_seconds)
-        return {"ok": True, "reused": True, **existing}
-
-    stop_tracked_daemons(meta_file)
+    if early is not None:
+        return early
+    assert model_path is not None
+    num_gpus, env = max(1, tp_size) * max(1, pp_size), os.environ.copy()
+    visible = [g.strip() for g in env.get("CUDA_VISIBLE_DEVICES", "").split(",") if g.strip()]
+    if visible:
+        sel = visible[gpu0 : gpu0 + num_gpus]
+        if len(sel) < num_gpus:
+            return {
+                "ok": False,
+                "ready": False,
+                "error": f"CUDA_VISIBLE_DEVICES has < {num_gpus} GPUs from {gpu0}",
+            }
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(sel)
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(gpu0 + i) for i in range(num_gpus))
     cmd = [
         vllm_bin,
         "preload",
         "--model",
-        str(resolved_model),
+        str(model_path.resolve()),
         "--tensor-parallel-size",
         str(tp_size),
         "--pipeline-parallel-size",
@@ -396,338 +398,201 @@ def manage_vllm_daemon(
         dtype,
     ]
     if quantization:
-        cmd.extend(["--quantization", quantization])
-    if extra_args:
-        cmd.extend(extra_args)
-
-    log_fp = state_dir / f"vllm_preload_{host}_gpu{base_gpu_id}.log"
-    with log_fp.open("wb") as log_handle:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-
-    deadline = time.monotonic() + ready_wait_seconds
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return {
-                "ok": False,
-                "error": f"vllm preload exited early (rc={proc.returncode}); inspect {log_fp}",
-            }
-        log_text = log_fp.read_text(encoding="utf-8", errors="ignore").lower()
-        if "ready" in log_text or "listening" in log_text:
-            break
-        time.sleep(0.5)
-
-    record = {
+        cmd += ["--quantization", quantization]
+    log_fp = sdir / f"vllm_preload_{host}_gpu{gpu0}.log"
+    ok, pids, err = _spawn_and_wait(
+        [(cmd, log_fp)],
+        env,
+        ready_wait_seconds,
+        lambda: bool(_VLLM_READY_RE.search(log_fp.read_text(encoding="utf-8", errors="ignore"))),
+    )
+    if not ok:
+        return {"ok": False, "ready": False, "error": f"vllm preload {err}; inspect {log_fp}"}
+    rec = {
         "engine": "vllm",
         "host": host,
-        "base_gpu_id": base_gpu_id,
-        "signature": signature,
-        "pids": [proc.pid],
+        "base_gpu_id": gpu0,
+        "cuda_visible_devices": env["CUDA_VISIBLE_DEVICES"],
+        "signature": sig,
+        "pids": pids,
         "log_file": str(log_fp),
         "client_flags": ["--load-format", "ipc_cache"],
-        "last_used_at": time.time(),
-        "idle_ttl_seconds": idle_ttl_seconds,
     }
-    meta_file.write_text(json.dumps(record, indent=2), encoding="utf-8")
-    spawn_idle_ttl_reaper(meta_file, idle_ttl_seconds)
-    return {"ok": True, "reused": False, "alive": True, **record}
+    _atomic_write_json(meta_fp, rec)
+    return {"ok": True, "reused": False, "alive": True, "ready": True, **rec}
 
 
-def read_host_meminfo() -> dict[str, int]:
-    """Parse `/proc/meminfo` in bytes on Linux, with POSIX `sysconf` fallback on macOS/BSD."""
-    meminfo = Path("/proc/meminfo")
-    if meminfo.is_file():
-        out: dict[str, int] = {}
-        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if ":" not in line:
-                continue
-            key, rest = line.split(":", 1)
-            parts = rest.strip().split()
-            if parts and parts[0].isdigit():
-                scale = 1024 if len(parts) > 1 and parts[1].lower() == "kb" else 1
-                out[key.strip()] = int(parts[0]) * scale
-        return out
-    if hasattr(os, "sysconf") and "SC_PAGE_SIZE" in os.sysconf_names:
-        page_sz = int(os.sysconf("SC_PAGE_SIZE"))
-        if "SC_AVPHYS_PAGES" in os.sysconf_names:
-            return {"MemAvailable": int(os.sysconf("SC_AVPHYS_PAGES")) * page_sz}
-    return {}
-
-
-def check_sglang_ipc_quant_allowlist(model_path: Path, explicit_quant: str) -> tuple[bool, str]:
-    """Verify checkpoint quantization matches SGLang's zero-copy IPC allowlist (BF16/FP16 or block FP8)."""
+def _check_sglang_quant(model_path: Path, explicit_quant: str) -> tuple[bool, str]:
     cfg_fp = model_path / "config.json"
     if not cfg_fp.is_file():
-        return True, "config.json not found; proceeding without static filter"
-    cfg = json.loads(cfg_fp.read_text(encoding="utf-8"))
-    text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
-    quant_cfg = cfg.get("quantization_config") or text_cfg.get("quantization_config")
-    q_method = (
+        return True, "no config.json"
+    try:
+        cfg = json.loads(cfg_fp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, f"Corrupt config.json: {exc}"
+    tcfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+    qcfg = cfg.get("quantization_config") or tcfg.get("quantization_config")
+    qm = (
         explicit_quant.strip().lower()
-        or str((quant_cfg or {}).get("quant_method") or "").strip().lower()
+        or str((qcfg or {}).get("quant_method") or "").strip().lower()
     )
-    if not q_method and quant_cfg is None:
-        return True, "unquantized checkpoint"
-    if (
-        q_method == "fp8"
-        and isinstance(quant_cfg, dict)
-        and quant_cfg.get("weight_block_size") is not None
+    if (not qm and qcfg is None) or (
+        qm == "fp8" and isinstance(qcfg, dict) and qcfg.get("weight_block_size") is not None
     ):
-        return True, "block-wise fp8 checkpoint"
-    return (
-        False,
-        f"Quantization {q_method!r} is outside SGLang's zero-copy IPC allowlist; use prewarm-pagecache instead.",
-    )
+        return True, "supported"
+    return False, f"Quantization {qm!r} outside SGLang IPC allowlist; use prewarm-pagecache."
 
 
-def _host_token() -> str:
-    """Return a filesystem-safe hostname token for per-host daemon state isolation on NFS."""
-    raw = socket.gethostname() or "localhost"
-    return "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in raw) or "localhost"
+def _sig(**kw: Any) -> str:
+    return hashlib.sha256(json.dumps(kw, sort_keys=True, default=str).encode("utf-8")).hexdigest()[
+        :12
+    ]
 
 
-def compute_topology_signature(**kwargs: Any) -> str:
-    """Return a compact, socket-path-safe topology key for weight-cache compatibility matching."""
-    canonical = json.dumps(kwargs, sort_keys=True, default=str).encode("utf-8")
-    crc = zlib.crc32(canonical) & 0xFFFFFFFF
-    tp = kwargs.get("tp", 1)
-    dp = kwargs.get("dp", 1)
-    ep = kwargs.get("ep", 1)
-    return f"t{tp}d{dp}e{ep}_{crc:08x}"
-
-
-def is_pid_alive(pid: int) -> bool:
-    """Return True if OS process `pid` exists."""
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
-
-
-def is_process_group_alive(pid: int) -> bool:
-    """Return True if process group `pid` or leader `pid` still has any live process."""
-    try:
-        os.killpg(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except OSError:
-        return is_pid_alive(pid)
-
-
-def kill_process_group(pid: int) -> None:
-    """Terminate process group `pid` cleanly with SIGTERM followed by SIGKILL."""
-    for sig, wait_s in ((signal.SIGTERM, 2.5), (signal.SIGKILL, 0.2)):
+def _pg_alive(pid: int) -> bool:
+    for fn in (os.killpg, os.kill):
         try:
-            os.killpg(pid, sig)
+            fn(pid, 0)
+            return True
+        except PermissionError:
+            return True
         except OSError:
-            if not is_pid_alive(pid):
-                return
+            continue
+    return False
+
+
+def _kill_pg(pid: int) -> None:
+    for sig, wait_s in ((signal.SIGTERM, 2.5), (signal.SIGKILL, 0.2)):
+        for fn in (os.killpg, os.kill):
             try:
-                os.kill(pid, sig)
+                fn(pid, sig)
+                break
             except OSError:
-                return
-        deadline = time.monotonic() + wait_s
-        while time.monotonic() < deadline and is_process_group_alive(pid):
+                continue
+        end = time.monotonic() + wait_s
+        while time.monotonic() < end and _pg_alive(pid):
             time.sleep(0.1)
-        if not is_process_group_alive(pid):
+        if not _pg_alive(pid):
             return
 
 
-def touch_daemon_activity(meta_file: Path, *, idle_ttl_seconds: float) -> None:
-    """Refresh `last_used_at` (and `idle_ttl_seconds`) in `meta_file` on daemon reuse."""
-    if not meta_file.is_file():
-        return
-    try:
-        data = json.loads(meta_file.read_text(encoding="utf-8"))
-        data["last_used_at"] = time.time()
-        data["idle_ttl_seconds"] = idle_ttl_seconds
-        meta_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    except (OSError, ValueError):
-        return
-
-
-def spawn_idle_ttl_reaper(meta_file: Path, idle_ttl_seconds: float) -> None:
-    """Spawn a detached lightweight watchdog freeing VRAM once `meta_file` stays idle past TTL."""
-    if idle_ttl_seconds <= 0:
-        return
-    subprocess.Popen(
-        [
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "reap-idle",
-            "--meta-file",
-            str(meta_file.resolve()),
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-
-
-def reap_idle_daemon(meta_file: Path) -> dict[str, Any]:
-    """Poll `meta_file` until daemons stop or `idle_ttl_seconds` elapses since `last_used_at`."""
-    resolved = meta_file.resolve()
-    while resolved.is_file():
-        try:
-            data = json.loads(resolved.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            time.sleep(5.0)
-            continue
-        pids = [int(p) for p in (data.get("pids") or [])]
-        if not pids or not any(is_process_group_alive(p) for p in pids):
-            return stop_tracked_daemons(resolved)
-        ttl = float(data.get("idle_ttl_seconds") or 3600.0)
-        if ttl <= 0:
-            return {"ok": True, "reaped": False}
-        last_used = float(data.get("last_used_at") or time.time())
-        remaining = (last_used + ttl) - time.time()
-        if remaining <= 0:
-            stopped = stop_tracked_daemons(resolved)
-            return {"ok": True, "reaped": True, **stopped}
-        time.sleep(min(30.0, max(1.0, remaining)))
-    return {"ok": True, "reaped": False}
-
-
-def inspect_tracked_daemons(meta_file: Path) -> dict[str, Any]:
-    """Check whether all tracked daemon PIDs and process groups in `meta_file` are still alive."""
-    if not meta_file.is_file():
+def _inspect_meta(fp: Path) -> dict[str, Any]:
+    if not fp.is_file():
         return {"ok": True, "alive": False, "pids": []}
-    data = json.loads(meta_file.read_text(encoding="utf-8"))
-    owner_host = data.get("host")
-    if owner_host and owner_host != _host_token():
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"ok": False, "alive": False, "error": f"Corrupt metadata {fp.name}: {exc}"}
+    if data.get("host") and data["host"] != _host_token():
         return {"ok": True, "alive": False, "foreign_host": True, **data}
     pids = [int(p) for p in (data.get("pids") or [])]
-    alive = bool(pids) and all(is_pid_alive(p) and is_process_group_alive(p) for p in pids)
-    return {"ok": True, "alive": alive, **data}
+    return {"ok": True, "alive": bool(pids) and all(_pg_alive(p) for p in pids), **data}
 
 
-def stop_tracked_daemons(meta_file: Path) -> dict[str, Any]:
-    """Terminate all tracked daemon process groups and clean up socket/ready files."""
-    if not meta_file.is_file():
+def _stop_meta(fp: Path) -> dict[str, Any]:
+    if not fp.is_file():
         return {"ok": True, "stopped_pids": []}
-    data = json.loads(meta_file.read_text(encoding="utf-8"))
-    owner_host = data.get("host")
-    if owner_host and owner_host != _host_token():
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        fp.unlink(missing_ok=True)
+        return {"ok": True, "stopped_pids": []}
+    if data.get("host") and data["host"] != _host_token():
         return {
             "ok": False,
             "foreign_host": True,
-            "error": (
-                f"Refusing to kill daemon PIDs owned by remote host {owner_host!r} "
-                f"from {_host_token()!r}."
-            ),
-            "stopped_pids": [],
+            "error": f"Owned by remote host {data['host']!r}",
         }
     pids = [int(p) for p in (data.get("pids") or [])]
     for pid in pids:
-        kill_process_group(pid)
-    sock_prefix = data.get("socket_prefix")
-    if sock_prefix:
-        for stale in glob.glob(f"{sock_prefix}_*"):
-            Path(stale).unlink(missing_ok=True)
-    meta_file.unlink(missing_ok=True)
+        _kill_pg(pid)
+    if data.get("socket_prefix"):
+        for p in glob.glob(f"{data['socket_prefix']}_*"):
+            Path(p).unlink(missing_ok=True)
+    fp.unlink(missing_ok=True)
     return {"ok": True, "stopped_pids": pids}
 
 
+def _query_daemons(
+    engine: str, action: str, state_dir: Path, host: str, gpu0: int | None
+) -> dict[str, Any]:
+    if gpu0 is not None:
+        fp = state_dir / f"{engine}_weight_cache_{host}_gpu{gpu0}.json"
+        return _stop_meta(fp) if action == "stop" else _inspect_meta(fp)
+    matches = sorted(state_dir.glob(f"{engine}_weight_cache_{host}_gpu*.json"))
+    if action == "stop":
+        stopped = [pid for fp in matches for pid in (_stop_meta(fp).get("stopped_pids") or [])]
+        return {"ok": True, "stopped_pids": stopped, "files_cleaned": len(matches)}
+    entries = [_inspect_meta(fp) for fp in matches]
+    return {"ok": True, "alive": any(e.get("alive") for e in entries), "daemons": entries}
+
+
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for shard checks, PageCache pre-warming, and IPC weight daemons."""
-    parser = argparse.ArgumentParser(
-        description="Checkpoint Shard Verifier, Host PageCache Pre-Warmer & GPU IPC Weight Daemon"
-    )
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    """CLI entry point for shard verification, PageCache pre-warming, and GPU IPC daemons."""
+    p = argparse.ArgumentParser(description="Shard Verifier, PageCache Pre-Warmer & IPC Daemon")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("verify-shards").add_argument("--model-path", type=Path, required=True)
+    pw = sub.add_parser("prewarm-pagecache")
+    pw.add_argument("--model-path", type=Path, required=True)
+    pw.add_argument("--threads", type=int, default=12)
+    pw.add_argument("--min-headroom-ratio", type=float, default=1.30)
+    pw.add_argument("--force", action="store_true")
+    for name in ("sglang-daemon", "vllm-daemon"):
+        sp = sub.add_parser(name)
+        sp.add_argument("action", choices=("start", "status", "stop"))
+        sp.add_argument("--state-dir", type=Path, default=_default_state_dir())
+        sp.add_argument("--model-path", type=Path)
+        sp.add_argument("--tp", type=int, default=1)
+        sp.add_argument("--pp", type=int, default=1)
+        sp.add_argument("--dtype", default="auto")
+        sp.add_argument("--quantization", default="")
+        sp.add_argument("--base-gpu-id", type=int, default=None)
+        if name == "sglang-daemon":
+            sp.add_argument("--python-bin", default=sys.executable)
+            sp.add_argument("--dp", type=int, default=1)
+            sp.add_argument("--ep", type=int, default=1)
+            sp.add_argument("--enable-dp-attention", action="store_true")
+            sp.add_argument("--timeout", type=float, default=240.0)
+        else:
+            sp.add_argument("--vllm-bin", default="vllm")
+            sp.add_argument("--ready-wait-seconds", type=float, default=60.0)
 
-    p_vs = sub.add_parser(
-        "verify-shards", help="Validate safetensors.index.json weight_map completeness"
-    )
-    p_vs.add_argument("--model-path", type=Path, required=True)
-
-    p_pw = sub.add_parser("prewarm-pagecache", help="Fault model shards into Host-RAM PageCache")
-    p_pw.add_argument("--model-path", type=Path, required=True)
-    p_pw.add_argument("--threads", type=int, default=12)
-    p_pw.add_argument("--min-headroom-ratio", type=float, default=1.30)
-    p_pw.add_argument("--force", action="store_true")
-
-    p_sgl = sub.add_parser("sglang-daemon", help="Manage SGLang zero-copy IPC weight_cache.daemon")
-    p_sgl.add_argument("action", choices=("start", "status", "stop"))
-    p_sgl.add_argument("--state-dir", type=Path, default=Path("/tmp/forersi_weight_cache"))
-    p_sgl.add_argument("--python-bin", default=sys.executable)
-    p_sgl.add_argument("--model-path", type=Path)
-    p_sgl.add_argument("--tp", type=int, default=1)
-    p_sgl.add_argument("--dp", type=int, default=1)
-    p_sgl.add_argument("--pp", type=int, default=1)
-    p_sgl.add_argument("--ep", type=int, default=1)
-    p_sgl.add_argument("--dtype", default="auto")
-    p_sgl.add_argument("--quantization", default="")
-    p_sgl.add_argument("--enable-dp-attention", action="store_true")
-    p_sgl.add_argument("--base-gpu-id", type=int, default=0)
-    p_sgl.add_argument("--timeout", type=float, default=240.0)
-    p_sgl.add_argument("--idle-ttl-seconds", type=float, default=3600.0)
-
-    p_vllm = sub.add_parser("vllm-daemon", help="Manage vLLM preload IPC weight daemon")
-    p_vllm.add_argument("action", choices=("start", "status", "stop"))
-    p_vllm.add_argument("--state-dir", type=Path, default=Path("/tmp/forersi_weight_cache"))
-    p_vllm.add_argument("--vllm-bin", default="vllm")
-    p_vllm.add_argument("--model-path", type=Path)
-    p_vllm.add_argument("--tp", type=int, default=1)
-    p_vllm.add_argument("--pp", type=int, default=1)
-    p_vllm.add_argument("--dtype", default="auto")
-    p_vllm.add_argument("--quantization", default="")
-    p_vllm.add_argument("--base-gpu-id", type=int, default=0)
-    p_vllm.add_argument("--idle-ttl-seconds", type=float, default=3600.0)
-
-    p_reap = sub.add_parser("reap-idle", help="Internal idle-TTL watchdog reaper")
-    p_reap.add_argument("--meta-file", type=Path, required=True)
-
-    args = parser.parse_args(argv)
-    if args.cmd == "verify-shards":
-        res = verify_safetensors_shards(args.model_path)
-    elif args.cmd == "prewarm-pagecache":
+    a = p.parse_args(argv)
+    if a.cmd == "verify-shards":
+        res = verify_safetensors_shards(a.model_path)
+    elif a.cmd == "prewarm-pagecache":
         res = prewarm_checkpoint_pagecache(
-            args.model_path,
-            threads=args.threads,
-            min_headroom_ratio=args.min_headroom_ratio,
-            force=args.force,
+            a.model_path, threads=a.threads, min_headroom_ratio=a.min_headroom_ratio, force=a.force
         )
-    elif args.cmd == "sglang-daemon":
+    elif a.cmd == "sglang-daemon":
         res = manage_sglang_daemon(
-            args.action,
-            state_dir=args.state_dir,
-            python_bin=args.python_bin,
-            model_path=args.model_path,
-            tp_size=args.tp,
-            dp_size=args.dp,
-            pp_size=args.pp,
-            ep_size=args.ep,
-            dtype=args.dtype,
-            quantization=args.quantization,
-            enable_dp_attention=args.enable_dp_attention,
-            base_gpu_id=args.base_gpu_id,
-            timeout_seconds=args.timeout,
-            idle_ttl_seconds=args.idle_ttl_seconds,
+            a.action,
+            state_dir=a.state_dir,
+            python_bin=a.python_bin,
+            model_path=a.model_path,
+            tp_size=a.tp,
+            dp_size=a.dp,
+            pp_size=a.pp,
+            ep_size=a.ep,
+            dtype=a.dtype,
+            quantization=a.quantization,
+            enable_dp_attention=a.enable_dp_attention,
+            base_gpu_id=a.base_gpu_id,
+            timeout_seconds=a.timeout,
         )
-    elif args.cmd == "reap-idle":
-        res = reap_idle_daemon(args.meta_file)
     else:
         res = manage_vllm_daemon(
-            args.action,
-            state_dir=args.state_dir,
-            vllm_bin=args.vllm_bin,
-            model_path=args.model_path,
-            tp_size=args.tp,
-            pp_size=args.pp,
-            dtype=args.dtype,
-            quantization=args.quantization,
-            base_gpu_id=args.base_gpu_id,
-            idle_ttl_seconds=args.idle_ttl_seconds,
+            a.action,
+            state_dir=a.state_dir,
+            vllm_bin=a.vllm_bin,
+            model_path=a.model_path,
+            tp_size=a.tp,
+            pp_size=a.pp,
+            dtype=a.dtype,
+            quantization=a.quantization,
+            base_gpu_id=a.base_gpu_id,
+            ready_wait_seconds=a.ready_wait_seconds,
         )
-
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res.get("ok") else 1
 

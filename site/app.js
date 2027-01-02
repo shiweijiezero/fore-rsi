@@ -42,9 +42,9 @@
 
   /* Native 28-second walkthrough playback state (first paint shows active branches; honors reduced motion) */
   const prefersReducedMotion = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-  const narrowMq = window.matchMedia ? window.matchMedia("(max-width: 639px)") : null;
+  const narrowMq = window.matchMedia ? window.matchMedia("(max-width: 680px)") : null;
   function isNarrowViewport() {
-    return narrowMq ? narrowMq.matches : window.innerWidth <= 639;
+    return narrowMq ? narrowMq.matches : window.innerWidth <= 680;
   }
   function setSvgViewBox(svgEl, w, h) {
     if (!svgEl) return;
@@ -969,7 +969,7 @@
               buildTableCell(r[1], W.cols[1], "c-pos") +
               buildTableCell(r[2], W.cols[2], r[2].indexOf("+") !== -1 ? "c-pos" : "") +
               buildTableCell(r[3], W.cols[3], r[3].indexOf("+") !== -1 ? "c-pos" : "") +
-              buildTableCell(r[4], W.cols[4], r[4].indexOf("+") !== -1 ? "c-pos" : "") +
+              buildTableCell(r[4], W.cols[4], r[4].indexOf("(-") !== -1 ? "c-pos" : "") +
               buildTableCell(r[5], W.cols[5], "c-pos") +
             "</tr>";
         });
@@ -1121,8 +1121,8 @@
           }
           const nt = renderNarrowTeamSvg([
             { title: W.tCols[0], items: W.team.slice(0, 4).map(function (it, i) { return mapWtTeamItem(it, i); }) },
-            { title: W.tCols[1], items: W.team.slice(4, 7).map(function (it, i) { return mapWtTeamItem(it, i + 4); }) },
-            { title: W.tCols[2], items: W.team.slice(7).map(function (it, i) { return mapWtTeamItem(it, i + 7); }) },
+            { title: W.tCols[1], items: W.team.slice(4, 8).map(function (it, i) { return mapWtTeamItem(it, i + 4); }) },
+            { title: W.tCols[2], items: W.team.slice(8).map(function (it, i) { return mapWtTeamItem(it, i + 8); }) },
           ], "wt");
           out = nt.svg; svgW = nt.w; svgH = nt.h;
         } else {
@@ -1136,7 +1136,7 @@
 
           const coords = [
             [20, 38, 294, 58], [20, 108, 294, 58], [20, 178, 294, 58], [20, 248, 294, 58],
-            [348, 42, 326, 66], [348, 126, 326, 66], [348, 210, 326, 66],
+            [348, 38, 326, 58], [348, 108, 326, 58], [348, 178, 326, 58], [348, 248, 326, 58],
             [712, 62, 286, 66], [712, 162, 286, 66],
           ];
           W.team.forEach(function (item, idx) {
@@ -1604,7 +1604,14 @@
         const cells = r.slice(0, -1).map(function (v, cIdx) {
           const s = String(v);
           let cls = "";
-          if (s.indexOf("+") !== -1 || s === "PASS" || s === "通过" || s === "VALID" || s === "有效" || (s.indexOf("(-") !== -1 && sc.id === "kaggle")) cls = "c-pos";
+          if (
+            s.indexOf("+") !== -1 ||
+            s === "PASS" ||
+            s === "通过" ||
+            s === "VALID" ||
+            s === "有效" ||
+            (s.indexOf("(-") !== -1 && (colNames[cIdx].indexOf("↓") !== -1 || sc.id === "kaggle"))
+          ) cls = "c-pos";
           else if (s.indexOf("Reject") !== -1 || s.indexOf("驳回") !== -1 || s.indexOf("leak") !== -1 || s.indexOf("泄漏") !== -1 || s === "Blocked" || s === "已拦截") cls = "c-rej";
           else if (s.indexOf("Not adopted") !== -1 || s.indexOf("未采纳") !== -1 || s.indexOf("Skip") !== -1 || s.indexOf("未跑") !== -1) cls = "c-muted";
           return buildTableCell(s, colNames[cIdx], cls);
@@ -1844,9 +1851,7 @@
             setSvgViewBox(svg, nr.w, nr.h);
             svg.innerHTML = nr.svg;
           } else {
-            const dagW = (upperTab === "dag" && sc.viewBoxW) ? sc.viewBoxW : 1000;
-      const dagH = (upperTab === "dag" && sc.viewBoxH) ? sc.viewBoxH : 330;
-      setSvgViewBox(svg, dagW, dagH);
+            setSvgViewBox(svg, 1000, 330);
             svg.innerHTML = renderProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui");
           }
         }

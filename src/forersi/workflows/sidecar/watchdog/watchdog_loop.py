@@ -21,7 +21,7 @@ from pydantic import ValidationError
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import replace_path, write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, replace_path, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
@@ -922,7 +922,11 @@ async def _apply_watchdog_decision(
         if report_lines:
             lines.append("")
             lines.extend(report_lines)
-        write_private_text(draft_path, "\n".join(lines).rstrip() + "\n")
+        write_private_text(
+            draft_path,
+            "\n".join(lines).rstrip() + "\n",
+            dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+        )
         return reports.publish(
             draft_path,
             draft_path,

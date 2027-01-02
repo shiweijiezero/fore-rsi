@@ -23,7 +23,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | `task-inference` | 针对固定模型、加速卡芯片与负载的大模型或深度学习推理优化单层直跑 | 先建立分阶段热点与 Roofline 画像（`target_profile.md` 与各席位 `runtime/eval/workers/<seat>/`），持久化编译缓存至 `<cache-dir>/workflows/task-inference/`，并自动挂载内置 `skills/inference/` 五项加速技能 |
 | `rsi-default`（省略时默认） | 常规及数小时以上的无人值守任务，或基于 `--reference` 历史会话演进独立 `--workflow` 目录 | 无需额外的外层冷启动推理开销即可直接拉起预置好的内层 `task-default` 或 `task-inference` 会话（共享同一总预算），内层健康推进期外层保持 0 Token 静默休眠，仅在浮现流程摩擦或整波结算时唤醒演进工作流 |
 
-此外，独立审查、会话体检修复、运行期轨迹入库、跨会话经验提炼与多源领域调研可分别调用 `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge-live`、`sidecar-knowledge-distill` 与 `sidecar-knowledge-survey`（基础设施层自维护由交互式 `.agents/skills/forersi-maintain/SKILL.md` 技能承担）。
+仓库自维护已迁至 `.agents/skills/forersi-maintain/SKILL.md` 技能；独立审查、会话体检修复、运行期轨迹入库、跨会话经验提炼与多源领域调研可分别调用 `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge-live`、`sidecar-knowledge-distill` 与 `sidecar-knowledge-survey`。
 
 希望把全部 Token 预算直接用于推理集群攻坚时，单层启动 `task-inference`：
 
@@ -48,14 +48,14 @@ ForeRSI 会在真实内层任务运行中验证改版效果，并将通过审查
 
 ## 编写任务说明
 
-省略 `--task` 可直接在 Coordinator 对话窗输入需求。写三五句目标说明搭配默认 `$80` 单场预算就能直接开跑，Coordinator 会自动在 `operator_intent.md` 补全正向预期、早期 `screen` 快筛节点与公平边界。
+省略 `--task` 可直接在 Coordinator 对话窗输入需求。写三五句目标说明即可直接开跑（默认无硬美元上限，按需通过 `--budget` 指定），Coordinator 会自动在 `operator_intent.md` 补全正向预期、早期 `screen` 快筛节点与公平边界。
 
 对于持续数小时的可复现长跑任务，在 Markdown 任务书中写清下面四件事并通过 `--task my-task.md` 传入：
 
 1. 目标与公平边界：写清基线参考值、达标线与冲刺目标，同时注明不可妥协的硬约束及其保护目的（如 BF16 精度、上下文长度、留出集标签只读或生成质量一致）。
 2. 评测命令与指标优先级：给出把结果写进 `$ARTIFACTS_DIR` 的完整评测命令，写明快筛与正式评测的分层标准，以及多指标并存时的主判据。
 3. 硬件配额与远端机器连接方式：写明本机 CPU 或显卡限制，或说明本机 ForeRSI 如何通过 `rsync` 与免密 `ssh` 驱动远端常驻容器（写清 SSH 别名、容器名、权重与编译缓存路径、可用卡号与端口）。
-4. 团队并发与预算上限：给出各角色并发数与模型（通常 2 到 4 名 `Explorer`、每条独立队列 1 名 `Experimenter`、1 名跨家族 `Checker` 与 1 名 `Watchdog`）；共用实验队列时开启 `--elastic-slots`，并把停止指标与时长或美元预算（默认 `$80`）分开写。
+4. 团队并发与预算上限：给出各角色并发数与模型（通常 2 到 4 名 `Explorer`、每条独立队列 1 名 `Experimenter`、1 名跨家族 `Checker` 与 1 名 `Watchdog`）；共用实验队列时开启 `--elastic-slots`，并把停止指标与可选的时长或美元预算（默认无硬美元上限，按需通过 `--budget` 或任务书指定）分开写。
 
 运行期间，`Experimenter` 在各自 `runtime/eval/workers/<seat>/` 目录下编排单跑或批跑，通过 `submit_result` 提交客观 `ExperimentResultRecord` 事实。带隐藏留出集的任务将原题、答案与逐题日志物理隔离在 `<output-dir>/.private_eval/<session>/`，仅 `Experimenter`、`Checker` 与 `Watchdog` 可见。
 
@@ -142,15 +142,7 @@ forersi check --workflow task-inference --task my-task.md --skill ./my-skills
 
 在 `pi`、`codex`、`claude` 与 `agy` 四个后端上，ForeRSI 均会将工作流席位与宿主机个人技能隔离，仅挂载分配给该席位的技能。在 `agy` 上，宿主机 `~/.agents` 与 `~/.gemini/config/{skills,plugins}` 始终被屏蔽（无技能无头运行附带 `--disable-slash-commands`），而已有仓库工作目录的交互窗格仍遵循 `agy` 原生的仓库内 `.agents/` 发现机制。
 
-ForeRSI 按以下五级顺序查找 `--skill` 目标（`SKILL.md` 头部写法与内置五项推理加速技能说明见[可选技能目录](../skills/README_zh.md)）：
-
-| 存放位置 | Git 跟踪策略 | 典型用途 |
-| --- | --- | --- |
-| 显式路径（`./my-skill` 或 `/abs/path/to/skills`） | 由调用方管理 | 直接挂载本地技能目录，或传入父级目录自动展开其下全部含 `SKILL.md` 的叶子技能 |
-| `local/skills/` | 已由 `.gitignore` 忽略 | 在项目工作区内放置含内部集群地址、SSH 脚本与私有硬件剖析经验的技能，避免误提交 |
-| 项目 `skills/` | 由调用方管理 | 在自有项目仓库内共享团队公共技能 |
-| `~/.config/forersi/skills/`（Windows 为 `%APPDATA%\forersi\skills`） | 仓库外部 | 在同一台机器的多个项目间复用个人或团队私有技能 |
-| 随包内置 `skills/` | 随仓库或安装包发行 | ForeRSI 随包发行的 `skills/inference/` 推理加速技能 |
+ForeRSI 按五级优先级解析 `--skill` 目标：显式路径、Git 忽略的 `local/skills/`、项目 `skills/`、用户配置目录（`~/.config/forersi/skills/` 或 Windows 下的 `%APPDATA%\forersi\skills`）以及随包内置 `skills/`。完整查找顺序、`SKILL.md` 目录结构与内置推理加速工具见[可选技能目录](../skills/README_zh.md#公共与私有技能目录)。
 
 启动时可按技能名（自动检索 `local/skills/` 或 `~/.config/forersi/skills/`）或本地目录路径同时挂载多项技能，也可在 `forersi resume` 恢复时向已有会话增量追加新技能：
 
@@ -202,15 +194,7 @@ Coordinator 也会自动发现 `local/knowledge/` 与 `knowledge/` 下的可选�
 
 各角色会从 `index.md` 深入打开 `<topic>/<slug>.md` 或 `<topic>/<slug>/<slug>.md` 正文与同目录附属文件。所有知识文章、技能、论文、第三方库与前序记录都被视为可证伪假设：借鉴前先核对环境前提并在当前源码上验证，前提变化时重新探验历史死路，推翻旧判断时记录反证交由 `knowledge-1` 审慎界定前提、原地修订或删除。
 
-ForeRSI 按以下五级顺序查找 `--knowledge` 目标（双形态零 Frontmatter 纯 Markdown `index.md` 结构说明见[知识包目录](../knowledge/README_zh.md)）：
-
-| 存放位置 | Git 跟踪策略 | 典型用途 |
-| --- | --- | --- |
-| 显式路径（`./my-kb` 或 `/abs/path/to/kb`） | 由调用方管理 | 直接挂载本地知识包目录 |
-| `local/knowledge/` | 已由 `.gitignore` 忽略 | 存放完整私有知识包（含 `index.md` 时覆盖同名公开包），或在不建 `index.md`、不分叉公开 `.md` 的前提下在 `<pkg>/<cat>/<slug>/` 叠加本地私有配套文件 |
-| 项目 `knowledge/` | 由调用方管理 | 在自有项目仓库内共享团队公共知识包 |
-| `~/.config/forersi/knowledge/`（Windows 为 `%APPDATA%\forersi\knowledge`） | 仓库外部 | 在同一台机器的多个项目间复用个人或团队私有知识包 |
-| 随包内置 `knowledge/` | 随仓库或安装包发行 | ForeRSI 内置的 `general`、`inference`、`quantum` 与 `workflows` 四套领域知识包 |
+ForeRSI 按五级优先级解析 `--knowledge` 目标：显式路径、Git 忽略的 `local/knowledge/`（支持整包覆盖与私有配套文件叠加）、项目 `knowledge/`、用户配置目录（`~/.config/forersi/knowledge/` 或 Windows 下的 `%APPDATA%\forersi\knowledge`）以及随包内置 `knowledge/`。完整查找顺序、单文件与文件夹打包双形态纯 Markdown 结构与叠加规则见[知识包目录](../knowledge/README_zh.md#公共与私有知识包查找优先级)。
 
 启动时可按包名、`<pkg>/<category>` 子专题切片或目录路径挂载多个知识目标，也可在 `forersi resume` 恢复时向已有会话增量追加：
 
@@ -290,7 +274,7 @@ forersi --session work --harness claude
 
 默认配置下，`agy` 使用 `gemini-4-neon` 与 `high` 推理强度，`codex`、`claude` 与 `pi` 沿用各自 CLI 的原生默认模型与 `medium` 推理强度。四个后端统一在上下文满 512K Token 时触发自动压缩（小窗口模型在接近自身物理上限处触发）。
 
-第 1 次压缩后，席位留在原窗口继续复用热 KV 缓存；仅在满 2 次压缩且上下文回涨达到 55% 水位时，才于干净边界带着无损首轮简报轮换至 `-2`、`-3` 继任席位。你可以在任务文件中或通过 Coordinator 消息调整压缩阈值。
+前期压缩后，席位留在原窗口继续复用热 KV 缓存；`Explorer` 仅在满 3 次压缩进入 `REFLECT` 时做干净换班，其他有状态角色则在满 4 次压缩且上下文回涨达到 55% 水位（满 5 次压缩强制触发）时于干净边界轮换至 `-2`、`-3` 继任席位。你可以在任务文件中或通过 Coordinator 消息调整压缩阈值。
 
 如果会话使用了自建网关模型或内置价目表未收录的模型，并启用了美元费用预算，可在 `~/.config/forersi/pricing.toml` 补充每百万 Token 的美元单价：
 
@@ -388,16 +372,16 @@ forersi --session nightly-run
 
 | 界面按钮或开关 | 作用 |
 | --- | --- |
-| `[|| 暂停]` / `[▶ 恢复运行]` | 暂停新回合调度并保存断点，同时保留健康运行中的后台实验租约，恢复后直接无缝续接 |
+| `[⏸ 暂停]` / `[▶ 恢复运行]` | 暂停新回合调度并保存断点，同时保留健康运行中的后台实验租约，恢复后直接无缝续接 |
 | `[■ 终止]` | 停止所有成员与后台在跑实验进程，结束会话并整理最终报告 |
 | `[后台运行]`（英文 `detach`） | 仅关闭当前终端查看窗口，让工作流留在后台继续运行 |
 | `[+2h 并恢复]`、`[+$80 并恢复]`、`[+500M 并恢复]` | 遇到时长、美元或 Token 预算上限暂停时，一键追加额度并立即续跑 |
 | `[去登录 / 换号]` | 登录态失效或单账号限流时，直接打开账号面板完成登录或切换备选账号 |
 | `[详情]`（或点击顶部告警文字） | 按需展开未截断的完整暂停或异常原因、日志尾部摘录、报错成员定位与一键复制面板 |
 
-点击 `[|| 暂停]`（或因预算、额度上限暂停）时，系统只停止新模型回合，不触发 `runtime/eval/workers/<seat>/cleanup.sh` 强杀健康的后台压测；恢复后 `Experimenter` 直接检查原进程与 `artifacts/`。执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点 `[■ 终止]` 则会立即终止本地与远端实验进程，释放加速卡。
+点击 `[⏸ 暂停]`（或因预算、额度上限暂停）时，系统只停止新模型回合，不触发 `runtime/eval/workers/<seat>/cleanup.sh` 强杀健康的后台压测；恢复后 `Experimenter` 直接检查原进程与 `artifacts/`。执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点 `[■ 终止]` 则会立即终止本地与远端实验进程，释放加速卡。
 
-会话触达活跃时长、美元（默认 `$80`）或 Token 预算上限暂停后，打开 `forersi --session nightly-run` 点击顶栏一键追加按钮（或按 `b` 修改上限）即可续跑。也可以在 `forersi resume` 传入 `--budget`、`--timeout`、`--drain-on-budget`（默认关闭，显式开启后触达预算上限时等待在途回合自然收尾再暂停）或对智能体不可见的 `--pause-after-cost`，或在聊天窗让 Coordinator 上调预算。
+会话触达配置的活跃时长、美元（默认无硬美元上限，按需通过 `--budget` 指定）或 Token 预算上限暂停后，打开 `forersi --session nightly-run` 点击顶栏一键追加按钮（或按 `b` 修改上限）即可续跑。也可以在 `forersi resume` 传入 `--budget`、`--timeout`、`--drain-on-budget`（默认关闭，显式开启后触达预算上限时等待在途回合自然收尾再暂停）或对智能体不可见的 `--pause-after-cost`，或在聊天窗让 Coordinator 上调预算。
 
 当后端账号触发额度上限或 OAuth 授权到期时，ForeRSI 先把受影响席位切到池内健康账号，池内耗尽再递补后备模型。若无可用账号或模型，会话保留各成员原名称、对话历史与在途租约原地暂停，恢复后在原槽位继续。
 
@@ -437,11 +421,12 @@ forersi resume --session /data/runs/sglang-round1
 
 ### 异常巡检与知识子工作流
 
-已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，各自保存运行状态与轨迹，其中 `sidecar-knowledge-live` 将纯 Markdown 知识卡片原子发布到 `<session>/knowledge/`：
+已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，各自保存运行状态与轨迹，其中 `sidecar-knowledge-live` 将纯 Markdown 知识卡片直接维护于 `<session>/knowledge/`：
 
 - Watchdog 增量熔断：运行平稳时零 Token 休眠。常规唤醒核对代码差异、退出码、待测队列积压、算力空置下的干磨以及预期对比测量轨迹，健康回合保持 `normal` 免打扰，偏航回合即时同步客观事实纠偏并修正无效池记录。
-- Watchdog 周期反思：每满 5 轮巡检自动对照头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比做全局反思。
-- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 首次实测后运行首轮整理，随后仅在收到队友 / `Watchdog` / `Coordinator` 直达消息或累计每 `N=5` 个新正向（`mature`/`reference`）节点结算时按事件唤醒（零壁钟定时轮询）。`knowledge-1` 直接维护 `<session>/knowledge/`，校验符号链接、相对链接与 25 KB 单卡上限，原子重建各级 `index.md` 并同步 FTS5 索引，由 `Watchdog` 异步对照原始证据与卡片自身质量抽查卡片。
+- Watchdog 周期反思：每满 `watchdog_reflection_interval` 周期（默认 5 轮，0 为关闭，可动态调整并同步至 `rsi-default` 内层会话），对照头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比做全局反思。
+- 自适应 `WORK` 单次中性自检：每段连续 Explorer `WORK` 到达 `work_checkin_interval_seconds` 时仅发一次不中断进程的双向中性自检提醒（默认初始先验 `1800` 秒，随已结算节点数增加平滑过渡到当前会话自身的截尾均值，设为 `0` 可关闭），既保护稳步推进的模型训练或深度开发，也提示盲搜空转及时止损。
+- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 首次实测后运行首轮整理，随后仅在收到队友 / `Watchdog` / `Coordinator` 直达消息或累计每 `N=5` 个新正向（`mature`/`reference`）节点结算时按事件唤醒（零壁钟定时轮询）。`knowledge-1` 直接在 `<session>/knowledge/` 原地编辑卡片（以 `TL;DR` 开篇并按需跳过空节），校验符号链接、相对链接与 25 KB 单卡上限，原子重建各级 `index.md` 并同步 FTS5 索引，由 `Watchdog` 异步对照原始证据与卡片自身质量抽查卡片。
 - 非阻塞盲区拓荒：`#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后触发一次有界首轮拓荒，并在收到队友 / `Watchdog` / `Coordinator` 直接请求或累计正向结算里程碑时再次拓荒（与 `Explorer` 共享 `runtime/research/manifest.jsonl` 避免重复拉取；`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`）。
 - 外部独立运行：可用 `sidecar-watchdog --reference` 体检任意会话，用 `sidecar-knowledge-distill` 提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文。
 
@@ -495,7 +480,7 @@ forersi resume --session /data/runs/sglang-round1
 | `o` / `c` / `m` / `k` | 在下方详情区切换概览、成本与用量、消息空间与知识（选中卡片时额外展示节点方案、实验数据、巡查报告或审查报告页） |
 | `b` 或 `a` | 打开账号与预算管理面板 |
 | `d` | 当会话存在完整暂停或故障说明时，打开或关闭完整异常与暂停诊断弹窗 |
-| `r` 或 `R` | 从断点恢复已暂停或意外中断的会话；当运行中且空闲的 Coordinator 达到多次压缩换新水位时，按 `R` 可在确认后原位无损换新对话窗口 |
+| `r` 或 `R` | 从断点恢复已暂停或意外中断的会话，或在运行中且空闲的 Coordinator 达到多次压缩换新水位时确认后原位无损换新对话窗口 |
 | `Esc` 或 `Backspace` | 从子会话视图返回上一级父会话 |
 | `Ctrl+B` 松开再按 `q` | 退回当前 Shell 并保持运行中的团队继续在后台工作 |
 

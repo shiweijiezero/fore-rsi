@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile, gettempdir
 from typing import Any, BinaryIO
@@ -263,29 +264,35 @@ def is_foreign_os_path(raw_path: str) -> bool:
     return raw_path.startswith("/") and not raw_path.startswith("//")
 
 
+def _retry_windows_sharing[T](operation: Callable[[], T]) -> T:
+    """Run `operation`, retrying transient Windows sharing/permission locks with bounded backoff."""
+    for retry_delay in (*WINDOWS_REPLACE_RETRY_DELAYS_SECONDS, None):
+        try:
+            return operation()
+        except OSError as error:
+            is_transient = isinstance(error, PermissionError) or (
+                getattr(error, "winerror", None) in WINDOWS_TRANSIENT_REPLACE_WINERRORS
+            )
+            if os.name != "nt" or not is_transient or retry_delay is None:
+                raise
+            time.sleep(retry_delay)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def read_text_optional(path: Path) -> str | None:
     """Read UTF-8 text from `path`, returning `None` only when the file does not exist."""
     try:
-        return path.read_text(encoding="utf-8")
+        return _retry_windows_sharing(lambda: path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
 
 
 def read_json_object(path: Path) -> dict[str, Any] | None:
     """Read a top-level JSON dictionary from UTF-8 `path`, returning `None` if absent or malformed."""
-    # Windows text opens can report a sharing violation as EACCES without a winerror.
-    delays = iter(WINDOWS_REPLACE_RETRY_DELAYS_SECONDS)
-    while True:
-        try:
-            raw_text = path.read_text(encoding="utf-8")
-            break
-        except (FileNotFoundError, IsADirectoryError, UnicodeError):
-            return None
-        except PermissionError:
-            delay = next(delays, None)
-            if os.name != "nt" or delay is None:
-                raise
-            time.sleep(delay)
+    try:
+        raw_text = _retry_windows_sharing(lambda: path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, IsADirectoryError, UnicodeError):
+        return None
     try:
         parsed = json.loads(raw_text)
     except ValueError:
@@ -296,7 +303,7 @@ def read_json_object(path: Path) -> dict[str, Any] | None:
 def read_jsonl_objects(path: Path) -> list[dict[str, object]]:
     """Read valid JSON dictionary rows from JSONL `path`, skipping blank or truncated lines."""
     try:
-        raw_bytes = path.read_bytes()
+        raw_bytes = _retry_windows_sharing(path.read_bytes)
     except (FileNotFoundError, IsADirectoryError):
         return []
     rows: list[dict[str, object]] = []
@@ -314,7 +321,9 @@ def read_jsonl_objects(path: Path) -> list[dict[str, object]]:
 def read_unique_lines(path: Path) -> list[str]:
     """Return stripped non-empty lines from UTF-8 `path` in first-seen order, or `[]` if absent."""
     try:
-        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        raw_text = _retry_windows_sharing(
+            lambda: path.read_text(encoding="utf-8", errors="replace")
+        )
     except (FileNotFoundError, IsADirectoryError):
         return []
     seen: list[str] = []
@@ -325,18 +334,27 @@ def read_unique_lines(path: Path) -> list[str]:
     return seen
 
 
-def append_unique_lines(path: Path, values: Iterable[str]) -> bool:
+def append_unique_lines(
+    path: Path,
+    values: Iterable[str],
+    *,
+    dir_mode: int = 0o700,
+) -> bool:
     """Atomically append any new stripped non-empty `values` into `path`, returning `True` if changed."""
-    existing = read_unique_lines(path)
-    changed = False
-    for raw_value in values:
-        cleaned = raw_value.strip()
-        if cleaned and cleaned not in existing:
-            existing.append(cleaned)
-            changed = True
-    if changed:
-        write_private_text(path, "\n".join(existing) + "\n")
-    return changed
+    candidates = [cleaned for raw_value in values if (cleaned := raw_value.strip())]
+    if not candidates:
+        return False
+    lock_path = path.parent / f".{path.name}.lock"
+    with exclusive_file_lock(lock_path, dir_mode=dir_mode):
+        existing = read_unique_lines(path)
+        changed = False
+        for cleaned in candidates:
+            if cleaned not in existing:
+                existing.append(cleaned)
+                changed = True
+        if changed:
+            write_private_text(path, "\n".join(existing) + "\n", dir_mode=dir_mode)
+        return changed
 
 
 def is_link_or_junction(path: Path) -> bool:
@@ -487,10 +505,15 @@ def _merge_directory_contents(source_dir: Path, target_dir: Path) -> None:
         elif child.is_dir():
             if not dest.exists() and not is_link_or_junction(dest):
                 shutil.move(str(child), str(dest))
-            else:
-                if dest.is_dir():
-                    _merge_directory_contents(child, dest)
+            elif dest.is_dir():
+                _merge_directory_contents(
+                    child, dest.resolve() if is_link_or_junction(dest) else dest
+                )
                 remove_directory_tree(child, ignore_errors=True)
+            else:
+                raise FileExistsError(
+                    f"Cannot merge directory {child} into non-directory destination {dest}"
+                )
         else:
             if not dest.exists() and not is_link_or_junction(dest):
                 shutil.move(str(child), str(dest))
@@ -594,12 +617,16 @@ def merge_and_link_shared_subdir(profile_subdir: Path, canonical_dir: Path) -> N
 
 def _sync_staged_file(source_file: Path, destination_file: Path) -> None:
     """Atomically mirror raw bytes from `source_file` to `destination_file` and sync POSIX `+x`."""
-    payload = source_file.read_bytes()
+    payload = _retry_windows_sharing(source_file.read_bytes)
     desired_mode: int | None = None
     if os.name != "nt":
         source_executable = bool(stat.S_IMODE(source_file.stat().st_mode) & 0o111)
         desired_mode = 0o700 if source_executable else 0o600
-    if not destination_file.is_file() or destination_file.read_bytes() != payload:
+    dest_matches = False
+    if destination_file.is_file():
+        with suppress(FileNotFoundError):
+            dest_matches = _retry_windows_sharing(destination_file.read_bytes) == payload
+    if not dest_matches:
         write_private_bytes(destination_file, payload, mode=desired_mode)
     elif desired_mode is not None:
         dest_mode = stat.S_IMODE(destination_file.stat().st_mode)
@@ -693,9 +720,6 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
                 raise
         return
 
-    sharing_delays = iter(WINDOWS_REPLACE_RETRY_DELAYS_SECONDS)
-    nfs_delays = iter(POSIX_NFS_REMOVE_RETRY_DELAYS_SECONDS)
-
     def _has_nfs_silly_rename(target_path: str) -> bool:
         if os.path.basename(target_path).startswith(".nfs"):
             return True
@@ -709,6 +733,8 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
         failed_path: str,
         exc: BaseException,
     ) -> None:
+        sharing_delays = iter(WINDOWS_REPLACE_RETRY_DELAYS_SECONDS)
+        nfs_delays = iter(POSIX_NFS_REMOVE_RETRY_DELAYS_SECONDS)
         current: BaseException = exc
         cleared_readonly = False
         while True:
@@ -816,8 +842,16 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
             raise
 
 
+@dataclass(slots=True)
+class _ProcessFileLockEntry:
+    rlock: threading.RLock = field(default_factory=threading.RLock)
+    users: int = 0
+    depth: int = 0
+    handle: BinaryIO | None = None
+
+
 _PROCESS_LOCKS_GUARD = threading.Lock()
-_PROCESS_FILE_LOCKS: dict[Path, tuple[threading.RLock, list[int], list[BinaryIO | None]]] = {}
+_PROCESS_FILE_LOCKS: dict[Path, _ProcessFileLockEntry] = {}
 
 
 def open_lock_file_handle(canonical: Path) -> BinaryIO:
@@ -839,6 +873,7 @@ def exclusive_file_lock(
     lock_path: Path,
     *,
     timeout_seconds: float = 15.0,
+    dir_mode: int = 0o700,
 ) -> Generator[None]:
     """Acquire a thread-reentrant and cross-process exclusive OS lock on `lock_path`.
 
@@ -846,20 +881,22 @@ def exclusive_file_lock(
     `threading.RLock`, allowing deadlock-free same-thread re-entry) and separate OS processes (via
     `try_lock_file_nonblocking` / `unlock_file`) within a bounded monotonic `timeout_seconds`.
     """
-    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
     canonical = lock_path.resolve()
     with _PROCESS_LOCKS_GUARD:
         entry = _PROCESS_FILE_LOCKS.get(canonical)
         if entry is None:
-            entry = (threading.RLock(), [0], [None])
+            entry = _ProcessFileLockEntry()
             _PROCESS_FILE_LOCKS[canonical] = entry
-    rlock, depth_cell, handle_cell = entry
-    deadline = time.monotonic() + max(0.05, float(timeout_seconds))
-    remaining = max(0.05, deadline - time.monotonic())
-    if not rlock.acquire(timeout=remaining):
-        raise TimeoutError(f"Timed out waiting for in-process lock on {canonical}")
+        entry.users += 1
+    acquired = False
     try:
-        if depth_cell[0] == 0:
+        deadline = time.monotonic() + max(0.05, float(timeout_seconds))
+        remaining = max(0.05, deadline - time.monotonic())
+        if not entry.rlock.acquire(timeout=remaining):
+            raise TimeoutError(f"Timed out waiting for in-process lock on {canonical}")
+        acquired = True
+        if entry.depth == 0:
             handle = open_lock_file_handle(canonical)
             locked = False
             try:
@@ -874,22 +911,27 @@ def exclusive_file_lock(
                     unlock_file(handle)
                 handle.close()
                 raise
-            handle_cell[0] = handle
-        depth_cell[0] += 1
+            entry.handle = handle
+        entry.depth += 1
         try:
             yield
         finally:
-            depth_cell[0] -= 1
-            if depth_cell[0] == 0:
-                active_handle = handle_cell[0]
-                handle_cell[0] = None
+            entry.depth -= 1
+            if entry.depth == 0:
+                active_handle = entry.handle
+                entry.handle = None
                 if active_handle is not None:
                     try:
                         unlock_file(active_handle)
                     finally:
                         active_handle.close()
     finally:
-        rlock.release()
+        if acquired:
+            entry.rlock.release()
+        with _PROCESS_LOCKS_GUARD:
+            entry.users -= 1
+            if entry.users == 0 and _PROCESS_FILE_LOCKS.get(canonical) is entry:
+                del _PROCESS_FILE_LOCKS[canonical]
 
 
 def try_lock_file_nonblocking(handle: BinaryIO) -> bool:
@@ -909,7 +951,7 @@ def try_lock_file_nonblocking(handle: BinaryIO) -> bool:
     except OSError as error:
         if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
             return False
-        if os.name == "nt":
+        if os.name == "nt" and getattr(error, "winerror", None) == 33:
             return False
         raise
 

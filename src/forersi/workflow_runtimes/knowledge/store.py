@@ -41,6 +41,7 @@ from typing import Literal
 
 from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
     remove_directory_tree,
     write_private_bytes,
     write_private_text,
@@ -772,7 +773,11 @@ def _render_and_write_dir_index(
         for filename, art_title, art_summary in direct_cards
     )
     index_path = directory / INDEX_FILENAME
-    write_private_text(index_path, "\n".join(lines).rstrip() + "\n")
+    write_private_text(
+        index_path,
+        "\n".join(lines).rstrip() + "\n",
+        dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+    )
     with suppress(OSError):
         index_path.chmod(0o644)
 
@@ -2408,7 +2413,11 @@ def _rebuild_multi_package_collection_index(
         lines.append(
             f"- [{display_title}]({pkg_slug}/{INDEX_FILENAME}) ({count_label}): {cat_preview}"
         )
-    write_private_text(index_path, "\n".join(lines).rstrip() + "\n")
+    write_private_text(
+        index_path,
+        "\n".join(lines).rstrip() + "\n",
+        dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+    )
     with suppress(OSError):
         index_path.chmod(0o644)
     return index_path

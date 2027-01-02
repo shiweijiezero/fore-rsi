@@ -1139,7 +1139,10 @@ class WorkflowRunner:
             except (OSError, ValueError):
                 conflicts.append("--skill")
             else:
-                if not set(requested_skill_slugs).issubset(set(saved_skill_slugs)):
+                saved_skill_slugs_lower = {slug.lower() for slug in saved_skill_slugs}
+                if not {slug.lower() for slug in requested_skill_slugs}.issubset(
+                    saved_skill_slugs_lower
+                ):
                     conflicts.append("--skill")
         if "--knowledge" in supplied_options:
             from forersi.workflow_runtimes.knowledge.resolver import (

@@ -1,6 +1,6 @@
 ---
 name: cache-compile-and-warm-load
-description: Bind persistent compiler and JIT caches across container or server restarts, verify safetensors shard completeness, pre-warm reclaimable Host-RAM PageCache, and manage SGLang or vLLM GPU IPC weight daemons when cold kernel compilation or checkpoint disk I/O slows down iteration.
+description: Bind persistent compiler and JIT caches across container or server restarts, verify safetensors shard completeness, pre-warm reclaimable Linux Host-RAM PageCache, and manage SGLang or vLLM GPU IPC weight daemons when cold kernel compilation or checkpoint disk I/O slows down iteration.
 ---
 
 # Persistent Compiler Caching and Warm Weight Loading
@@ -39,6 +39,9 @@ export CCACHE_DIR="$HOST_CACHE/ccache"
 export XDG_CACHE_HOME="$HOST_CACHE/xdg"
 export HF_HOME="$CACHE_HOME/hf"
 
+# Optional SGLang startup knobs (NVIDIA Hopper/FP8 DeepGEMM):
+# Setting SGLANG_JIT_DEEPGEMM_PRECOMPILE=0 skips eager boot-time DeepGEMM precompilation
+# (faster cold boot, compiles on first use); omit or set to 1 when you want zero first-request jitter.
 export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
 export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
 export FLASHINFER_DISABLE_VERSION_CHECK=1
@@ -55,26 +58,27 @@ Mount `-v "$CACHE_HOME:$CACHE_HOME"` into Docker containers and inspect any vend
 
 ## 3. Verify shards and warm PageCache or GPU IPC daemons
 
-Fault checkpoint shards into reclaimable Linux PageCache (checks `MemAvailable >= 1.30x` checkpoint size first, avoiding non-reclaimable `/dev/shm` tmpfs pinning):
+Validate shards (following `*.safetensors.index.json`, including nested shard paths) and fault them into reclaimable Linux PageCache (`MemAvailable >= 1.30x` checkpoint size checked on Linux `/proc/meminfo`):
 
 ```bash
 python3 scripts/warm_weights.py verify-shards --model-path "$MODEL_PATH"
 python3 scripts/warm_weights.py prewarm-pagecache --model-path "$MODEL_PATH" --threads 16
 ```
 
-When per-device HBM headroom can spare 300-600 MiB for a sidecar context and the sharding tuple `(model, TP, DP, PP, EP, dtype, quant)` stays fixed, start a zero-copy GPU IPC weight daemon for sub-second weight attachment:
+When per-device HBM headroom can spare 300-600 MiB for a sidecar context and the sharding tuple `(model, TP, DP, PP, EP, dtype, quant)` stays fixed, start a zero-copy GPU IPC weight daemon for sub-second weight attachment. Unix sockets are placed under `/tmp/forersi-wc-<uid>/` to stay below the 108-byte `AF_UNIX` path limit and off NFS:
 
 ```bash
-# SGLang IPC daemon (BF16, FP16, and block-wise FP8 checkpoints; pass printed env + --weight-cache-mode client)
+# SGLang IPC daemon (CUDA/BF16/FP16/block-FP8; pass printed client_env + --weight-cache-mode client)
 python3 scripts/warm_weights.py sglang-daemon start \
   --state-dir "$CACHE_HOME/wc_state" --model-path "$MODEL_PATH" --tp 4
 
 # vLLM preload IPC daemon (launch vllm serve with --load-format ipc_cache)
 python3 scripts/warm_weights.py vllm-daemon start \
-  --state-dir "$CACHE_HOME/wc_state" --model-path "$MODEL_PATH" --tp 4
+  --state-dir "$CACHE_HOME/wc_state" --model-path "$MODEL_PATH" --tp 4 --ready-wait-seconds 60
 
-# Always stop active IPC daemons before changing TP/DP/EP/PP sharding:
+# Stop active IPC daemons before changing TP/DP/EP/PP sharding (omit --base-gpu-id to stop all on this host):
 python3 scripts/warm_weights.py sglang-daemon stop --state-dir "$CACHE_HOME/wc_state"
+python3 scripts/warm_weights.py vllm-daemon stop --state-dir "$CACHE_HOME/wc_state"
 ```
 
 ## Attribution

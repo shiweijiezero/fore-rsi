@@ -48,7 +48,7 @@ Run `scripts/trace_summary.py` against a warmed steady-state window and compare 
 
 ## Mount skills from the CLI or Python SDK
 
-Pass `--skill` on the command line (or declare `BaseWorkflow.skills` in Python) by bare name, relative category path, or filesystem path, or target a parent category folder to mount every leaf skill inside it. You can also list discoverable skill names from `local/skills/` or `skills/` on role allocations in your task file so the Coordinator snapshots them automatically:
+Pass `--skill` on the command line (or declare `BaseWorkflow.skills` in Python) by bare name, relative category path, or filesystem path, or target a parent category folder to mount every leaf skill inside it. You can also list discoverable skill names from `local/skills/`, `skills/`, `~/.config/forersi/skills/`, or packaged built-in skills on role allocations in your task file so the Coordinator snapshots them automatically:
 
 ```bash
 forersi --session sglang-opt --task tasks/inference/sglang-throughput.md --skill torch-profiler
@@ -65,7 +65,7 @@ ForeRSI ships five zero-dependency inference experiment-acceleration skills unde
 | Skill | Purpose | Bundled Assets |
 | --- | --- | --- |
 | `inference/cache-compile-and-warm-load` | Bind per-host persistent compiler/JIT caches across restarts, verify `safetensors` shard indices, pre-warm Host-RAM PageCache, and manage GPU IPC weight daemons. | `scripts/warm_weights.py` |
-| `inference/profile-stage-bottlenecks` | Capture and parse stage-separated prefill/decode PyTorch traces across CUDA, ROCm, MetaX MACA, and Ascend NPU, print three-table fusion/overlap triage, scan real env gates, and compute GEMM Roofline floors. | `scripts/stage_trace_inventory.py`, `scripts/analyze_llm_torch_profile.py`, `scripts/scan_env_gates.py`, `scripts/diff_inventory.py`, `references/` |
+| `inference/profile-stage-bottlenecks` | Capture and parse stage-separated prefill/decode PyTorch traces across CUDA, ROCm, MetaX MACA, and Ascend NPU, print three-table fusion/overlap triage, scan real env gates, and compute GEMM Roofline floors. | `scripts/stage_trace_inventory.py`, `scripts/trace_core.py`, `scripts/scan_env_gates.py`, `scripts/diff_inventory.py`, `references/bottleneck-routing.md` |
 | `inference/replay-layer-in-seconds` | Snapshot Rank-0 target and draft sublayer activations, physical strides, and live sparse routing indices, check kernel correctness rules, and replay candidate kernels on 1 accelerator in under 5 seconds. | `scripts/layer_capture_replay.py` |
 | `inference/hot-reload-live-server` | Hot-rebind modified Python, Triton, TileLang, and precompiled C++ callables across live SGLang and vLLM/vLLM-Ascend worker ranks in 2-8 seconds with process-state guards and atomic rollback. | `scripts/sglang_hot_hook.py`, `scripts/vllm_hot_extension.py`, `scripts/ast_hot_rebind.py` |
 | `inference/fast-screen-and-kl-verify` | Run 2-second greedy, teacher-forced probability, and `k3` KL parity checks across flushed and prefix-cached states, stop clear losers early via confidence sequences, and run remote SSH sweeps in detached `tmux` sessions. | `scripts/fast_eval_gates.py` |

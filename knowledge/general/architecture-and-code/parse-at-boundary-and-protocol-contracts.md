@@ -29,6 +29,7 @@ import math
 from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+
 class LeaseRequest(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
     worker_id: str = Field(min_length=1)
@@ -41,6 +42,7 @@ class LeaseRequest(BaseModel):
         if not math.isfinite(value):
             raise ValueError("timeout_seconds must be finite")
         return value
+
 
 class LeaseStore(Protocol):
     def acquire(self, request: LeaseRequest) -> str: ...

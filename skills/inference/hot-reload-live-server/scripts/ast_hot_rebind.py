@@ -3,17 +3,7 @@
 # Adapted from Apache-2.0 live hot-reload and process-state guard mechanisms in
 # sgl-project/sglang (examples/plugins/forward_hot_reload) and open-agent-infra/RSInfer.
 
-"""AST-scoped incremental Python/Triton/TileLang hot-rebinding engine for resident workers.
-
-Compiles only modified function/class definitions without re-running module-level registrations,
-mutates existing class methods in place so already-instantiated `nn.Module` and `Scheduler`
-objects switch immediately, updates `from pkg.mod import fn` aliases across `sys.modules`, clears
-sibling `@triton.jit` and `@tilelang.jit` caches, wraps rebound callables with execution counters
-to detect `0`-call dead edits, and provides deterministic reverse rollback across CUDA, ROCm,
-MetaX MACA, Ascend NPU (`torch_npu`), and CPU runtimes.
-
-Compatible with Python 3.10+ target inference environments with zero third-party dependencies.
-"""
+"""AST-scoped incremental hot-rebinding engine, shared worker controller, and state guard."""
 
 from __future__ import annotations
 
@@ -27,22 +17,27 @@ import inspect
 import os
 import sys
 import time
-from collections.abc import Callable, Iterable
-from types import CodeType, FunctionType, ModuleType
+import traceback
+from collections.abc import Callable, Iterable, Sequence
+from pathlib import Path
+from types import CellType, CodeType, FunctionType, ModuleType
 from typing import Any
 
 __all__ = [
     "ColdRestartRequiredError",
     "HotRebindTransaction",
+    "HotWorkerController",
     "ProcessStateGuard",
+    "aggregate_rank_results",
     "capture_parameter_layout",
     "code_semantics_equal",
     "compile_incremental_diff",
     "device_empty_cache",
     "device_synchronize",
+    "diff_python_modules",
 ]
 
-SKIPPED_CLASS_ATTRS = frozenset(
+_SKIPPED_CLS_ATTRS = frozenset(
     {
         "__dict__",
         "__weakref__",
@@ -54,74 +49,59 @@ SKIPPED_CLASS_ATTRS = frozenset(
         "__static_attributes__",
     }
 )
+_IGNORED_DIRS = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        "build",
+        "dist",
+        ".venv",
+        ".mypy_cache",
+        ".ruff_cache",
+        "tests",
+        "test",
+        "benchmarks",
+        "benchmark",
+        "scripts",
+        "examples",
+        "docs",
+    }
+)
+
+
+def _device_op(op: str, torch_mod: Any | None) -> None:
+    mod = torch_mod if torch_mod is not None else sys.modules.get("torch")
+    for name in ("cuda", "npu"):
+        be = getattr(mod, name, None) if mod is not None else None
+        if be is not None and callable(getattr(be, "is_available", None)) and be.is_available():
+            getattr(be, op)()
 
 
 def device_synchronize(torch_mod: Any | None = None) -> None:
-    """Synchronize active CUDA/ROCm/MACA or Huawei Ascend NPU streams when available."""
-    mod = torch_mod if torch_mod is not None else sys.modules.get("torch")
-    if mod is None:
-        return
-    cuda_mod = getattr(mod, "cuda", None)
-    if (
-        cuda_mod is not None
-        and callable(getattr(cuda_mod, "is_available", None))
-        and cuda_mod.is_available()
-    ):
-        cuda_mod.synchronize()
-    npu_mod = getattr(mod, "npu", None)
-    if (
-        npu_mod is not None
-        and callable(getattr(npu_mod, "is_available", None))
-        and npu_mod.is_available()
-    ):
-        npu_mod.synchronize()
+    """Synchronize active CUDA/ROCm/MACA or Ascend NPU streams when available."""
+    _device_op("synchronize", torch_mod)
 
 
 def device_empty_cache(torch_mod: Any | None = None) -> None:
-    """Release cached allocator blocks across CUDA/ROCm/MACA and Huawei Ascend NPU runtimes."""
-    mod = torch_mod if torch_mod is not None else sys.modules.get("torch")
-    if mod is None:
-        return
-    cuda_mod = getattr(mod, "cuda", None)
-    if (
-        cuda_mod is not None
-        and callable(getattr(cuda_mod, "is_available", None))
-        and cuda_mod.is_available()
-    ):
-        cuda_mod.empty_cache()
-    npu_mod = getattr(mod, "npu", None)
-    if (
-        npu_mod is not None
-        and callable(getattr(npu_mod, "is_available", None))
-        and npu_mod.is_available()
-    ):
-        npu_mod.empty_cache()
+    """Release cached allocator blocks across CUDA/ROCm/MACA and Ascend NPU runtimes."""
+    _device_op("empty_cache", torch_mod)
 
 
 class ColdRestartRequiredError(RuntimeError):
-    """Raised before mutating worker state when an edit cannot safely hot-rebind in place."""
+    """Raised when an edit or state drift cannot be hot-rebound safely in place."""
 
 
 class HotRebindTransaction:
-    """Apply and optionally roll back AST-scoped code updates across loaded worker modules.
-
-    Transaction lifecycle:
-        apply(modules) --> compile_incremental_diff per module (abort before mutation on structural edits)
-                       --> invalidate import caches & wrap op registries idempotently
-                       --> mutate class methods / module symbols / cross-module aliases
-                       --> clear sibling @triton.jit / @tilelang.jit caches & attach call_counts
-                       --> [on error or rejected eval] rollback() runs restorers in LIFO order
-    """
+    """Apply and optionally roll back AST-scoped code updates across loaded worker modules."""
 
     def __init__(
-        self,
-        *,
-        alias_package_prefixes: tuple[str, ...] = ("sglang", "vllm", "vllm_ascend"),
+        self, *, alias_package_prefixes: tuple[str, ...] = ("sglang", "vllm", "vllm_ascend")
     ) -> None:
-        """Initialize an empty transaction with call counters and a LIFO restorer stack."""
-        self.alias_package_prefixes = _normalize_package_prefixes(alias_package_prefixes)
-        self._effective_package_prefixes = self.alias_package_prefixes
+        self.alias_package_prefixes = _norm_prefixes(alias_package_prefixes)
+        self._prefixes = self.alias_package_prefixes
         self.call_counts: dict[str, int] = {}
+        self.tracked_callable_symbols: list[str] = []
+        self.untracked_symbols: list[str] = []
         self.rebound_symbols: list[str] = []
         self.touched_classes: list[str] = []
         self.restorers: list[Callable[[], None]] = []
@@ -134,80 +114,75 @@ class HotRebindTransaction:
         extra_package_prefixes: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Compile and rebind changed definitions across `modules` atomically."""
-        started = time.monotonic()
+        t0 = time.monotonic()
         importlib.invalidate_caches()
-        env_ext_pkgs = [
-            part.strip()
-            for raw in (os.environ.get("SGLANG_EXTERNAL_MODEL_PACKAGE", ""),)
-            for part in raw.replace(":", ",").split(",")
-            if part.strip()
-        ]
-        mod_root_pkgs = [
-            str(entry["module_name"]).split(".", 1)[0]
-            for entry in modules
-            if entry.get("module_name")
-        ]
-        self._effective_package_prefixes = _normalize_package_prefixes(
-            (*self.alias_package_prefixes, *extra_package_prefixes, *env_ext_pkgs, *mod_root_pkgs)
+        env_raw = os.environ.get("SGLANG_EXTERNAL_MODEL_PACKAGE", "").replace(":", ",")
+        env_pkgs = [p.strip() for p in env_raw.split(",") if p.strip()]
+        roots = [str(e["module_name"]).split(".", 1)[0] for e in modules if e.get("module_name")]
+        self._prefixes = _norm_prefixes(
+            (*self.alias_package_prefixes, *extra_package_prefixes, *env_pkgs, *roots)
         )
 
-        compiled_plan: list[tuple[ModuleType, CodeType]] = []
+        plan: list[tuple[ModuleType, CodeType]] = []
         for entry in modules:
-            mod_name = str(entry["module_name"])
-            new_source = str(entry["new_source"])
-            original_source = entry.get("original_source")
+            mod_name, new_src = str(entry["module_name"]), str(entry["new_source"])
             mod = sys.modules.get(mod_name)
             if mod is None:
-                mod = importlib.import_module(mod_name)
-            file_path = getattr(mod, "__file__", mod_name) or mod_name
-            code_obj = (
-                compile_incremental_diff(original_source, new_source, file_path)
-                if original_source is not None
-                else compile(new_source, file_path, "exec", dont_inherit=True)
+                try:
+                    mod = importlib.import_module(mod_name)
+                except ImportError as exc:
+                    raise ColdRestartRequiredError(
+                        f"Module {mod_name!r} is not importable in live worker ({exc}); restart required."
+                    ) from exc
+            fp = getattr(mod, "__file__", mod_name) or mod_name
+            orig = entry.get("original_source")
+            code = (
+                compile_incremental_diff(orig, new_src, fp)
+                if orig is not None
+                else compile(new_src, fp, "exec", dont_inherit=True)
             )
-            compiled_plan.append((mod, code_obj))
+            plan.append((mod, code))
 
-        registry_restorers = install_idempotent_registries(registry_guards or [])
-
+        reg_restorers = _guard_registries(registry_guards or [])
         try:
-            for mod, code_obj in compiled_plan:
-                self.rebind_module(mod, code_obj)
+            for mod, code in plan:
+                self._rebind_module(mod, code)
         except Exception:
             self.rollback()
             raise
         finally:
-            for restore_reg in reversed(registry_restorers):
-                restore_reg()
+            for restore in reversed(reg_restorers):
+                restore()
 
         return {
             "rebound_symbols": list(self.rebound_symbols),
+            "tracked_callable_symbols": list(self.tracked_callable_symbols),
+            "untracked_symbols": list(self.untracked_symbols),
             "touched_classes": list(self.touched_classes),
-            "alias_package_prefixes": list(self._effective_package_prefixes),
-            "elapsed_seconds": round(time.monotonic() - started, 4),
+            "elapsed_seconds": round(time.monotonic() - t0, 4),
         }
 
     def rollback(self) -> None:
-        """Restore every mutated class method, module symbol, alias, and JIT cache in LIFO order."""
+        """Restore every mutated symbol, class method, alias, and JIT cache in LIFO order."""
         while self.restorers:
-            restore_fn = self.restorers.pop()
             with contextlib.suppress(AttributeError, TypeError, RuntimeError):
-                restore_fn()
+                self.restorers.pop()()
 
     def reset_counts(self) -> None:
-        """Zero out execution counters across all currently tracked rebound symbols."""
-        for key in list(self.call_counts):
-            self.call_counts[key] = 0
+        for k in list(self.call_counts):
+            self.call_counts[k] = 0
 
     def dead_symbols(self) -> list[str]:
-        """Return rebound symbol tags that recorded zero calls since apply or reset_counts."""
-        return [sym for sym in self.rebound_symbols if self.call_counts.get(sym, 0) == 0]
+        """Return tracked pure-Python callables with zero calls since apply or reset_counts."""
+        return [s for s in self.tracked_callable_symbols if self.call_counts.get(s, 0) == 0]
 
-    def rebind_module(self, mod: ModuleType, code_obj: CodeType) -> None:
-        """Execute `code_obj` in a shadow namespace and patch changed attributes onto `mod`."""
-        mod_name = mod.__name__
-        mod_short = mod_name.rsplit(".", 1)[-1]
-        old_dict = dict(mod.__dict__)
-        exec_ns = dict(mod.__dict__)
+    def _record(self, tag: str, *, tracked: bool) -> None:
+        self.rebound_symbols.append(tag)
+        (self.tracked_callable_symbols if tracked else self.untracked_symbols).append(tag)
+
+    def _rebind_module(self, mod: ModuleType, code_obj: CodeType) -> None:
+        mod_name, mod_short = mod.__name__, mod.__name__.rsplit(".", 1)[-1]
+        old_dict, exec_ns = dict(mod.__dict__), dict(mod.__dict__)
         exec(code_obj, exec_ns)
 
         for name, new_val in exec_ns.items():
@@ -216,381 +191,449 @@ class HotRebindTransaction:
             old_val = old_dict.get(name, inspect.Parameter.empty)
             if old_val is new_val:
                 continue
-
             if inspect.isclass(old_val) and inspect.isclass(new_val):
-                if issubclass(old_val, enum.Enum):
-                    continue
-                self.rebind_class_methods(mod_name, mod_short, name, old_val, new_val)
+                if not issubclass(old_val, enum.Enum):
+                    self._rebind_class(mod_name, mod_short, name, old_val, new_val, exec_ns)
                 continue
-
             if code_semantics_equal(old_val, new_val):
                 continue
 
-            rebound_val = _rebind_callable_globals(new_val, mod.__dict__)
-            sym_tag = f"{mod_short}:{name}"
-            bound_val = self.wrap_with_counter(rebound_val, sym_tag)
-            mod.__dict__[name] = bound_val
-            self.rebound_symbols.append(sym_tag)
+            if _is_foreign_import(new_val, mod_name, exec_ns):
+                mod.__dict__[name] = new_val
 
-            if is_dsl_jit_function(new_val):
-                clear_sibling_jit_caches(mod)
+                def _restore_import(
+                    m: ModuleType = mod, k: str = name, prev: Any = old_val
+                ) -> None:
+                    if prev is inspect.Parameter.empty:
+                        m.__dict__.pop(k, None)
+                    else:
+                        m.__dict__[k] = prev
 
-            needs_jit_clear = is_dsl_jit_function(old_val) or is_dsl_jit_function(new_val)
+                self.restorers.append(_restore_import)
+                continue
 
-            def restore_module_symbol(
-                *,
-                target_mod: ModuleType = mod,
-                attr_name: str = name,
-                previous: Any = old_val,
-                clear_jit: bool = needs_jit_clear,
+            rebound = _rebind_callable(new_val, mod.__dict__, source_globals=exec_ns)
+            tag = f"{mod_short}:{name}"
+            bound, tracked = self._wrap_callable(rebound, tag)
+            mod.__dict__[name] = bound
+            self._record(tag, tracked=tracked)
+
+            # Clear sibling DSL JIT caches when a JIT kernel OR module constant changes.
+            clear_jit = (
+                _is_dsl_jit(new_val) or _is_dsl_jit(old_val) or not inspect.isfunction(new_val)
+            )
+            if clear_jit:
+                _clear_jit_caches(mod)
+
+            def _restore(
+                m: ModuleType = mod, k: str = name, prev: Any = old_val, cj: bool = clear_jit
             ) -> None:
-                if previous is inspect.Parameter.empty:
-                    target_mod.__dict__.pop(attr_name, None)
+                if prev is inspect.Parameter.empty:
+                    m.__dict__.pop(k, None)
                 else:
-                    target_mod.__dict__[attr_name] = previous
-                if clear_jit:
-                    clear_sibling_jit_caches(target_mod)
+                    m.__dict__[k] = prev
+                if cj:
+                    _clear_jit_caches(m)
 
-            self.restorers.append(restore_module_symbol)
-
+            self.restorers.append(_restore)
             if old_val is not inspect.Parameter.empty and (
-                callable(old_val) or is_dsl_jit_function(old_val)
+                callable(old_val) or _is_dsl_jit(old_val)
             ):
-                self.rebind_module_aliases(mod, name, old_val, bound_val)
+                self._rebind_aliases(mod, name, old_val, bound)
 
-    def rebind_class_methods(
+    def _rebind_class(
         self,
         mod_name: str,
         mod_short: str,
         cls_name: str,
         old_cls: type[Any],
         new_cls: type[Any],
+        source_globals: dict[str, Any],
     ) -> None:
-        """Mutate changed methods/descriptors directly on `old_cls` so live instances update."""
-        mod_globals = sys.modules[mod_name].__dict__ if mod_name in sys.modules else None
+        m_globals = sys.modules[mod_name].__dict__ if mod_name in sys.modules else None
         touched = False
-        for attr_name, new_attr in new_cls.__dict__.items():
-            if attr_name in SKIPPED_CLASS_ATTRS:
+        for attr, new_attr in new_cls.__dict__.items():
+            if attr in _SKIPPED_CLS_ATTRS:
                 continue
-            had_attr = attr_name in old_cls.__dict__
-            prev_attr = old_cls.__dict__.get(attr_name)
-            if prev_attr is new_attr or descriptor_semantics_equal(prev_attr, new_attr):
+            had, prev = attr in old_cls.__dict__, old_cls.__dict__.get(attr)
+            if prev is new_attr or _desc_equal(prev, new_attr):
                 continue
-
-            rebound_attr = (
-                _rebind_callable_globals(new_attr, mod_globals)
-                if mod_globals is not None
+            rebound = (
+                _rebind_callable(
+                    new_attr,
+                    m_globals,
+                    source_globals=source_globals,
+                    old_cls=old_cls,
+                    new_cls=new_cls,
+                )
+                if m_globals is not None
                 else new_attr
             )
-            sym_tag = f"{mod_short}:{cls_name}.{attr_name}"
-            wrapped = self.wrap_descriptor_or_callable(rebound_attr, sym_tag)
-            setattr(old_cls, attr_name, wrapped)
-            self.rebound_symbols.append(sym_tag)
+            tag = f"{mod_short}:{cls_name}.{attr}"
+            wrapped, tracked = self._wrap_descriptor(rebound, tag)
+            setattr(old_cls, attr, wrapped)
+            self._record(tag, tracked=tracked)
             touched = True
 
-            def restore_class_attr(
-                *,
-                target_cls: type[Any] = old_cls,
-                key: str = attr_name,
-                existed: bool = had_attr,
-                previous: Any = prev_attr,
+            def _restore(
+                c: type[Any] = old_cls, k: str = attr, ex: bool = had, p: Any = prev
             ) -> None:
-                if existed:
-                    setattr(target_cls, key, previous)
-                elif hasattr(target_cls, key):
-                    delattr(target_cls, key)
+                if ex:
+                    setattr(c, k, p)
+                elif hasattr(c, k):
+                    delattr(c, k)
 
-            self.restorers.append(restore_class_attr)
-
+            self.restorers.append(_restore)
         if touched:
             self.touched_classes.append(f"{mod_name}.{cls_name}")
 
-    def rebind_module_aliases(
-        self,
-        origin_mod: ModuleType,
-        symbol_name: str,
-        old_val: Any,
-        new_val: Any,
-    ) -> None:
-        """Update `from origin_mod import symbol_name` bindings across loaded engine and plugin modules."""
-        for other_name, other_mod in list(sys.modules.items()):
-            if (
-                other_mod is None
-                or other_mod is origin_mod
-                or not _matches_package_prefixes(other_name, self._effective_package_prefixes)
-            ):
+    def _rebind_aliases(self, origin: ModuleType, sym: str, old_val: Any, new_val: Any) -> None:
+        for name, mod in list(sys.modules.items()):
+            if mod is None or mod is origin:
                 continue
-            other_dict = getattr(other_mod, "__dict__", None)
-            if isinstance(other_dict, dict) and other_dict.get(symbol_name) is old_val:
-                other_dict[symbol_name] = new_val
-                if is_dsl_jit_function(new_val):
-                    clear_sibling_jit_caches(other_mod)
+            if not any(name == p or name.startswith(f"{p}.") for p in self._prefixes):
+                continue
+            md = getattr(mod, "__dict__", None)
+            if isinstance(md, dict) and md.get(sym) is old_val:
+                md[sym] = new_val
+                if _is_dsl_jit(new_val):
+                    _clear_jit_caches(mod)
 
-                def restore_alias(
-                    target_dict: dict[str, Any] = other_dict,
-                    target_mod: ModuleType = other_mod,
-                    key: str = symbol_name,
-                    previous: Any = old_val,
+                def _restore(
+                    d: dict[str, Any] = md, m: ModuleType = mod, k: str = sym, p: Any = old_val
                 ) -> None:
-                    target_dict[key] = previous
-                    if is_dsl_jit_function(previous):
-                        clear_sibling_jit_caches(target_mod)
+                    d[k] = p
+                    if _is_dsl_jit(p):
+                        _clear_jit_caches(m)
 
-                self.restorers.append(restore_alias)
+                self.restorers.append(_restore)
 
-    def wrap_descriptor_or_callable(self, obj: Any, sym_tag: str) -> Any:
-        """Preserve `@staticmethod` and `@classmethod` descriptors when attaching call counters."""
-        if isinstance(obj, staticmethod):
-            return staticmethod(self.wrap_with_counter(obj.__func__, sym_tag))
-        if isinstance(obj, classmethod):
-            return classmethod(self.wrap_with_counter(obj.__func__, sym_tag))
-        return self.wrap_with_counter(obj, sym_tag)
+    def _wrap_descriptor(self, obj: Any, tag: str) -> tuple[Any, bool]:
+        if isinstance(obj, (staticmethod, classmethod)):
+            w, tracked = self._wrap_callable(obj.__func__, tag)
+            return type(obj)(w), tracked
+        return self._wrap_callable(obj, tag)
 
-    def wrap_with_counter(self, fn: Any, sym_tag: str) -> Any:
-        """Wrap a pure Python function with an invocation counter (`call_counts[sym_tag]`)."""
+    def _wrap_callable(self, fn: Any, tag: str) -> tuple[Any, bool]:
         if not inspect.isfunction(fn):
-            return fn
-        self.call_counts[sym_tag] = 0
+            return fn, False
+        self.call_counts[tag] = 0
         counts = self.call_counts
 
         @functools.wraps(fn)
-        def counted(*args: Any, **kwargs: Any) -> Any:
-            counts[sym_tag] = counts.get(sym_tag, 0) + 1
+        def _counted(*args: Any, **kwargs: Any) -> Any:
+            counts[tag] = counts.get(tag, 0) + 1
             return fn(*args, **kwargs)
 
-        return counted
+        return _counted, True
+
+
+class HotWorkerController:
+    """Shared worker-side hot-reload state machine used by both SGLang and vLLM hooks."""
+
+    def __init__(self, *, alias_prefixes: tuple[str, ...]) -> None:
+        self.alias_prefixes = alias_prefixes
+        self.transactions: list[tuple[str, HotRebindTransaction, bool]] = []
+        self.guard = ProcessStateGuard()
+
+    def stats(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        dead, untracked = [], []
+        for _, tx, _ in self.transactions:
+            for s, c in tx.call_counts.items():
+                counts[s] = counts.get(s, 0) + c
+            dead.extend(tx.dead_symbols())
+            untracked.extend(tx.untracked_symbols)
+        out: dict[str, Any] = {
+            "ok": self.guard.tainted_reason is None,
+            "active_transactions": len(self.transactions),
+            "call_counts": counts,
+            "dead_symbols": sorted(set(dead)),
+            "untracked_symbols": sorted(set(untracked)),
+            "state_drift": self.guard.state_drift(),
+            **(extra or {}),
+        }
+        if self.guard.tainted_reason:
+            out["cold_restart_required"] = True
+            out["tainted_reason"] = self.guard.tainted_reason
+        return out
+
+    def dispatch(
+        self,
+        payload: dict[str, Any],
+        *,
+        model: Any,
+        recapture_fn: Callable[[], bool],
+        registry_guards: list[tuple[Any, str, dict[str, Any]]] | None = None,
+        extra_stats_fn: Callable[[], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Handle `ping`, `stats`, `reset_counts`, `commit`, `rollback`, and `hot_code`."""
+        action = str(payload.get("action", "ping"))
+        extra = lambda: extra_stats_fn() if extra_stats_fn else {}  # noqa: E731
+        try:
+            if action in ("ping", "stats"):
+                return self.stats(extra())
+            if action == "reset_counts":
+                for _, tx, _ in self.transactions:
+                    tx.reset_counts()
+                return self.stats(extra())
+            if action == "commit":
+                self.guard.commit_reference(model)
+                self.transactions.clear()
+                return {"ok": True, "committed": True, "active_transactions": 0}
+            if action == "rollback":
+                tx_id = str(payload["tx_id"]) if payload.get("tx_id") else None
+                return self._rollback(
+                    model, recapture_fn, extra, all_tx=bool(payload.get("all")), tx_id=tx_id
+                )
+            if action == "hot_code":
+                return self._apply_code(payload, model, recapture_fn, registry_guards or [], extra)
+            return {"ok": False, "error": f"Unknown hot action {action!r}"}
+        except ColdRestartRequiredError as exc:
+            return {"ok": False, "cold_restart_required": True, "error": str(exc)}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "traceback": traceback.format_exc(),
+            }
+
+    def _apply_code(
+        self,
+        payload: dict[str, Any],
+        model: Any,
+        recapture_fn: Callable[[], bool],
+        guards: list[tuple[Any, str, dict[str, Any]]],
+        extra_fn: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        if self.guard.tainted_reason:
+            raise ColdRestartRequiredError(self.guard.tainted_reason)
+        if not self.transactions:
+            self.guard.ensure_reference(model)
+        tx_id = str(payload.get("tx_id") or f"tx-{time.time_ns()}")
+        extra_p = tuple(
+            str(p).strip() for p in (payload.get("extra_package_prefixes") or ()) if str(p).strip()
+        )
+        tx = HotRebindTransaction(alias_package_prefixes=self.alias_prefixes)
+        summary = tx.apply(
+            list(payload.get("modules") or []),
+            registry_guards=guards,
+            extra_package_prefixes=extra_p,
+        )
+        recap = False
+        try:
+            self.guard.verify_parameter_layout(model)
+            if bool(payload.get("recapture_graphs", True)) and summary["rebound_symbols"]:
+                recap = recapture_fn()
+                self.guard.verify_parameter_layout(model)
+            self.guard.verify_process_state()
+        except Exception as exc:
+            tx.rollback()
+            if recap:
+                with contextlib.suppress(Exception):
+                    recapture_fn()
+            if isinstance(exc, ColdRestartRequiredError):
+                self.guard.tainted_reason = str(exc)
+            raise
+        self.transactions.append((tx_id, tx, recap))
+        return {
+            "ok": True,
+            "tx_id": tx_id,
+            **summary,
+            "graph_recaptured": recap,
+            **self.stats(extra_fn()),
+        }
+
+    def _rollback(
+        self,
+        model: Any,
+        recapture_fn: Callable[[], bool],
+        extra_fn: Callable[[], dict[str, Any]],
+        *,
+        all_tx: bool,
+        tx_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.transactions:
+            self.guard.verify_parameter_layout(model)
+            self.guard.verify_process_state()
+            return {
+                "ok": True,
+                "rolled_back": 0,
+                "graph_recaptured": False,
+                "active_transactions": 0,
+            }
+        need_recap, count = False, 0
+        if tx_id is not None:
+            if self.transactions[-1][0] == tx_id:
+                _, tx, dirtied = self.transactions.pop()
+                tx.rollback()
+                need_recap, count = dirtied, 1
+        else:
+            while self.transactions:
+                _, tx, dirtied = self.transactions.pop()
+                tx.rollback()
+                need_recap, count = need_recap or dirtied, count + 1
+                if not all_tx:
+                    break
+        recap = recapture_fn() if need_recap else False
+        try:
+            self.guard.verify_parameter_layout(model)
+            if not self.transactions:
+                self.guard.verify_process_state()
+        except ColdRestartRequiredError as exc:
+            self.guard.tainted_reason = str(exc)
+            raise
+        return {
+            "ok": True,
+            "rolled_back": count,
+            "graph_recaptured": recap,
+            "active_transactions": len(self.transactions),
+            **extra_fn(),
+        }
 
 
 def compile_incremental_diff(original_source: str, new_source: str, filename: str) -> CodeType:
     """Compile only changed top-level definitions without re-running unchanged module setup."""
-    before = ast.parse(original_source, filename=filename)
-    after = ast.parse(new_source, filename=filename)
-
-    old_nodes = {
-        top_level_node_identity(node): (node, ast.dump(node, include_attributes=False))
-        for node in before.body
-    }
-    new_identities = {top_level_node_identity(node) for node in after.body}
-
-    for key, (orig_node, _) in old_nodes.items():
-        if key not in new_identities and not is_benign_header_stmt(orig_node):
+    before, after = (
+        ast.parse(original_source, filename=filename),
+        ast.parse(new_source, filename=filename),
+    )
+    old_map = {_node_id(n): (n, ast.dump(n, include_attributes=False)) for n in before.body}
+    new_ids = {_node_id(n) for n in after.body}
+    for key, (orig_n, _) in old_map.items():
+        if key not in new_ids and not _is_benign_header(orig_n):
             raise ColdRestartRequiredError(
-                f"Top-level symbol deletion in {filename} requires a worker restart."
+                f"Deleted top-level symbol in {filename} requires restart."
             )
-
-    changed_body: list[ast.stmt] = []
+    allowed = (
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.ClassDef,
+        ast.Import,
+        ast.ImportFrom,
+        ast.Assign,
+        ast.AnnAssign,
+    )
+    changed: list[ast.stmt] = []
     for node in after.body:
         if isinstance(node, ast.ImportFrom) and node.module == "__future__":
-            changed_body.append(node)
+            changed.append(node)
             continue
-        prev = old_nodes.get(top_level_node_identity(node))
+        prev = old_map.get(_node_id(node))
         if prev is not None and prev[1] == ast.dump(node, include_attributes=False):
             continue
-        if not (
-            isinstance(
-                node,
-                (
-                    ast.FunctionDef,
-                    ast.AsyncFunctionDef,
-                    ast.ClassDef,
-                    ast.Import,
-                    ast.ImportFrom,
-                    ast.Assign,
-                    ast.AnnAssign,
-                ),
-            )
-            or is_benign_header_stmt(node)
-        ):
+        if not (isinstance(node, allowed) or _is_benign_header(node)):
             raise ColdRestartRequiredError(
-                f"Modified top-level imperative statement in {filename} requires a worker restart."
+                f"Modified top-level statement in {filename} requires restart."
             )
-        changed_body.append(node)
-
-    diff_module = ast.Module(body=changed_body, type_ignores=[])
-    ast.fix_missing_locations(diff_module)
-    return compile(diff_module, filename, "exec", dont_inherit=True)
-
-
-def top_level_node_identity(node: ast.stmt) -> tuple[Any, ...]:
-    """Return a structural identity key matching definitions and assignments across edits."""
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        return ("def", node.name)
-    if isinstance(node, ast.Assign):
-        return (
-            "assign",
-            tuple(ast.dump(target, include_attributes=False) for target in node.targets),
-        )
-    if isinstance(node, ast.AnnAssign):
-        return ("assign", (ast.dump(node.target, include_attributes=False),))
-    return ("stmt", ast.dump(node, include_attributes=False))
-
-
-def is_benign_header_stmt(node: ast.stmt) -> bool:
-    """Return True for imports, docstrings, `pass`, and simple import-fallback `try`/`if` blocks."""
-    if isinstance(node, (ast.Import, ast.ImportFrom, ast.Pass)):
-        return True
-    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
-        return True
-    if isinstance(node, ast.Try):
-        nested = (
-            list(node.body)
-            + [stmt for handler in node.handlers for stmt in handler.body]
-            + list(node.orelse)
-            + list(node.finalbody)
-        )
-        return all(
-            isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.Pass))
-            for stmt in nested
-        )
-    if isinstance(node, ast.If):
-        nested = list(node.body) + list(node.orelse)
-        return all(
-            isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.Pass))
-            for stmt in nested
-        )
-    return False
-
-
-def descriptor_semantics_equal(attr_a: Any, attr_b: Any) -> bool:
-    """Compare methods, staticmethods, and classmethods ignoring shifted line numbers."""
-    if isinstance(attr_a, staticmethod) and isinstance(attr_b, staticmethod):
-        return code_semantics_equal(attr_a.__func__, attr_b.__func__)
-    if isinstance(attr_a, classmethod) and isinstance(attr_b, classmethod):
-        return code_semantics_equal(attr_a.__func__, attr_b.__func__)
-    return code_semantics_equal(attr_a, attr_b)
+        changed.append(node)
+    diff_mod = ast.Module(body=changed, type_ignores=[])
+    ast.fix_missing_locations(diff_mod)
+    return compile(diff_mod, filename, "exec", dont_inherit=True)
 
 
 def code_semantics_equal(fn_a: Any, fn_b: Any) -> bool:
-    """Return True if two Python functions compile to identical bytecode and defaults."""
-    try:
-        unwrapped_a = inspect.unwrap(fn_a)
-        unwrapped_b = inspect.unwrap(fn_b)
-    except ValueError:
-        unwrapped_a, unwrapped_b = fn_a, fn_b
-    if not (inspect.isfunction(unwrapped_a) and inspect.isfunction(unwrapped_b)):
+    """Compare raw Python functions without unwrapping decorators."""
+    if not (inspect.isfunction(fn_a) and inspect.isfunction(fn_b)):
         return False
+    for fn in (fn_a, fn_b):
+        if fn.__code__.co_freevars and fn.__code__.co_freevars != ("__class__",):
+            return False
     return (
-        bytecode_signature(unwrapped_a.__code__) == bytecode_signature(unwrapped_b.__code__)
-        and unwrapped_a.__defaults__ == unwrapped_b.__defaults__
-        and unwrapped_a.__kwdefaults__ == unwrapped_b.__kwdefaults__
+        _code_sig(fn_a.__code__) == _code_sig(fn_b.__code__)
+        and fn_a.__defaults__ == fn_b.__defaults__
+        and fn_a.__kwdefaults__ == fn_b.__kwdefaults__
     )
 
 
-def bytecode_signature(code_obj: CodeType) -> tuple[Any, ...]:
-    """Build a line-number-invariant signature over `CodeType` instructions and nested constants."""
-
-    def normalize_const(value: Any) -> Any:
-        if isinstance(value, CodeType):
-            return bytecode_signature(value)
-        if isinstance(value, tuple):
-            return tuple(normalize_const(item) for item in value)
-        return value
-
-    return (
-        code_obj.co_code,
-        code_obj.co_names,
-        code_obj.co_varnames,
-        code_obj.co_freevars,
-        code_obj.co_cellvars,
-        code_obj.co_argcount,
-        code_obj.co_posonlyargcount,
-        code_obj.co_kwonlyargcount,
-        code_obj.co_flags,
-        tuple(normalize_const(const) for const in code_obj.co_consts),
-    )
-
-
-def is_dsl_jit_function(obj: Any) -> bool:
-    """Duck-type check for `@triton.jit` or `@tilelang.jit` objects without importing DSLs."""
-    return (hasattr(obj, "cache") and hasattr(obj, "run")) or hasattr(obj, "_kernel_cache")
-
-
-def clear_sibling_jit_caches(mod: ModuleType) -> None:
-    """Clear `.cache`, `.device_caches`, and `._kernel_cache` across DSL JIT functions in `mod`."""
-    for val in list(mod.__dict__.values()):
-        if not is_dsl_jit_function(val):
-            continue
-        for attr_name in ("cache", "device_caches", "_kernel_cache"):
-            cache_dict = getattr(val, attr_name, None)
-            if isinstance(cache_dict, dict):
-                cache_dict.clear()
+def diff_python_modules(
+    base_dir: Path | Sequence[Path],
+    candidate_dir: Path | Sequence[Path],
+    *,
+    subdirs: Sequence[str] = (),
+) -> list[dict[str, str]]:
+    """Diff `.py` source files across `(base_dir, candidate_dir)` roots, skipping tests/scripts."""
+    bases = [base_dir] if isinstance(base_dir, Path) else list(base_dir)
+    cands = [candidate_dir] if isinstance(candidate_dir, Path) else list(candidate_dir)
+    if len(bases) != len(cands):
+        raise ValueError("base_dir and candidate_dir counts must match.")
+    clean_sd = tuple(s.strip("/") for s in subdirs if s.strip("/"))
+    modules, seen = [], set()
+    for b_root, c_root in zip(bases, cands, strict=True):
+        b_res, c_res = b_root.resolve(), c_root.resolve()
+        b_files, c_files = _list_py(b_res, clean_sd), _list_py(c_res, clean_sd)
+        for rel in sorted(set(b_files) - set(c_files)):
+            raise ColdRestartRequiredError(f"Deleted Python file {rel} requires a worker restart.")
+        for rel, c_fp in sorted(c_files.items()):
+            b_fp = b_files.get(rel)
+            if b_fp is not None:
+                cs, bs = c_fp.stat(), b_fp.stat()
+                if (cs.st_dev, cs.st_ino) == (bs.st_dev, bs.st_ino):
+                    continue
+                if cs.st_size == bs.st_size and c_fp.read_bytes() == b_fp.read_bytes():
+                    continue
+            mod_name = _infer_mod_name(c_res, rel)
+            if mod_name in seen:
+                raise ValueError(f"Duplicate modified module {mod_name!r}.")
+            seen.add(mod_name)
+            item = {"module_name": mod_name, "new_source": c_fp.read_text(encoding="utf-8")}
+            if b_fp is not None:
+                item["original_source"] = b_fp.read_text(encoding="utf-8")
+            modules.append(item)
+    return modules
 
 
-def install_idempotent_registries(
-    guards: list[tuple[Any, str, dict[str, Any]]],
-) -> list[Callable[[], None]]:
-    """Temporarily turn duplicate-name decorator registrations into no-ops during hot `exec`."""
-    restorers: list[Callable[[], None]] = []
-    for owner_cls, register_attr, registry_dict in guards:
-        raw_descriptor = owner_cls.__dict__.get(register_attr)
-        if raw_descriptor is None:
-            continue
-        original_bound = getattr(owner_cls, register_attr)
-
-        def idempotent_register(
-            name: str,
-            orig: Any = original_bound,
-            reg: dict[str, Any] = registry_dict,
-        ) -> Any:
-            if name in reg:
-                return lambda subcls: subcls
-            return orig(name)
-
-        setattr(owner_cls, register_attr, staticmethod(idempotent_register))
-        restorers.append(
-            lambda cls=owner_cls, attr=register_attr, desc=raw_descriptor: setattr(cls, attr, desc)
+def aggregate_rank_results(
+    ranks: list[dict[str, Any]],
+    *,
+    extra_ok: bool,
+    action: str,
+    rollback_fn: Callable[[str], dict[str, Any]],
+    rank_key: str,
+    tx_id: str = "",
+) -> dict[str, Any]:
+    """Aggregate per-rank results and auto-rollback partial failures by `tx_id`."""
+    all_ok = bool(extra_ok and ranks and all(bool(r.get("ok")) for r in ranks))
+    any_ok = any(bool(r.get("ok")) for r in ranks)
+    counts: dict[str, int] = {}
+    dead, untracked = set(), set()
+    drift_flags, drift_paths = set(), set()
+    for r in ranks:
+        for sym, cnt in (r.get("call_counts") or {}).items():
+            counts[sym] = max(counts.get(sym, 0), int(cnt))
+        dead.update(r.get("dead_symbols") or ())
+        untracked.update(r.get("untracked_symbols") or ())
+        sd = r.get("state_drift")
+        if isinstance(sd, dict):
+            drift_flags.update(sd.get("flags") or ())
+            drift_paths.update(sd.get("path") or ())
+    out: dict[str, Any] = {
+        "ok": all_ok,
+        "call_counts": counts,
+        "dead_symbols": sorted(s for s in dead if counts.get(s, 0) == 0),
+        "untracked_symbols": sorted(untracked),
+        "state_drift": {"flags": sorted(drift_flags), "path": sorted(drift_paths)},
+        rank_key: ranks,
+    }
+    if any(r.get("cold_restart_required") for r in ranks):
+        out["cold_restart_required"] = True
+    if not all_ok and any_ok and action in ("hot_code", "hot_policy"):
+        rb = rollback_fn(tx_id)
+        rb_ranks = rb.get(rank_key) if isinstance(rb.get(rank_key), list) else []
+        tx_depths = {
+            r.get("active_transactions")
+            for r in rb_ranks
+            if isinstance(r, dict) and "active_transactions" in r
+        }
+        consistent = (
+            bool(rb.get("ok")) and len(tx_depths) <= 1 and not out.get("cold_restart_required")
         )
-    return restorers
-
-
-def _normalize_package_prefixes(prefixes: Iterable[str]) -> tuple[str, ...]:
-    """Deduplicate non-empty package prefixes while stripping trailing dots."""
-    seen: dict[str, None] = {}
-    for raw in prefixes:
-        cleaned = str(raw).strip().strip(".")
-        if cleaned:
-            seen.setdefault(cleaned, None)
-    return tuple(seen)
-
-
-def _rebind_callable_globals(obj: Any, target_globals: dict[str, Any]) -> Any:
-    """Bind compiled functions, descriptors, or `@triton.jit` wrappers to live `mod.__dict__`."""
-    if inspect.isfunction(obj):
-        if obj.__globals__ is target_globals:
-            return obj
-        rebound = FunctionType(
-            obj.__code__,
-            target_globals,
-            name=obj.__name__,
-            argdefs=obj.__defaults__,
-            closure=obj.__closure__,
-        )
-        rebound.__kwdefaults__ = obj.__kwdefaults__
-        rebound.__annotations__ = dict(getattr(obj, "__annotations__", {}))
-        rebound.__doc__ = obj.__doc__
-        rebound.__qualname__ = obj.__qualname__
-        rebound.__module__ = obj.__module__
-        rebound.__dict__.update(obj.__dict__)
-        return rebound
-    if isinstance(obj, staticmethod):
-        return staticmethod(_rebind_callable_globals(obj.__func__, target_globals))
-    if isinstance(obj, classmethod):
-        return classmethod(_rebind_callable_globals(obj.__func__, target_globals))
-    if isinstance(obj, property):
-        return property(
-            _rebind_callable_globals(obj.fget, target_globals) if obj.fget else None,
-            _rebind_callable_globals(obj.fset, target_globals) if obj.fset else None,
-            _rebind_callable_globals(obj.fdel, target_globals) if obj.fdel else None,
-            obj.__doc__,
-        )
-    if is_dsl_jit_function(obj) and inspect.isfunction(getattr(obj, "fn", None)):
-        obj.fn = _rebind_callable_globals(obj.fn, target_globals)
-    return obj
-
-
-def _matches_package_prefixes(module_name: str, prefixes: tuple[str, ...]) -> bool:
-    """Return True if `module_name` belongs to any package in `prefixes`."""
-    return any(module_name == pkg or module_name.startswith(f"{pkg}.") for pkg in prefixes)
+        out["partial_failure"] = True
+        out["auto_rolled_back"] = consistent
+        if not consistent:
+            out["cluster_inconsistent_restart_required"] = True
+            out["cold_restart_required"] = True
+    return out
 
 
 def capture_parameter_layout(
@@ -600,157 +643,433 @@ def capture_parameter_layout(
     if model is None or not hasattr(model, "named_parameters"):
         return ()
     return tuple(
-        (
-            str(name),
-            int(param.data_ptr()),
-            tuple(int(dim) for dim in param.shape),
-            tuple(int(st) for st in param.stride()),
-            str(param.dtype),
-        )
-        for name, param in model.named_parameters()
+        (str(n), int(p.data_ptr()), tuple(p.shape), tuple(p.stride()), str(p.dtype))
+        for n, p in model.named_parameters()
     )
 
 
 class ProcessStateGuard:
-    """Guard resident worker `torch` precision/stream flags, `sys.path`, and model parameter layout."""
+    """Guard resident worker `torch` flags, `sys.path`, and model parameter layout."""
 
     def __init__(self, torch_module: Any | None = None) -> None:
         self._torch_override = torch_module
-        self._reference_state: dict[str, Any] | None = None
-        self._reference_layout: (
-            tuple[tuple[str, int, tuple[int, ...], tuple[int, ...], str], ...] | None
-        ) = None
+        self._ref_state: dict[str, Any] | None = None
+        self._ref_layout: tuple[Any, ...] | None = None
         self.tainted_reason: str | None = None
 
-    def _torch(self) -> Any | None:
-        if self._torch_override is not None:
-            return self._torch_override
-        return sys.modules.get("torch")
-
     def snapshot_process_state(self) -> dict[str, Any]:
-        """Fingerprint global `torch` precision/determinism/stream flags, `sys.path`, and env keys."""
-        torch_mod = self._torch()
+        t = self._torch_override if self._torch_override is not None else sys.modules.get("torch")
         flags: dict[str, Any] = {}
-        if torch_mod is not None:
-            backends = getattr(torch_mod, "backends", None)
-            cuda_be = getattr(backends, "cuda", None)
-            matmul_be = getattr(cuda_be, "matmul", None)
-            cudnn_be = getattr(backends, "cudnn", None)
-            cuda_mod = getattr(torch_mod, "cuda", None)
-            npu_mod = getattr(torch_mod, "npu", None)
-
-            _read_flag(flags, "default_dtype", lambda: str(torch_mod.get_default_dtype()))
-            _read_flag(flags, "matmul_precision", torch_mod.get_float32_matmul_precision)
-            _read_flag(flags, "tf32_matmul", lambda: bool(matmul_be.allow_tf32))
-            _read_flag(
-                flags,
-                "fp16_reduced_precision_reduction",
-                lambda: bool(matmul_be.allow_fp16_reduced_precision_reduction),
+        if t is not None:
+            be = getattr(t, "backends", None)
+            mm, cudnn = (
+                getattr(getattr(be, "cuda", None), "matmul", None),
+                getattr(be, "cudnn", None),
             )
-            _read_flag(
-                flags,
-                "bf16_reduced_precision_reduction",
-                lambda: bool(matmul_be.allow_bf16_reduced_precision_reduction),
-            )
-            _read_flag(flags, "tf32_cudnn", lambda: bool(cudnn_be.allow_tf32))
-            _read_flag(flags, "cudnn_deterministic", lambda: bool(cudnn_be.deterministic))
-            _read_flag(flags, "cudnn_benchmark", lambda: bool(cudnn_be.benchmark))
-            _read_flag(
-                flags,
-                "deterministic_algorithms",
-                lambda: bool(torch_mod.are_deterministic_algorithms_enabled()),
-            )
-            _read_flag(flags, "grad_enabled", lambda: bool(torch_mod.is_grad_enabled()))
-            _read_flag(flags, "inference_mode", lambda: bool(torch_mod.is_inference_mode_enabled()))
-            _read_flag(
-                flags,
-                "current_stream",
-                lambda: (
-                    int(cuda_mod.current_stream().cuda_stream)
-                    if cuda_mod is not None and cuda_mod.is_available()
-                    else None
+            cuda, npu = getattr(t, "cuda", None), getattr(t, "npu", None)
+            for name, fn in (
+                ("default_dtype", lambda: str(t.get_default_dtype())),
+                ("matmul_precision", t.get_float32_matmul_precision),
+                ("tf32_matmul", lambda: bool(mm.allow_tf32)),
+                ("tf32_cudnn", lambda: bool(cudnn.allow_tf32)),
+                ("cudnn_deterministic", lambda: bool(cudnn.deterministic)),
+                (
+                    "deterministic_algorithms",
+                    lambda: bool(t.are_deterministic_algorithms_enabled()),
                 ),
-            )
-            _read_flag(
-                flags,
-                "current_npu_stream",
-                lambda: (
-                    int(npu_mod.current_stream().npu_stream)
-                    if npu_mod is not None
-                    and callable(getattr(npu_mod, "is_available", None))
-                    and npu_mod.is_available()
-                    else None
+                ("grad_enabled", lambda: bool(t.is_grad_enabled())),
+                ("inference_mode", lambda: bool(t.is_inference_mode_enabled())),
+                (
+                    "cuda_stream",
+                    lambda: (
+                        int(cuda.current_stream().cuda_stream)
+                        if cuda and cuda.is_available()
+                        else None
+                    ),
                 ),
-            )
+                (
+                    "npu_stream",
+                    lambda: (
+                        int(npu.current_stream().npu_stream) if npu and npu.is_available() else None
+                    ),
+                ),
+            ):
+                try:
+                    flags[name] = fn()
+                except Exception as exc:
+                    flags[name] = f"unavailable:{type(exc).__name__}"
         return {
             "flags": flags,
-            "env": {
-                key: hashlib.sha256(val.encode("utf-8", errors="replace")).hexdigest()[:12]
-                for key, val in os.environ.items()
-            },
             "path": hashlib.sha256(
                 "\0".join(sys.path).encode("utf-8", errors="replace")
             ).hexdigest()[:12],
         }
 
     def ensure_reference(self, model: Any = None) -> None:
-        """Capture baseline process flags and model parameter layout once before hot mutations."""
-        if self._reference_state is None:
-            self._reference_state = self.snapshot_process_state()
-        if self._reference_layout is None and model is not None:
-            self._reference_layout = capture_parameter_layout(model)
+        if self._ref_state is None:
+            self._ref_state = self.snapshot_process_state()
+        if self._ref_layout is None and model is not None:
+            self._ref_layout = capture_parameter_layout(model)
+
+    def commit_reference(self, model: Any = None) -> None:
+        self.verify_parameter_layout(model)
+        self.verify_process_state()
+        self._ref_state = self.snapshot_process_state()
 
     def state_drift(self) -> dict[str, list[str]]:
-        """Compare current process flags, `sys.path`, and env digests against baseline reference."""
-        if self._reference_state is None:
-            return {"flags": [], "path": [], "env": []}
-        before = self._reference_state
-        after = self.snapshot_process_state()
-        moved: dict[str, list[str]] = {"flags": [], "path": [], "env": []}
-        for key in sorted(set(before["flags"]) | set(after["flags"])):
-            was, now = before["flags"].get(key), after["flags"].get(key)
-            if was != now:
-                moved["flags"].append(f"{key}: {was!r} -> {now!r}")
-        if before["path"] != after["path"]:
-            moved["path"].append("sys.path modified")
-        for key in sorted(set(before["env"]) | set(after["env"])):
-            was, now = before["env"].get(key), after["env"].get(key)
-            if was != now:
-                kind = "added" if was is None else ("removed" if now is None else "changed")
-                moved["env"].append(f"{key} ({kind})")
-        return moved
+        if self._ref_state is None:
+            return {"flags": [], "path": []}
+        b, a = self._ref_state, self.snapshot_process_state()
+        fl = [
+            f"{k}: {b['flags'].get(k)!r} -> {a['flags'].get(k)!r}"
+            for k in sorted(set(b["flags"]) | set(a["flags"]))
+            if b["flags"].get(k) != a["flags"].get(k)
+        ]
+        return {"flags": fl, "path": (["sys.path modified"] if b["path"] != a["path"] else [])}
 
     def verify_parameter_layout(self, model: Any) -> None:
-        """Raise `ColdRestartRequiredError` if `model.named_parameters()` pointers or shapes changed."""
-        if model is None or self._reference_layout is None:
-            return
-        current = capture_parameter_layout(model)
-        if current == self._reference_layout:
-            return
-        detail = f"parameter count {len(self._reference_layout)} -> {len(current)}"
-        for exp, got in zip(self._reference_layout, current, strict=False):
-            if exp != got:
-                detail = f"parameter {exp[0]!r} changed from {exp[1:]} to {got[1:]}"
-                break
-        raise ColdRestartRequiredError(
-            f"Candidate mutated resident model parameter layout ({detail}); cold restart required."
-        )
+        if (
+            model is not None
+            and self._ref_layout is not None
+            and capture_parameter_layout(model) != self._ref_layout
+        ):
+            raise ColdRestartRequiredError("Model parameter layout mutated; cold restart required.")
 
     def verify_process_state(self) -> None:
-        """Raise `ColdRestartRequiredError` if global `torch` flags, stream, or `sys.path` drifted."""
         moved = self.state_drift()
         fatal = moved["flags"] + moved["path"]
         if fatal:
             raise ColdRestartRequiredError(
-                "Resident worker process state drifted after hot transaction ("
-                + "; ".join(fatal)
-                + "); cold restart required."
+                f"Worker process state drifted ({'; '.join(fatal)}); cold restart required."
             )
 
 
-def _read_flag(target: dict[str, Any], name: str, getter: Callable[[], Any]) -> None:
-    """Read one process-state getter safely across CUDA, MACA, ROCm, Ascend NPU, and CPU builds."""
-    try:
-        target[name] = getter()
-    except Exception as exc:
-        target[name] = f"unavailable:{type(exc).__name__}"
+def _node_id(n: ast.stmt) -> tuple[Any, ...]:
+    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return ("def", n.name)
+    if isinstance(n, ast.Assign):
+        return ("assign", tuple(ast.dump(t, include_attributes=False) for t in n.targets))
+    if isinstance(n, ast.AnnAssign):
+        return ("assign", (ast.dump(n.target, include_attributes=False),))
+    return ("stmt", ast.dump(n, include_attributes=False))
+
+
+def _is_benign_header(n: ast.stmt) -> bool:
+    if isinstance(n, (ast.Import, ast.ImportFrom, ast.Pass)) or (
+        isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+    ):
+        return True
+    if isinstance(n, (ast.Try, ast.If)):
+        nested = (
+            list(n.body)
+            + list(n.orelse)
+            + (
+                [s for h in n.handlers for s in h.body] + list(n.finalbody)
+                if isinstance(n, ast.Try)
+                else []
+            )
+        )
+        return all(
+            isinstance(s, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.Pass))
+            for s in nested
+        )
+    return False
+
+
+def _desc_equal(a: Any, b: Any) -> bool:
+    return (
+        code_semantics_equal(a.__func__, b.__func__)
+        if isinstance(a, (staticmethod, classmethod)) and type(a) is type(b)
+        else code_semantics_equal(a, b)
+    )
+
+
+def _code_sig(c: CodeType) -> tuple[Any, ...]:
+    def _norm(v: Any) -> Any:
+        return (
+            _code_sig(v)
+            if isinstance(v, CodeType)
+            else (tuple(_norm(x) for x in v) if isinstance(v, tuple) else v)
+        )
+
+    return (
+        c.co_code,
+        c.co_names,
+        c.co_varnames,
+        c.co_freevars,
+        c.co_cellvars,
+        c.co_argcount,
+        c.co_posonlyargcount,
+        c.co_kwonlyargcount,
+        c.co_flags,
+        tuple(_norm(x) for x in c.co_consts),
+    )
+
+
+def _is_dsl_jit(obj: Any) -> bool:
+    return (hasattr(obj, "cache") and hasattr(obj, "run")) or hasattr(obj, "_kernel_cache")
+
+
+def _clear_jit_caches(mod: ModuleType) -> None:
+    for v in list(mod.__dict__.values()):
+        if _is_dsl_jit(v):
+            for attr in ("cache", "device_caches", "_kernel_cache"):
+                if isinstance(cache := getattr(v, attr, None), dict):
+                    cache.clear()
+
+
+def _guard_registries(guards: list[tuple[Any, str, dict[str, Any]]]) -> list[Callable[[], None]]:
+    restorers: list[Callable[[], None]] = []
+    for cls, attr, reg in guards:
+        if (raw := cls.__dict__.get(attr)) is None:
+            continue
+        orig = getattr(cls, attr)
+        setattr(
+            cls,
+            attr,
+            staticmethod(lambda name, o=orig, r=reg: (lambda s: s) if name in r else o(name)),
+        )
+        restorers.append(lambda c=cls, a=attr, d=raw: setattr(c, a, d))
+    return restorers
+
+
+def _norm_prefixes(prefixes: Iterable[str]) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(str(p).strip().strip(".") for p in prefixes if str(p).strip().strip("."))
+    )
+
+
+def _uses_source_globals(
+    obj: Any, source_globals: dict[str, Any], _seen: set[int] | None = None
+) -> bool:
+    seen = _seen if _seen is not None else set()
+    if id(obj) in seen:
+        return False
+    seen.add(id(obj))
+    if inspect.isfunction(obj):
+        if obj.__globals__ is source_globals:
+            return True
+        if obj.__closure__:
+            for cell in obj.__closure__:
+                try:
+                    val = cell.cell_contents
+                except ValueError:
+                    continue
+                if _uses_source_globals(val, source_globals, seen):
+                    return True
+        wrapped = obj.__dict__.get("__wrapped__")
+        return wrapped is not None and _uses_source_globals(wrapped, source_globals, seen)
+    if isinstance(obj, (staticmethod, classmethod)):
+        return _uses_source_globals(obj.__func__, source_globals, seen)
+    if isinstance(obj, property):
+        return any(
+            fn is not None and _uses_source_globals(fn, source_globals, seen)
+            for fn in (obj.fget, obj.fset, obj.fdel)
+        )
+    if _is_dsl_jit(obj) and inspect.isfunction(getattr(obj, "fn", None)):
+        return _uses_source_globals(obj.fn, source_globals, seen)
+    wrapped = getattr(obj, "__wrapped__", None)
+    return wrapped is not None and _uses_source_globals(wrapped, source_globals, seen)
+
+
+def _is_foreign_import(val: Any, mod_name: str, source_globals: dict[str, Any]) -> bool:
+    """Return True if `val` was imported from another module rather than defined in `mod_name`."""
+    if isinstance(val, ModuleType) or inspect.isbuiltin(val):
+        return True
+    if inspect.isclass(val):
+        return getattr(val, "__module__", None) != mod_name
+    if _uses_source_globals(val, source_globals):
+        return False
+    if inspect.isfunction(val) or inspect.ismethod(val):
+        return True
+    if callable(val) and not _is_dsl_jit(val):
+        return getattr(val, "__module__", mod_name) != mod_name
+    return False
+
+
+def _rebind_callable(
+    obj: Any,
+    target_globals: dict[str, Any],
+    *,
+    source_globals: dict[str, Any],
+    old_cls: type[Any] | None = None,
+    new_cls: type[Any] | None = None,
+    _seen: dict[int, Any] | None = None,
+) -> Any:
+    """Rebind only `source_globals`-owned functions and recursively update closures / `__class__`."""
+    seen = _seen if _seen is not None else {}
+    if id(obj) in seen:
+        return seen[id(obj)]
+    if inspect.isfunction(obj):
+        closure, changed = obj.__closure__, False
+        if obj.__closure__:
+            cells: list[CellType] = []
+            for fv, cell in zip(obj.__code__.co_freevars, obj.__closure__, strict=True):
+                try:
+                    val = cell.cell_contents
+                except ValueError:
+                    cells.append(cell)
+                    continue
+                if old_cls is not None and (
+                    fv == "__class__" or (new_cls is not None and val is new_cls)
+                ):
+                    cells.append(CellType(old_cls))
+                    changed = True
+                elif (
+                    inspect.isfunction(val)
+                    or isinstance(val, (staticmethod, classmethod, property))
+                    or _is_dsl_jit(val)
+                    or type(val).__name__ == "_lru_cache_wrapper"
+                ):
+                    inner = _rebind_callable(
+                        val,
+                        target_globals,
+                        source_globals=source_globals,
+                        old_cls=old_cls,
+                        new_cls=new_cls,
+                        _seen=seen,
+                    )
+                    cells.append(CellType(inner) if inner is not val else cell)
+                    changed = changed or (inner is not val)
+                else:
+                    cells.append(cell)
+            closure = tuple(cells)
+        rebind_globals = obj.__globals__ is source_globals
+        orig_wrapped = obj.__dict__.get("__wrapped__")
+        rebound_wrapped = (
+            _rebind_callable(
+                orig_wrapped,
+                target_globals,
+                source_globals=source_globals,
+                old_cls=old_cls,
+                new_cls=new_cls,
+                _seen=seen,
+            )
+            if orig_wrapped is not None
+            else None
+        )
+        wrapped_changed = rebound_wrapped is not orig_wrapped
+        if not rebind_globals and not changed and not wrapped_changed:
+            seen[id(obj)] = obj
+            return obj
+        fn = FunctionType(
+            obj.__code__,
+            target_globals if rebind_globals else obj.__globals__,
+            name=obj.__name__,
+            argdefs=obj.__defaults__,
+            closure=closure,
+        )
+        fn.__kwdefaults__ = obj.__kwdefaults__
+        fn.__annotations__ = dict(getattr(obj, "__annotations__", {}))
+        fn.__doc__, fn.__qualname__, fn.__module__ = obj.__doc__, obj.__qualname__, obj.__module__
+        fn.__dict__.update(obj.__dict__)
+        if wrapped_changed:
+            fn.__dict__["__wrapped__"] = rebound_wrapped
+        seen[id(obj)] = fn
+        return fn
+    if type(obj).__name__ == "_lru_cache_wrapper" and inspect.isfunction(
+        getattr(obj, "__wrapped__", None)
+    ):
+        inner = _rebind_callable(
+            obj.__wrapped__,
+            target_globals,
+            source_globals=source_globals,
+            old_cls=old_cls,
+            new_cls=new_cls,
+            _seen=seen,
+        )
+        if inner is obj.__wrapped__:
+            return obj
+        rebuilt = functools.lru_cache(maxsize=obj.cache_info().maxsize)(inner)
+        seen[id(obj)] = rebuilt
+        return rebuilt
+    if isinstance(obj, (staticmethod, classmethod)):
+        return type(obj)(
+            _rebind_callable(
+                obj.__func__,
+                target_globals,
+                source_globals=source_globals,
+                old_cls=old_cls,
+                new_cls=new_cls,
+                _seen=seen,
+            )
+        )
+    if isinstance(obj, property):
+        return property(
+            _rebind_callable(
+                obj.fget,
+                target_globals,
+                source_globals=source_globals,
+                old_cls=old_cls,
+                new_cls=new_cls,
+                _seen=seen,
+            )
+            if obj.fget
+            else None,
+            _rebind_callable(
+                obj.fset,
+                target_globals,
+                source_globals=source_globals,
+                old_cls=old_cls,
+                new_cls=new_cls,
+                _seen=seen,
+            )
+            if obj.fset
+            else None,
+            _rebind_callable(
+                obj.fdel,
+                target_globals,
+                source_globals=source_globals,
+                old_cls=old_cls,
+                new_cls=new_cls,
+                _seen=seen,
+            )
+            if obj.fdel
+            else None,
+            obj.__doc__,
+        )
+    if _is_dsl_jit(obj) and inspect.isfunction(getattr(obj, "fn", None)):
+        obj.fn = _rebind_callable(
+            obj.fn,
+            target_globals,
+            source_globals=source_globals,
+            old_cls=old_cls,
+            new_cls=new_cls,
+            _seen=seen,
+        )
+    return obj
+
+
+def _list_py(root: Path, subdirs: tuple[str, ...]) -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d not in _IGNORED_DIRS and not d.endswith(".egg-info")]
+        rel_dir = Path(dp).relative_to(root)
+        for fn in fns:
+            if fn.endswith(".py"):
+                rel = (rel_dir / fn).as_posix()
+                if not subdirs or any(rel == s or rel.startswith(f"{s}/") for s in subdirs):
+                    found[rel] = Path(dp) / fn
+    return found
+
+
+def _infer_mod_name(root: Path, rel_posix: str) -> str:
+    parts = [s for s in rel_posix.split("/") if s and s != "."]
+    if (root / "__init__.py").is_file():
+        chain, cur = [], root
+        while (cur / "__init__.py").is_file():
+            chain.append(cur.name)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        parts = [*reversed(chain), *parts]
+    else:
+        low = [s.lower() for s in parts[:-1]]
+        if "pythonpath" in low:
+            parts = parts[max(i for i, s in enumerate(low) if s == "pythonpath") + 1 :]
+        elif len(parts) > 1 and parts[0] in ("python", "src"):
+            parts = parts[1:]
+    if parts[-1] == "__init__.py":
+        return ".".join(parts[:-1]) if len(parts) > 1 else root.name
+    parts[-1] = parts[-1][:-3]
+    return ".".join(parts)

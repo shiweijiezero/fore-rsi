@@ -52,7 +52,7 @@ jobs:
 
       - name: Build homepage and documentation portal
         run: |
-          uv run --isolated --no-project --python 3.13 --with markdown \
+          uv run --isolated --no-project --python 3.13 --with "markdown>=3.7,<4" \
             python scripts/build_site.py --out _site
 
       - uses: actions/upload-pages-artifact@v4

@@ -101,7 +101,7 @@ window.FORERSI_SITE_COPY = {
     d4Title: "Example Tasks",
     d4Desc: "CPU tabular ML, SGLang inference & workflow RSI.",
     d5Title: "Knowledge Packages",
-    d5Desc: "57 nine-section cards & runnable probes across 4 domains.",
+    d5Desc: "Four domain knowledge packages with runnable probes.",
     qCpu: "House Prices (CPU)",
     qRepo: "Own Repo",
     qInf: "SGLang",
@@ -164,6 +164,7 @@ forersi --session my-task --harness claude
 `# Co-optimize BF16 output throughput and mean TPOT across c1 and c16
 forersi --session sglang-throughput \\
   --workflow task-inference \\
+  --harness codex \\
   --model gpt-5.4 \\
   --task tasks/inference/sglang-throughput.md`,
       },
@@ -287,7 +288,7 @@ forersi stop --session sglang-throughput`,
     d4Title: "示例任务模板",
     d4Desc: "本地 CPU 建模、SGLang 推理优化与工作流演进。",
     d5Title: "知识包目录",
-    d5Desc: "四大领域 57 篇九小节知识卡与可运行验证探针。",
+    d5Desc: "四大领域结构化知识包与可运行验证探针。",
     qCpu: "CPU 房价预测",
     qRepo: "自有仓库直跑",
     qInf: "SGLang 推理",
@@ -350,6 +351,7 @@ forersi --session my-task --harness claude
 `# 协同优化并发 1 与并发 16 下的 BF16 输出吞吐与平均 TPOT
 forersi --session sglang-throughput \\
   --workflow task-inference \\
+  --harness codex \\
   --model gpt-5.4 \\
   --task tasks/inference/sglang-throughput_zh.md`,
       },
@@ -387,9 +389,9 @@ window.FORERSI_WALKTHROUGH = {
     run1: "● Starting 00:00:04",
     run2: "● Running SGLang",
     run3: "● Verified 64 mature",
-    cmd: "forersi --session sglang-serving \\\n  --workflow task-inference \\\n  --knowledge general --knowledge inference \\\n  --task tasks/inference/sglang-throughput.md",
+    cmd: "forersi --session sglang-serving \\\n  --workflow task-inference \\\n  --task tasks/inference/sglang-throughput.md",
     logs: [
-      "✓ Mounted knowledge/{general,inference} (37 cards + probes) & read-only eval locks",
+      "✓ Mounted knowledge/{general,inference} packages & read-only eval locks",
       "✓ Cold-start baseline #0: c=32 / c=64 / c=128 normalized to 1.00× (W8A8 + CP8 + NextN)",
       "✓ Full 1,792-request sweeps ready (#cached-token=0), opening Work progress…",
     ],
@@ -429,9 +431,10 @@ window.FORERSI_WALKTHROUGH = {
       ["✓ coordinator", "gemini-4-carbon", "Coordinating SGLang stages & constraints", "#cbd5e1"],
       ["● watchdog-1", "gemini-4-carbon", "Auditing Roofline bounds & queue health", "#a78bfa"],
       ["✓ checker-1", "gemini-4-carbon", "Zero-context cumulative diff blind review", "#52b788"],
-      ["✓ knowledge-1", "gemini-4-carbon", "Curated 19 inference cards & verify probes", "#52b788"],
+      ["✓ knowledge-1", "gemini-4-carbon", "Curated inference knowledge cards & probes", "#52b788"],
       ["✓ explorer-1", "gemini-4-carbon", "64-lane WY6 & 4-GPU island shard (#122)", "#52b788"],
       ["✓ explorer-2", "gemini-4-carbon", "Dual-stream doorbell (#217, c32 1.68×)", "#52b788"],
+      ["✓ explorer-3", "gemini-4-carbon", "POST_REPLAY double buffer (#222, 1.77×)", "#52b788"],
       ["✓ explorer-4", "gemini-4-carbon", "Merged #217+#222 trunk (#231, 1.78×)", "#52b788"],
       ["● experimenter-1", "Cluster", "Full 1,792 ShareGPT (#cached-token=0)", "#60a5fa"],
       ["✓ experimenter-2", "1-GPU probe", "Dual-state KL & GSM8K 29/30 parity", "#52b788"],
@@ -448,9 +451,9 @@ window.FORERSI_WALKTHROUGH = {
     run1: "● 正在启动 00:00:04",
     run2: "● 运行中 SGLang",
     run3: "● 已核验 64 成熟节点",
-    cmd: "forersi --session sglang-serving \\\n  --workflow task-inference \\\n  --knowledge general --knowledge inference \\\n  --task tasks/inference/sglang-throughput_zh.md",
+    cmd: "forersi --session sglang-serving \\\n  --workflow task-inference \\\n  --task tasks/inference/sglang-throughput_zh.md",
     logs: [
-      "✓ 已挂载 knowledge/{general,inference}（37 篇知识卡与探针）及只读评测锁",
+      "✓ 已挂载 knowledge/{general,inference} 领域知识包及只读评测锁",
       "✓ 强基线 #0：c=32 / c=64 / c=128 归一化为 1.00×（GSM8K 29/30 = 96.67%）",
       "✓ 1,792 条 ShareGPT 满量压测就绪（#cached-token=0），打开工作进展…",
     ],
@@ -490,9 +493,10 @@ window.FORERSI_WALKTHROUGH = {
       ["✓ coordinator", "gemini-4-carbon", "统筹分布式 SGLang 三阶段约束与合流", "#cbd5e1"],
       ["● watchdog-1", "gemini-4-carbon", "核查 Roofline 边界与评测队列负载", "#a78bfa"],
       ["✓ checker-1", "gemini-4-carbon", "零上下文通读相对 #0 累积差异审查", "#52b788"],
-      ["✓ knowledge-1", "gemini-4-carbon", "提炼 19 篇推理知识卡与可运行探针", "#52b788"],
+      ["✓ knowledge-1", "gemini-4-carbon", "提炼推理领域知识卡与可运行探针", "#52b788"],
       ["✓ explorer-1", "gemini-4-carbon", "64 通道 WY6 与四卡头岛分片（#122）", "#52b788"],
       ["✓ explorer-2", "gemini-4-carbon", "无损双流门铃（#217，c32 1.68×）", "#52b788"],
+      ["✓ explorer-3", "gemini-4-carbon", "POST_REPLAY 双缓冲（#222，1.77×）", "#52b788"],
       ["✓ explorer-4", "gemini-4-carbon", "合流 #217+#222 主干（#231，1.78×）", "#52b788"],
       ["● experimenter-1", "分布式集群", "1,792 条完整 ShareGPT（#cached-token=0）", "#60a5fa"],
       ["✓ experimenter-2", "单卡探针", "双态 KL 散度与 GSM8K 29/30 持平复核", "#52b788"],
@@ -510,7 +514,7 @@ window.FORERSI_SCENARIOS = [
   /* Scenario 1: Task Workflow - Distributed Disaggregated SGLang Serving */
   {
     id: "sglang",
-    viewBoxW: 1180,
+    viewBoxW: 1308,
     viewBoxH: 340,
     tab: { en: "SGLang serving", zh: "SGLang 推理吞吐" },
     session: "sglang-serving",
@@ -525,7 +529,7 @@ window.FORERSI_SCENARIOS = [
     },
     terminal: {
       en: {
-        cmd: "forersi --session sglang-serving \\\n  --workflow task-inference \\\n  --knowledge general --knowledge inference \\\n  --task tasks/inference/sglang-throughput.md",
+        cmd: "forersi --session sglang-serving \\\n  --workflow task-inference \\\n  --task tasks/inference/sglang-throughput.md",
         logs: [
           "✓ Cold-start #0 baseline: c=32 / c=64 / c=128 normalized to 1.00×, GSM8K 29/30 = 96.67%",
           "✓ Node #217 (dual-stream doorbell, k3_kl_max=3.350301 zero drift): c=32 1.68× (+67.86%), TPOT -40.1%",
@@ -533,7 +537,7 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       zh: {
-        cmd: "forersi --session sglang-serving \\\n  --workflow task-inference \\\n  --knowledge general --knowledge inference \\\n  --task tasks/inference/sglang-throughput_zh.md",
+        cmd: "forersi --session sglang-serving \\\n  --workflow task-inference \\\n  --task tasks/inference/sglang-throughput_zh.md",
         logs: [
           "✓ 强基线 #0：c=32 / c=64 / c=128 归一化为 1.00×，GSM8K 29/30 = 96.67%",
           "✓ 节点 #217（无损双流即时门铃，k3_kl_max=3.350301 零漂移）：c=32 达 1.68×（+67.86%），TPOT -40.1%",
@@ -563,11 +567,12 @@ window.FORERSI_SCENARIOS = [
         ["✓ coordinator", "gemini-4-carbon", { en: "Coordinated SGLang stages & constraints", zh: "统筹分布式 SGLang 三阶段约束与合流" }, "#253349"],
         ["✓ watchdog-1", "gemini-4-carbon", { en: "Audited Roofline bounds & NIC parity", zh: "核查 Roofline 边界与网卡归因" }, "#5b4699"],
         ["✓ checker-1", "gemini-4-carbon", { en: "Zero-context full diff audit (0 cheats)", zh: "零上下文累积差异审查（0 作弊）" }, "#1f6f43"],
-        ["✓ knowledge-1", "gemini-4-carbon", { en: "Distilled 19 inference cards & probes", zh: "提炼 19 篇推理知识卡与探针" }, "#1f6f43"],
+        ["✓ knowledge-1", "gemini-4-carbon", { en: "Distilled inference knowledge cards & probes", zh: "提炼推理领域知识卡与探针" }, "#1f6f43"],
       ],
       c1: [
         ["✓ explorer-1", "gemini-4-carbon", { en: "WY6 KDA & 4-GPU island head (#122)", zh: "WY6 核与四卡头岛分片（#122）" }, "#1f6f43"],
         ["✓ explorer-2", "gemini-4-carbon", { en: "Dual-stream doorbell (#217, c32 1.68×)", zh: "无损双流门铃（#217，c32 1.68×）" }, "#1f6f43"],
+        ["✓ explorer-3", "gemini-4-carbon", { en: "POST_REPLAY double buffer (#222, 1.77×)", zh: "POST_REPLAY 双缓冲（#222，1.77×）" }, "#1f6f43"],
         ["✓ explorer-4", "gemini-4-carbon", { en: "Merged #217+#222 trunk (#231, 1.78×)", zh: "合流 #217+#222 主干（#231，1.78×）" }, "#1f6f43"],
       ],
       c2: [
@@ -601,7 +606,7 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       {
-        id: "1", kind: "mature", x: 208, y: 40, w: 168, h: 70, parents: ["0"],
+        id: "1", kind: "mature", x: 200, y: 40, w: 164, h: 70, parents: ["0"],
         card: {
           en: ["#1 Striped RDMA", "explorer-1 / DP16", "✓ c128 1.19× (+19%)"],
           zh: ["#1 条带 RDMA 流水", "explorer-1 / DP16", "✓ c128 1.19× (+19%)"],
@@ -622,7 +627,7 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       {
-        id: "2", kind: "retired", x: 208, y: 130, w: 168, h: 70, parents: ["0"],
+        id: "2", kind: "retired", x: 200, y: 130, w: 164, h: 70, parents: ["0"],
         card: {
           en: ["#2 Naive CP8 chunk", "explorer-2 / align", "○ Not adopted"],
           zh: ["#2 CP8 朴素分块", "explorer-2 / 未对齐", "○ 未采纳"],
@@ -643,7 +648,7 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       {
-        id: "4", kind: "mature", x: 208, y: 220, w: 168, h: 70, parents: ["0"],
+        id: "4", kind: "mature", x: 200, y: 220, w: 164, h: 70, parents: ["0"],
         card: {
           en: ["#4 DeepEP overlap", "explorer-3 / low-lat", "✓ Orthogonal win"],
           zh: ["#4 DeepEP 低延迟", "explorer-3 / 通信重叠", "✓ 正交垫脚石"],
@@ -664,7 +669,7 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       {
-        id: "13", kind: "mature", x: 406, y: 128, w: 168, h: 74, parents: ["1", "4"],
+        id: "13", kind: "mature", x: 386, y: 128, w: 164, h: 74, parents: ["1", "4"],
         card: {
           en: ["#13 CP8 graph merge", "explorer-1 / 4-parent", "✓ c128 1.34× (+34%)"],
           zh: ["#13 CP8 图融合合流", "explorer-1 / 四父合并", "✓ c128 1.34× (+34%)"],
@@ -686,7 +691,7 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       {
-        id: "87", kind: "mature", x: 604, y: 76, w: 168, h: 74, parents: ["13"],
+        id: "87", kind: "mature", x: 572, y: 76, w: 164, h: 74, parents: ["13"],
         card: {
           en: ["#87 WY6+FFN+4-NIC", "explorer-2 / trunk", "✓ c128 1.59× (+59%)"],
           zh: ["#87 WY6+FFN+四网卡", "explorer-2 / 全栈主干", "✓ c128 1.59× (+59%)"],
@@ -710,7 +715,7 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       {
-        id: "81", kind: "retired", x: 604, y: 186, w: 168, h: 72, parents: ["13"],
+        id: "81", kind: "retired", x: 572, y: 186, w: 164, h: 72, parents: ["13"],
         card: {
           en: ["#81 L2 atomics", "explorer-3 / L2 wall", "○ 4.97× slower"],
           zh: ["#81 跨专家原子加", "explorer-3 / L2 冲突墙", "○ 反慢 4.97× (证伪)"],
@@ -734,7 +739,30 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       {
-        id: "217", kind: "mature", x: 802, y: 76, w: 168, h: 74, parents: ["87"],
+        id: "122", kind: "mature", x: 758, y: 76, w: 164, h: 74, parents: ["87"],
+        card: {
+          en: ["#122 Island head", "explorer-1 / int64", "✓ c128 1.65× (+65%)"],
+          zh: ["#122 四卡头岛分片", "explorer-1 / int64", "✓ c128 1.65× (+65%)"],
+        },
+        title: { en: "#122: 4-GPU Island Head Sharding & Bit-Exact int64 Argmax", zh: "#122：四卡头岛分片与保序 int64 精确 argmax" },
+        notes: {
+          en: [
+            "Sharded attention heads across 4-GPU islands with bit-exact int64 argmax tie-breaking, lifting c=128 throughput to 1.65× (+65.0% over #0) with GSM8K 29/30 parity.",
+            "Served as the Stage-2 milestone leading into Stage-3 trunks #217 and #222.",
+          ],
+          zh: [
+            "采用四卡头岛分片与保序 64 位整数精确 argmax，在 GSM8K 29/30 严格持平下将 c=128 相对吞吐推升至 1.65×（较 #0 +65.0%）。",
+            "作为二阶段关键主干承接后续三阶段分支 #217 与 #222。",
+          ],
+        },
+        file: "explorations/122/record.md",
+        diff: [
+          ["h", "@@ Stage-2 Milestone (#122) @@"],
+          ["a", "+ c=128 throughput : 1.65× (+65.0% vs #0) | GSM8K 29/30"],
+        ],
+      },
+      {
+        id: "217", kind: "mature", x: 944, y: 76, w: 164, h: 74, parents: ["122"],
         card: {
           en: ["#217 Dual doorbell", "explorer-2 / zero KL", "✓ c32 1.68× (+68%)"],
           zh: ["#217 无损双流门铃", "explorer-2 / KL 零漂移", "✓ c32 1.68× (+68%)"],
@@ -758,7 +786,7 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       {
-        id: "222", kind: "mature", x: 802, y: 186, w: 168, h: 74, parents: ["87"],
+        id: "222", kind: "mature", x: 944, y: 186, w: 164, h: 74, parents: ["122"],
         card: {
           en: ["#222 Replay buffer", "explorer-3 / overlap", "✓ c128 1.77× (+77%)"],
           zh: ["#222 重放双缓冲", "explorer-3 / 预填重叠", "✓ c128 1.77× (+77%)"],
@@ -782,7 +810,7 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       {
-        id: "231", kind: "mature", x: 1000, y: 76, w: 166, h: 76, parents: ["217", "222"],
+        id: "231", kind: "mature", x: 1130, y: 76, w: 164, h: 76, parents: ["217", "222"],
         card: {
           en: ["#231 Merged trunk", "explorer-4 / gate", "✓ c128 1.78× (+78%)"],
           zh: ["#231 统一合流主干", "explorer-4 / 满桶栅栏", "✓ c128 1.78× (+78%)"],
@@ -808,7 +836,7 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       {
-        id: "235", kind: "retired", x: 1000, y: 186, w: 166, h: 72, parents: ["217"],
+        id: "235", kind: "retired", x: 1130, y: 186, w: 164, h: 72, parents: ["217"],
         card: {
           en: ["#235 1-kernel WY6", "explorer-1 / spill", "○ 1.76× (regressed)"],
           zh: ["#235 单核 WY6 融合", "explorer-1 / 溢出回退", "○ c128 1.76× (回退)"],
@@ -839,6 +867,7 @@ window.FORERSI_SCENARIOS = [
         ["#13 CP8 graph merge", "Mature", "1.34× (+33.9%)", "1.09× (+9.2%)", "0.93× (-7.2%)", "29/30", false],
         ["#81 L2 atomics", "Not adopted", "4.97× slower", "—", "—", "Skipped", false],
         ["#87 WY6+FFN+4-NIC", "Mature", "1.59× (+58.8%)", "1.25× (+25.3%)", "0.81× (-18.9%)", "29/30", false],
+        ["#122 Island head + int64", "Mature", "1.65× (+65.0%)", "—", "—", "29/30", false],
         ["#217 Dual doorbell", "Mature", "1.77× (+76.6%)", "1.68× (+67.9%)", "0.60× (-40.1%)", "29/30", false],
         ["#222 Replay buffer", "Mature", "1.77× (+77.4%)", "1.66× (+66.3%)", "0.60× (-39.7%)", "29/30", false],
         ["#231 Merged trunk", "Mature", "1.78× (+77.9%)", "1.68× (+67.5%)", "0.60× (-40.1%)", "29/30", true],
@@ -849,6 +878,7 @@ window.FORERSI_SCENARIOS = [
         ["#13 CP8 图融合合流", "已成熟", "1.34× (+33.9%)", "1.09× (+9.2%)", "0.93× (-7.2%)", "29/30", false],
         ["#81 跨专家原子加", "未采纳", "反慢 4.97×", "—", "—", "未跑全量", false],
         ["#87 WY6+FFN+四网卡", "已成熟", "1.59× (+58.8%)", "1.25× (+25.3%)", "0.81× (-18.9%)", "29/30", false],
+        ["#122 四卡头岛 + int64", "已成熟", "1.65× (+65.0%)", "—", "—", "29/30", false],
         ["#217 无损双流门铃", "已成熟", "1.77× (+76.6%)", "1.68× (+67.9%)", "0.60× (-40.1%)", "29/30", false],
         ["#222 重放双缓冲", "已成熟", "1.77× (+77.4%)", "1.66× (+66.3%)", "0.60× (-39.7%)", "29/30", false],
         ["#231 统一合流主干", "已成熟", "1.78× (+77.9%)", "1.68× (+67.5%)", "0.60× (-40.1%)", "29/30", true],
@@ -898,7 +928,7 @@ window.FORERSI_SCENARIOS = [
     },
     terminal: {
       en: {
-        cmd: "forersi --session quantum-v2 \\\n  --workflow task-default \\\n  --model gpt-5.4",
+        cmd: "forersi --session quantum-v2 \\\n  --workflow task-default \\\n  --harness codex \\\n  --model gpt-5.4",
         logs: [
           "✓ Session completed: 50+ branches explored under salted holdout verification",
           "✓ Checker blocked approximate gate drops (#14) to preserve algebraic exactness",
@@ -906,7 +936,7 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       zh: {
-        cmd: "forersi --session quantum-v2 \\\n  --workflow task-default \\\n  --model gpt-5.4",
+        cmd: "forersi --session quantum-v2 \\\n  --workflow task-default \\\n  --harness codex \\\n  --model gpt-5.4",
         logs: [
           "✓ 会话已完成：在严格加盐留出集校验下完成 50+ 分支探索",
           "✓ Checker 拦截破坏精确等价的近似删门提交（#14）",
@@ -1444,9 +1474,9 @@ window.FORERSI_SCENARIOS = [
         file: "workspaces/2/workflow.py",
         diff: [
           ["h", "@@ class RefinedInferenceWorkflow(TaskInferenceWorkflow): @@"],
-          ["a", "+ def validate_exploration_submission(self, item, **kwargs):"],
-          ["a", "+     verify_spec_parity(self.pool.baseline(), kwargs.get(\"experiment_spec\"))"],
-          ["a", "+     return super().validate_exploration_submission(item, **kwargs)"],
+          ["a", "+ def validate_exploration_submission(self, item, *, experiment_spec, **kwargs):"],
+          ["a", "+     super().validate_exploration_submission(item, experiment_spec=experiment_spec, **kwargs)"],
+          ["a", "+     verify_spec_parity(self.pool.get(\"0\"), experiment_spec)"],
         ],
       },
       {

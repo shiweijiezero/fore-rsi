@@ -31,4 +31,4 @@ Pass `--harness` (to select your CLI backend) and `--model` as needed. Edit a lo
 
 | Task | Goal and verification | Team |
 | --- | --- | --- |
-| [Refine the Task-Inference Workflow](rsi-default/rsi-inference.md) | Evolve `src/forersi/workflows/task/inference` from inner-session records and deliver a verified workflow directory runnable via `--workflow <dir>` | 1 Supervisor, 1 cross-family Checker |
+| [Refine the Task-Inference Workflow](rsi-default/rsi-inference.md) | Evolve `src/forersi/workflows/task/inference` from inner-session records and deliver a verified workflow directory runnable via `--workflow <dir>` | 1 Supervisor, 1 cross-family Checker, 1 Watchdog |

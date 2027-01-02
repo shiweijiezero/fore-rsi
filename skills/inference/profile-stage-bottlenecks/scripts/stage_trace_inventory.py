@@ -3,23 +3,10 @@
 # Adapted from Apache-2.0 profiler, eager-attribution, and Roofline tools in
 # Truth-Ke/InferRSI-Serving, sgl-project/sglang, and Aston-zeal/RSInfer-ascend.
 
-"""Multi-platform and multi-engine stage-split Eager trace profiler and Roofline parser.
+"""Stage-split profiler capture, single-pass streaming parser, overlap, pairs, and Roofline.
 
-Supports NVIDIA CUDA, AMD ROCm/HIP, MetaX MACA, and Huawei Ascend NPU (`torch_npu`) traces across
-SGLang, vLLM, TensorRT-LLM, and OpenAI-compatible HTTP profiler endpoints (`/start_profile` +
-`/stop_profile`):
-  1. `capture`: Warms up a live server with unique non-cached inputs, flushes prefix caches when
-     supported, and captures clean stage-separated `EXTEND` (prefill) and `DECODE` traces via either
-     SGLang `profile_by_stage=true` or workload-separated `prefill/` and `decode/` passes.
-  2. `parse`: Reconstructs Python call chains from either Kineto `args.stack` (CUDA, ROCm, Ascend)
-     or `python_function` (`Python id` / `Python parent id`) time-containment trees (MetaX MACA),
-     maps every device kernel (`cublas`, `cutlass`, `nccl`, `rocblas`, `hipblaslt`, `rccl`,
-     `mcblas`, `mctlass`, `mccl`, `aclnn`, `hccl`, FlashInfer, DeepGEMM, Triton, TileLang) back to
-     `file:line:func`, `layer_id`, and `attn|ffn|draft|verify|norm`, strips `autotune`/`compile`/
-     `init` first-use noise, computes interval-union device `busy_us` vs host launch gaps, and
-     evaluates GEMM Roofline theoretical floors and maximum saveable microseconds.
-
-Zero third-party dependencies; compatible with Python 3.10+.
+Supports CUDA, ROCm/HIP, MetaX MACA, and Ascend NPU traces across SGLang, vLLM, and
+OpenAI-compatible HTTP endpoints. Zero third-party dependencies; Python 3.10+.
 """
 
 from __future__ import annotations
@@ -30,7 +17,6 @@ import collections
 import contextlib
 import csv
 import glob
-import gzip
 import json
 import math
 import os
@@ -38,107 +24,111 @@ import re
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-__all__ = [
-    "capture_sglang_stage_traces",
-    "capture_stage_traces",
-    "main",
-    "parse_stage_traces",
-]
+from trace_core import (
+    KERNEL_CATS,
+    RUNTIME_CATS,
+    PyFrame,
+    RuntimeEvent,
+    TraceStream,
+    classify_sublayer,
+    classify_work_kind,
+    format_input_dims,
+    format_input_dtypes,
+    is_gemm_candidate,
+    merge_runtime_event,
+    parse_inline_stack,
+    resolve_lane_stacks,
+    summarize_stack,
+)
 
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-_DROP_FRAME_RE = (
-    r"(^<built-in|_get_tracing_state|runtime_context\.py|(^|/)torch/|"
-    r"site-packages/torch/|site-packages/torch_npu/|contextlib\.py|typing\.py|"
-    r"enum\.py|/python3\.\d+/|dataclasses\.py|functools\.py|inspect\.py|abc\.py|pybind11)"
-)
-_LAYER_RE = re.compile(r"(?:DecoderLayer|DecoderBlock|Block|Layer)[._](\d+)")
+__all__ = ["capture_stage_traces", "main", "parse_stage_traces"]
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _DYN_SUFFIX_RE = re.compile(r"_\d+(?= <-|$)")
-_RUNTIME_CATS_LOWER = frozenset(
-    {
-        "cuda_runtime",
-        "cuda_driver",
-        "hip_runtime",
-        "rocm_runtime",
-        "mtgpu_runtime",
-        "maca_runtime",
-        "ascendcl",
-        "acl_runtime",
-        "cann_runtime",
-    }
+_SHAPE_RE = re.compile(r"\[([^\]]*)\]")
+_SKIP_PH = frozenset({"M", "s", "t", "f", "C"})
+_FIELDS = (
+    "id",
+    "phase",
+    "rank",
+    "work_kind",
+    "steady",
+    "layer_id",
+    "sublayer",
+    "cpu_op",
+    "gpu_kernel",
+    "input_dims",
+    "dtype",
+    "calls",
+    "gpu_us",
+    "gpu_us_avg",
+    "exclusive_us",
+    "hidden_us",
+    "pct_kernel_sum",
+    "pct_stage_busy",
+    "roofline_floor_us_avg",
+    "saveable_us_max",
+    "bound_regime",
+    "code_leaf",
+    "code_model",
+    "code_layer",
+    "link",
+    "stack",
 )
-_KERNEL_CATS_LOWER = frozenset(
-    {
-        "kernel",
-        "gpu_memcpy",
-        "gpu_memset",
-        "npu_memcpy",
-        "npu_memset",
-        "mtgpu_memcpy",
-        "hip_memcpy",
-    }
-)
-_COPY_CATS_LOWER = frozenset(
-    {
-        "gpu_memcpy",
-        "gpu_memset",
-        "npu_memcpy",
-        "npu_memset",
-        "mtgpu_memcpy",
-        "hip_memcpy",
-    }
-)
-_COMM_RE = re.compile(
-    r"(?:mccl|nccl|rccl|hccl|hcom|all_reduce|allreduce|all_gather|allgather|"
-    r"reduce_scatter|reducescatter|all_to_all|alltoall)",
-    re.IGNORECASE,
-)
-_COPY_RE = re.compile(
-    r"(?:memcpy|memset|copy_kernel|aclnninplacecopy|d2h|h2d|d2d)",
-    re.IGNORECASE,
-)
-_GEMM_TOKENS = (
-    "aten::mm",
-    "aten::matmul",
-    "aten::addmm",
-    "aten::bmm",
-    "aten::linear",
-    "_scaled_mm",
-    "gemm",
-    "cublas",
-    "cutlass",
-    "deep_gemm",
-    "nvjet",
-    "rocblas",
-    "hipblaslt",
-    "composable_kernel",
-    "ck_tile",
-    "cijk_",
-    "mctlass",
-    "mcblas",
-    "aclnnmatmul",
-    "aclnnquantmatmul",
-    "aclnngroupedmatmul",
-    "groupedmatmul",
-    "quantbatchmatmul",
-    "matmul",
-    "triton_gemm",
-    "w8a8",
-)
-_FIRST_USE_MARKERS = {
-    "autotune": re.compile(
-        r"\bdo_bench(?:_cudagraph)?\b|autotuner\.py.*:\s*(?:_bench|benchmark)\b"
-    ),
-    "compile": re.compile(
-        r"(?:triton/compiler/|tilelang/|torch/_inductor/|torch_npu/dynamo/).*:\s*"
-        r"(?:compile|compile_fx|compile_kernel)\b"
-    ),
-    "init": re.compile(
-        r":\s*(?:_lazy_init|init_process_group|initialize_model_parallel|load_weights)\b"
-    ),
+_PEAK_ORDER = {
+    "FP4": ("FP4", "FP8", "BF16", "FP16"),
+    "INT4": ("INT4", "INT8", "FP8", "BF16", "FP16"),
+    "FP8": ("FP8", "BF16", "FP16"),
+    "INT8": ("INT8", "FP8", "BF16", "FP16"),
+    "FP32": ("FP32", "TF32", "BF16", "FP16"),
+    "BF16": ("BF16", "FP16"),
+    "FP16": ("FP16", "BF16"),
 }
+_DTYPE_RULES = (
+    (("float4", "fp4", "nvfp4", "mxfp4", "e2m1"), ("FP4", 0.5)),
+    (("int4", "uint4", "qint4"), ("INT4", 0.5)),
+    (("float8", "fp8", "e4m3", "e5m2"), ("FP8", 1.0)),
+    (("int8", "qint8", "signed char"), ("INT8", 1.0)),
+    (("bfloat16", "bf16"), ("BF16", 2.0)),
+    (("half", "float16", "fp16"), ("FP16", 2.0)),
+    (("float32", "fp32"), ("FP32", 4.0)),
+)
+
+
+@dataclass(slots=True)
+class _CpuOp:
+    pid: Any
+    tid: Any
+    ts: float
+    end: float
+    name: str
+    ext_id: Any
+    dims: str
+    dtypes: str
+    raw_stack: Any
+
+
+@dataclass(slots=True)
+class _Kernel:
+    kid: int
+    pid: Any
+    tid: Any
+    stream: str
+    ts: float
+    dur: float
+    cat_low: str
+    name: str
+    corr: Any
+    ext_id: Any
+    dims: str
+    dtypes: str
+    raw_stack: Any
+    exclusive_us: float = 0.0
+    hidden_us: float = 0.0
 
 
 def capture_stage_traces(
@@ -151,263 +141,99 @@ def capture_stage_traces(
     profile_id: str = "",
     num_steps: int = 5,
     warmup_requests: int = 2,
+    warmup_tokens: int = 12,
     prompt_len_words: int = 1024,
     decode_prompt_words: int = 16,
     max_new_tokens: int = 16,
     model_name: str = "",
     admin_api_key: str = "",
+    probe_delay_seconds: float = 0.25,
     flush_wait_seconds: float = 4.0,
     timeout: float = 600.0,
 ) -> dict[str, Any]:
     """Warm up a live serving endpoint and capture stage-separated `EXTEND` and `DECODE` traces."""
-    resolved_out = out_dir.resolve()
-    resolved_out.mkdir(parents=True, exist_ok=True)
+    out = out_dir.resolve()
+    out.mkdir(parents=True, exist_ok=True)
     root = base_url.rstrip("/")
     pid_tag = profile_id or f"stage_{int(time.time())}"
-    resolved_engine = _resolve_engine_kind(engine, root)
-    resolved_model = model_name or _resolve_served_model(resolved_engine, root)
+    eng = _resolve_engine(engine, root)
+    model = model_name or _resolve_model(eng, root)
 
-    use_sglang_stage_flag = (
-        (resolved_engine == "sglang" and workload == "auto")
+    split = (
+        (eng == "sglang" and workload == "auto")
         if profile_by_stage is None
-        else (bool(profile_by_stage) and resolved_engine == "sglang")
+        else (bool(profile_by_stage) and eng == "sglang")
     )
-    eff_workload = (
+    wl = (
         "stage_split"
-        if (use_sglang_stage_flag and workload == "auto")
+        if (split and workload == "auto")
         else ("both" if workload == "auto" else workload)
     )
-
-    before = _list_trace_files(resolved_out)
-    run_records: list[dict[str, Any]] = []
-
-    if eff_workload == "stage_split":
-        rec = _capture_one_window(
-            engine=resolved_engine,
-            root=root,
-            model_name=resolved_model,
-            target_dir=resolved_out,
-            profile_id=pid_tag,
-            profile_by_stage=True,
-            num_steps=num_steps,
-            warmup_requests=warmup_requests,
-            prompt_words=max(16, prompt_len_words),
-            gen_tokens=max(2, max_new_tokens),
-            admin_api_key=admin_api_key,
-            flush_wait_seconds=flush_wait_seconds,
-            timeout=timeout,
-            nonce_seed=1,
-        )
-        run_records.append({"stage": "stage_split", **rec})
-    else:
-        stages: list[tuple[str, int, int]] = []
-        if eff_workload in ("both", "prefill"):
-            stages.append(("prefill", max(32, prompt_len_words), 1))
-        if eff_workload in ("both", "decode"):
-            stages.append(("decode", max(4, decode_prompt_words), max(4, max_new_tokens)))
-        for idx, (stage_name, p_words, g_tokens) in enumerate(stages, start=1):
-            sub_dir = resolved_out if resolved_engine == "vllm" else (resolved_out / stage_name)
-            sub_dir.mkdir(parents=True, exist_ok=True)
-            stage_before = _list_trace_files(resolved_out)
-            rec = _capture_one_window(
-                engine=resolved_engine,
-                root=root,
-                model_name=resolved_model,
-                target_dir=sub_dir,
-                profile_id=f"{pid_tag}_{stage_name}",
-                profile_by_stage=False,
-                num_steps=num_steps,
-                warmup_requests=warmup_requests,
-                prompt_words=p_words,
-                gen_tokens=g_tokens,
-                admin_api_key=admin_api_key,
-                flush_wait_seconds=flush_wait_seconds,
-                timeout=timeout,
-                nonce_seed=idx * 100,
+    plan = (
+        [("stage_split", True, max(16, prompt_len_words), max(2, max_new_tokens))]
+        if wl == "stage_split"
+        else (
+            (
+                [("prefill", False, max(32, prompt_len_words), 1)]
+                if wl in ("both", "prefill")
+                else []
             )
-            if resolved_engine == "vllm":
-                stage_dest = resolved_out / stage_name
-                stage_dest.mkdir(parents=True, exist_ok=True)
-                for rel in sorted(_list_trace_files(resolved_out) - stage_before):
-                    src_fp = resolved_out / rel
-                    if src_fp.parent == resolved_out:
-                        src_fp.replace(stage_dest / src_fp.name)
-            run_records.append({"stage": stage_name, **rec})
+            + (
+                [("decode", False, max(4, decode_prompt_words), max(4, max_new_tokens))]
+                if wl in ("both", "decode")
+                else []
+            )
+        )
+    )
 
-    created = sorted(_list_trace_files(resolved_out) - before)
+    before = _list_traces(out)
+    runs: list[dict[str, Any]] = []
+    delay, fwait = max(0.0, probe_delay_seconds), max(0.0, flush_wait_seconds)
+    for idx, (stage, by_stage, p_words, g_toks) in enumerate(plan, start=1):
+        sub_dir = out if (by_stage or eng == "vllm") else (out / stage)
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        stage_before = _list_traces(out)
+        rec = _run_window(
+            eng,
+            root,
+            model,
+            sub_dir,
+            pid_tag if by_stage else f"{pid_tag}_{stage}",
+            by_stage,
+            num_steps,
+            warmup_requests,
+            warmup_tokens,
+            p_words,
+            g_toks,
+            admin_api_key,
+            delay,
+            fwait,
+            timeout,
+            idx * 100,
+        )
+        if not by_stage and eng == "vllm":
+            dest = out / stage
+            dest.mkdir(parents=True, exist_ok=True)
+            for rel in sorted(_list_traces(out) - stage_before):
+                fp = out / rel
+                if fp.parent == out:
+                    fp.replace(dest / fp.name)
+        runs.append({"stage": stage, **rec})
+
+    created = sorted(_list_traces(out) - before)
     meta = {
         "ok": bool(created),
-        "engine": resolved_engine,
-        "workload": eff_workload,
+        "engine": eng,
+        "workload": wl,
         "base_url": root,
         "profile_id": pid_tag,
-        "runs": run_records,
-        "trace_files": [str(resolved_out / rel) for rel in created],
+        "runs": runs,
+        "trace_files": [str(out / rel) for rel in created],
     }
-    (resolved_out / f"{pid_tag}.capture_meta.json").write_text(
+    (out / f"{pid_tag}.capture_meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     return meta
-
-
-def capture_sglang_stage_traces(
-    *,
-    base_url: str,
-    out_dir: Path,
-    profile_id: str = "",
-    num_steps: int = 4,
-    prompt_len_words: int = 512,
-    max_new_tokens: int = 12,
-    warmup_tokens: int = 12,
-    admin_api_key: str = "",
-    timeout: float = 600.0,
-) -> dict[str, Any]:
-    """Backwards-compatible wrapper capturing stage-split traces on a live SGLang server."""
-    return capture_stage_traces(
-        base_url=base_url,
-        out_dir=out_dir,
-        engine="sglang",
-        workload="stage_split",
-        profile_by_stage=True,
-        profile_id=profile_id,
-        num_steps=num_steps,
-        warmup_requests=1 if warmup_tokens > 0 else 0,
-        prompt_len_words=prompt_len_words,
-        max_new_tokens=max(max_new_tokens, warmup_tokens, 2),
-        admin_api_key=admin_api_key,
-        timeout=timeout,
-    )
-
-
-class _StackResolver:
-    """Resolve CPU op or runtime launch events to Python source frames across Kineto and MACA."""
-
-    def __init__(self, events: list[dict[str, Any]], drop_regex: str = _DROP_FRAME_RE) -> None:
-        self._drop = re.compile(drop_regex)
-        self._by_py_id: dict[tuple[Any, Any], dict[str, Any]] = {}
-        self._by_lane: dict[tuple[Any, Any], list[dict[str, Any]]] = collections.defaultdict(list)
-        for ev in events:
-            if ev.get("cat") != "python_function":
-                continue
-            py_id = (ev.get("args") or {}).get("Python id")
-            if py_id is not None:
-                self._by_py_id[(ev.get("pid"), py_id)] = ev
-            self._by_lane[(ev.get("pid"), ev.get("tid"))].append(ev)
-        self._starts: dict[tuple[Any, Any], list[float]] = {}
-        for lane, items in self._by_lane.items():
-            items.sort(key=lambda item: float(item.get("ts", 0.0)))
-            self._starts[lane] = [float(item.get("ts", 0.0)) for item in items]
-
-    def resolve_chain(self, event: dict[str, Any] | None) -> list[str]:
-        if event is None:
-            return []
-        raw_stack = (event.get("args") or {}).get("stack")
-        if raw_stack:
-            lines = raw_stack.splitlines() if isinstance(raw_stack, str) else list(raw_stack)
-            out: list[str] = []
-            for item in lines:
-                if isinstance(item, dict):
-                    fp = item.get("file") or item.get("filename") or ""
-                    ln = item.get("line") or item.get("lineno") or ""
-                    fn = item.get("name") or item.get("func") or ""
-                    out.append(f"{fp}:{ln}:{fn}" if fp else str(fn))
-                else:
-                    m = re.match(r'File "(.*)", line (\d+), in (.*)', str(item))
-                    out.append(f"{m.group(1)}:{m.group(2)}:{m.group(3)}" if m else str(item))
-            return out
-
-        lane = (event.get("pid"), event.get("tid"))
-        cands = self._by_lane.get(lane)
-        if not cands:
-            return []
-        ts = float(event.get("ts", 0.0))
-        idx = bisect.bisect_right(self._starts[lane], ts) - 1
-        leaf = next(
-            (
-                cands[j]
-                for j in range(idx, max(-1, idx - 512), -1)
-                if float(cands[j].get("ts", 0.0)) + float(cands[j].get("dur", 0.0)) >= ts
-            ),
-            None,
-        )
-        chain, seen, cur = [], set(), leaf
-        while cur is not None:
-            args = cur.get("args") or {}
-            py_id = args.get("Python id")
-            if py_id in seen:
-                break
-            seen.add(py_id)
-            chain.append(str(cur.get("name", "")))
-            cur = self._by_py_id.get((cur.get("pid"), args.get("Python parent id")))
-        return chain
-
-    def summarize_frames(self, chain: list[str], *, limit: int = 8) -> dict[str, Any]:
-        noise = next(
-            (k for k, pat in _FIRST_USE_MARKERS.items() if any(pat.search(fr) for fr in chain)), ""
-        )
-        kept = [fr for fr in chain if fr and not self._drop.search(fr)]
-        joined = " <- ".join(kept)
-        layer_m = _LAYER_RE.search(joined)
-        low = joined.lower()
-        sublayer = _classify_sublayer(low)
-        return {
-            "first_use_kind": noise,
-            "code_leaf": kept[0] if kept else "",
-            "code_model": next((fr for fr in kept if "/models/" in fr or "_plugin" in fr), ""),
-            "code_layer": next(
-                (fr for fr in kept if "/layers/" in fr or "/speculative/" in fr), ""
-            ),
-            "stack": " <- ".join(kept[:limit]),
-            "layer_id": int(layer_m.group(1)) if layer_m else -1,
-            "sublayer": sublayer,
-        }
-
-
-def _classify_sublayer(low_stack: str) -> str:
-    """Classify a lowered call-stack string into `verify`, `draft`, `attn`, `ffn`, or `norm`."""
-    if any(
-        tok in low_stack
-        for tok in ("sparse_verify", "spec_verify", "rejection_sampler", "verify_step")
-    ):
-        return "verify"
-    if any(
-        tok in low_stack
-        for tok in (
-            "dflash",
-            "dspine",
-            "dspark",
-            "eagle",
-            "mtp",
-            "draft_worker",
-            "draft_model",
-            "aux_graph",
-        )
-    ):
-        return "draft"
-    if any(
-        tok in low_stack
-        for tok in (
-            "attention",
-            "self_attn",
-            "mla",
-            "dsa",
-            "indexer",
-            "kda",
-            "linear_attn",
-            "gdn",
-            "flashinfer",
-            "paged_attention",
-        )
-    ):
-        return "attn"
-    if any(
-        tok in low_stack
-        for tok in ("mlp", "moe", "experts", "fused_moe", "grouped_topk", "gate_up")
-    ):
-        return "ffn"
-    if any(tok in low_stack for tok in ("rmsnorm", "layernorm")):
-        return "norm"
-    return ""
 
 
 def parse_stage_traces(
@@ -419,8 +245,9 @@ def parse_stage_traces(
     per_layer: bool = False,
     hardware: dict[str, Any] | None = None,
     top_k: int = 15,
+    max_pair_gap_us: float = 50.0,
 ) -> dict[str, Any]:
-    """Parse trace JSON/GZ files into source-attributed steady-state inventories and Roofline bounds."""
+    """Stream-parse trace files into op inventory, overlap summary, adjacent pairs, and Roofline."""
     rank_re = re.compile(rf"(?:-|_){re.escape(rank_tag)}(?:-|_)?(\d+)", re.IGNORECASE)
     unique = sorted({p.resolve() for p in trace_paths if p.is_file()})
     if rank is not None:
@@ -430,221 +257,283 @@ def parse_stage_traces(
     if not unique:
         raise ValueError("No trace files matched the requested path and rank filter.")
 
-    resolved_out = out_dir.resolve()
-    resolved_out.mkdir(parents=True, exist_ok=True)
-    hw_norm: dict[str, Any] | None = None
-    if hardware:
-        hbm_gbs = float(hardware.get("hbm_gbs") or (float(hardware.get("hbm_tb_s", 0.0)) * 1000.0))
-        if hbm_gbs > 0:
-            hw_norm = {
-                "name": str(hardware.get("name", "custom")),
-                "hbm_gbs": hbm_gbs,
-                "peak_tops": {
-                    str(k).upper(): float(v)
-                    for k, v in (hardware.get("peak_tops") or {}).items()
-                    if float(v) > 0
-                },
-            }
+    out = out_dir.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    hw = _norm_hw(hardware)
 
-    rows: list[dict[str, Any]] = []
-    stage_summaries: dict[str, Any] = {}
-    for trace_fp in unique:
-        opener = gzip.open if trace_fp.name.endswith(".gz") else open
-        with opener(trace_fp, "rt", encoding="utf-8", errors="replace") as fh:
-            raw = json.load(fh)
-        events = list(raw.get("traceEvents", []) if isinstance(raw, dict) else raw)
-        phase = _detect_trace_phase(trace_fp, events)
-        rm = rank_re.search(trace_fp.name)
-        file_rank = int(rm.group(1)) if rm else -1
-        stage_rows, summary = _analyze_single_trace(
-            events, phase=phase, rank=file_rank, per_layer=per_layer, hardware=hw_norm
+    rows, pairs, comms = [], [], []
+    traces_meta: dict[str, Any] = {}
+    for fp in unique:
+        rm = rank_re.search(fp.name)
+        s_rows, summary, s_pairs, s_comm = _analyze_trace(
+            fp, int(rm.group(1)) if rm else -1, per_layer, hw, max_pair_gap_us
         )
-        rows.extend(stage_rows)
-        label = (
-            f"{trace_fp.parent.name}/{trace_fp.name}"
-            if trace_fp.parent.name.lower() in {"prefill", "extend", "decode"}
-            else trace_fp.name
+        rows.extend(s_rows)
+        pairs.extend(s_pairs)
+        comms.extend(s_comm)
+        lbl = (
+            f"{fp.parent.name}/{fp.name}"
+            if fp.parent.name.lower() in {"prefill", "extend", "decode"}
+            else fp.name
         )
-        stage_summaries[label] = {"phase": phase, "rank": file_rank, **summary}
+        traces_meta[lbl] = summary
 
     rows.sort(key=lambda r: (str(r["phase"]), int(r["rank"]), -float(r["gpu_us"])))
-    for idx, row in enumerate(rows, start=1):
-        row["id"] = idx
+    for i, r in enumerate(rows, start=1):
+        r["id"] = i
+    pairs.sort(key=lambda p: -float(p["pair_exclusive_us"]))
+    comms.sort(key=lambda c: -float(c["exclusive_us"]))
 
-    fields = [
-        "id",
-        "phase",
-        "rank",
-        "work_kind",
-        "steady",
-        "layer_id",
-        "sublayer",
-        "cpu_op",
-        "gpu_kernel",
-        "input_dims",
-        "dtype",
-        "calls",
-        "gpu_us",
-        "gpu_us_avg",
-        "pct_stage_busy",
-        "roofline_floor_us_avg",
-        "saveable_us_max",
-        "bound_regime",
-        "code_leaf",
-        "code_model",
-        "code_layer",
-        "link",
-        "stack",
-    ]
-    with (resolved_out / "op_inventory.csv").open("w", encoding="utf-8", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
-    (resolved_out / "op_inventory.json").write_text(
+    with (out / "op_inventory.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+    (out / "op_inventory.json").write_text(
         json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+
     top_by_phase = {
         ph: sorted(
             [r for r in rows if r["phase"] == ph and r["steady"]], key=lambda r: -float(r["gpu_us"])
         )[:top_k]
         for ph in sorted({str(r["phase"]) for r in rows if r["steady"]})
     }
-    summary_payload = {
-        "traces": stage_summaries,
-        "hardware": hw_norm,
+    payload = {
+        "traces": traces_meta,
+        "hardware": hw,
         "total_rows": len(rows),
         "steady_rows": sum(1 for r in rows if r["steady"]),
         "top_steady_by_phase": top_by_phase,
+        "adjacent_pairs": pairs[: top_k * 2],
+        "exposed_comm": comms[: top_k * 2],
     }
-    (resolved_out / "stage_summary.json").write_text(
-        json.dumps(summary_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    (out / "stage_summary.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    return summary_payload
+    return payload
 
 
-def _analyze_single_trace(
-    events: list[dict[str, Any]],
-    *,
-    phase: str,
-    rank: int,
-    per_layer: bool,
-    hardware: dict[str, Any] | None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    resolver = _StackResolver(events)
-    cpu_ops = sorted(
-        (e for e in events if str(e.get("cat", "")).lower() == "cpu_op"),
-        key=lambda e: float(e.get("ts", 0.0)),
-    )
-    by_ext: dict[Any, list[dict[str, Any]]] = collections.defaultdict(list)
-    rt_by_corr: dict[Any, dict[str, Any] | None] = {}
-    for ev in events:
-        cat_low = str(ev.get("cat", "")).lower()
-        args = ev.get("args") or {}
-        if cat_low == "cpu_op" and args.get("External id") is not None:
-            by_ext[args["External id"]].append(ev)
-        elif cat_low in _RUNTIME_CATS_LOWER:
-            corr = args.get("correlation")
-            if corr is None:
-                corr = args.get("correlation_id")
-            if corr is not None:
-                rt_by_corr[corr] = ev if corr not in rt_by_corr else None
+def _norm_hw(hw: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not hw:
+        return None
+    hbm = float(hw.get("hbm_gbs") or (float(hw.get("hbm_tb_s", 0.0)) * 1000.0))
+    if hbm <= 0:
+        return None
+    return {
+        "name": str(hw.get("name", "custom")),
+        "hbm_gbs": hbm,
+        "peak_tops": {
+            str(k).upper(): float(v) for k, v in (hw.get("peak_tops") or {}).items() if float(v) > 0
+        },
+    }
 
-    lanes: dict[tuple[Any, Any], tuple[list[dict[str, Any]], list[float], list[float]]] = (
+
+def _analyze_trace(
+    trace_fp: Path, rank: int, per_layer: bool, hw: dict[str, Any] | None, max_pair_gap_us: float
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    py_frames: list[PyFrame] = []
+    cpu_ops: list[_CpuOp] = []
+    rt_by_corr: dict[Any, RuntimeEvent] = {}
+    kernels: list[_Kernel] = []
+    hints: set[str] = set()
+
+    stream = TraceStream(trace_fp, normalize_time=False)
+    for ev in stream:
+        if ev.get("ph") in _SKIP_PH:
+            continue
+        cat_low, name = str(ev.get("cat", "")).lower(), str(ev.get("name", ""))
+        if cat_low in {"python_function", "user_annotation", "gpu_user_annotation"}:
+            if name.endswith((": forward_extend", ": forward_prefill")) or name in {
+                "forward_extend",
+                "forward_prefill",
+            }:
+                hints.add("prefill")
+            elif name.endswith(": forward_decode") or name == "forward_decode":
+                hints.add("decode")
+
+        ts = float(ev.get("ts") or 0.0)
+        dur = max(0.0, float(ev.get("dur") or 0.0))
+        args, pid, tid = ev.get("args") or {}, ev.get("pid"), ev.get("tid")
+        corr = (
+            args.get("correlation")
+            if args.get("correlation") is not None
+            else args.get("correlation_id")
+        )
+
+        if cat_low == "python_function":
+            py_frames.append(
+                PyFrame(
+                    pid,
+                    tid,
+                    ts,
+                    ts + dur,
+                    name,
+                    args.get("Python id"),
+                    args.get("Python parent id"),
+                )
+            )
+        elif cat_low == "cpu_op":
+            cpu_ops.append(
+                _CpuOp(
+                    pid,
+                    tid,
+                    ts,
+                    ts + dur,
+                    name,
+                    args.get("External id"),
+                    format_input_dims(args.get("Input Dims")),
+                    format_input_dtypes(args.get("Input type")),
+                    args.get("stack"),
+                )
+            )
+        elif cat_low in RUNTIME_CATS and corr is not None:
+            rt_by_corr[corr] = merge_runtime_event(
+                rt_by_corr.get(corr),
+                RuntimeEvent(
+                    pid,
+                    tid,
+                    ts,
+                    ts + dur,
+                    cat_low,
+                    name,
+                    corr,
+                    args.get("External id"),
+                    args.get("stack"),
+                ),
+            )
+        elif cat_low in KERNEL_CATS:
+            s_val = args.get("stream")
+            s_key = f"{pid}:s{s_val}" if s_val is not None else f"{pid}:t{tid}"
+            kernels.append(
+                _Kernel(
+                    len(kernels),
+                    pid,
+                    tid,
+                    s_key,
+                    ts,
+                    dur,
+                    cat_low,
+                    name,
+                    corr,
+                    args.get("External id"),
+                    format_input_dims(args.get("Input Dims")),
+                    format_input_dtypes(args.get("Input type")),
+                    args.get("stack"),
+                )
+            )
+
+    scale = stream.time_scale_to_us
+    if scale != 1.0:
+        py_frames = [
+            PyFrame(f.pid, f.tid, f.ts * scale, f.end * scale, f.name, f.py_id, f.parent_id)
+            for f in py_frames
+        ]
+        for op in cpu_ops:
+            op.ts, op.end = op.ts * scale, op.end * scale
+        for rt in rt_by_corr.values():
+            rt.ts, rt.end = rt.ts * scale, rt.end * scale
+        for k in kernels:
+            k.ts, k.dur = k.ts * scale, k.dur * scale
+
+    phase = _detect_phase(trace_fp, hints)
+    cpu_ops.sort(key=lambda op: (op.ts, -(op.end - op.ts)))
+
+    by_ext: dict[Any, list[_CpuOp]] = collections.defaultdict(list)
+    lanes: dict[tuple[Any, Any], tuple[list[_CpuOp], list[float], list[float]]] = (
         collections.defaultdict(lambda: ([], [], []))
     )
-    cpu_frames: dict[int, dict[str, Any]] = {}
     for op in cpu_ops:
-        cands, starts, max_ends = lanes[(op.get("pid"), op.get("tid"))]
-        ts, end = float(op.get("ts", 0.0)), float(op.get("ts", 0.0)) + float(op.get("dur", 0.0))
+        if op.ext_id is not None:
+            by_ext[op.ext_id].append(op)
+        cands, starts, max_ends = lanes[(op.pid, op.tid)]
         cands.append(op)
-        starts.append(ts)
-        max_ends.append(max(end, max_ends[-1]) if max_ends else end)
-        cpu_frames[id(op)] = resolver.summarize_frames(resolver.resolve_chain(op))
+        starts.append(op.ts)
+        max_ends.append(max(op.end, max_ends[-1]) if max_ends else op.end)
 
-    buckets: dict[tuple[Any, ...], dict[str, Any]] = {}
-    steady_spans: list[tuple[float, float]] = []
-    first_use_us = 0.0
-    link_counts: collections.Counter[str] = collections.Counter()
+    matched, link_counts = [], collections.Counter()
+    queries: list[tuple[int, Any, Any, float]] = []
+    queried: set[int] = set()
+    inline: dict[int, list[str]] = {}
+    for k in kernels:
+        cpu_ev, mode, rt_ev = _match_cpu_op(k, by_ext, rt_by_corr, lanes)
+        link_counts[mode] += 1
+        matched.append((k, cpu_ev, mode, rt_ev))
+        for src in (cpu_ev, rt_ev, k if (cpu_ev is None and rt_ev is None) else None):
+            if src is None or id(src) in queried or id(src) in inline:
+                continue
+            if src.raw_stack:
+                inline[id(src)] = parse_inline_stack(src.raw_stack)
+            else:
+                queried.add(id(src))
+                queries.append((id(src), src.pid, src.tid, src.ts))
 
-    for kern in (ev for ev in events if str(ev.get("cat", "")).lower() in _KERNEL_CATS_LOWER):
-        cpu_ev, link_mode, rt_ev = _match_cpu_op(kern, by_ext, rt_by_corr, lanes)
-        link_counts[link_mode] += 1
-        f_info = (
-            cpu_frames[id(cpu_ev)]
-            if cpu_ev is not None
-            else resolver.summarize_frames(resolver.resolve_chain(rt_ev or kern))
-        )
+    swept = resolve_lane_stacks(py_frames, queries)
+    scache: dict[int, dict[str, Any]] = {}
+
+    def _sinfo(obj: Any) -> dict[str, Any]:
+        oid = id(obj)
+        if oid not in scache:
+            scache[oid] = summarize_stack(inline.get(oid) or swept.get(oid) or [])
+        return scache[oid]
+
+    annotated, steady_kernels, first_use_us = [], [], 0.0
+    for k, cpu_ev, mode, rt_ev in matched:
+        f_info = _sinfo(cpu_ev if cpu_ev is not None else (rt_ev or k))
         if cpu_ev is not None and rt_ev is not None and not f_info["first_use_kind"]:
-            rt_info = resolver.summarize_frames(resolver.resolve_chain(rt_ev))
-            if rt_info["first_use_kind"]:
-                f_info = {**f_info, "first_use_kind": rt_info["first_use_kind"]}
-
-        k_name = str(kern.get("name", ""))
-        cat_low = str(kern.get("cat", "")).lower()
-        if f_info["first_use_kind"]:
-            w_kind = str(f_info["first_use_kind"])
-        elif _COMM_RE.search(k_name):
-            w_kind = "communication"
-        elif cat_low in _COPY_CATS_LOWER or _COPY_RE.search(k_name):
-            w_kind = "copy"
-        else:
-            w_kind = "compute"
-
+            rt_noise = _sinfo(rt_ev)["first_use_kind"]
+            if rt_noise:
+                f_info = {**f_info, "first_use_kind": rt_noise}
+        w_kind = classify_work_kind(k.name, k.cat_low, str(f_info["first_use_kind"]))
         steady = phase in {"prefill", "decode", "mixed"} and w_kind in {
             "compute",
             "communication",
             "copy",
         }
-        ts, dur = float(kern.get("ts", 0.0)), float(kern.get("dur", 0.0))
         if steady:
-            steady_spans.append((ts, ts + dur))
+            steady_kernels.append(k)
         else:
-            first_use_us += dur
+            first_use_us += k.dur
+        annotated.append((k, cpu_ev, mode, f_info, w_kind, steady))
 
-        c_args = (cpu_ev.get("args") or {}) if cpu_ev is not None else {}
-        raw_dims = c_args.get("Input Dims") or (kern.get("args") or {}).get("Input Dims") or []
-        raw_dt = c_args.get("Input type") or (kern.get("args") or {}).get("Input type") or []
-        dims = "x".join(
-            "[" + ",".join(str(v) for v in d) + "]" if isinstance(d, list) else str(d)
-            for d in raw_dims
-        )[:240]
-        dtype_raw = ",".join(str(x) for x in raw_dt if x)[:120]
-        sublayer = f_info["sublayer"] or _classify_sublayer(
-            f"{cpu_ev.get('name', '') if cpu_ev else ''} {k_name}".lower()
-        )
+    ov = _overlap_metrics(steady_kernels)
+    busy_us, wall_us = ov["steady_device_busy_us"], ov["steady_wall_span_us"]
+    ksum_us = sum(k.dur for k in steady_kernels)
+
+    buckets: dict[tuple[Any, ...], list[Any]] = {}
+    steady_recs: list[tuple[_Kernel, str, str, str]] = []
+    for k, cpu_ev, mode, f_info, w_kind, steady in annotated:
+        dims = cpu_ev.dims if (cpu_ev is not None and cpu_ev.dims) else k.dims
+        dt = cpu_ev.dtypes if (cpu_ev is not None and cpu_ev.dtypes) else k.dtypes
+        c_name = cpu_ev.name if cpu_ev is not None else "<unmatched>"
+        sub = f_info["sublayer"] or classify_sublayer(f"{c_name} {k.name}".lower())
+        lid: int | str = f_info["layer_id"] if per_layer else "all"
         key = (
-            cpu_ev.get("name", "<unmatched>") if cpu_ev is not None else "<unmatched>",
-            k_name,
+            c_name,
+            k.name,
             dims,
-            dtype_raw,
+            dt,
             w_kind,
             steady,
             f_info["code_leaf"],
             f_info["code_model"],
             f_info["code_layer"],
-            f_info["layer_id"] if per_layer else -1,
-            sublayer,
+            lid,
+            sub,
             _DYN_SUFFIX_RE.sub("_#", f_info["stack"]),
         )
-        agg = buckets.setdefault(
-            key,
-            {
-                "calls": 0,
-                "gpu_us": 0.0,
-                "link": link_mode,
-                "layer_id": f_info["layer_id"],
-                "sublayer": sublayer,
-                "stack": f_info["stack"],
-            },
-        )
-        agg["calls"] += 1
-        agg["gpu_us"] += dur
+        agg = buckets.setdefault(key, [0, 0.0, 0.0, 0.0, mode, f_info["stack"]])
+        agg[0] += 1
+        agg[1] += k.dur
+        if steady:
+            agg[2] += k.exclusive_us
+            agg[3] += k.hidden_us
+            steady_recs.append((k, c_name, w_kind, f_info["code_leaf"]))
 
-    busy_us, wall_span_us = _union_interval_busy_us(steady_spans)
     out_rows: list[dict[str, Any]] = []
+    comm_acc: dict[tuple[str, str, str], list[float]] = {}
     for key, agg in buckets.items():
-        cpu_op, k_name, dims, dtype_raw, w_kind, steady, leaf, mod_f, lay_f, _lid, _sub, _nst = key
-        calls, gpu_us = int(agg["calls"]), round(float(agg["gpu_us"]), 2)
+        c_op, k_name, dims, dt, w_kind, steady, leaf, mod_f, lay_f, lid, sub, _ = key
+        calls, gpu_us = int(agg[0]), round(float(agg[1]), 2)
         avg_us = round(gpu_us / max(1, calls), 3)
         out_rows.append(
             {
@@ -652,151 +541,340 @@ def _analyze_single_trace(
                 "rank": rank,
                 "work_kind": w_kind,
                 "steady": steady,
-                "layer_id": agg["layer_id"],
-                "sublayer": agg["sublayer"],
-                "cpu_op": cpu_op,
+                "layer_id": lid,
+                "sublayer": sub,
+                "cpu_op": c_op,
                 "gpu_kernel": k_name,
                 "input_dims": dims,
-                "dtype": dtype_raw,
+                "dtype": dt,
                 "calls": calls,
                 "gpu_us": gpu_us,
                 "gpu_us_avg": avg_us,
+                "exclusive_us": round(float(agg[2]), 2),
+                "hidden_us": round(float(agg[3]), 2),
+                "pct_kernel_sum": round((gpu_us / ksum_us) * 100.0, 2)
+                if (steady and ksum_us > 0)
+                else 0.0,
                 "pct_stage_busy": round((gpu_us / busy_us) * 100.0, 2)
                 if (steady and busy_us > 0)
                 else 0.0,
-                **_estimate_gemm_roofline(
-                    cpu_op, k_name, w_kind, dims, dtype_raw, avg_us, calls, hardware
-                ),
+                **_gemm_roofline(c_op, k_name, w_kind, dims, dt, avg_us, calls, hw),
                 "code_leaf": leaf,
                 "code_model": mod_f,
                 "code_layer": lay_f,
-                "link": agg["link"],
-                "stack": agg["stack"],
+                "link": agg[4],
+                "stack": agg[5],
             }
         )
+        if steady and w_kind == "communication":
+            s = comm_acc.setdefault((c_op, k_name, leaf), [0.0, 0.0, 0.0, 0.0])
+            s[0], s[1], s[2], s[3] = s[0] + calls, s[1] + agg[1], s[2] + agg[2], s[3] + agg[3]
 
-    return out_rows, {
+    adj_pairs = _mine_pairs(steady_recs, phase, rank, max_pair_gap_us)
+    exposed_comm = sorted(
+        [
+            {
+                "phase": phase,
+                "rank": rank,
+                "cpu_op": c_op,
+                "gpu_kernel": k_name,
+                "code_leaf": leaf,
+                "calls": int(v[0]),
+                "gpu_us": round(v[1], 2),
+                "exclusive_us": round(v[2], 2),
+                "hidden_us": round(v[3], 2),
+                "exposed_pct": round((v[2] / v[1]) * 100.0, 1) if v[1] > 0 else 0.0,
+                "pct_stage_busy": round((v[2] / busy_us) * 100.0, 2) if busy_us > 0 else 0.0,
+            }
+            for (c_op, k_name, leaf), v in comm_acc.items()
+        ],
+        key=lambda item: -float(item["exclusive_us"]),
+    )
+    summary = {
+        "phase": phase,
+        "rank": rank,
+        "display_time_unit": stream.display_time_unit,
+        "truncated": stream.truncated,
         "steady_device_busy_us": round(busy_us, 2),
-        "steady_wall_span_us": round(wall_span_us, 2),
-        "exposed_host_or_bubble_gap_us": round(max(0.0, wall_span_us - busy_us), 2),
-        "device_duty_cycle_pct": round((busy_us / wall_span_us) * 100.0, 2)
-        if wall_span_us > 0
-        else 0.0,
+        "steady_wall_span_us": round(wall_us, 2),
+        "steady_kernel_sum_us": round(ksum_us, 2),
+        "exposed_host_gap_us": round(max(0.0, wall_us - busy_us), 2),
+        "device_duty_cycle_pct": round((busy_us / wall_us) * 100.0, 2) if wall_us > 0 else 0.0,
+        "total_overlap_us": round(ov["total_overlap_us"], 2),
+        "max_concurrent_streams": int(ov["max_concurrent_streams"]),
         "excluded_first_use_us": round(first_use_us, 2),
         "link_modes": dict(link_counts),
+        "adjacent_pairs_count": len(adj_pairs),
+        "exposed_comm_count": len(exposed_comm),
+    }
+    return out_rows, summary, adj_pairs, exposed_comm
+
+
+def _overlap_metrics(kernels: list[_Kernel]) -> dict[str, float]:
+    points: list[tuple[float, int, int]] = []
+    by_id: dict[int, _Kernel] = {}
+    first_ts: float | None = None
+    last_end = 0.0
+    for k in kernels:
+        if k.dur <= 0.0:
+            continue
+        end = k.ts + k.dur
+        by_id[k.kid] = k
+        points.extend(((k.ts, 1, k.kid), (end, 0, k.kid)))
+        first_ts = k.ts if first_ts is None else min(first_ts, k.ts)
+        last_end = max(last_end, end)
+    if not points or first_ts is None:
+        return {
+            "steady_device_busy_us": 0.0,
+            "steady_wall_span_us": 0.0,
+            "total_overlap_us": 0.0,
+            "max_concurrent_streams": 0.0,
+        }
+
+    points.sort(key=lambda item: (item[0], item[1]))
+    active: dict[int, _Kernel] = {}
+    streams: collections.Counter[str] = collections.Counter()
+    prev_t: float | None = None
+    busy_us = overlap_us = 0.0
+    max_s = 0
+    for cur_t, is_start, kid in points:
+        if prev_t is not None and cur_t > prev_t and active:
+            seg, ns = cur_t - prev_t, len(streams)
+            busy_us += seg
+            max_s = max(max_s, ns)
+            if ns >= 2:
+                overlap_us += seg
+                for ev in active.values():
+                    ev.hidden_us += seg
+            else:
+                for ev in active.values():
+                    ev.exclusive_us += seg
+        if is_start == 0:
+            rem = active.pop(kid, None)
+            if rem is not None:
+                streams[rem.stream] -= 1
+                if streams[rem.stream] <= 0:
+                    del streams[rem.stream]
+        else:
+            ev = by_id[kid]
+            active[kid] = ev
+            streams[ev.stream] += 1
+        prev_t = cur_t
+    return {
+        "steady_device_busy_us": busy_us,
+        "steady_wall_span_us": max(0.0, last_end - first_ts),
+        "total_overlap_us": overlap_us,
+        "max_concurrent_streams": float(max_s),
     }
 
 
-def _match_cpu_op(
-    kern: dict[str, Any],
-    by_ext: dict[Any, list[dict[str, Any]]],
-    rt_by_corr: dict[Any, dict[str, Any] | None],
-    lanes: dict[tuple[Any, Any], tuple[list[dict[str, Any]], list[float], list[float]]],
-) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
-    k_args = kern.get("args") or {}
-    corr = k_args.get("correlation")
-    if corr is None:
-        corr = k_args.get("correlation_id")
-    rt_ev = rt_by_corr.get(corr) if corr is not None else None
-    ext_direct = k_args.get("External id")
-    if ext_direct is not None and len(by_ext.get(ext_direct, ())) == 1:
-        return by_ext[ext_direct][0], "direct", rt_ev
-    if rt_ev is None:
-        return None, "none", None
-    ts, lane = float(rt_ev.get("ts", 0.0)), (rt_ev.get("pid"), rt_ev.get("tid"))
-    pool = [
-        c
-        for c in by_ext.get((rt_ev.get("args") or {}).get("External id"), ())
-        if (c.get("pid"), c.get("tid")) == lane
+def _mine_pairs(
+    recs: list[tuple[_Kernel, str, str, str]],
+    phase: str,
+    rank: int,
+    max_gap_us: float,
+    small_max_us: float = 100.0,
+) -> list[dict[str, Any]]:
+    by_stream: dict[str, list[tuple[_Kernel, str, str, str]]] = collections.defaultdict(list)
+    for rec in recs:
+        by_stream[rec[0].stream].append(rec)
+    stats: dict[tuple[str, str, str, str, str, str], list[float]] = {}
+    for items in by_stream.values():
+        items.sort(key=lambda r: (r[0].ts, r[0].ts + r[0].dur))
+        for i in range(len(items) - 1):
+            ka, oa, t_a, la = items[i]
+            kb, ob, t_b, lb = items[i + 1]
+            if t_a == "communication" or t_b == "communication":
+                continue
+            gap = max(0.0, kb.ts - (ka.ts + ka.dur))
+            if gap > max_gap_us:
+                continue
+            s = stats.setdefault((oa, ka.name, la, ob, kb.name, lb), [0.0, 0.0, 0.0, 0.0, 0.0])
+            s[0], s[1], s[2], s[3], s[4] = (
+                s[0] + 1,
+                s[1] + ka.dur,
+                s[2] + kb.dur,
+                s[3] + ka.exclusive_us + kb.exclusive_us,
+                s[4] + gap,
+            )
+
+    leads = [
+        {
+            "phase": phase,
+            "rank": rank,
+            "status": "candidate",
+            "op_a": oa,
+            "op_b": ob,
+            "kernel_a": ka,
+            "kernel_b": kb,
+            "count": int(v[0]),
+            "pair_gpu_us": round(v[1] + v[2], 2),
+            "pair_exclusive_us": round(v[3], 2),
+            "avg_a_us": round(v[1] / v[0], 2),
+            "avg_b_us": round(v[2] / v[0], 2),
+            "avg_gap_us": round(v[4] / v[0], 2),
+            "code_a": la,
+            "code_b": lb,
+        }
+        for (oa, ka, la, ob, kb, lb), v in stats.items()
+        if v[0] >= 2 and min(v[1] / v[0], v[2] / v[0]) <= small_max_us
     ]
-    if pool:
-        inside = [
-            c
-            for c in pool
-            if float(c.get("ts", 0.0)) <= ts <= float(c.get("ts", 0.0)) + float(c.get("dur", 0.0))
-        ]
-        if len(inside) == 1:
-            return inside[0], "extid", rt_ev
-        if len(pool) == 1:
-            return pool[0], "extid_nearest", rt_ev
+    leads.sort(key=lambda item: -float(item["pair_exclusive_us"]))
+    return leads
+
+
+def _match_cpu_op(
+    k: _Kernel,
+    by_ext: dict[Any, list[_CpuOp]],
+    rt_by_corr: dict[Any, RuntimeEvent],
+    lanes: dict[tuple[Any, Any], tuple[list[_CpuOp], list[float], list[float]]],
+) -> tuple[_CpuOp | None, str, RuntimeEvent | None]:
+    rt = rt_by_corr.get(k.corr) if k.corr is not None else None
+    if k.ext_id is not None and len(by_ext.get(k.ext_id, ())) == 1:
+        return by_ext[k.ext_id][0], "direct", rt
+    if rt is None:
+        return None, "none", None
+    ts, lane = rt.ts, (rt.pid, rt.tid)
+    if rt.ext_id is not None:
+        pool = [c for c in by_ext.get(rt.ext_id, ()) if (c.pid, c.tid) == lane]
+        if pool:
+            inside = [c for c in pool if c.ts <= ts <= c.end]
+            if len(inside) == 1:
+                return inside[0], "extid", rt
+            if len(pool) == 1:
+                return pool[0], "extid_nearest", rt
     cands, starts, max_ends = lanes.get(lane, ([], [], []))
     idx = bisect.bisect_right(starts, ts) - 1
     while idx >= 0 and max_ends[idx] >= ts:
-        if float(cands[idx].get("ts", 0.0)) + float(cands[idx].get("dur", 0.0)) >= ts:
-            return cands[idx], "contain", rt_ev
+        if cands[idx].end >= ts:
+            return cands[idx], "contain", rt
         idx -= 1
-    return None, "runtime_only", rt_ev
+    return None, "runtime_only", rt
 
 
-def _union_interval_busy_us(spans: list[tuple[float, float]]) -> tuple[float, float]:
-    if not spans:
-        return 0.0, 0.0
-    ordered = sorted(spans)
-    first_start = cur_end = max_end = ordered[0][0]
-    busy = 0.0
-    for left, right in ordered:
-        if right > left:
-            busy += max(0.0, right - max(left, cur_end))
-            cur_end = max_end = max(cur_end, right)
-    return busy, max(0.0, max_end - first_start)
+def _parse_dtype(token: str) -> tuple[str, float] | None:
+    low = token.strip().lower()
+    if not low:
+        return None
+    for tags, res in _DTYPE_RULES:
+        if any(t in low for t in tags):
+            return res
+    if low in {"char", "unsigned char", "uint8"}:
+        return "INT8", 1.0
+    return ("FP32", 4.0) if low == "float" else None
 
 
-def _estimate_gemm_roofline(
+def _resolve_precision(
+    dtype_str: str, kernel_name: str, is_addmm: bool
+) -> tuple[str, float, float, float]:
+    """Resolve `(prec, act_b, wt_b, out_b)` from `Input type`, never matching `'char'` in C++ symbols."""
+    parsed = [_parse_dtype(tok) for tok in (dtype_str.split(",") if dtype_str else [])]
+    bias_dt = parsed[0] if (is_addmm and len(parsed) >= 3) else None
+    if is_addmm and len(parsed) >= 3:
+        a_dt, b_dt = parsed[1], parsed[2]
+    else:
+        valid = [p for p in parsed if p is not None]
+        a_dt, b_dt = (
+            (valid[0] if valid else None),
+            (valid[1] if len(valid) >= 2 else (valid[0] if valid else None)),
+        )
+
+    k_low = kernel_name.lower()
+    if a_dt is not None or b_dt is not None:
+        a_tag, a_b = a_dt if a_dt is not None else b_dt  # type: ignore[misc]
+        b_tag, b_b = b_dt if b_dt is not None else (a_tag, a_b)
+        prec = b_tag if b_b <= a_b else a_tag
+    else:
+        prec, a_b, b_b = "FP16", 2.0, 2.0
+        for tags, spec in (
+            (("w4a16",), ("FP4" if "fp4" in k_low else "INT4", 2.0, 0.5)),
+            (("w4a8",), ("FP4" if "fp4" in k_low else "INT4", 1.0, 0.5)),
+            (("nvfp4", "mxfp4", "fp4", "e2m1", "w4a4"), ("FP4", 0.5, 0.5)),
+            (("int4", "s4_"), ("INT4", 2.0, 0.5)),
+            (("float8", "fp8", "e4m3", "e5m2"), ("FP8", 1.0, 1.0)),
+            (("int8", "s8_"), ("INT8", 1.0, 1.0)),
+            (("bf16", "bfloat16"), ("BF16", 2.0, 2.0)),
+            (("fp32", "sgemm"), ("FP32", 4.0, 4.0)),
+        ):
+            if any(t in k_low for t in tags):
+                prec, a_b, b_b = spec
+                break
+
+    if "w4a16" in k_low:
+        prec, a_b, b_b = ("FP4" if "fp4" in k_low else "INT4"), 2.0, 0.5
+    elif "w4a8" in k_low:
+        prec, a_b, b_b = ("FP4" if "fp4" in k_low else "INT4"), 1.0, 0.5
+    elif any(t in k_low for t in ("nvfp4", "mxfp4", "fp4", "e2m1", "w4a4")):
+        prec, a_b, b_b = "FP4", 0.5, 0.5
+
+    if bias_dt is not None:
+        out_b = bias_dt[1]
+    elif "fp32_out" in k_low or "f32_out" in k_low or prec == "FP32":
+        out_b = 4.0
+    elif "fp8_out" in k_low or "e4m3_out" in k_low:
+        out_b = 1.0
+    else:
+        out_b = 2.0
+    return prec, a_b, b_b, out_b
+
+
+def _gemm_roofline(
     cpu_op: str,
-    kernel_name: str,
-    work_kind: str,
-    dims_str: str,
-    dtype_str: str,
+    k_name: str,
+    w_kind: str,
+    dims: str,
+    dt: str,
     avg_us: float,
     calls: int,
     hw: dict[str, Any] | None,
 ) -> dict[str, Any]:
     empty = {"roofline_floor_us_avg": None, "saveable_us_max": None, "bound_regime": ""}
-    if hw is None or not dims_str or work_kind != "compute":
+    if hw is None or not dims or w_kind != "compute" or not is_gemm_candidate(cpu_op, k_name):
         return empty
-    op_low = f"{cpu_op} {kernel_name}".lower()
-    if not any(tok in op_low for tok in _GEMM_TOKENS):
-        return empty
-    shapes = [
-        [int(x) for x in g.split(",") if x.strip().isdigit()]
-        for g in re.findall(r"\[([0-9,\s]+)\]", dims_str)
-    ]
-    shapes = [s for s in shapes if len(s) >= 2 and min(s) > 0]
-    if len(shapes) < 2:
-        return empty
-    a_s, b_s = shapes[0], shapes[1]
+    raw = [[int(x) for x in g.split(",") if x.strip().isdigit()] for g in _SHAPE_RE.findall(dims)]
+    is_addmm = cpu_op.lower() in {"aten::addmm", "aten::_addmm_activation", "addmm"}
+    if is_addmm:
+        if (
+            len(raw) < 3
+            or len(raw[1]) < 2
+            or len(raw[2]) < 2
+            or min(raw[1]) <= 0
+            or min(raw[2]) <= 0
+        ):
+            return empty
+        a_s, b_s = raw[1], raw[2]
+    else:
+        mats = [s for s in raw if len(s) >= 2 and min(s) > 0]
+        if len(mats) < 2:
+            return empty
+        a_s, b_s = mats[0], mats[1]
+
     if len(a_s) == 3 and len(b_s) == 3 and a_s[0] == b_s[0]:
-        batch, m, k = a_s
+        b, m, k = a_s
         n = b_s[2] if b_s[1] == k else (b_s[1] if b_s[2] == k else 0)
+        act_e, wt_e, out_e, flops = b * m * k, b * k * n, b * m * n, float(2 * b * m * n * k)
+    elif len(a_s) == 2 and len(b_s) == 3:
+        m, k, exp = a_s[0], a_s[1], b_s[0]
+        n = b_s[2] if b_s[1] == k else (b_s[1] if b_s[2] == k else 0)
+        act_e, wt_e, out_e, flops = m * k, exp * k * n, m * n, float(2 * m * n * k)
     elif len(b_s) == 2:
-        batch, m, k = 1, math.prod(a_s[:-1]), a_s[-1]
+        m, k = math.prod(a_s[:-1]), a_s[-1]
         n = b_s[1] if b_s[0] == k else (b_s[0] if b_s[1] == k else 0)
+        act_e, wt_e, out_e, flops = m * k, k * n, m * n, float(2 * m * n * k)
     else:
         return empty
-    if min(batch, m, n, k) <= 0:
+    if n <= 0 or flops <= 0.0:
         return empty
 
-    dt_low = f"{dtype_str} {kernel_name}".lower()
-    if any(t in dt_low for t in ("int4", "uint4", "w4a16", "w4a8", "fp4", "nvfp4")):
-        prec, w_elem_b, a_elem_b = "INT4", 0.5, (1.0 if "a8" in dt_low else 2.0)
-    elif any(t in dt_low for t in ("int8", "signed char", "char", "w8a8")):
-        prec, w_elem_b, a_elem_b = "INT8", 1.0, 1.0
-    elif any(t in dt_low for t in ("float8", "fp8", "e4m3", "e5m2")):
-        prec, w_elem_b, a_elem_b = "FP8", 1.0, 1.0
-    elif "bfloat16" in dt_low or "bf16" in dt_low:
-        prec, w_elem_b, a_elem_b = "BF16", 2.0, 2.0
-    else:
-        prec, w_elem_b, a_elem_b = "FP16", 2.0, 2.0
-
-    flops = float(2 * batch * m * n * k)
-    traffic = float(batch * (m * k * a_elem_b + k * n * w_elem_b + m * n * 2.0))
-    mem_us = (traffic / (hw["hbm_gbs"] * 1e9)) * 1e6
-    peak = (
-        hw["peak_tops"].get(prec)
-        or hw["peak_tops"].get("FP8" if prec == "INT8" else "")
-        or hw["peak_tops"].get("BF16")
-        or hw["peak_tops"].get("FP16")
-        or 0.0
+    prec, a_b, w_b, out_b = _resolve_precision(dt, k_name, is_addmm)
+    mem_us = ((act_e * a_b + wt_e * w_b + out_e * out_b) / (hw["hbm_gbs"] * 1e9)) * 1e6
+    peak = next(
+        (
+            hw["peak_tops"][k]
+            for k in _PEAK_ORDER.get(prec, (prec, "BF16", "FP16"))
+            if k in hw["peak_tops"]
+        ),
+        0.0,
     )
     comp_us = ((flops / (peak * 1e12)) * 1e6) if peak > 0 else 0.0
     floor_us = max(mem_us, comp_us)
@@ -807,61 +885,44 @@ def _estimate_gemm_roofline(
     }
 
 
-def _detect_trace_phase(trace_fp: Path, events: list[dict[str, Any]]) -> str:
-    parent_up = trace_fp.parent.name.upper()
-    if parent_up in {"PREFILL", "EXTEND"}:
+def _detect_phase(fp: Path, hints: set[str]) -> str:
+    p_up, n_up = fp.parent.name.upper(), fp.name.upper()
+    if p_up in {"PREFILL", "EXTEND"} or "EXTEND" in n_up or "PREFILL" in n_up:
         return "prefill"
-    if parent_up == "DECODE":
+    if p_up == "DECODE" or "DECODE" in n_up:
         return "decode"
-    upper = trace_fp.name.upper()
-    if "EXTEND" in upper or "PREFILL" in upper:
-        return "prefill"
-    if "DECODE" in upper:
-        return "decode"
-    seen: set[str] = set()
-    for ev in events:
-        if ev.get("cat") not in {"python_function", "user_annotation", "gpu_user_annotation"}:
-            continue
-        name = str(ev.get("name", ""))
-        if name.endswith((": forward_extend", ": forward_prefill")) or name in {
-            "forward_extend",
-            "forward_prefill",
-        }:
-            seen.add("prefill")
-        elif name.endswith(": forward_decode") or name == "forward_decode":
-            seen.add("decode")
-    if len(seen) == 1:
-        return next(iter(seen))
-    return "mixed"
+    return next(iter(hints)) if len(hints) == 1 else "mixed"
 
 
-def _list_trace_files(root: Path) -> set[str]:
+def _list_traces(root: Path) -> set[str]:
+    base = root.resolve()
     return {
-        str(Path(dp, fn).resolve().relative_to(root))
-        for dp, _, fns in os.walk(root)
+        str(Path(dp, fn).relative_to(base))
+        for dp, _, fns in os.walk(base)
         for fn in fns
         if fn.endswith((".trace.json.gz", ".trace.json", ".pt.trace.json", ".pt.trace.json.gz"))
     }
 
 
-def _resolve_engine_kind(engine: str, root: str) -> str:
-    cleaned = engine.strip().lower()
-    if cleaned in {"sglang", "vllm", "openai"}:
-        return cleaned
-    with contextlib.suppress(OSError, ValueError):
-        req = urllib.request.Request(f"{root}/get_model_info", method="GET")
-        with _DIRECT_OPENER.open(req, timeout=3.0) as resp:
-            if resp.status == 200:
-                return "sglang"
+def _resolve_engine(engine: str, root: str) -> str:
+    c = engine.strip().lower()
+    if c in {"sglang", "vllm", "openai"}:
+        return c
+    with (
+        contextlib.suppress(OSError, ValueError),
+        _OPENER.open(f"{root}/get_model_info", timeout=3.0) as resp,
+    ):
+        if resp.status == 200:
+            return "sglang"
     return "vllm"
 
 
-def _resolve_served_model(engine: str, root: str) -> str:
+def _resolve_model(engine: str, root: str) -> str:
     if engine == "sglang":
         return "default"
     with (
         contextlib.suppress(OSError, ValueError, KeyError),
-        _DIRECT_OPENER.open(f"{root}/v1/models", timeout=5.0) as resp,
+        _OPENER.open(f"{root}/v1/models", timeout=5.0) as resp,
     ):
         items = json.loads(resp.read().decode("utf-8")).get("data") or []
         if items and isinstance(items[0], dict) and items[0].get("id"):
@@ -869,176 +930,140 @@ def _resolve_served_model(engine: str, root: str) -> str:
     return "default"
 
 
-def _build_unique_prompt_text(nonce: int, word_count: int) -> str:
-    """Generate a unique non-cached token sequence so radix/prefix cache never shortcuts prefill."""
+def _prompt(nonce: int, words: int) -> str:
     salt = int(time.time() * 1000) % 100_000 + nonce * 977
-    return " ".join(f"w{(salt + i * 31) % 4093}" for i in range(max(4, word_count)))
+    return " ".join(f"w{(salt + i * 31) % 4093}" for i in range(max(4, words)))
 
 
-def _flush_server_cache(engine: str, root: str, *, admin_api_key: str) -> None:
-    endpoint = "/flush_cache" if engine == "sglang" else "/reset_prefix_cache"
-    with contextlib.suppress(urllib.error.HTTPError, OSError):
-        _http_post_json(f"{root}{endpoint}", {}, admin_api_key=admin_api_key, timeout=20.0)
-
-
-def _send_probe_generation(
-    *,
-    engine: str,
-    root: str,
-    model_name: str,
-    prompt_text: str,
-    max_new_tokens: int,
-    admin_api_key: str,
-    timeout: float,
+def _probe(
+    eng: str, root: str, model: str, text: str, max_toks: int, key: str, timeout: float
 ) -> dict[str, Any]:
-    if engine == "sglang":
-        reply = _http_post_json(
+    if eng == "sglang":
+        rep = _post(
             f"{root}/generate",
             {
-                "text": prompt_text,
+                "text": text,
                 "sampling_params": {
                     "temperature": 0.0,
-                    "max_new_tokens": max(1, int(max_new_tokens)),
+                    "max_new_tokens": max(1, max_toks),
                     "ignore_eos": True,
                 },
             },
-            admin_api_key=admin_api_key,
-            timeout=timeout,
+            key,
+            timeout,
         )
-        meta = (reply.get("meta_info") or {}) if isinstance(reply, dict) else {}
-        return {
-            "prompt_tokens": meta.get("prompt_tokens"),
-            "completion_tokens": meta.get("completion_tokens"),
-        }
-
-    reply = _http_post_json(
-        f"{root}/v1/completions",
-        {
-            "model": model_name,
-            "prompt": prompt_text,
-            "max_tokens": max(1, int(max_new_tokens)),
-            "temperature": 0.0,
-            "ignore_eos": True,
-        },
-        admin_api_key=admin_api_key,
-        timeout=timeout,
-    )
-    usage = (reply.get("usage") or {}) if isinstance(reply, dict) else {}
+        info = (rep.get("meta_info") or {}) if isinstance(rep, dict) else {}
+    else:
+        rep = _post(
+            f"{root}/v1/completions",
+            {
+                "model": model,
+                "prompt": text,
+                "max_tokens": max(1, max_toks),
+                "temperature": 0.0,
+                "ignore_eos": True,
+            },
+            key,
+            timeout,
+        )
+        info = (rep.get("usage") or {}) if isinstance(rep, dict) else {}
     return {
-        "prompt_tokens": usage.get("prompt_tokens"),
-        "completion_tokens": usage.get("completion_tokens"),
+        "prompt_tokens": info.get("prompt_tokens"),
+        "completion_tokens": info.get("completion_tokens"),
     }
 
 
-def _capture_one_window(
-    *,
-    engine: str,
+def _run_window(
+    eng: str,
     root: str,
-    model_name: str,
+    model: str,
     target_dir: Path,
     profile_id: str,
-    profile_by_stage: bool,
+    by_stage: bool,
     num_steps: int,
-    warmup_requests: int,
-    prompt_words: int,
-    gen_tokens: int,
-    admin_api_key: str,
-    flush_wait_seconds: float,
+    warmup_reqs: int,
+    warmup_toks: int,
+    p_words: int,
+    g_toks: int,
+    key: str,
+    probe_delay: float,
+    flush_wait: float,
     timeout: float,
-    nonce_seed: int,
+    nonce: int,
 ) -> dict[str, Any]:
-    before = _list_trace_files(target_dir)
-    for w_idx in range(max(0, warmup_requests)):
-        _send_probe_generation(
-            engine=engine,
-            root=root,
-            model_name=model_name,
-            prompt_text=_build_unique_prompt_text(nonce_seed + w_idx, prompt_words),
-            max_new_tokens=gen_tokens,
-            admin_api_key=admin_api_key,
-            timeout=timeout,
+    before = _list_traces(target_dir)
+    if warmup_reqs > 0 and warmup_toks > 0:
+        for i in range(warmup_reqs):
+            _probe(eng, root, model, _prompt(nonce + i, p_words), warmup_toks, key, timeout)
+    with contextlib.suppress(RuntimeError, OSError):
+        _post(
+            f"{root}{'/flush_cache' if eng == 'sglang' else '/reset_prefix_cache'}", {}, key, 20.0
         )
-    _flush_server_cache(engine, root, admin_api_key=admin_api_key)
 
-    start_payload: dict[str, Any] = {
+    payload: dict[str, Any] = {
         "output_dir": str(target_dir),
         "with_stack": True,
         "record_shapes": True,
         "activities": ["CPU", "GPU"],
         "profile_id": profile_id,
     }
-    if engine == "sglang":
-        eff_steps = max(2, int(num_steps)) if gen_tokens <= 1 else max(1, int(num_steps))
-        start_payload["num_steps"] = eff_steps
-        start_payload["profile_by_stage"] = bool(profile_by_stage)
+    if eng == "sglang":
+        payload["num_steps"] = max(2, num_steps) if g_toks <= 1 else max(1, num_steps)
+        payload["profile_by_stage"] = bool(by_stage)
 
-    try:
-        _http_post_json(
-            f"{root}/start_profile",
-            start_payload,
-            admin_api_key=admin_api_key,
-            timeout=60.0,
-        )
-    except urllib.error.HTTPError:
-        _http_post_json(f"{root}/start_profile", None, admin_api_key=admin_api_key, timeout=60.0)
+    # Surface HTTP 4xx/5xx directly instead of silently retrying with an empty body.
+    _post(f"{root}/start_profile", payload, key, 60.0)
+    if probe_delay > 0:
+        time.sleep(probe_delay)
 
-    time.sleep(0.25)
-    t0 = time.monotonic()
-    probe_count = max(1, int(num_steps)) if gen_tokens <= 1 else 1
-    last_usage: dict[str, Any] = {}
-    for p_idx in range(probe_count):
-        last_usage = _send_probe_generation(
-            engine=engine,
-            root=root,
-            model_name=model_name,
-            prompt_text=_build_unique_prompt_text(nonce_seed + 50 + p_idx, prompt_words),
-            max_new_tokens=gen_tokens,
-            admin_api_key=admin_api_key,
-            timeout=timeout,
-        )
-    gen_seconds = round(time.monotonic() - t0, 3)
+    t0, usage = time.monotonic(), {}
+    for i in range(max(1, num_steps) if g_toks <= 1 else 1):
+        usage = _probe(eng, root, model, _prompt(nonce + 50 + i, p_words), g_toks, key, timeout)
+    gen_s = round(time.monotonic() - t0, 3)
 
     stop_status = 200
     try:
-        _http_post_json(f"{root}/stop_profile", {}, admin_api_key=admin_api_key, timeout=60.0)
-    except urllib.error.HTTPError as exc:
-        stop_status = exc.code
+        _post(f"{root}/stop_profile", {}, key, 60.0)
+    except RuntimeError as exc:
+        stop_status = (
+            int(str(exc).split("HTTP ", 1)[1].split(":", 1)[0]) if "HTTP " in str(exc) else 500
+        )
 
-    deadline = time.monotonic() + max(0.5, flush_wait_seconds)
-    while time.monotonic() < deadline:
-        if _list_trace_files(target_dir) - before:
-            break
-        time.sleep(0.4)
-
+    deadline = time.monotonic() + flush_wait
+    while time.monotonic() < deadline and not (_list_traces(target_dir) - before):
+        time.sleep(0.25)
     return {
-        "generate_seconds": gen_seconds,
-        "prompt_tokens": last_usage.get("prompt_tokens"),
-        "completion_tokens": last_usage.get("completion_tokens"),
+        "generate_seconds": gen_s,
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
         "stop_status": stop_status,
     }
 
 
-def _http_post_json(
-    url: str,
-    payload: dict[str, Any] | None,
-    *,
-    admin_api_key: str = "",
-    timeout: float = 120.0,
-) -> Any:
+def _post(url: str, payload: dict[str, Any], key: str = "", timeout: float = 120.0) -> Any:
     headers = {"Content-Type": "application/json"}
-    if admin_api_key:
-        headers["Authorization"] = f"Bearer {admin_api_key}"
-    data = b"" if payload is None else json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
-        text = resp.read().decode("utf-8", errors="replace")
-        return json.loads(text) if text.strip() else {}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
+    )
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            text = resp.read().decode("utf-8", errors="replace").strip()
+            if not text:
+                return {}
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return {"raw": text}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(f"POST {url} failed with HTTP {exc.code}: {body}") from exc
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for `capture` and `parse`."""
     parser = argparse.ArgumentParser(
-        description="Multi-Platform Stage-Split Eager Trace Capturer & Roofline Parser"
+        description="Stage-Split Eager Trace Capturer & Streaming Roofline Parser"
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -1047,22 +1072,18 @@ def main(argv: list[str] | None = None) -> int:
     p_cap.add_argument("--out-dir", type=Path, required=True)
     p_cap.add_argument("--engine", choices=("auto", "sglang", "vllm", "openai"), default="sglang")
     p_cap.add_argument(
-        "--workload",
-        choices=("auto", "stage_split", "both", "prefill", "decode"),
-        default="auto",
+        "--workload", choices=("auto", "stage_split", "both", "prefill", "decode"), default="auto"
     )
-    p_cap.add_argument(
-        "--no-profile-by-stage",
-        action="store_true",
-        help="Use workload-separated prefill/ and decode/ captures instead of SGLang profile_by_stage",
-    )
+    p_cap.add_argument("--no-profile-by-stage", action="store_true")
     p_cap.add_argument("--profile-id", default="")
     p_cap.add_argument("--num-steps", type=int, default=5)
     p_cap.add_argument("--warmup-requests", type=int, default=2)
+    p_cap.add_argument("--warmup-tokens", type=int, default=12)
     p_cap.add_argument("--prompt-words", type=int, default=1024)
     p_cap.add_argument("--decode-prompt-words", type=int, default=16)
     p_cap.add_argument("--max-new-tokens", type=int, default=16)
-    p_cap.add_argument("--warmup-tokens", type=int, default=12)
+    p_cap.add_argument("--probe-delay", type=float, default=0.25)
+    p_cap.add_argument("--flush-wait", type=float, default=4.0)
     p_cap.add_argument("--model-name", default="")
     p_cap.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
 
@@ -1073,6 +1094,7 @@ def main(argv: list[str] | None = None) -> int:
     p_par.add_argument("--rank-tag", default="TP")
     p_par.add_argument("--per-layer", action="store_true")
     p_par.add_argument("--hardware-json", default="")
+    p_par.add_argument("--max-pair-gap-us", type=float, default=50.0)
     p_par.add_argument("--top", type=int, default=15)
 
     args = parser.parse_args(argv)
@@ -1085,48 +1107,50 @@ def main(argv: list[str] | None = None) -> int:
             profile_by_stage=(False if args.no_profile_by_stage else None),
             profile_id=args.profile_id,
             num_steps=args.num_steps,
-            warmup_requests=(args.warmup_requests if args.warmup_tokens > 0 else 0),
+            warmup_requests=args.warmup_requests,
+            warmup_tokens=args.warmup_tokens,
             prompt_len_words=args.prompt_words,
             decode_prompt_words=args.decode_prompt_words,
             max_new_tokens=args.max_new_tokens,
             model_name=args.model_name,
             admin_api_key=args.admin_key,
+            probe_delay_seconds=args.probe_delay,
+            flush_wait_seconds=args.flush_wait,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
     expanded: list[Path] = []
     for pat in args.traces:
-        hits = [Path(h) for h in (glob.glob(pat) or [pat])]
-        for hit in hits:
-            if hit.is_dir():
-                expanded.extend(sorted(hit / rel for rel in _list_trace_files(hit)))
-            else:
-                expanded.append(hit)
+        for hit in (Path(h) for h in (glob.glob(pat) or [pat])):
+            expanded.extend(
+                sorted(hit / rel for rel in _list_traces(hit)) if hit.is_dir() else [hit]
+            )
 
-    hw_cfg = None
+    hw = None
     if args.hardware_json:
-        hw_fp = Path(args.hardware_json)
-        hw_cfg = json.loads(
-            hw_fp.read_text(encoding="utf-8") if hw_fp.is_file() else args.hardware_json
-        )
+        fp = Path(args.hardware_json)
+        hw = json.loads(fp.read_text(encoding="utf-8") if fp.is_file() else args.hardware_json)
+
     summary = parse_stage_traces(
         expanded,
         out_dir=args.out_dir,
         rank=None if args.rank < 0 else args.rank,
         rank_tag=args.rank_tag,
         per_layer=args.per_layer,
-        hardware=hw_cfg,
+        hardware=hw,
         top_k=args.top,
+        max_pair_gap_us=args.max_pair_gap_us,
     )
     for name, info in (summary.get("traces") or {}).items():
         print(
-            f"[{name}] phase={info['phase']} busy_us={info['steady_device_busy_us']} "
-            f"gap_us={info['exposed_host_or_bubble_gap_us']} duty={info['device_duty_cycle_pct']}% "
-            f"excluded_init_us={info['excluded_first_use_us']}"
+            f"[{name}] phase={info['phase']} unit={info['display_time_unit']} "
+            f"busy_us={info['steady_device_busy_us']} gap_us={info['exposed_host_gap_us']} "
+            f"duty={info['device_duty_cycle_pct']}% overlap_us={info['total_overlap_us']} "
+            f"max_streams={info['max_concurrent_streams']} init_us={info['excluded_first_use_us']}"
         )
     for phase, items in (summary.get("top_steady_by_phase") or {}).items():
-        print(f"\n=== {phase.upper()} Top Steady Accelerator Hotspots ===")
+        print(f"\n=== {phase.upper()} Top Steady Hotspots ===")
         for r in items:
             rf = (
                 f" floor={r['roofline_floor_us_avg']}us save<={r['saveable_us_max']}us({r['bound_regime']})"
@@ -1134,8 +1158,23 @@ def main(argv: list[str] | None = None) -> int:
                 else ""
             )
             print(
-                f"{r['gpu_us']:>10.1f}us ({r['pct_stage_busy']:>5.1f}%) {r['calls']:>5}x "
-                f"{r['cpu_op'][:26]:<26} -> {r['gpu_kernel'][:46]:<46}{rf} | {r['code_leaf'][:64]}"
+                f"{r['gpu_us']:>9.1f}us (excl={r['exclusive_us']:>8.1f}us, "
+                f"{r['pct_stage_busy']:>5.1f}%busy/{r['pct_kernel_sum']:>5.1f}%sum) {r['calls']:>4}x "
+                f"{r['cpu_op'][:24]:<24} -> {r['gpu_kernel'][:40]:<40}{rf} | {r['code_leaf'][:56]}"
+            )
+    if summary.get("adjacent_pairs"):
+        print("\n=== Top Same-Stream Adjacent Small-Op Pairs (candidates) ===")
+        for p in summary["adjacent_pairs"][: min(10, args.top)]:
+            print(
+                f"{p['phase']:<7} {p['count']:>4}x excl={p['pair_exclusive_us']:>8.1f}us "
+                f"gap={p['avg_gap_us']:>4.1f}us  {p['op_a'][:24]} -> {p['op_b'][:24]}"
+            )
+    if summary.get("exposed_comm"):
+        print("\n=== Exposed Communication Windows ===")
+        for c in summary["exposed_comm"][: min(10, args.top)]:
+            print(
+                f"{c['phase']:<7} {c['calls']:>4}x excl={c['exclusive_us']:>8.1f}us "
+                f"({c['exposed_pct']:>5.1f}% exposed, {c['pct_stage_busy']:>5.1f}%busy) {c['gpu_kernel'][:48]}"
             )
     return 0
 

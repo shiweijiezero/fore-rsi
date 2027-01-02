@@ -43,7 +43,11 @@ from typing import Literal
 
 from forersi.config import WorkflowConfig, user_config_dir
 from forersi.sessions.location import resolve_enclosing_git_root
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
+    remove_directory_tree,
+    write_private_text,
+)
 from forersi.workflow_runtimes.knowledge.store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
@@ -71,8 +75,10 @@ __all__ = [
     "SnapshottedKnowledge",
     "candidate_knowledge_roots",
     "discover_available_knowledge",
+    "discover_tiered_asset_roots",
     "is_knowledge_package_dir",
     "load_snapshotted_session_knowledge",
+    "packaged_builtin_asset_roots",
     "packaged_builtin_knowledge_roots",
     "parse_knowledge_slice_spec",
     "resolve_builtin_knowledge_dir",
@@ -87,7 +93,8 @@ PUBLIC_KNOWLEDGE_DIR_NAME = KNOWLEDGE_DIR_NAME
 LOCAL_DIR_NAME = "local"
 SESSION_KNOWLEDGE_DIR_NAME = KNOWLEDGE_DIR_NAME
 KNOWLEDGE_MANIFEST_FILENAME = "manifest.json"
-BUILTIN_KNOWLEDGE_DIR = (Path(__file__).resolve().parents[4] / PUBLIC_KNOWLEDGE_DIR_NAME).resolve()
+_SOURCE_REPO_ROOT = Path(__file__).resolve().parents[4]
+BUILTIN_KNOWLEDGE_DIR = (_SOURCE_REPO_ROOT / PUBLIC_KNOWLEDGE_DIR_NAME).resolve()
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
 _CATEGORY_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -106,6 +113,7 @@ _SKIP_DIR_NAMES: frozenset[str] = frozenset(
     }
 )
 
+type AssetTier = Literal["local", "project", "user", "builtin"]
 type KnowledgeOrigin = Literal["explicit", "local", "project", "user", "builtin"]
 type KnowledgeOutputScope = KnowledgeOrigin | Literal["session"]
 
@@ -251,33 +259,32 @@ def session_knowledge_manifest_path(session_directory: Path) -> Path:
 
 
 @functools.cache
-def _packaged_knowledge_directory() -> Path | None:
-    """Locate packaged `share/forersi/knowledge` via `importlib.metadata` across wheel installs."""
+def _packaged_share_asset_directory(asset_dir_name: str) -> Path | None:
+    """Locate packaged `share/forersi/<asset_dir_name>` via `importlib.metadata` across wheel installs."""
     with suppress(importlib.metadata.PackageNotFoundError, OSError):
         dist = importlib.metadata.distribution("forersi")
-        marker = ("share", "forersi", PUBLIC_KNOWLEDGE_DIR_NAME)
+        marker = ("share", "forersi", asset_dir_name)
         for entry in dist.files or ():
             parts = Path(str(entry)).parts
             for idx in range(len(parts) - len(marker) + 1):
                 if parts[idx : idx + len(marker)] == marker:
                     located = Path(str(dist.locate_file(entry))).resolve()
                     tail_depth = len(parts) - (idx + len(marker))
-                    kb_root = located.parents[tail_depth - 1] if tail_depth > 0 else located
-                    if kb_root.is_dir():
-                        return kb_root.resolve()
+                    asset_root = located.parents[tail_depth - 1] if tail_depth > 0 else located
+                    if asset_root.is_dir():
+                        return asset_root.resolve()
                     break
     return None
 
 
 @functools.cache
-def packaged_builtin_knowledge_roots() -> tuple[Path, ...]:
-    """Locate packaged `knowledge/` across editable checkouts and wheel installs."""
+def packaged_builtin_asset_roots(asset_dir_name: str) -> tuple[Path, ...]:
+    """Locate packaged `<asset_dir_name>/` across editable checkouts (guarded by `pyproject.toml`) and wheel installs."""
     candidates: list[Path] = []
-    if (
-        BUILTIN_KNOWLEDGE_DIR.parent / "pyproject.toml"
-    ).is_file() and BUILTIN_KNOWLEDGE_DIR.is_dir():
-        candidates.append(BUILTIN_KNOWLEDGE_DIR)
-    if packaged_dir := _packaged_knowledge_directory():
+    source_asset_dir = (_SOURCE_REPO_ROOT / asset_dir_name).resolve()
+    if (_SOURCE_REPO_ROOT / "pyproject.toml").is_file() and source_asset_dir.is_dir():
+        candidates.append(source_asset_dir)
+    if packaged_dir := _packaged_share_asset_directory(asset_dir_name):
         candidates.append(packaged_dir)
 
     data_prefixes = {
@@ -287,7 +294,7 @@ def packaged_builtin_knowledge_roots() -> tuple[Path, ...]:
     if data_path := sysconfig.get_path("data"):
         data_prefixes.add(Path(data_path))
     for prefix in sorted(data_prefixes, key=str):
-        installed = (prefix / "share" / "forersi" / PUBLIC_KNOWLEDGE_DIR_NAME).resolve()
+        installed = (prefix / "share" / "forersi" / asset_dir_name).resolve()
         if installed.is_dir():
             candidates.append(installed)
 
@@ -299,6 +306,64 @@ def packaged_builtin_knowledge_roots() -> tuple[Path, ...]:
             seen.add(resolved)
             unique.append(resolved)
     return tuple(unique)
+
+
+def discover_tiered_asset_roots(
+    asset_dir_name: str,
+    *,
+    working_directory: Path | None = None,
+) -> tuple[tuple[AssetTier, Path], ...]:
+    """Return existing `(tier, directory)` roots in precedence order (`local -> project -> user -> builtin`)."""
+    cwd = (working_directory or Path.cwd()).expanduser().resolve()
+    git_root = resolve_enclosing_git_root(cwd)
+    builtin_roots = packaged_builtin_asset_roots(asset_dir_name)
+    builtin_set = set(builtin_roots)
+
+    workspace_bases: list[Path] = []
+    for base in (cwd, git_root):
+        if base is not None:
+            resolved_base = base.resolve()
+            if resolved_base not in workspace_bases:
+                workspace_bases.append(resolved_base)
+    resolved_source_repo = _SOURCE_REPO_ROOT.resolve()
+    if (
+        (resolved_source_repo / "pyproject.toml").is_file()
+        and (
+            cwd.is_relative_to(resolved_source_repo)
+            or (git_root is not None and git_root.is_relative_to(resolved_source_repo))
+        )
+        and resolved_source_repo not in workspace_bases
+    ):
+        workspace_bases.append(resolved_source_repo)
+
+    ordered: list[tuple[AssetTier, Path]] = []
+    seen: set[Path] = set()
+
+    def add_root(tier: AssetTier, path: Path | None) -> None:
+        if path is None:
+            return
+        with suppress(OSError):
+            if path.is_dir():
+                resolved = path.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    ordered.append((tier, resolved))
+
+    for base in workspace_bases:
+        add_root("local", base / LOCAL_DIR_NAME / asset_dir_name)
+    for base in workspace_bases:
+        proj_dir = (base / asset_dir_name).resolve()
+        if proj_dir not in builtin_set:
+            add_root("project", proj_dir)
+    add_root("user", user_config_dir() / asset_dir_name)
+    for builtin_root in builtin_roots:
+        add_root("builtin", builtin_root)
+    return tuple(ordered)
+
+
+def packaged_builtin_knowledge_roots() -> tuple[Path, ...]:
+    """Locate packaged `knowledge/` across editable checkouts and wheel installs."""
+    return packaged_builtin_asset_roots(PUBLIC_KNOWLEDGE_DIR_NAME)
 
 
 def resolve_builtin_knowledge_dir(package_name: str) -> Path:
@@ -335,43 +400,12 @@ def candidate_knowledge_roots(
     working_directory: Path | None = None,
 ) -> list[tuple[KnowledgeOrigin, Path]]:
     """Return ordered `(origin, root_dir)` search roots (`local -> project -> user -> builtin`)."""
-    cwd = (working_directory or Path.cwd()).expanduser().resolve()
-    git_root = resolve_enclosing_git_root(cwd)
-    builtin_roots = packaged_builtin_knowledge_roots()
-    builtin_set = set(builtin_roots)
-
-    workspace_bases: list[Path] = []
-    for base in (cwd, git_root):
-        if base is not None:
-            resolved_base = base.resolve()
-            if resolved_base not in workspace_bases:
-                workspace_bases.append(resolved_base)
-
-    ordered: list[tuple[KnowledgeOrigin, Path]] = []
-    seen: set[Path] = set()
-
-    def add_root(origin: KnowledgeOrigin, path: Path | None) -> None:
-        if path is None or not path.is_dir():
-            return
-        resolved = path.resolve()
-        if resolved not in seen:
-            seen.add(resolved)
-            ordered.append((origin, resolved))
-
-    for base in workspace_bases:
-        if _is_forersi_session_directory(base):
-            continue
-        add_root("local", base / LOCAL_DIR_NAME / PUBLIC_KNOWLEDGE_DIR_NAME)
-    for base in workspace_bases:
-        if _is_forersi_session_directory(base):
-            continue
-        proj_kbs = (base / PUBLIC_KNOWLEDGE_DIR_NAME).resolve()
-        if proj_kbs not in builtin_set:
-            add_root("project", proj_kbs)
-    add_root("user", user_config_dir() / PUBLIC_KNOWLEDGE_DIR_NAME)
-    for builtin_root in builtin_roots:
-        add_root("builtin", builtin_root)
-    return ordered
+    return list(
+        discover_tiered_asset_roots(
+            PUBLIC_KNOWLEDGE_DIR_NAME,
+            working_directory=working_directory,
+        )
+    )
 
 
 def _is_nested_package_subdir(directory: Path) -> bool:
@@ -1034,6 +1068,7 @@ def snapshot_session_knowledge(
     write_private_text(
         manifest_path,
         json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
+        dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
     )
     with suppress(OSError):
         manifest_path.chmod(0o644)

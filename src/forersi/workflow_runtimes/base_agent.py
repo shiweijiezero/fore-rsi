@@ -465,6 +465,8 @@ class BaseAgent:
 
     def mounted_skills(self) -> tuple["SnapshottedSkill", ...]:
         """Return session skills mounted onto this member (empty when `mounts_session_skills` is `False`)."""
+        from forersi.workflow_runtimes.knowledge.skills import match_snapshotted_skills
+
         if not self.mounts_session_skills:
             return ()
         all_skills = self.base_workflow.session_skills
@@ -475,22 +477,7 @@ class BaseAgent:
             if hasattr(self, "agent_runtime")
             else self._allocated_skill_names
         )
-        if not requested:
-            return all_skills
-        by_slug = {skill.slug: skill for skill in all_skills}
-        by_name: dict[str, list[SnapshottedSkill]] = {}
-        for skill in all_skills:
-            if skill.name:
-                by_name.setdefault(skill.name, []).append(skill)
-        matched_slugs: set[str] = set()
-        for token in requested:
-            if token in by_slug:
-                matched_slugs.add(token)
-                continue
-            name_matches = by_name.get(token, ())
-            if len(name_matches) == 1:
-                matched_slugs.add(name_matches[0].slug)
-        return tuple(skill for skill in all_skills if skill.slug in matched_slugs)
+        return match_snapshotted_skills(all_skills, requested)
 
     def mounted_skill_directories(self) -> tuple[Path, ...]:
         """Return physical `<session>/runtime/skills/skills/<slug>` directories mounted onto this member."""
@@ -3179,6 +3166,15 @@ class BaseAgent:
     def sync_accessible_directories(self) -> None:
         """Refresh `self.agent_runtime` accessible directory roots when target workspaces change."""
         self.agent_runtime.set_extra_directories(self.extra_accessible_directories())
+
+    def sync_mounted_skills(self) -> bool:
+        """Refresh `self.agent_runtime.skill_directories` and notify `refresh_agent_config()` on drift."""
+        new_dirs = self.mounted_skill_directories()
+        if self.agent_runtime.skill_directories == new_dirs:
+            return False
+        self.agent_runtime.skill_directories = new_dirs
+        self.agent_runtime.refresh_agent_config()
+        return True
 
     def update_system_prompt(self, system_prompt: str) -> None:
         """Freeze `system_prompt` permanently at conversation birth without diff-patching resumed runs.

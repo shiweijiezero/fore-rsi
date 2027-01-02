@@ -48,7 +48,7 @@ description: 采集同负载下的 PyTorch 执行轨迹，核对 GPU 算子耗�
 
 ## 从命令行或 Python SDK 挂载
 
-在命令行传入 `--skill`（或在 Python 工作流中声明 `BaseWorkflow.skills`），可按叶子技能短名、带分类的相对路径、本地目录路径或父级分类文件夹挂载。你也可以在任务书的角色分配中点名填写 `local/skills/` 或 `skills/` 下的可发现技能，由 Coordinator 在启动时自动快照：
+在命令行传入 `--skill`（或在 Python 工作流中声明 `BaseWorkflow.skills`），可按叶子技能短名、带分类的相对路径、本地目录路径或父级分类文件夹挂载。你也可以在任务书的角色分配中点名填写 `local/skills/`、`skills/`、`~/.config/forersi/skills/` 或随包内置目录中的可发现技能，由 Coordinator 在启动时自动快照：
 
 ```bash
 forersi --session sglang-opt --task tasks/inference/sglang-throughput_zh.md --skill torch-profiler
@@ -65,7 +65,7 @@ ForeRSI 在 `skills/inference/` 下内置了五个零第三方依赖的跨平台
 | 技能路径 | 用途 | 随附脚本与参考表 |
 | --- | --- | --- |
 | `inference/cache-compile-and-warm-load` | 按宿主机隔离挂载持久编译与 JIT 缓存、校验 `safetensors` 分片完整性、预热可回收主机内存 PageCache 并管理 GPU IPC 权重守护进程。 | `scripts/warm_weights.py` |
-| `inference/profile-stage-bottlenecks` | 跨 CUDA、ROCm、沐曦 MACA 与昇腾 NPU 采集并解析 Prefill/Decode 分阶段轨迹，输出融合与重叠三表分诊，扫描运行源码环境变量门控并计算 GEMM Roofline 下界。 | `scripts/stage_trace_inventory.py`、`scripts/analyze_llm_torch_profile.py`、`scripts/scan_env_gates.py`、`scripts/diff_inventory.py`、`references/` |
+| `inference/profile-stage-bottlenecks` | 跨 CUDA、ROCm、沐曦 MACA 与昇腾 NPU 采集并解析 Prefill/Decode 分阶段轨迹，输出融合与重叠三表分诊，扫描运行源码环境变量门控并计算 GEMM Roofline 下界。 | `scripts/stage_trace_inventory.py`、`scripts/trace_core.py`、`scripts/scan_env_gates.py`、`scripts/diff_inventory.py`、`references/bottleneck-routing.md` |
 | `inference/replay-layer-in-seconds` | 非侵入抓取 Rank 0 主模型与投机草稿层激活、非连续内存 stride 及实时稀疏路由分布，核对算子核正确性规则，在单张加速卡上 5 秒内回放校验候选算子。 | `scripts/layer_capture_replay.py` |
 | `inference/hot-reload-live-server` | 在常驻多卡 SGLang 及 vLLM/vLLM-Ascend 服务上 2 到 8 秒原地热替换 Python、Triton、TileLang 与预编译 C++ 算子，带进程状态守卫与原子回滚。 | `scripts/sglang_hot_hook.py`、`scripts/vllm_hot_extension.py`、`scripts/ast_hot_rebind.py` |
 | `inference/fast-screen-and-kl-verify` | 2 秒内完成无缓存与前缀缓存命中双态下的贪心、teacher-forced 概率及 `k3` KL 校验，通过随时有效置信序列提前淘汰劣化方案，并在独立 `tmux` 会话中承载远端抗断连评测。 | `scripts/fast_eval_gates.py` |

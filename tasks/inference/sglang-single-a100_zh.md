@@ -4,6 +4,18 @@
 
 在单张 NVIDIA A100 80GB GPU（`TP=1`）上优化 BF16 `Qwen/Qwen3.5-35B-A3B` 在 256K 上下文 AgentX 多轮编码负载下的流式推理性能。
 
+## 启动方式
+
+在本地 SGLang 代码仓目录内启动（或在对话窗指定目标代码路径）：
+
+```bash
+forersi --session sglang-single-a100 \
+  --workflow task-inference \
+  --task tasks/inference/sglang-single-a100_zh.md
+```
+
+离线环境提前安装 `agentx-harness==1.0.12` 并预置模型权重与数据集缓存；联网环境可由下方评测命令通过 `uv` 自动安装。
+
 ## 任务要求
 
 - 模型与引擎：`Qwen/Qwen3.5-35B-A3B`（保持原始 BF16 权重），基于 SGLang v0.5.23（`297e54fd105e974cdf401e5b4d20253a22c16f90`），单实例 `TP=1`，上下文窗口 262,144。
@@ -15,7 +27,7 @@
 
 ## Agent 团队
 
-4 个 Explorer、最多 4 个 Experimenter、1 个 Checker 与 1 个 Watchdog（`agy`，`gemini-4-neon` `high`）。
+4 个 Explorer、最多 4 个 Experimenter、1 个跨模型家族 Checker 与 1 个 Watchdog。
 
 ## 启动候选服务
 

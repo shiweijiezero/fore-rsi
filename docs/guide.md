@@ -23,7 +23,7 @@ Pick between the three primary task and evolution workflows based on what you ar
 | `task-inference` | Direct single-layer run for LLM or deep-learning serving on a fixed model, accelerator chip, and workload | Stage and Roofline profiling first (`target_profile.md` and per-seat `runtime/eval/workers/<seat>/`), persistent compiler cache under `<cache-dir>/workflows/task-inference/`, and auto-mounted `skills/inference/` tools |
 | `rsi-default` (default when omitted) | Standard or long unattended run where workflow rules may become a bottleneck, or evolving a reusable `--workflow` folder from `--reference` runs | Launches a pre-seeded inner `task-default` or `task-inference` session with zero outer cold-start LLM overhead, keeps outer supervision sleeping at 0 tokens while progress is healthy, and evolves workflow prompts and hooks live when recurring process bottlenecks appear |
 
-ForeRSI also ships `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-live`, `sidecar-knowledge-distill`, and `sidecar-knowledge-survey` for blind verification, pool repair, live trajectory synthesis, cross-session distillation, and primary-source domain surveys (while Layer-3 repository maintenance lives as the interactive `.agents/skills/forersi-maintain/SKILL.md` skill).
+Repository maintenance runs through the `.agents/skills/forersi-maintain/SKILL.md` skill. ForeRSI also ships `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-live`, `sidecar-knowledge-distill`, and `sidecar-knowledge-survey` for blind verification, pool repair, live trajectory synthesis, cross-session distillation, and primary-source domain surveys.
 
 Launch `task-inference` directly in a single layer when you want every token focused on your serving cluster:
 
@@ -48,14 +48,14 @@ ForeRSI tests candidate workflow edits on real inner runs and saves blind-verifi
 
 ## Write a task
 
-Omit `--task` when you want to describe your goal directly in the Coordinator chat pane. A 3-5 sentence prompt with the default `$80` session budget works out of the box: the Coordinator expands your objective into positive expectations, early `screen` checkpoints, and fairness boundaries in `operator_intent.md`.
+Omit `--task` when you want to describe your goal directly in the Coordinator chat pane. A 3-5 sentence prompt works out of the box (with no hard USD cap by default unless you pass `--budget`): the Coordinator expands your objective into positive expectations, early `screen` checkpoints, and fairness boundaries in `operator_intent.md`.
 
 For repeatable multi-hour runs, put four concrete facts in a Markdown file and pass `--task my-task.md`:
 
 1. Goal and fairness boundaries: State the baseline and target or stretch metrics alongside non-negotiable invariants and what they protect, such as BF16 precision, context length, read-only holdout labels, or generation quality parity.
 2. Evaluation command and metric priority: Provide reproducible commands writing outputs into `$ARTIFACTS_DIR`, define fast screening versus full evaluation tiers, and state which metric breaks ties across concurrencies or splits.
 3. Hardware and remote cluster access: List local CPU or GPU limits, or specify how local ForeRSI drives a remote cluster via `rsync` and passwordless `ssh` into a resident GPU container (SSH alias, container name, weight/cache paths, GPU IDs, and ports).
-4. Team concurrency and budgets: Assign role counts and models (typically 2-4 `Explorer` seats, 1 `Experimenter` per independent queue, 1 cross-family `Checker`, and 1 `Watchdog`), enable `--elastic-slots` on shared queues, and keep stop metrics separate from runtime or USD budgets (default `$80`).
+4. Team concurrency and budgets: Assign role counts and models (typically 2-4 `Explorer` seats, 1 `Experimenter` per independent queue, 1 cross-family `Checker`, and 1 `Watchdog`), enable `--elastic-slots` on shared queues, and keep stop metrics separate from optional runtime or USD budgets (no hard USD cap by default unless specified via `--budget` or your task file).
 
 During the run, `Experimenter` manages single or batched benchmarks inside per-seat `runtime/eval/workers/<seat>/` workspaces and submits objective `ExperimentResultRecord` entries via `submit_result`. Tasks with blind holdout sets isolate per-item raw logs outside `<session>` under `<output-dir>/.private_eval/<session>/`, visible only to `Experimenter`, `Checker`, and `Watchdog`.
 
@@ -146,15 +146,7 @@ Across all four CLI backends (`pi`, `codex`, `claude`, and `agy`), ForeRSI isola
 
 On `agy`, host `~/.agents` and `~/.gemini/config/{skills,plugins}` are blocked (zero-skill headless runs also pass `--disable-slash-commands`), while interactive checkouts on an existing repo still follow `agy`'s native repo-local `.agents/` discovery.
 
-ForeRSI resolves `--skill` targets in priority order across five locations (see [Optional Skills](../skills/README.md) for `SKILL.md` frontmatter and the five packaged inference tools):
-
-| Location | Git tracking | Typical use |
-| --- | --- | --- |
-| Explicit path (`./my-skill` or `/abs/path/to/skills`) | Caller-managed | Mount a local skill directory or expand a parent folder to all leaf `SKILL.md` directories inside it |
-| `local/skills/` | Ignored by `.gitignore` | Keep proprietary cluster runbooks, SSH endpoints, and private hardware profilers inside a checkout without committing them |
-| `skills/` (project checkout) | Caller-managed | Share team skills inside your own project repository |
-| `~/.config/forersi/skills/` (`%APPDATA%\forersi\skills` on Windows) | Outside repo | Share personal or team private skills across projects on the same machine |
-| Packaged `skills/` | Bundled with ForeRSI | ForeRSI's packaged `skills/inference/` acceleration skills |
+ForeRSI resolves `--skill` targets in five-tier priority order: explicit paths, Git-ignored `local/skills/`, project `skills/`, user config (`~/.config/forersi/skills/` or `%APPDATA%\forersi\skills`), and packaged `skills/`. See [Optional Skills](../skills/README.md#public-and-private-skill-directories) for the full lookup order, `SKILL.md` layout, and packaged inference tools.
 
 Mount multiple skills by name (from `local/skills/` or `~/.config/forersi/skills/`) or folder path at launch, or add a new skill onto an existing session during `forersi resume`:
 
@@ -208,15 +200,7 @@ Roles read full `<topic>/<slug>.md` or `<topic>/<slug>/<slug>.md` articles and c
 
 Every card, probe, skill, paper, vendor library, and prior record is treated as a falsifiable hypothesis: roles verify setup premises, test ideas with a `< 15 s` local probe on current code, re-probe dead ends when preconditions shift, and cite counter-evidence so `knowledge-1` updates or deletes disproved cards in place.
 
-ForeRSI searches five locations in priority order when resolving `--knowledge` targets (see [Knowledge Packages](../knowledge/README.md) for the single-file and folder-bundle `index.md` layout):
-
-| Location | Git tracking | Typical use |
-| --- | --- | --- |
-| Explicit path (`./my-kb` or `/abs/path/to/kb`) | Caller-managed | Mount a local knowledge package directory directly |
-| `local/knowledge/` | Ignored by `.gitignore` | Store private packages (overrides same-named public packages when `index.md` is present), or drop private companion overlays under `<pkg>/<cat>/<slug>/` onto public cards without forking `<slug>.md` |
-| `knowledge/` (project checkout) | Caller-managed | Share team knowledge packages inside your own project repository |
-| `~/.config/forersi/knowledge/` (`%APPDATA%\forersi\knowledge` on Windows) | Outside repo | Reuse personal or team private knowledge packages across projects on one machine |
-| Packaged `knowledge/` | Bundled with ForeRSI | Built-in `general`, `inference`, `quantum`, and `workflows` domain packages |
+ForeRSI resolves `--knowledge` targets in five-tier priority order: explicit paths, Git-ignored `local/knowledge/` (supporting full overrides and private companion overlays), project `knowledge/`, user config (`~/.config/forersi/knowledge/` or `%APPDATA%\forersi\knowledge`), and packaged `knowledge/`. See [Knowledge Packages](../knowledge/README.md#public-and-private-locations) for the full lookup order, single-file and folder-bundle Markdown card layout, and overlay rules.
 
 Mount whole packages or `<pkg>/<category>` subtopic slices at launch, or append new ones onto a saved session during `forersi resume`:
 
@@ -296,7 +280,7 @@ To connect `pi` to a self-hosted OpenAI-compatible gateway (such as an internal 
 
 By default, `agy` uses `gemini-4-neon` at `high` reasoning effort, while `codex`, `claude`, and `pi` use their native CLI default models at `medium` effort. All four backends auto-compact conversation history at 512,000 tokens (or near physical capacity on smaller-window models).
 
-After the first compaction, the active seat stays in the same window to preserve warm KV-cache hits. Only after two compactions when context rebounds to 55% does it rotate at a clean boundary onto a `-2` or `-3` successor seat with a lossless Turn-1 briefing. You can adjust the compaction threshold in your task file or by messaging the Coordinator.
+Active seats stay in the same window across initial compactions to preserve warm KV-cache hits. `Explorer` rotates cleanly onto a `-2` or `-3` successor seat when entering `REFLECT` after 3 compactions, while other stateful roles rotate at a clean boundary once 4 compactions rebound to 55% context usage (forced at 5 compactions). You can adjust the compaction threshold in your task file or by messaging the Coordinator.
 
 If your session uses self-hosted or unlisted models alongside a USD cost budget, add per-1M-token USD rates in `~/.config/forersi/pricing.toml`:
 
@@ -396,16 +380,16 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 
 | Control or alert button | Action |
 | --- | --- |
-| `[|| Pause]` / `[▶ Resume]` | Pause new agent turns at a clean checkpoint while keeping healthy background experiments alive so they continue directly on resume |
+| `[⏸ Pause]` / `[▶ Resume]` | Pause new agent turns at a clean checkpoint while keeping healthy background experiments alive so they continue directly on resume |
 | `[■ Terminate]` | Stop all active and background experiment processes, finalize the session, and write the closing report |
 | `[detach]` | Close the terminal viewer while keeping the workflow running in the background |
 | `[+2h & Resume]`, `[+$80 & Resume]`, `[+500M & Resume]` | Extend a reached runtime, USD, or token budget cap and resume in one click |
 | `[Sign in / Switch]` | Re-authenticate or switch to another saved account when sign-in expires or hits a cap |
 | `[Details]` (or click alert text) | Open the full untruncated pause or fault diagnostic modal with log context, member jump, and clipboard copy |
 
-Pausing via `[|| Pause]` (or on a budget or quota limit) halts new LLM turns without running `runtime/eval/workers/<seat>/cleanup.sh` against healthy background benchmarks; on resume, `Experimenter` inspects live PIDs and `artifacts/` directly. Running `forersi stop`, `forersi delete`, double `Ctrl+C`, or `[■ Terminate]` stops local and remote experiment processes immediately so accelerators never leak.
+Pausing via `[⏸ Pause]` (or on a budget or quota limit) halts new LLM turns without running `runtime/eval/workers/<seat>/cleanup.sh` against healthy background benchmarks; on resume, `Experimenter` inspects live PIDs and `artifacts/` directly. Running `forersi stop`, `forersi delete`, double `Ctrl+C`, or `[■ Terminate]` stops local and remote experiment processes immediately so accelerators never leak.
 
-When a session pauses on its active runtime, USD (default `$80`), or token cap, reopen `forersi --session nightly-run` and click a `+Resume` button in the top bar (or press `b` to edit limits). You can also pass `--budget`, `--timeout`, `--drain-on-budget` (opt-in graceful drain of active turns on budget cap, off by default), or operator-only `--pause-after-cost` to `forersi resume`, or ask the Coordinator in chat.
+When a session pauses on a configured active runtime, USD (no hard USD cap by default unless set via `--budget`), or token cap, reopen `forersi --session nightly-run` and click a `+Resume` button in the top bar (or press `b` to edit limits). You can also pass `--budget`, `--timeout`, `--drain-on-budget` (opt-in graceful drain of active turns on budget cap, off by default), or operator-only `--pause-after-cost` to `forersi resume`, or ask the Coordinator in chat.
 
 When a backend hits a quota cap or expired OAuth grant, ForeRSI shifts only the affected seat onto the next healthy profile in the pool before trying fallback models. If no healthy profile or fallback remains, the session pauses in place while keeping member names, conversation history, and active leases intact so resuming continues in the same slots.
 
@@ -445,12 +429,13 @@ You do not need to wait for a round to finish before changing course. Message th
 
 ### Built-in oversight and knowledge sidecars
 
-Enabled companion sidecars (`sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge-live`) mount under `<session>/subworkflows/<sidecar>/` at zero tokens as soon as the task is published. Each keeps its own runtime state, transcripts, and workspaces inside that folder, while `sidecar-knowledge-live` publishes curated Markdown cards to `<session>/knowledge/`:
+Enabled companion sidecars (`sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge-live`) mount under `<session>/subworkflows/<sidecar>/` at zero tokens as soon as the task is published. Each keeps its own runtime state, transcripts, and workspaces inside that folder, while `sidecar-knowledge-live` maintains curated Markdown cards directly in `<session>/knowledge/`:
 
 - Watchdog circuit breaker: Sleeps at zero idle tokens during healthy runs. Routine wakeups inspect diffs, exit codes, queue backlogs, idle-hardware spinning, and expected versus measured trajectories, keeping healthy turns quiet (`normal`) while steering drifted turns with objective facts and repairing invalid pool records.
-- Watchdog periodic reflection: Runs every 5 patrol cycles to evaluate primary bottlenecks, gain magnitude, iteration speed, token/USD efficiency, tree diversity, and supervision spend share.
-- Live knowledge curation: `sidecar-knowledge-live` runs an opening pass after `#0` settles and then wakes on new progress or direct messages. `knowledge-1` edits `<session>/knowledge/` directly, checks symlink/link safety and the 25 KB card cap, rebuilds recursive `index.md` files atomically, and syncs FTS5 search, while `Watchdog` spot-checks cards asynchronously against primary evidence.
-- Non-blocking blind-spot scouting: Runs one bounded scout during the opening pass after `#0`, `target_profile.md`, and `reference_landmarks.json` settle, and scouts again on direct teammate, `Watchdog`, or `Coordinator` requests or calm periodic digests (routing outer `rsi-default` requests into `<inner_session>/knowledge/` and flagging unbenchmarked priors in Sections 5 and 6).
+- Watchdog periodic reflection: Runs every `watchdog_reflection_interval` cycles (default 5, 0 to disable; adjustable live and synced across `rsi-default` inner runs) to evaluate primary bottlenecks, gain magnitude, iteration speed, token/USD efficiency, tree diversity, and supervision spend share.
+- Adaptive `WORK` self-check: Delivers at most one neutral, non-preemptive check-in per continuous Explorer `WORK` stretch once elapsed work reaches `work_checkin_interval_seconds` (default `1800` seconds initial prior, smoothly adapting to the session's empirical trimmed mean `WORK` duration as nodes settle; set to `0` to disable), protecting steady training or deep builds while prompting stop-loss on spinning local search.
+- Live knowledge curation: `sidecar-knowledge-live` runs an opening pass after `#0` settles and then wakes only on direct teammate, `Watchdog`, or `Coordinator` messages or every `N=5` newly settled positive (`mature`/`reference`) nodes (zero wall-clock polling). `knowledge-1` edits `<session>/knowledge/` directly (opening cards with a `TL;DR` and skipping empty sections cleanly), checks symlink/link safety and the 25 KB card cap, rebuilds recursive `index.md` files atomically via `submit_knowledge_turn`, and syncs FTS5 search, while `Watchdog` spot-checks published cards asynchronously against primary evidence.
+- Non-blocking blind-spot scouting: Runs one bounded scout once `#0`, `target_profile.md`, and `reference_landmarks.json` settle, and scouts again on direct teammate, `Watchdog`, or `Coordinator` requests or positive settlement milestones (sharing `runtime/research/manifest.jsonl` with `Explorer` to avoid duplicate fetches; routing outer `rsi-default` requests into `<inner_session>/knowledge/`).
 - Standalone sidecar runs: Run `sidecar-watchdog --reference` externally to inspect any session, distill completed sessions with `sidecar-knowledge-distill`, or survey upstream repositories and papers with `sidecar-knowledge-survey`.
 
 <details>

@@ -107,7 +107,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--task PATH` / `NAME` | 无 | 启动 / 预检 | Markdown 任务文件路径或内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`） |
 | `--reference SESSION [...]` | 无 | 启动 / 预检 | 以只读方式挂载一个或多个历史会话名或目录，支持空格、逗号或重复传参（详见[用户指南](guide_zh.md#延续历史会话与跨机迁移)） |
 | `--attach-inner SESSION` | 无 | 启动（`rsi-default`） | 让新开的外层 `rsi-default` 直接接管并监督一个已跑到一半的底层任务会话（会话名或目录），无需从头重跑底层实验；若旧外层已停机则自动安全交接归属 |
-| `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、短名或分类相对路径按五级优先级挂载一个或多个可选 Agent Skill（依次检索 `local/skills/`、项目 `skills/`、`<user_config_dir>/skills/` 与随包内置 `skills/`；仅在 `--task` 任务书里提名字不会加载技能）；支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在全部四个 CLI 后端上隔离宿主机无关个人技能，且不挂载至独立审查 `Checker` 与 `check` 只读走查 |
+| `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、短名或分类相对路径按五级优先级挂载一个或多个可选 Agent Skill（依次检索 `local/skills/`、项目 `skills/`、`<user_config_dir>/skills/` 与随包内置 `skills/`），也可在 `--task` 任务书的角色分工中点名可发现技能，由 Coordinator 自动快照。支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在全部四个 CLI 后端上隔离宿主机无关个人技能，且不挂载至独立审查 `Checker` 与 `check` 只读走查 |
 | `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、包名或 `<pkg>/<category>` 子专题切片按五级优先级挂载只读知识包（依次检索 `local/knowledge/`、项目 `knowledge/`、`<user_config_dir>/knowledge/` 与随包内置 `knowledge/`）。校验双形态纯 Markdown 递归 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立审查 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
 | `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）按显式优先顺序限定当前会话启用的 OAuth 账号子集，或独立绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定，`<harness>:all` 启用全部已保存账号），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
 | `--account-pool SPEC [...]` | 已保存默认池或全部账号 | 启动 / 恢复 | 从 `<user_state_dir>/account_profiles/<harness>/pools.json` 选择一个或多个命名有序账号池（`[<harness>:]<pool_name>[,...]` 或 `<harness>:all`）；重复传参按顺序合并消耗 |
@@ -118,6 +118,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大重试次数（至少为 `1`） |
 | `--elastic-slots` / `--no-elastic-slots` | `False` | 启动 / 恢复 | 开启或关闭弹性并发槽位（开启时允许角色在前序成员等待下游实验或审查时按需扩展至最高 2 倍并发槽位） |
 | `--drain-on-budget` | `False` | 启动 / 恢复 | 触达时长、Token 或美元预算上限时，等待当前在途工作回合自然收尾后再暂停，而非立即中断 |
+| `--auto-resume-on-quota-reset` / `--no-auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 默认关闭（需主动开启）：在服务商滚动额度重置到期后自动从断点续跑，并在宿主进程意外终止时自动拉起；对已开启自动续跑的会话执行 `resume` 时传入 `--no-auto-resume-on-quota-reset` 可将其关闭 |
 
 每条 `--account-profile` 或 `--account-pool` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/account_profiles.json`，不改写宿主机全局 `active.json`。命名有序账号池（`--account-pool agy:primary --account-pool agy:backup`）、显式账号顺序列表（`codex:default,acct-99a1b2c3`）、单席位固定绑定（`<seat>=<profile>` 与全局账号池完全正交，不会清空 `--account-pool`，其余席位继续按池顺序调度）、`<seat>=all` 解除单席位绑定以及 `agy:all` 显式启用全部已保存账号（不回退到 `default_pool`）可自由组合：
 

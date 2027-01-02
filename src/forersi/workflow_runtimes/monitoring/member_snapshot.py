@@ -404,15 +404,16 @@ def build_saved_member_state_entry(
     )
     saved_skills: list[str] = []
     if mounts_skills and workflow.session_skills:
-        requested = (
-            set(generic_role_cfg.skills)
+        from forersi.workflow_runtimes.knowledge.skills import match_snapshotted_skills
+
+        requested_skills = (
+            generic_role_cfg.skills
             if (generic_role_cfg is not None and generic_role_cfg.skills)
-            else set()
+            else ()
         )
         saved_skills = [
             skill.slug
-            for skill in workflow.session_skills
-            if not requested or skill.slug in requested or skill.name in requested
+            for skill in match_snapshotted_skills(workflow.session_skills, requested_skills)
         ]
     mounts_kbs = (
         role_cls.mounts_session_knowledge if role_cls is not None else (role_name != "Checker")

@@ -6,14 +6,21 @@ Evolve ForeRSI's built-in `task-inference` workflow (`src/forersi/workflows/task
 
 ## Launch
 
-```bash
+Attach to a live inner inference session to co-evolve the workflow alongside it, or point `--reference` at a completed session for offline diagnosis:
+
+```text
 forersi --session rsi-inference \
   --workflow rsi-default \
-  --reference sglang-round1 \
+  --attach-inner <existing-session> \
+  --task tasks/rsi-default/rsi-inference.md
+
+forersi --session rsi-inference \
+  --workflow rsi-default \
+  --reference <prior-session> \
   --task tasks/rsi-default/rsi-inference.md
 ```
 
-To co-evolve alongside a live inference session, add the inner session launch command in this file or in chat.
+Replace `<existing-session>` or `<prior-session>` with a real local session name or directory path. To let `rsi-default` launch a fresh inner run automatically, omit both flags and provide the inner task command in this file or in chat.
 
 ## Task requirements
 
@@ -25,7 +32,7 @@ To co-evolve alongside a live inference session, add the inner session launch co
 
 ## Agent team
 
-1 Supervisor (`medium`) and 1 cross-family Checker (`medium`).
+1 Supervisor (`high`), 1 cross-family Checker (`high`), and 1 Watchdog (`high`).
 
 ## Validation
 

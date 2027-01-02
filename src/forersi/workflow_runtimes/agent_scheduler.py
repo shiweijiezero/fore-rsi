@@ -1021,13 +1021,19 @@ class AgentScheduler:
                     dict.fromkeys(s.strip() for s in allocation.skills if s and s.strip())
                 )
                 if clean_skills:
-                    if not self.available_session_skill_names:
+                    available_skills_lower = {
+                        item.lower() for item in self.available_session_skill_names
+                    }
+                    if not available_skills_lower:
                         raise ValueError(
                             f"Role {name!r} allocation requested skills {list(clean_skills)}, "
                             "but no session skills are mounted (pass --skill or leave skills empty)."
                         )
                     unknown_skills = [
-                        s for s in clean_skills if s not in self.available_session_skill_names
+                        s
+                        for s in clean_skills
+                        if s not in self.available_session_skill_names
+                        and s.lower() not in available_skills_lower
                     ]
                     if unknown_skills:
                         raise ValueError(

@@ -14,6 +14,7 @@ Launch a direct multi-GPU inference optimization run:
 ```bash
 forersi --session sglang-throughput \
   --workflow task-inference \
+  --harness codex \
   --model gpt-5.4 \
   --task tasks/inference/sglang-throughput.md
 ```
