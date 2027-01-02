@@ -267,11 +267,11 @@ class LeadCheckerPoolWorkflow[
         )
 
     def has_pending_closeout_request(self) -> bool:
-        """Return `True` when a Lead/Checker closeout is persisted and awaiting `VERIFY_CLOSEOUT`."""
+        """Return `True` when a transitional closeout request is persisted and stop is not yet recorded."""
         return bool(self.checkpoint.pending_closeout_due and self.task.recorded_stop is None)
 
     def pending_closeout_candidate_id(self) -> str | None:
-        """Return the exploration item ID currently awaiting `VERIFY_CLOSEOUT`, if any."""
+        """Return the exploration item ID recorded on a transitional pending closeout, if any."""
         return self.checkpoint.pending_closeout_candidate_id
 
     def clear_pending_closeout_request(self) -> bool:
@@ -297,7 +297,7 @@ class LeadCheckerPoolWorkflow[
         return True
 
     def describe_pending_closeout_request(self) -> str:
-        """Return the persisted closeout evidence summary for `VERIFY_CLOSEOUT` after resume."""
+        """Return the persisted closeout evidence summary for transitional closeout settlement."""
         ev = (self.checkpoint.pending_closeout_evidence or "").strip()
         cond = (self.checkpoint.pending_closeout_stop_condition or "").strip()
         prefix = f"Stop condition `{cond}`: " if cond else "Open-ended closeout confirmation: "
@@ -330,25 +330,13 @@ class LeadCheckerPoolWorkflow[
         summary: str,
         followup_directions: Sequence[str] = (),
     ) -> dict[str, object]:
-        """Settle `VERIFY_CLOSEOUT` and wake the in-loop `await_coordinator_closeout_verdict` caller."""
+        """Settle a transitional closeout request and wake any waiting closeout caller."""
         stop_cond = self.checkpoint.pending_closeout_stop_condition
         prior_evidence = (self.checkpoint.pending_closeout_evidence or "").strip()
-        verified_cid = (
-            getattr(self.coordinator, "active_closeout_candidate_id", None)
-            if self.coordinator is not None
-            else None
-        )
-        preserve_newer_pending = (
-            not approved
-            and verified_cid is not None
-            and self.checkpoint.pending_closeout_candidate_id is not None
-            and self.checkpoint.pending_closeout_candidate_id != verified_cid
-        )
-        if not preserve_newer_pending:
-            self.checkpoint.pending_closeout_due = False
-            self.checkpoint.pending_closeout_candidate_id = None
-            self.checkpoint.pending_closeout_stop_condition = None
-            self.checkpoint.pending_closeout_evidence = None
+        self.checkpoint.pending_closeout_due = False
+        self.checkpoint.pending_closeout_candidate_id = None
+        self.checkpoint.pending_closeout_stop_condition = None
+        self.checkpoint.pending_closeout_evidence = None
         self._record_active_coordinator_event_ids()
         self.checkpoint.coordinator_settled_event_ids = list(self.coordinator_settled_event_ids)
         self.checkpoint.coordinator_decision_log = list(self.coordinator_decision_log)

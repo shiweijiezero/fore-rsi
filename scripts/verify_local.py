@@ -340,7 +340,7 @@ def run_full_local_verification(
         finally:
             prune_empty_local_tmp_root(tmp_parent, resolved_root)
 
-    stray = list_stray_build_artifacts(resolved_root)
+    stray = find_stray_build_artifacts(resolved_root)
     if stray:
         sys.stderr.write(f"FAILED [clean-tree] leftover build artifacts: {stray}\n")
         return 1
@@ -1662,7 +1662,7 @@ def run_remote_verification(
 
     if return_code != 0:
         return return_code
-    stray = list_stray_build_artifacts(resolved_root)
+    stray = find_stray_build_artifacts(resolved_root)
     if stray:
         sys.stderr.write(f"FAILED [clean-tree] leftover local build artifacts: {stray}\n")
         return 1
@@ -2136,11 +2136,6 @@ def find_stray_build_artifacts(worktree_root: Path) -> list[str]:
     if src_dir.is_dir():
         stray.extend(f"src/{path.name}" for path in sorted(src_dir.glob("*.egg-info")))
     return stray
-
-
-def list_stray_build_artifacts(worktree_root: Path) -> list[str]:
-    """Return relative names of leftover temporary build/packaging directories."""
-    return find_stray_build_artifacts(worktree_root)
 
 
 def is_ci_environment() -> bool:

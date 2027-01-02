@@ -327,16 +327,6 @@ class BaseCoordinatorAgent(BaseAgent):
         )
         return {"arbitrated": True, "summary": cleaned_summary}
 
-    async def close(self, *, retire: bool = True) -> None:
-        """Cancel any pending operator rotation task before closing the Coordinator runtime."""
-        task = self._operator_rotation_task
-        self._operator_rotation_task = None
-        if task is not None and not task.done() and task is not asyncio.current_task():
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-        await super().close(retire=retire)
-
     def coordinator_rotation_notice(self) -> str | None:
         """Return a natural rotation heads-up when Coordinator reaches its compaction watermark."""
         if self.operator_rotation_requested or self.operator_rotation_in_flight:

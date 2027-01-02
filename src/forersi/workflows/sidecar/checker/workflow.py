@@ -893,10 +893,11 @@ class SidecarCheckerWorkflow(
         waiter: _CheckerSeatWaiter,
         *,
         available_capacity: int,
+        idle_families: Sequence[str] = (),
     ) -> bool:
-        """Enforce explicit priority + FIFO ordering inside `_pool_condition` without starving spare parallel slots."""
-        higher_count = 0
-        earlier_same_tier_count = 0
+        """Enforce explicit priority + FIFO ordering without head-of-line blocking across model families."""
+        higher_waiters: list[_CheckerSeatWaiter] = []
+        earlier_same_tier: list[_CheckerSeatWaiter] = []
         for other in self._seat_waiters:
             if other is waiter:
                 continue
@@ -906,13 +907,30 @@ class SidecarCheckerWorkflow(
             ):
                 return True
             if other.priority < waiter.priority:
-                higher_count += 1
+                higher_waiters.append(other)
             elif (
                 other.priority == waiter.priority
                 and other.seq < waiter.seq
                 and (other.author_family is None or other.author_family == waiter.author_family)
             ):
-                earlier_same_tier_count += 1
+                earlier_same_tier.append(other)
+
+        # If an idle seat matches `waiter`'s cross-family requirement while every higher-priority
+        # waiter is cross-family blocked from using that seat's family, let `waiter` proceed
+        # instead of head-of-line stalling an otherwise usable idle seat.
+        blocking_peers = (*higher_waiters, *earlier_same_tier)
+        if blocking_peers and idle_families and waiter.priority != CheckerSeatPriority.SPOT_CHECK:
+            for seat_family in idle_families:
+                if waiter.author_family is not None and seat_family == waiter.author_family:
+                    continue
+                if all(
+                    other.author_family is not None and other.author_family == seat_family
+                    for other in blocking_peers
+                ):
+                    return False
+
+        higher_count = len(higher_waiters)
+        earlier_same_tier_count = len(earlier_same_tier)
         if higher_count > 0 and available_capacity <= higher_count:
             return True
         return earlier_same_tier_count > 0 and available_capacity <= (
@@ -1030,17 +1048,18 @@ class SidecarCheckerWorkflow(
                     for stale_seat in stale_quota_seats:
                         self._busy_checkers.add(stale_seat)
             if stale_quota_seats:
-                for stale_seat in stale_quota_seats:
-                    try:
+                try:
+                    for stale_seat in stale_quota_seats:
                         await self.retire_faulted_checker_seat(
                             stale_seat,
                             allow_busy=True,
                             reason="Retiring idle QUOTA_EXHAUSTED Checker seat for healthy alternative quota",
                         )
-                    finally:
-                        async with self._pool_condition:
+                finally:
+                    async with self._pool_condition:
+                        for stale_seat in stale_quota_seats:
                             self._busy_checkers.discard(stale_seat)
-                            self._pool_condition.notify_all()
+                        self._pool_condition.notify_all()
                 continue
 
             spawn_reservation_added = False
@@ -1104,9 +1123,17 @@ class SidecarCheckerWorkflow(
                     )
                 )
                 available_capacity = len(idle) + max(0, remaining_spawn_slots)
+                idle_families = tuple(
+                    infer_model_family(
+                        canonical_harness_name(m.agent_runtime.agent_config.harness),
+                        m.agent_runtime.agent_config.model,
+                    )
+                    for m in idle
+                )
                 if self._should_yield_to_earlier_waiter(
                     waiter,
                     available_capacity=available_capacity,
+                    idle_families=idle_families,
                 ):
                     await self._pool_condition.wait()
                     continue

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -29,7 +30,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 from forersi.agent_runtimes.usage.transcript_heritage import materialize_transcript_text_view
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, exclusive_file_lock, write_private_text
 from forersi.workflow_runtimes.agent_scheduler import infer_model_family
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.coordinator_agent import (
@@ -126,9 +127,9 @@ _MAX_TIMEOUT_FILE_CLUES = 64
 _DERIVED_SUMMARY_BASENAMES: frozenset[str] = frozenset(
     {"record.md", "exploration_map.md", "report.md"}
 )
+_LINE_ANCHOR_SUFFIX_RE = re.compile(r"(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?(?::\d+)?)$", re.IGNORECASE)
 _VERDICT_APPEND_LOCK = threading.Lock()
 _SPOT_CHECK_APPEND_LOCK = threading.Lock()
-_WATCHDOG_WAKE_APPEND_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,6 +402,7 @@ class CheckerAgent(BaseAgent):
         self._refresh_runtime_tool_tuple()
         if not self.agent_runtime.dormant and not self.agent_runtime.is_entry_pane:
             self.pending_tool_refresh = True
+            self.agent_runtime.config_restart_pending = True
         self.agent_runtime.refresh_agent_config()
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
@@ -1034,17 +1036,20 @@ class CheckerAgent(BaseAgent):
             for spec in active_req.specs.values()
         )
         if has_non_zero_diff:
-            _, non_mcp_reads = await asyncio.to_thread(
-                _count_active_conversation_tool_calls,
-                self.agent_runtime.conversation_files(),
-            )
-            if non_mcp_reads <= 0:
-                raise ToolError(
-                    "Blind verification requires inspecting primary code, raw artifacts, or "
-                    "experiment logs firsthand before calling `submit_publication_check` "
-                    "(0 non-MCP tool reads observed in this review)."
+            conv_files = self.agent_runtime.conversation_files()
+            if conv_files:
+                total_calls, non_mcp_reads = await asyncio.to_thread(
+                    _count_active_conversation_tool_calls,
+                    conv_files,
                 )
+                if total_calls > 0 and non_mcp_reads <= 0:
+                    raise ToolError(
+                        "Blind verification requires inspecting primary code, raw artifacts, or "
+                        "experiment logs firsthand before calling `submit_publication_check` "
+                        "(0 non-submission inspection tool reads observed in this review)."
+                    )
 
+        private_eval_dir = resolve_existing_private_eval_directory(target_dir)
         normalized_verdicts: list[PublicationVerdict] = []
         for cid, spec in active_req.specs.items():
             verdict = by_id[cid]
@@ -1069,41 +1074,42 @@ class CheckerAgent(BaseAgent):
                     "and cannot promote to `mature`; settle as `reference` (reusable assets only), "
                     "`revise`, or `retire`."
                 )
-            if not (spec.is_zero_code_diff and not spec.is_baseline):
-                primary_inspected = [
-                    p.strip()
+            item = pool.get(cid)
+            if not (spec.is_zero_code_diff and not spec.is_baseline) and verdict.inspected_files:
+                cleaned_cited = [
+                    stripped
                     for p in verdict.inspected_files
-                    if p and p.strip() and not _is_derived_summary_path(p)
+                    if p and (stripped := _strip_inspected_line_anchor(p))
                 ]
+                primary_inspected = [p for p in cleaned_cited if not _is_derived_summary_path(p)]
                 if not primary_inspected:
                     raise ToolError(
-                        f"Candidate #{cid} requires at least one primary file path in "
-                        "`inspected_files` (workspace code, raw `artifacts/`, or experiment JSON "
-                        "logs — pure derived summaries like `record.md` or `exploration_map.md` "
-                        "do not count)."
+                        f"Candidate #{cid} `inspected_files` must include primary files "
+                        "(workspace code, raw `artifacts/`, or experiment JSON logs — pure "
+                        "derived summaries like `record.md` or `exploration_map.md` do not count)."
                     )
                 item_dir = pool.item_directory(cid)
-                item_for_paths = pool.get(cid)
                 search_roots = [
                     root_p
                     for root_p in (
                         spec.verification_workspace,
-                        Path(item_for_paths.code_workspace_path)
-                        if item_for_paths.code_workspace_path
-                        else None,
+                        Path(item.code_workspace_path) if item.code_workspace_path else None,
                         item_dir,
+                        item_dir / "artifacts",
                         target_dir,
+                        private_eval_dir,
                     )
                     if root_p is not None and root_p.is_dir()
                 ]
-                if not await asyncio.to_thread(
-                    _any_inspected_path_exists,
+                missing_paths = await asyncio.to_thread(
+                    _find_missing_inspected_paths,
                     primary_inspected,
                     search_roots,
-                ):
+                )
+                if missing_paths:
                     raise ToolError(
-                        f"Candidate #{cid} `inspected_files` must name at least one real file "
-                        f"present on disk (got {primary_inspected!r})."
+                        f"Candidate #{cid} `inspected_files` contains path(s) not found on disk: "
+                        f"{missing_paths!r}."
                     )
             if verdict.outcome in ("mature", "reference", "retire") and verdict.next_step not in (
                 "study",
@@ -1113,7 +1119,6 @@ class CheckerAgent(BaseAgent):
                     f"Candidate #{cid} has outcome={verdict.outcome!r}; route next_step to "
                     "'study' or 'reflect' (use outcome='revise' to keep working on it)."
                 )
-            item = pool.get(cid)
             if verdict.outcome == "revise" and verdict.next_step not in (
                 "work",
                 "reflect",
@@ -1235,9 +1240,17 @@ class CheckerAgent(BaseAgent):
         }
 
 
+def _strip_inspected_line_anchor(raw_path: str) -> str:
+    """Strip quotes and trailing `:line`, `:start-end`, or `#Lstart-Lend` suffixes from a cited path."""
+    cleaned = raw_path.strip().strip("`'\"")
+    if not cleaned:
+        return ""
+    return _LINE_ANCHOR_SUFFIX_RE.sub("", cleaned).strip()
+
+
 def _is_derived_summary_path(raw_path: str) -> bool:
     """Return `True` when `raw_path` refers only to a derived summary file rather than primary evidence."""
-    cleaned = raw_path.strip().strip("`'\"")
+    cleaned = _strip_inspected_line_anchor(raw_path)
     if not cleaned:
         return True
     name = Path(cleaned).name.lower()
@@ -1248,24 +1261,24 @@ def _is_derived_summary_path(raw_path: str) -> bool:
     return name.startswith("node-") and name.endswith("-prior.md")
 
 
-def _any_inspected_path_exists(
+def _find_missing_inspected_paths(
     raw_paths: Sequence[str],
     search_roots: Sequence[Path],
-) -> bool:
-    """Return `True` when at least one cited `inspected_files` path exists on disk."""
+) -> list[str]:
+    """Return cited `inspected_files` paths that do not exist under any allowed root on disk."""
+    missing: list[str] = []
     for raw in raw_paths:
-        cleaned = raw.strip().strip("`'\"")
+        cleaned = _strip_inspected_line_anchor(raw)
         if not cleaned:
             continue
         candidate = Path(cleaned).expanduser()
         if candidate.is_absolute():
-            if candidate.exists():
-                return True
+            if not candidate.exists():
+                missing.append(raw)
             continue
-        for root in search_roots:
-            if (root / candidate).exists():
-                return True
-    return False
+        if not any((root / candidate).exists() for root in search_roots):
+            missing.append(raw)
+    return missing
 
 
 def append_watchdog_wake_event(
@@ -1294,7 +1307,7 @@ def append_watchdog_wake_event(
     encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
     try:
         queue_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with _WATCHDOG_WAKE_APPEND_LOCK:
+        with exclusive_file_lock(queue_path.with_suffix(".lock")):
             fd = os.open(queue_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 os.write(fd, encoded)
@@ -1461,22 +1474,51 @@ def is_verified_zero_code_diff_candidate(
     return False
 
 
+def _is_internal_checker_submission_tool(name: str, args: object) -> bool:
+    """Return `True` when `(name, args)` is an internal ForeRSI submission tool rather than inspection."""
+    low = name.strip().lower()
+    if low == "call_mcp_tool":
+        payload = args
+        if isinstance(payload, str):
+            with suppress(ValueError):
+                payload = json.loads(payload)
+        if isinstance(payload, dict):
+            tool_name = (
+                str(
+                    payload.get("ToolName") or payload.get("tool_name") or payload.get("name") or ""
+                )
+                .strip()
+                .lower()
+            )
+            server_name = (
+                str(payload.get("ServerName") or payload.get("server_name") or "").strip().lower()
+            )
+            if (
+                tool_name.startswith("submit_")
+                or "submit_publication_check" in tool_name
+                or "submit_spot_check" in tool_name
+                or server_name == "forersi"
+            ):
+                return True
+        return False
+    return (
+        low.startswith(("submit_", "mcp__forersi__", "mcp_frsi_", "forersi"))
+        or "submit_publication_check" in low
+        or "submit_spot_check" in low
+    )
+
+
 def _count_active_conversation_tool_calls(
     transcript_paths: Sequence[Path],
 ) -> tuple[int, int]:
-    """Count `(total_tool_calls, non_mcp_tool_calls)` strictly within the active review's transcript files."""
+    """Count `(total_tool_calls, inspection_tool_calls)` strictly within the active review's transcripts."""
     total = 0
-    non_mcp = 0
-    for name, _ in iter_transcript_tool_calls(transcript_paths):
+    inspection_reads = 0
+    for name, args in iter_transcript_tool_calls(transcript_paths):
         total += 1
-        low = name.strip().lower()
-        if (
-            not low.startswith("mcp__")
-            and "submit_publication_check" not in low
-            and "submit_spot_check" not in low
-        ):
-            non_mcp += 1
-    return total, non_mcp
+        if not _is_internal_checker_submission_tool(name, args):
+            inspection_reads += 1
+    return total, inspection_reads
 
 
 def _collect_parent_and_baseline_coordinates(

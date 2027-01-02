@@ -701,6 +701,8 @@ class AttachedCheckerSidecar:
                 if item.status != "exploring" or eid in self._active_review_ids:
                     continue
                 author_agent = self._resolve_active_explorer_for_node(eid)
+                if getattr(self.parent, "explorers", None) is not None and author_agent is None:
+                    continue
                 if author_agent is not None and (
                     author_agent.state in _NON_EXPLORING_AGENT_STATES
                     or bool(getattr(author_agent.agent_runtime, "auth_required", False))
