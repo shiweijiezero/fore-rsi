@@ -1727,11 +1727,6 @@ _TASK_CHARTER_INTENT_SOURCE_PREFIXES: tuple[str, ...] = (
     "Coordinator expanded task charter (revision #",
     "Task revision #",
 )
-_SINGLE_SLOT_INTENT_SOURCES: frozenset[str] = frozenset(
-    {
-        "Coordinator closeout follow-up",
-    }
-)
 
 
 def is_task_charter_intent_source(source_title: str) -> bool:
@@ -1803,7 +1798,6 @@ def record_operator_intent(
         new_block = f"## [{stamp}] {clean_source}\n\n{joined_sections}"
 
         is_charter_revision = is_task_charter_intent_source(clean_source)
-        is_single_slot = clean_source in _SINGLE_SLOT_INTENT_SOURCES
         if not is_charter_revision and any(
             " ".join(prev_body.split()) == normalized_body for _, _, prev_body in existing_blocks
         ):
@@ -1824,11 +1818,6 @@ def record_operator_intent(
                 prior_req = _extract_block_user_request_text(prev_body)
                 if prior_req and prior_req in normalized_body:
                     continue
-            if is_single_slot and prev_source == clean_source:
-                if not replaced:
-                    kept_blocks.append(new_block)
-                    replaced = True
-                continue
             kept_blocks.append(full_block)
         if not replaced:
             kept_blocks.append(new_block)

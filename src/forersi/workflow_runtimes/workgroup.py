@@ -560,6 +560,8 @@ class Workgroup:
         if self.agents.get(agent.agent_name) is not agent or agent_id in self._closing_agents:
             return
         self._closing_agents.add(agent_id)
+        if self.agents.get(agent.agent_name) is agent:
+            self.agents.pop(agent.agent_name, None)
         if forget_saved_name:
             if self.saved_agent_names.get(agent.role_name) == agent.agent_name:
                 self.saved_agent_names.pop(agent.role_name, None)
@@ -616,21 +618,28 @@ class Workgroup:
             return []
         successor_by_role: dict[str, str] = {}
         successor_members: list[str] = []
+        reserved: set[str] = set()
         for agent in failed:
-            next_name = self.allocate_successor_member_name(agent.agent_name)
+            next_name = self.allocate_successor_member_name(
+                agent.agent_name,
+                historical_names=reserved,
+            )
+            reserved.add(next_name)
             if not external_slot_ownership:
                 successor_members.append(next_name)
             if self.saved_agent_names.get(agent.role_name) == agent.agent_name:
                 successor_by_role[agent.role_name] = next_name
-        results = await asyncio.gather(
-            *(self._discard_member_unlocked(agent, forget_saved_name=True) for agent in failed),
-            return_exceptions=True,
-        )
-        for next_name in successor_members:
-            if next_name not in self.saved_member_names:
-                self.saved_member_names.append(next_name)
-        for role_key, next_name in successor_by_role.items():
-            self.saved_agent_names.setdefault(role_key, next_name)
+        try:
+            results = await asyncio.gather(
+                *(self._discard_member_unlocked(agent, forget_saved_name=True) for agent in failed),
+                return_exceptions=True,
+            )
+        finally:
+            for next_name in successor_members:
+                if next_name not in self.saved_member_names:
+                    self.saved_member_names.append(next_name)
+            for role_key, next_name in successor_by_role.items():
+                self.saved_agent_names.setdefault(role_key, next_name)
         for result in results:
             if isinstance(result, BaseException):
                 raise result

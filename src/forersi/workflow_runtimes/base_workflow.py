@@ -1401,10 +1401,6 @@ class BaseWorkflow(ABC):
         parent = self._attached_parent()
         return parent is not None and parent.agent_scheduler.has_multiple_model_families()
 
-    def sync_delegate_subagent_tools(self) -> None:
-        """No-op after seat initialization so `delegate_subagent` stays KV-cache-stable mid-session."""
-        return
-
     def on_member_model_selection_changed(self) -> None:
         """Publish updated agent states after live `/model` selection changes without mutating prefixes."""
         self.publish_agent_states()
@@ -2272,6 +2268,9 @@ class BaseWorkflow(ABC):
                         # Defer mailbox ACK until the runtime actually delivers the steer and
                         # the turn settles cleanly, preventing loss if buffered steers crash.
                         return True
+            except asyncio.CancelledError:
+                self.mailbox.nack_messages(claim_token=claim_token, notify=False)
+                raise
             except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
                 logger.warning(
                     "Could not steer {} immediately; queued notice for next turn: {}",
@@ -3728,32 +3727,32 @@ class BaseWorkflow(ABC):
         runner.workflow.enclosing_parent_workflow = self
         if configure_workflow is not None:
             configure_workflow(runner.workflow)
+        await _abort_if_parent_stopping()
         shared_exhaustion_ledger = None
         if (
             attached_parent := runner.workflow._attached_parent()
         ) is not None and attached_parent is not runner.workflow:
             shared_exhaustion_ledger = attached_parent.agent_scheduler.exhaustion_ledger
             runner.workflow.agent_scheduler.attach_exhaustion_ledger(shared_exhaustion_ledger)
-        await _abort_if_parent_stopping()
         runner.workflow.parent_usage_listener = self.refresh_from_subworkflow_usage
         runner.workflow.parent_auth_listener = self.set_harness_auth_required
-        if not self.storage_abandoned:
-            await asyncio.to_thread(
-                upsert_subworkflow_binding,
-                self.session_directory,
-                SubworkflowBinding(
-                    name=sub_name,
-                    workflow_name=workflow_cls.workflow_name,
-                    directory=sub_dir,
-                    node_id=clean_node_id,
-                    state=WorkflowState.RUNNING.value,
-                ),
-            )
 
         final_state = WorkflowState.FAILED
         summary = ""
-        self.active_subworkflows[sub_name] = runner.workflow
         try:
+            if not self.storage_abandoned:
+                await asyncio.to_thread(
+                    upsert_subworkflow_binding,
+                    self.session_directory,
+                    SubworkflowBinding(
+                        name=sub_name,
+                        workflow_name=workflow_cls.workflow_name,
+                        directory=sub_dir,
+                        node_id=clean_node_id,
+                        state=WorkflowState.RUNNING.value,
+                    ),
+                )
+            self.active_subworkflows[sub_name] = runner.workflow
             child_workspace_id = (
                 self.active_workspace_id if self.subworkflow_pane_prefix is None else ""
             )

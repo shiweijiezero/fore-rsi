@@ -53,7 +53,11 @@ from forersi.workflow_runtimes.agent_scheduler import (
     ModelSettings,
     infer_model_family,
 )
-from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.base_agent import (
+    AgentState,
+    BaseAgent,
+    _TurnWallClockTimeoutError,
+)
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
 from forersi.workflow_runtimes.coordinator_agent import (
     BaseCoordinatorAgent,
@@ -82,7 +86,6 @@ from forersi.workflow_runtimes.handoffs.briefing import (
 from forersi.workflow_runtimes.handoffs.roster import reconcile_checkpoint_seat_rosters
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentQuotaExhaustedError,
-    AgentStepSubmissionError,
     AgentTransientTurnError,
     AgentTurnError,
     is_closed_runtime_turn_race,
@@ -289,7 +292,7 @@ class LeadCheckerPoolWorkflow[
         summary: str,
     ) -> tuple[bool, str]:
         """Finalize blind-Checker closeout immediately (`Coordinator.VERIFY_CLOSEOUT` removed)."""
-        _ = candidate_id
+        _ = candidate_id, summary
         if self.task.recorded_stop is None:
             rev = self.task.current_task
             self.task.record_stop(
@@ -299,12 +302,6 @@ class LeadCheckerPoolWorkflow[
                     revision_number=rev.revision_number if rev is not None else 1,
                     evidence=evidence,
                 )
-            )
-        if self.coordinator is not None:
-            self.coordinator.deliver_inbox_message(
-                f"Session reached blind-Checker closeout and stopped: {summary or evidence}",
-                sender="blind-checker",
-                coalesce_key="final_closeout_summary",
             )
         self.save_checkpoint()
         self.publish_agent_states()
@@ -1375,7 +1372,10 @@ class LeadCheckerPoolWorkflow[
                         "Checker turn interrupted because session is stopping."
                     ) from None
                 self.save_checkpoint()
-                is_wall_timeout = "timed out" in str(transient_error).lower()
+                is_wall_timeout = (
+                    isinstance(transient_error.__cause__, _TurnWallClockTimeoutError)
+                    or "wall-clock timeout" in str(transient_error).lower()
+                )
                 if (
                     explicit_checker is None
                     and active_checker is not None
@@ -1522,7 +1522,6 @@ class LeadCheckerPoolWorkflow[
         reason: str,
     ) -> None:
         """Archive `checker` transcript and token spend onto `retired_records` and advance `checker_name`."""
-        _ = AgentStepSubmissionError
         prior_name = checker.agent_name
         workgroup = checker.workgroup
         if prior_name in workgroup.agents and not checker.state.is_terminal:
@@ -2391,6 +2390,7 @@ class LeadCheckerPoolWorkflow[
         reason: str,
         active_id_attr: str,
         on_demoted: Callable[[], Awaitable[object]] | None = None,
+        invalidate_node_labels: Mapping[str, Sequence[str]] | None = None,
     ) -> dict[str, object]:
         """Shared Watchdog pool invalidation, `mature` demotion, and role-quota repair for Lead+Checker workflows."""
         invalidated, demoted = await asyncio.to_thread(
@@ -2400,24 +2400,53 @@ class LeadCheckerPoolWorkflow[
             reason=reason,
             active_id_attr=active_id_attr,
         )
+        partially_invalidated: dict[str, list[str]] = {}
+        if invalidate_node_labels:
+
+            def _apply_label_invalidations() -> dict[str, list[str]]:
+                out: dict[str, list[str]] = {}
+                for raw_id, raw_labels in invalidate_node_labels.items():
+                    eid = raw_id.strip().lstrip("#")
+                    clean_labels = [str(lbl).strip() for lbl in raw_labels if str(lbl).strip()]
+                    if not eid or not clean_labels:
+                        continue
+                    with suppress(FileNotFoundError):
+                        affected = self.exploration_pool.invalidate_measurements(
+                            eid,
+                            f"Watchdog invalidated label(s) {', '.join(clean_labels)}: {reason}",
+                            conditions=clean_labels,
+                            retire=False,
+                            invalidated_by="watchdogs/watchdog",
+                        )
+                        if affected:
+                            out[eid] = affected
+                return out
+
+            partially_invalidated = await asyncio.to_thread(_apply_label_invalidations)
         updated_quotas = await self.apply_watchdog_role_quotas(
             role_quotas,
             required_role_names=(self.lead_role_cls.role_name, self.checker_role_cls.role_name),
         )
-        if invalidated or demoted or updated_quotas:
+        any_invalidated = bool(invalidated or partially_invalidated)
+        if any_invalidated or demoted or updated_quotas:
             await self.save_checkpoint_async()
-            if demoted and on_demoted is not None:
+            if (any_invalidated or demoted) and on_demoted is not None:
                 await on_demoted()
-            if demoted or updated_quotas:
+            if any_invalidated or demoted:
+                self.request_report_refresh()
+            if any_invalidated or demoted or updated_quotas:
                 self.notify_knowledge_curation_progress()
             if updated_quotas:
                 self.watchdog_wake.set()
             self.operator_interrupt.set()
-        return {
+        result: dict[str, object] = {
             "invalidated_node_ids": invalidated,
             "demoted_mature_node_ids": demoted,
             "updated_role_quotas": updated_quotas,
         }
+        if partially_invalidated:
+            result["partially_invalidated_node_labels"] = partially_invalidated
+        return result
 
     async def notify_task_revision_updated(
         self,

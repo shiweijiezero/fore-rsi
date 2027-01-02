@@ -1219,21 +1219,30 @@ async def delegate_subagent(
         isinstance(max_cost_usd, bool) or not math.isfinite(max_cost_usd) or max_cost_usd <= 0.0
     ):
         raise ToolError("max_cost_usd must be a positive finite USD amount.")
-    if caller.base_workflow.shutting_down or caller.agent_runtime.closed:
+    workflow = caller.base_workflow
+    budget_workflow = workflow.team_root_workflow()
+    if (
+        workflow.shutting_down
+        or budget_workflow.shutting_down
+        or caller.agent_runtime.closed
+        or bool(getattr(workflow, "_silent_operator_pause", False))
+        or bool(getattr(budget_workflow, "_silent_operator_pause", False))
+    ):
         raise ToolError(
             f"Cannot invoke delegate_subagent for {caller.get_full_name()}: "
-            "workflow or agent runtime is shutting down."
+            "session or agent runtime is stopping or pausing."
         )
-    task_store = caller.base_workflow._task_store()
-    if task_store is not None and task_store.should_stop:
+    local_task = workflow._task_store()
+    budget_task = budget_workflow._task_store()
+    attached_parent = workflow._attached_parent()
+    parent_task = attached_parent._task_store() if attached_parent is not None else None
+    if (
+        (local_task is not None and local_task.should_stop)
+        or (budget_task is not None and budget_task.should_stop)
+        or (parent_task is not None and parent_task.should_stop)
+    ):
         raise ToolError(
-            "Cannot invoke delegate_subagent because this session has reached its stop or budget limit."
-        )
-    attached_parent = caller.base_workflow._attached_parent()
-    parent_task_store = attached_parent._task_store() if attached_parent is not None else None
-    if parent_task_store is not None and parent_task_store.should_stop:
-        raise ToolError(
-            "Cannot invoke delegate_subagent because the parent session has reached its stop or budget limit."
+            "Session budget or stop condition reached; cannot launch `delegate_subagent`."
         )
 
     caller_cfg = caller.agent_runtime.agent_config
@@ -1261,19 +1270,17 @@ async def delegate_subagent(
         if effective_effort is None:
             effective_effort = caller_cfg.effort
 
-    if canonical in caller.agent_scheduler.exhausted_harnesses:
-        reason = caller.agent_scheduler.exhausted_harnesses[canonical]
-        raise ToolError(
-            f"Target subagent harness {canonical!r} is currently quota-exhausted: {reason}"
-        )
-    if caller.agent_scheduler.is_pair_exhausted(canonical, clean_model):
-        reason = (
-            caller.agent_scheduler.exhaustion_ledger.reason_for(canonical, clean_model)
-            or "quota exhausted"
-        )
-        raise ToolError(
-            f"Target subagent ({canonical}, {clean_model or 'default'}) is currently quota-exhausted: {reason}"
-        )
+    for sched in (caller.agent_scheduler, budget_workflow.agent_scheduler):
+        if canonical in sched.exhausted_harnesses:
+            reason = sched.exhausted_harnesses[canonical]
+            raise ToolError(
+                f"Target subagent harness {canonical!r} is currently quota-exhausted: {reason}"
+            )
+        if sched.is_pair_exhausted(canonical, clean_model):
+            reason = sched.exhaustion_ledger.reason_for(canonical, clean_model) or "quota exhausted"
+            raise ToolError(
+                f"Target subagent ({canonical}, {clean_model or 'default'}) is currently quota-exhausted: {reason}"
+            )
 
     allowed_roots = tuple(
         dict.fromkeys(
@@ -1324,31 +1331,6 @@ async def delegate_subagent(
     # Enforce session, coupled outer+inner, and per-harness budgets anchored on the root workflow
     # (so attached sidecars never bypass parent budgets or silent pause gates).
     # Strictly keep `--pause-after-cost` invisible: never surface operator pause USD thresholds.
-    workflow = caller.base_workflow
-    budget_workflow = workflow.team_root_workflow()
-    if (
-        workflow.shutting_down
-        or budget_workflow.shutting_down
-        or bool(getattr(workflow, "_silent_operator_pause", False))
-        or bool(getattr(budget_workflow, "_silent_operator_pause", False))
-    ):
-        raise ToolError("Session is stopping or pausing; cannot launch `delegate_subagent`.")
-    budget_task = getattr(budget_workflow, "task", None)
-    local_task = getattr(workflow, "task", None)
-    if (budget_task is not None and budget_task.should_stop) or (
-        local_task is not None and local_task.should_stop
-    ):
-        raise ToolError(
-            "Session budget or stop condition reached; cannot launch `delegate_subagent`."
-        )
-    if (
-        canonical in workflow.agent_scheduler.exhausted_harnesses
-        or canonical in budget_workflow.agent_scheduler.exhausted_harnesses
-    ):
-        raise ToolError(
-            f"Per-harness budget or quota reached on {canonical!r}; cannot launch `delegate_subagent`."
-        )
-
     from forersi.workflow_runtimes.monitoring.budget_pacing import (
         compute_exhausted_harness_budgets,
         read_operator_pause_state,
@@ -1361,15 +1343,35 @@ async def delegate_subagent(
         if budget_task is not None
         else (float(local_task.elapsed_seconds) if local_task is not None else None)
     )
-    eff = await asyncio.to_thread(
-        resolve_effective_session_budget_and_usage,
-        budget_session_root,
-        own_usage=budget_workflow.usage_ledger.cached_summary,
-        active_seconds=active_secs,
-    )
+
+    def _read_effective_budget_and_pause() -> tuple[Any, Any]:
+        eff_snap = resolve_effective_session_budget_and_usage(
+            budget_session_root,
+            own_usage=budget_workflow.usage_ledger.cached_summary,
+            active_seconds=active_secs,
+        )
+        pause_dirs: list[Path] = [budget_session_root]
+        if eff_snap.is_coupled:
+            for extra_dir in (
+                eff_snap.authoritative_session_directory,
+                eff_snap.outer_session_directory,
+            ):
+                if extra_dir is not None:
+                    resolved_extra = extra_dir.resolve()
+                    if resolved_extra not in pause_dirs:
+                        pause_dirs.append(resolved_extra)
+        matched_pause = None
+        for pause_dir in pause_dirs:
+            cand = read_operator_pause_state(pause_dir)
+            if cand is not None:
+                matched_pause = cand
+                if cand.triggered or eff_snap.combined_usage.total.cost_usd >= cand.target_cost_usd:
+                    break
+        return eff_snap, matched_pause
+
+    eff, pause_state = await asyncio.to_thread(_read_effective_budget_and_pause)
     budgets = eff.budgets
     combined = eff.combined_usage
-    pause_state = read_operator_pause_state(budget_session_root)
     if pause_state is not None and (
         pause_state.triggered or combined.total.cost_usd >= pause_state.target_cost_usd
     ):
@@ -1572,8 +1574,8 @@ def record_ephemeral_subagent_usage(
     if has_provider_cost:
         assert result.provider_cost_usd is not None
         cost_usd, is_priced = float(result.provider_cost_usd), True
-    elif result.accumulated_cost_usd is not None and result.is_priced:
-        cost_usd, is_priced = float(result.accumulated_cost_usd), True
+    elif result.accumulated_cost_usd is not None:
+        cost_usd, is_priced = float(result.accumulated_cost_usd), bool(result.is_priced)
     else:
         overrides = load_pricing_overrides()
         cost_usd, is_priced = estimate_call_cost(

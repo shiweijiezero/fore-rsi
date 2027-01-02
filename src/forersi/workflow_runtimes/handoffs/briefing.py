@@ -297,6 +297,11 @@ async def retire_agent_onto_successor_seat(
     )
     successor_full = f"{wg.workgroup_name}/{successor_name}"
     await wg.discard_member(agent, forget_saved_name=True)
+    if (
+        not workflow.owns_workgroup_member_names_externally(wg.workgroup_name)
+        and successor_name not in wg.saved_member_names
+    ):
+        wg.saved_member_names.append(successor_name)
     if pending_acct_switch:
         resolved_model = agent.agent_runtime.model_selection()[0] or agent_cfg.model
         await asyncio.to_thread(
@@ -307,11 +312,6 @@ async def retire_agent_onto_successor_seat(
             successor_name,
             default_model=resolved_model,
         )
-    if (
-        not workflow.owns_workgroup_member_names_externally(wg.workgroup_name)
-        and successor_name not in wg.saved_member_names
-    ):
-        wg.saved_member_names.append(successor_name)
 
     if is_non_blind:
         from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage

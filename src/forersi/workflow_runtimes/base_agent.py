@@ -246,8 +246,11 @@ class BaseAgent:
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
     MAX_CREDENTIAL_FAILOVER_RETRIES: ClassVar[int] = 6
     MAX_SUBMISSION_LOOP_ITERATIONS: ClassVar[int] = 32
+    MAX_TOTAL_SUBMISSION_ATTEMPTS: ClassVar[int] = 12
     MAX_INBOX_MESSAGES: ClassVar[int] = 16
     MAX_DRAINED_INBOX_BYTES: ClassVar[int] = 8192
+    PREEMPT_SUBAGENT_CANCEL_TIMEOUT_SECONDS: ClassVar[float] = 5.0
+    PREEMPT_RUNTIME_TIMEOUT_SECONDS: ClassVar[float] = 15.0
 
     def __init__(
         self,
@@ -789,31 +792,6 @@ class BaseAgent:
             for msg in self.mailbox.peek_pending(self.logical_seat_full_name)
         ]
 
-    @inbox.setter
-    def inbox(self, entries: Sequence[InboxMessage]) -> None:
-        """Replace `PENDING` mailbox entries for this seat (compatibility bridge for legacy callers)."""
-        self.mailbox.clear_pending(self.logical_seat_full_name)
-        for entry in entries:
-            body = str(entry.get("message") or "").strip()
-            if not body:
-                continue
-            raw_key = entry.get("coalesce_key")
-            clean_key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
-            raw_rec = entry.get("recipient")
-            clean_rec = (
-                raw_rec.strip()
-                if isinstance(raw_rec, str) and raw_rec.strip()
-                else self.get_full_name()
-            )
-            self.mailbox.enqueue_message(
-                self.logical_seat_full_name,
-                sender=str(entry.get("sender") or "workflow"),
-                body=body,
-                recipient=clean_rec,
-                coalesce_key=clean_key,
-                notify=False,
-            )
-
     def has_pending_inbox(self, *, min_priority: MessagePriority | None = None) -> bool:
         """Return `True` when this seat has pending durable messages in `mailbox.sqlite3`."""
         return self.mailbox.has_pending(self.logical_seat_full_name, min_priority=min_priority)
@@ -1017,31 +995,39 @@ class BaseAgent:
             step=step or tool_name,
             tools=frozenset({tool_name}),
         )
-        self.active_step_result = None
-        if validate is not None:
-            self.active_step_validators[response_model] = validate
-        try:
-            submitted = await self.request_submission(
-                prompt,
-                expected,
-                max_attempts=max_attempts,
-                retry_prompt=retry_prompt,
-                turn_timeout_seconds=turn_timeout_seconds,
-            )
-            result = self.active_step_result
-            if submitted and isinstance(result, response_model):
-                return result
-            if allow_incomplete:
-                return None
-            raise AgentStepSubmissionError(
-                f"{self.get_full_name()} failed to complete `{tool_name}`.",
-                agent=self,
-                step=expected.step,
-                expected_tools=(tool_name,),
-            )
-        finally:
-            self.active_step_validators.pop(response_model, None)
+        limit = self.workflow_config.max_attempts
+        if max_attempts is not None:
+            limit = min(limit, max_attempts)
+        async with self.foreground_turn_lock:
             self.active_step_result = None
+            if validate is not None:
+                self.active_step_validators[response_model] = validate
+            try:
+                submitted = (
+                    await self.execute_locked_submission(
+                        prompt,
+                        expected,
+                        limit=limit,
+                        retry_prompt=retry_prompt,
+                        turn_timeout_seconds=turn_timeout_seconds,
+                    )
+                    if limit > 0
+                    else False
+                )
+                result = self.active_step_result
+                if submitted and isinstance(result, response_model):
+                    return result
+                if allow_incomplete:
+                    return None
+                raise AgentStepSubmissionError(
+                    f"{self.get_full_name()} failed to complete `{tool_name}`.",
+                    agent=self,
+                    step=expected.step,
+                    expected_tools=(tool_name,),
+                )
+            finally:
+                self.active_step_validators.pop(response_model, None)
+                self.active_step_result = None
 
     async def request_submission(
         self,
@@ -1201,7 +1187,7 @@ class BaseAgent:
                             else pre_tool_calls
                         )
                         observed_new_calls = max(0, post_tool_calls - pre_tool_calls)
-                        calls.made_tool_progress = (
+                        calls.made_tool_progress = calls.unrecovered_tool_error is None and (
                             calls.successful_mcp_calls_in_attempt > 0
                             or observed_new_calls > calls.failed_mcp_calls_in_attempt
                         )
@@ -1380,14 +1366,23 @@ class BaseAgent:
                 with suppress(*TURN_RUNTIME_EXCEPTIONS):
                     if await self.agent_runtime.reconnect(initial_state=target_idle.value):
                         self.state = target_idle
-            self.collect_undelivered_messages()
+            self.collect_undelivered_messages(turn_settled=True)
             if self.state == AgentState.RUNNING:
                 await self.set_state(target_idle)
             state.sent_this_attempt = False
             return True
-        matching_preempts = [
-            entry for entry in self._pending_preempt_steers if entry[0] == state.active_generation
-        ]
+        async with self.preempt_lock:
+            matching_preempts = [
+                entry
+                for entry in self._pending_preempt_steers
+                if entry[0] == state.active_generation
+            ]
+            if matching_preempts:
+                self._pending_preempt_steers = [
+                    entry
+                    for entry in self._pending_preempt_steers
+                    if entry[0] != state.active_generation
+                ]
         if matching_preempts:
             typed_preempt, _ = classify_turn_error(
                 self.get_full_name(),
@@ -1409,11 +1404,6 @@ class BaseAgent:
                 and not SESSION_AUTH_EXPIRED_RE.search(str(error))
                 and not self.base_workflow.shutting_down
             )
-            self._pending_preempt_steers = [
-                entry
-                for entry in self._pending_preempt_steers
-                if entry[0] != state.active_generation
-            ]
             if can_continue_preempt:
                 if (
                     state.sent_this_attempt
@@ -1631,18 +1621,19 @@ class BaseAgent:
             except asyncio.CancelledError:
                 self._nack_pending_preempt_steers(generation=state.active_generation)
                 raise
-        if self._pending_preempt_steers:
-            settled_preempt_tokens: list[str] = []
-            remaining_preempts: list[tuple[int, str, str, str | None]] = []
-            for gen, p_sender, p_text, p_token in self._pending_preempt_steers:
-                if gen == state.active_generation:
-                    if p_token:
-                        settled_preempt_tokens.append(p_token)
-                else:
-                    remaining_preempts.append((gen, p_sender, p_text, p_token))
-            self._pending_preempt_steers = remaining_preempts
-            for token in settled_preempt_tokens:
-                self.mailbox.ack_messages(claim_token=token)
+        settled_preempt_tokens: list[str] = []
+        async with self.preempt_lock:
+            if self._pending_preempt_steers:
+                remaining_preempts: list[tuple[int, str, str, str | None]] = []
+                for gen, p_sender, p_text, p_token in self._pending_preempt_steers:
+                    if gen == state.active_generation:
+                        if p_token:
+                            settled_preempt_tokens.append(p_token)
+                    else:
+                        remaining_preempts.append((gen, p_sender, p_text, p_token))
+                self._pending_preempt_steers = remaining_preempts
+        for token in settled_preempt_tokens:
+            self.mailbox.ack_messages(claim_token=token)
         self._ack_active_mailbox_claims()
         state.dispatched_inbox_for_overflow.clear()
         self.model_verified = True
@@ -2346,6 +2337,50 @@ class BaseAgent:
             with suppress(*TURN_RUNTIME_EXCEPTIONS):
                 await self.set_state(self.idle_state)
 
+    async def abort_cancelled_turn(self, *, reason: str = "turn_cancelled") -> None:
+        """Idempotently abort and archive an active CLI turn on cancellation, releasing permits and resetting state."""
+        self.cancel_active_subagent_tasks(reason=reason)
+        with suppress(TimeoutError):
+            async with asyncio.timeout(self.PREEMPT_SUBAGENT_CANCEL_TIMEOUT_SECONDS):
+                await self.cancel_active_ephemeral_subagents()
+        rt = self.agent_runtime
+        if not rt.closed:
+            was_live_entry = bool(
+                (rt.is_entry_pane or rt.operator_chat_owned) and rt.workspace_id and not rt.closed
+            )
+            async with self.preempt_lock:
+                if not rt.closed and (
+                    rt.turn_active or rt.has_pending_prompt or self.state == AgentState.RUNNING
+                ):
+                    try:
+                        with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                            await rt.abort_and_archive_turn()
+                    finally:
+                        with suppress(OSError, ValueError, sqlite3.Error):
+                            await self.base_workflow.record_member_turn_usage_async(
+                                self,
+                                node_ids=self.active_usage_node_ids()
+                                or self.temporary_bound_node_ids,
+                            )
+                        rt.failure = None
+                        self._release_aborted_turn_permit()
+                        self.clear_prompt_observation_state()
+                else:
+                    self._release_aborted_turn_permit()
+            if was_live_entry and rt.is_entry_pane and rt.workspace_id and not rt.closed:
+                with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                    async with rt.lifecycle:
+                        await rt.rebind_live_entry_pane(focus=False)
+        else:
+            self._release_aborted_turn_permit()
+        if (
+            not self.state.is_terminal
+            and not self.state.is_paused_like
+            and self.state != self.idle_state
+        ):
+            with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                await self.set_state(self.idle_state)
+
     # ------------------------------------------------------------------
     # Out-of-band preemption and error recovery
     # ------------------------------------------------------------------
@@ -2418,12 +2453,14 @@ class BaseAgent:
             steer_error: BaseException | None = None
             try:
                 if preempt_background_wait:
-                    await self.cancel_active_ephemeral_subagents()
-                steered = await self.agent_runtime.preempt_and_steer(
-                    notice,
-                    sender=sender_label,
-                    preempt_background_wait=preempt_background_wait,
-                )
+                    async with asyncio.timeout(self.PREEMPT_SUBAGENT_CANCEL_TIMEOUT_SECONDS):
+                        await self.cancel_active_ephemeral_subagents()
+                async with asyncio.timeout(self.PREEMPT_RUNTIME_TIMEOUT_SECONDS):
+                    steered = await self.agent_runtime.preempt_and_steer(
+                        notice,
+                        sender=sender_label,
+                        preempt_background_wait=preempt_background_wait,
+                    )
             except asyncio.CancelledError:
                 self.mailbox.nack_messages(claim_token=claim_token, notify=False)
                 raise
@@ -2436,14 +2473,26 @@ class BaseAgent:
                     self._pending_preempt_steers.append(
                         (captured_generation, sender_label, cleaned, claim_token)
                     )
-                else:
-                    self.mailbox.ack_messages(claim_token=claim_token)
+                    with suppress(OSError, ValueError, sqlite3.Error):
+                        await self.base_workflow.record_member_turn_usage_async(
+                            self,
+                            node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                        )
+                    return True
+                can_queue = (
+                    not self.base_workflow.shutting_down
+                    and self.state not in (AgentState.FAILED, AgentState.RETIRED)
+                    and not self.agent_runtime.closed
+                )
+                self.mailbox.nack_messages(claim_token=claim_token, notify=can_queue)
+                if can_queue and queue_if_idle:
+                    self.on_inbox_message(sender=sender if isinstance(sender, BaseAgent) else None)
                 with suppress(OSError, ValueError, sqlite3.Error):
                     await self.base_workflow.record_member_turn_usage_async(
                         self,
                         node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                     )
-                return True
+                return False
             with suppress(OSError, ValueError, sqlite3.Error):
                 await self.base_workflow.record_member_turn_usage_async(
                     self,
@@ -3931,10 +3980,6 @@ class BaseAgent:
         purged_stub = False
         if not had_substantive_work:
             runtime.consume_missing_session_briefing_reason()
-            clear_pending_turn1_briefing(
-                self.base_workflow.workflow_runtime_directory,
-                self.get_full_name(),
-            )
             if runtime.has_saved_conversation() or bool(runtime.conversation_files()):
                 await self.discard_unsettled_conversation(
                     rebind_entry_pane=True,
@@ -4004,42 +4049,47 @@ class BaseAgent:
 
     async def close(self, *, retire: bool = True) -> None:
         """Retire, yield, or pause the agent, close its native runtime, and release its scheduler slot."""
-        self.cancel_active_subagent_tasks(reason="agent close")
-        await self.cancel_active_ephemeral_subagents()
-        if self.step_tool_calls is not None and self.step_tool_calls.outcome is None:
-            self.step_tool_calls.outcome = "interrupted"
-        self.step_tool_calls = None
         fast = self.base_workflow.shutting_down
         pausing = fast and (
             self.base_workflow.pausing_on_shutdown or bool(self.base_workflow.stop_reason)
         )
-        can_preserve_pane = (
-            retire
-            and not fast
-            and not pausing
-            and not self.agent_runtime.is_entry_pane
-            and bool(self.agent_runtime.workspace_id)
-        )
-        preserve_retired_pane = can_preserve_pane and (
-            bool(self.agent_runtime.conversation_files())
-            or self.agent_runtime.has_saved_conversation()
-            or bool(
-                await asyncio.to_thread(
-                    list_saved_member_transcript_files,
-                    self.base_workflow.session_directory,
-                    self.workgroup.workgroup_name,
-                    self.agent_name,
-                )
+        preserve_retired_pane = False
+
+        async def _close_runtime() -> None:
+            await self.agent_runtime.close(
+                fast=fast,
+                preserve_retired_pane=preserve_retired_pane,
             )
-        )
+
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(self.agent_scheduler.release, self)
             cleanup.callback(self.release_inflight_mailbox_claims)
-            cleanup.callback(self.collect_undelivered_messages)
-            cleanup.push_async_callback(
-                self.agent_runtime.close,
-                fast=fast,
-                preserve_retired_pane=preserve_retired_pane,
+            cleanup.push_async_callback(_close_runtime)
+            self.cancel_active_subagent_tasks(reason="agent close")
+            with suppress(TimeoutError):
+                async with asyncio.timeout(5.0):
+                    await self.cancel_active_ephemeral_subagents()
+            if self.step_tool_calls is not None and self.step_tool_calls.outcome is None:
+                self.step_tool_calls.outcome = "interrupted"
+            self.step_tool_calls = None
+            can_preserve_pane = (
+                retire
+                and not fast
+                and not pausing
+                and not self.agent_runtime.is_entry_pane
+                and bool(self.agent_runtime.workspace_id)
+            )
+            preserve_retired_pane = can_preserve_pane and (
+                bool(self.agent_runtime.conversation_files())
+                or self.agent_runtime.has_saved_conversation()
+                or bool(
+                    await asyncio.to_thread(
+                        list_saved_member_transcript_files,
+                        self.base_workflow.session_directory,
+                        self.workgroup.workgroup_name,
+                        self.agent_name,
+                    )
+                )
             )
             if pausing:
                 if self.state.value not in PRESERVED_PAUSE_MEMBER_STATES:
@@ -4209,8 +4259,6 @@ class BaseAgent:
         elif not accepted:
             self._nack_active_mailbox_claims()
             self.last_dispatched_operator_intent_rev = -1
-        else:
-            self._ack_active_mailbox_claims()
         self.last_dispatched_compaction_reanchor = False
         if self.agent_runtime.steers:
             rescued = list(self.agent_runtime.steers)
@@ -4243,7 +4291,14 @@ class BaseAgent:
             else:
                 if not calls.made_tool_progress:
                     calls.empty_attempts += 1
-                if calls.empty_attempts >= max_attempts:
+                total_attempt_limit = max(
+                    max_attempts,
+                    min(self.MAX_TOTAL_SUBMISSION_ATTEMPTS, max_attempts * 3),
+                )
+                if (
+                    calls.empty_attempts >= max_attempts
+                    or calls.attempt_number >= total_attempt_limit
+                ):
                     calls.outcome = "exceed_limit_try"
                 else:
                     calls.outcome = "not_submitted"

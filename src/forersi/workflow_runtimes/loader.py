@@ -373,7 +373,21 @@ def validate_workflow_spec(workflow_spec: str) -> None:
     spec = canonicalize_workflow_spec(workflow_spec)
     if spec in discover_builtin_workflows():
         return
-    load_workflow_class(spec)
+    prior_dont_write_bytecode = sys.dont_write_bytecode
+    prior_dynamic_keys = {
+        key for key in sys.modules if key.startswith(DYNAMIC_WORKFLOW_PACKAGE_PREFIX)
+    }
+    sys.dont_write_bytecode = True
+    try:
+        load_workflow_class(spec)
+    finally:
+        sys.dont_write_bytecode = prior_dont_write_bytecode
+        for key in [
+            k
+            for k in list(sys.modules)
+            if k.startswith(DYNAMIC_WORKFLOW_PACKAGE_PREFIX) and k not in prior_dynamic_keys
+        ]:
+            sys.modules.pop(key, None)
 
 
 def workflow_requires_agent_runtime(workflow_spec: str) -> bool:
@@ -582,6 +596,8 @@ def load_workflow_class_from_file(
                 f"Workflow {resolved_file}:{class_name or getattr(target, '__name__', '')} "
                 "must be a concrete BaseWorkflow subclass."
             )
+        if not target.workflow_name or not target.workflow_name.strip():
+            raise ValueError(f"Workflow {target.__name__} must define a non-empty workflow_name.")
 
         target_module = getattr(target, "__module__", "")
         if target_module != module.__name__ and not target_module.startswith(f"{pkg_name}."):

@@ -39,7 +39,12 @@ from forersi.agent_runtimes.usage.summary import (
 )
 from forersi.config import WorkflowConfig
 from forersi.utils.math_text import contains_cjk
-from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, read_json_object, write_private_text
+from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
+    exclusive_file_lock,
+    read_json_object,
+    write_private_text,
+)
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
@@ -244,7 +249,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.was_activated = False
         self.awaiting_operator_update = False
         self.stop_requested = asyncio.Event()
-        self._event_loop: asyncio.AbstractEventLoop | None = None
         self.operator_pause_reason: str | None = None
         self._silent_operator_pause: bool = False
         self.can_clear_task_stop = False
@@ -258,6 +262,9 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.report_flushed_seq = 0
         self._last_chart_settlement_sig: _SettledChartSignature | None = None
         self._pending_exhausted_harnesses: set[str] = set()
+        self._budget_check_task: asyncio.Task[None] | None = None
+        self._budget_check_dirty = False
+        self._budget_check_latest_usage: SessionUsageSummary | None = None
         self._watchdog_quota_overrides: tuple[int, dict[str, int | Literal["unlimited"]]] = (0, {})
         self._watchdog_quota_base_signatures: dict[str, list[dict[str, object]]] = {}
         self._watchdog_quota_overrides_loaded = False
@@ -997,25 +1004,28 @@ class TaskPoolWorkflow(BaseWorkflow):
         cleaned = note.strip()
         if not cleaned:
             return handoff_path
-        existing = (
-            handoff_path.read_text(encoding="utf-8", errors="replace")
-            if handoff_path.is_file()
-            else ""
-        )
-        single_note = " ".join(cleaned.split())
-        if single_note not in " ".join(existing.split()):
-            stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
-            header = (
-                "# Upstream Graduation Handoff\n\n"
-                f"- Session: `{self.session_directory.resolve()}`\n\n"
-                "## Verified Workflow, Harness, and Runtime Gaps\n"
+        lock_path = self.runtime_directory / ".upstream-issues.lock"
+        lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+            existing = (
+                handoff_path.read_text(encoding="utf-8", errors="replace")
+                if handoff_path.is_file()
+                else ""
             )
-            base = existing.rstrip() if existing.strip() else header.rstrip()
-            rev_tag = f" check-in #{review_number}" if review_number is not None else ""
-            evidence = ", ".join(f"`{p}`" for p in list(inspected_paths)[:6] if str(p).strip())
-            ev_clause = f" (evidence: {evidence})" if evidence else ""
-            bullet = f"- [{stamp}] `{source}`{rev_tag}: {single_note}{ev_clause}"
-            write_private_text(handoff_path, f"{base}\n{bullet}\n")
+            single_note = " ".join(cleaned.split())
+            if single_note not in " ".join(existing.split()):
+                stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+                header = (
+                    "# Upstream Graduation Handoff\n\n"
+                    f"- Session: `{self.session_directory.resolve()}`\n\n"
+                    "## Verified Workflow, Harness, and Runtime Gaps\n"
+                )
+                base = existing.rstrip() if existing.strip() else header.rstrip()
+                rev_tag = f" check-in #{review_number}" if review_number is not None else ""
+                evidence = ", ".join(f"`{p}`" for p in list(inspected_paths)[:6] if str(p).strip())
+                ev_clause = f" (evidence: {evidence})" if evidence else ""
+                bullet = f"- [{stamp}] `{source}`{rev_tag}: {single_note}{ev_clause}"
+                write_private_text(handoff_path, f"{base}\n{bullet}\n")
         if not self.shutting_down:
             digest = hashlib.sha256(" ".join(cleaned.split()).encode("utf-8")).hexdigest()[:12]
             self.emit_coordinator_event(
@@ -1570,6 +1580,8 @@ class TaskPoolWorkflow(BaseWorkflow):
         self._coordinator_background_tasks.clear()
         if coord_tasks:
             await drain_tasks_uncancelled(coord_tasks, cancel=True)
+        self._budget_check_dirty = False
+        self._budget_check_latest_usage = None
         self._workspace_reclaim_dirty = False
         if self._workspace_reclaim_task is not None and not self._workspace_reclaim_task.done():
             await drain_tasks_uncancelled((self._workspace_reclaim_task,), cancel=False)
@@ -1841,11 +1853,10 @@ class TaskPoolWorkflow(BaseWorkflow):
         ):
             return
         self.resume_guidance_sent = True
-        coordinator.inbox = [
-            entry
-            for entry in coordinator.inbox
-            if entry.get("coalesce_key") != SESSION_RECOVERY_COALESCE_KEY
-        ]
+        coordinator.mailbox.ack_pending_by_coalesce_key(
+            coordinator.logical_seat_full_name,
+            SESSION_RECOVERY_COALESCE_KEY,
+        )
         notice = self.build_resume_notice(needs_operator_update=True)
         prompt = (
             f"{notice}\n\n"
@@ -1948,6 +1959,65 @@ class TaskPoolWorkflow(BaseWorkflow):
         self._pending_exhausted_harnesses.add(norm_hk)
         self.subflow_tasks.create_task(self.handle_harness_budget_exhausted(norm_hk, reason))
 
+    def _schedule_coupled_budget_and_pause_check(self, summary: SessionUsageSummary) -> None:
+        """Coalesce coupled outer+inner budget and operator-pause checks into one single-flight thread task."""
+        self._budget_check_latest_usage = summary
+        self._budget_check_dirty = True
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self._budget_check_dirty = False
+            eff = resolve_effective_session_budget_and_usage(
+                self.session_directory,
+                own_usage=summary,
+                active_seconds=self.task.elapsed_seconds,
+            )
+            self._check_coupled_session_budget_limit(own_usage=summary, effective=eff)
+            self._check_operator_pause_after_cost(
+                own_usage=summary,
+                combined_cost_usd=eff.combined_usage.total.cost_usd,
+            )
+            return
+        if self._budget_check_task is None or self._budget_check_task.done():
+            self._budget_check_task = self.subflow_tasks.create_task(
+                self._drain_coupled_budget_and_pause_checks()
+            )
+
+    async def _drain_coupled_budget_and_pause_checks(self) -> None:
+        """Run one off-loop disk scan per burst covering both coupled budgets and `--pause-after-cost`."""
+        while (
+            self._budget_check_dirty and not self.shutting_down and not self._silent_operator_pause
+        ):
+            self._budget_check_dirty = False
+            latest_usage = self._budget_check_latest_usage
+            try:
+                eff = await asyncio.to_thread(
+                    resolve_effective_session_budget_and_usage,
+                    self.session_directory,
+                    own_usage=(
+                        latest_usage if latest_usage is not None else self.cached_usage_summary
+                    ),
+                    active_seconds=self.task.elapsed_seconds,
+                )
+            except (OSError, ValueError, sqlite3.Error) as error:
+                logger.debug(
+                    "Async coupled budget check skipped for {}: {}",
+                    self.session_directory,
+                    error,
+                )
+                return
+            if self.shutting_down or self._silent_operator_pause:
+                return
+            self._check_coupled_session_budget_limit(own_usage=latest_usage, effective=eff)
+            should_pause = await asyncio.to_thread(
+                self._should_trigger_operator_pause_after_cost,
+                own_usage=latest_usage,
+                combined_cost_usd=eff.combined_usage.total.cost_usd,
+            )
+            if should_pause:
+                self.trigger_silent_operator_pause()
+                return
+
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Enforce cumulative whole-task, coupled outer+inner, and per-harness budget caps."""
         if self.shutting_down:
@@ -1968,14 +2038,12 @@ class TaskPoolWorkflow(BaseWorkflow):
             priced_tokens=summary.total.priced_tokens,
             unpriced_tokens=summary.total.unpriced_tokens,
         )
-        self._check_coupled_session_budget_limit(own_usage=summary)
-        if self._check_operator_pause_after_cost(own_usage=summary):
-            return
         for hk, reason in self.task.exhausted_harness_budgets().items():
             self._schedule_harness_budget_exhausted(hk, reason)
+        self._schedule_coupled_budget_and_pause_check(summary)
 
     async def handle_harness_budget_exhausted(self, harness_key: str, reason: str) -> None:
-        """Fail over active role quotas off `harness_key`, sync sidecars, or pause if none remain."""
+        """Fail over active role quotas off `harness_key`, sync sidecars, or record budget `TaskStop` if none remain."""
         norm_hk = canonical_harness_name(harness_key)
         try:
             has_fallback = await self.agent_scheduler.report_harness_exhausted(norm_hk, reason)
@@ -1987,24 +2055,22 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.publish_agent_states(paused_all=False)
         finally:
             self._pending_exhausted_harnesses.discard(norm_hk)
-        if not has_fallback and not self.shutting_down and not self._run_settlement.is_latched:
-            self.stop_reason = (
-                f"Per-harness budget reached ({reason}) and no fallback harness is configured."
+        if (
+            not has_fallback
+            and not self.shutting_down
+            and not self._run_settlement.is_latched
+            and self.task.recorded_stop is None
+        ):
+            rev = self.task.current_task
+            self.task.record_stop(
+                TaskStop(
+                    cause="budget",
+                    reason=(
+                        f"Per-harness budget reached ({reason}) and no fallback harness is configured."
+                    ),
+                    revision_number=rev.revision_number if rev is not None else 1,
+                )
             )
-            self.operator_pause_reason = self.stop_reason
-            self.report_outcome = self.stop_reason
-            self._run_settlement.latch_outcome(
-                self,
-                completed=False,
-                report_outcome=self.stop_reason,
-            )
-            self.mark_session_stopping_mode("pause")
-            self.task.close_submissions()
-            self.stop_requested.set()
-            self.coordinator_wake_event.set()
-            self.active_event.set()
-            self._wake_report_publishers()
-            self.after_operator_stop(finish_task=False)
 
     def _wake_report_publishers(self) -> None:
         """Wake both lightweight map/usage and full report loops safely from any thread."""
@@ -2415,17 +2481,25 @@ class TaskPoolWorkflow(BaseWorkflow):
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
                 with suppress(FileNotFoundError):
-                    self.exploration_pool.invalidate_measurements(
+                    prior_item = self.exploration_pool.get(eid)
+                    affected = self.exploration_pool.invalidate_measurements(
                         eid,
                         f"Watchdog invalidated measurements: {reason}",
                         retire=True,
+                        invalidated_by="watchdogs/watchdog",
                     )
-                    invalidated.append(eid)
+                    updated_item = self.exploration_pool.get(eid)
+                    if (
+                        affected
+                        or updated_item.status != prior_item.status
+                        or updated_item.analysis_summary != prior_item.analysis_summary
+                    ):
+                        invalidated.append(eid)
                     if (
                         ckpt is not None
                         and active_id_attr
                         and getattr(ckpt, active_id_attr, None) == eid
-                        and self.exploration_pool.get(eid).status != "mature"
+                        and updated_item.status != "mature"
                     ):
                         setattr(ckpt, active_id_attr, None)
         for raw_id in demote_mature_node_ids:
