@@ -39,7 +39,6 @@ __all__ = [
     "invalidate_prompt_template_snapshots",
     "merge_prompts",
     "normalize_prompt_value",
-    "prompt_json_default",
     "register_prompt_filters",
     "register_prompt_prefix_resolver",
     "render_prompt",

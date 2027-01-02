@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import AsyncIterator, Coroutine, Sequence
 from contextlib import suppress
 from typing import Any, Protocol
@@ -18,7 +19,6 @@ import psutil
 
 __all__ = [
     "BACKGROUND_PROCESS_FLAGS",
-    "CloseableProcessJob",
     "is_pid_alive",
     "iter_stream_lines",
     "process_create_time",
@@ -399,16 +399,21 @@ async def _reap_process_shielded(
         return
     wait_task = asyncio.create_task(process.wait())
     cancelled = False
+    deadline = time.monotonic() + max(0.05, float(timeout))
     try:
-        async with asyncio.timeout(timeout):
-            await asyncio.shield(wait_task)
-    except asyncio.CancelledError:
-        cancelled = True
-        with suppress(TimeoutError, OSError, asyncio.CancelledError):
-            async with asyncio.timeout(min(timeout, 2.0)):
-                await asyncio.shield(wait_task)
-    except (TimeoutError, OSError):
-        pass
+        while not wait_task.done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            try:
+                async with asyncio.timeout(remaining):
+                    await asyncio.shield(wait_task)
+            except asyncio.CancelledError:
+                if not cancelled:
+                    cancelled = True
+                    deadline = min(deadline, time.monotonic() + min(timeout, 2.0))
+            except (TimeoutError, OSError):
+                break
     finally:
         if not wait_task.done():
             wait_task.cancel()
