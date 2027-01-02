@@ -4,4 +4,4 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
 {% include "coordinator/_startup_intake_header.j2" %}
-- Specify the 5-tier output directory (`output_dir` / `output_scope`) when requested, and preserve every topic boundary, `--reference` path, output target, and quality constraint across `goal`, `constraints`, and `task_comments`.
+- Pass `output_dir` / `output_scope` as top-level `submit_task` arguments (never inside `submission_file` JSON) when a 5-tier target is requested, and preserve every topic boundary, `--reference` path, output target, and quality constraint across `goal`, `constraints`, and `task_comments`.

@@ -4,4 +4,4 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
 {% include "coordinator/_startup_intake_header.j2" %}
-- Preserve every target session path, invariant, and verification requirement verbatim in `goal` and `constraints` without feeding author persuasion (no placeholder or dry-run calls).
+- Preserve every target session path, invariant, and verification requirement verbatim in `goal` and `constraints` without feeding author persuasion (no placeholder or dry-run calls; if passing `submission_file`, pass `target_session` as a top-level `submit_task` argument rather than inside the JSON file).
