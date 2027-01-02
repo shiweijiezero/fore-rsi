@@ -1021,7 +1021,8 @@ def read_profile_exhausted_tuples(
     entries = [
         (str(row["model_key"]), _parse_positive_epoch(row.get("resets_at")))
         for row in rows
-        if include_auth_expired or not bool(row.get("auth_expired"))
+        if include_auth_expired
+        or not (bool(row.get("auth_expired")) or bool(row.get("account_forbidden")))
     ]
     entries.sort(key=lambda pair: pair[0])
     return tuple(entries)

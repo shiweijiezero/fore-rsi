@@ -3237,7 +3237,7 @@ class BaseAgent:
         Handles 7-day OAuth grant expirations (such as Pi `google-ai-ultra` reporting
         `Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.`)
         without wasting 75 seconds retrying the expired directory when healthy backup profiles
-        exist in the pool. Records whole-account `"*"` expiration in `quota_state.json` (migrating
+        exist in the pool. Records whole-account `"*"` expiration in `account_state.db` (migrating
         all sibling seats sharing that account across every model family) strictly when a healthy
         backup profile takes over; re-authenticating the expired profile clears that marker
         automatically.

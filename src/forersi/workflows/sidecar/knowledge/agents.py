@@ -147,21 +147,6 @@ class KnowledgeTaskSubmission(TaskSubmission):
     )
 
 
-class BatchReviewState(BaseModel):
-    """Typed crash/resume batch-review state folded directly into Knowledge's checkpoint."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    version: int = 1
-    target_knowledge_dir: str
-    paired_overlay_dir: str | None = None
-    stage: Literal["author_round_1", "review_1", "revise_round", "review_2"] = "author_round_1"
-    batch_added: list[str] = Field(default_factory=list)
-    batch_modified: list[str] = Field(default_factory=list)
-    batch_removed: list[str] = Field(default_factory=list)
-    review_1: dict[str, Any] | None = None
-
-
 class KnowledgeCheckpointBase(LeadCheckerCheckpoint):
     """Shared durable checkpoint fields for `live`, `distill`, and `survey` knowledge workflows."""
 
@@ -175,7 +160,6 @@ class KnowledgeCheckpointBase(LeadCheckerCheckpoint):
     last_turn_added: list[str] = Field(default_factory=list)
     last_turn_modified: list[str] = Field(default_factory=list)
     last_turn_removed: list[str] = Field(default_factory=list)
-    batch_review_state: BatchReviewState | None = None
 
 
 class KnowledgeTurnSubmission(BaseModel):
@@ -586,7 +570,7 @@ class KnowledgeAgent(BaseAgent):
             ),
         ],
     ) -> dict[str, object]:
-        """Validate symlinks/links/32k-char cap directly on target  and rebuild recursive  atomically."""
+        """Validate symlinks/links/32k-char cap directly on target `knowledge/` and rebuild recursive `index.md` atomically."""
         self.require_tool_submission("submit_knowledge_turn")
         try:
             submission = KnowledgeTurnSubmission(report=report)

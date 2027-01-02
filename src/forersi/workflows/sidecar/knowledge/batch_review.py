@@ -105,7 +105,6 @@ class KnowledgeCheckerAgent(BaseAgent):
     writable = False
     mounts_session_skills = False
     mounts_session_knowledge = False
-    enables_knowledge_search = False
     allows_team_messaging = False
     review_tools = ExpectedToolCalls(
         step="batch_blind_review",
