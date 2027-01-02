@@ -799,6 +799,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     )
                     self.enqueue_prompt(delivered_message, "steer", sender, preempt=True)
                     if has_live_proc:
+                        self.headless_awaiting_background = False
                         self.headless_steer_preempted = True
                         preempt_proc = self.headless_process
                         preempt_job = self.headless_job

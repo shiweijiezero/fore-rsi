@@ -370,7 +370,11 @@ def _outer_record_recently_active(outer_dir: Path, outer_rec: dict[str, Any] | N
     if isinstance(outer_rec, dict):
         for key in ("updated_at", "paused_at", "started_at"):
             raw_ts = outer_rec.get(key)
-            if isinstance(raw_ts, str) and raw_ts.strip():
+            if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool):
+                age = now_epoch - float(raw_ts)
+                if 0.0 <= age <= _OUTER_RESTART_GRACE_SECONDS:
+                    return True
+            elif isinstance(raw_ts, str) and raw_ts.strip():
                 with suppress(ValueError):
                     parsed = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
                     if parsed.tzinfo is None:

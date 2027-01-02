@@ -463,10 +463,7 @@ class BaseAgent:
 
     def extra_accessible_directories(self) -> tuple[Path, ...]:
         """Return additional host directories this role may read/write outside `session_directory`."""
-        dirs = self.base_workflow.workflow_accessible_directories()
-        if self.role_name == "Explorer":
-            return self.base_workflow.filter_explorer_accessible_directories(dirs)
-        return dirs
+        return self.base_workflow.workflow_accessible_directories()
 
     def mounted_skills(self) -> tuple["SnapshottedSkill", ...]:
         """Return session skills mounted onto this member (empty when `mounts_session_skills` is `False`)."""
@@ -1931,11 +1928,12 @@ class BaseAgent:
                     for tok in (entry.get("claim_token"), *(entry.get("claim_tokens") or ()))
                     if tok
                 }
-                if (
-                    claim_token not in buffered_tokens
-                    and claim_token not in self._active_mailbox_claim_tokens
-                ):
-                    self._active_mailbox_claim_tokens.append(claim_token)
+                if claim_token not in buffered_tokens:
+                    if self.state == AgentState.RUNNING or self.agent_runtime.turn_active:
+                        if claim_token not in self._active_mailbox_claim_tokens:
+                            self._active_mailbox_claim_tokens.append(claim_token)
+                    else:
+                        self.mailbox.ack_messages(claim_token=claim_token)
         except BaseException:
             # Restore step tracking, compaction re-anchor flag, prompt delta, unsent inbox, and held turn permit.
             self.step_tool_calls = previous_step_tool_calls
@@ -2262,20 +2260,22 @@ class BaseAgent:
         rt = self.agent_runtime
         if not rt.closed:
             async with self.preempt_lock:
-                try:
-                    with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                        await rt.suspend_to_dormant_pane()
-                finally:
-                    rt.queue.clear()
-                    rt.pending_delivery = None
-                    rt.turn_in_progress = False
-                    rt.failure = None
-                    self._release_aborted_turn_permit()
-                    with suppress(OSError, ValueError, sqlite3.Error):
-                        await self.base_workflow.record_member_turn_usage_async(
-                            self,
-                            node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
-                        )
+                async with rt.lifecycle, rt.preempt_lock, rt.message_lock:
+                    if not rt.closed:
+                        try:
+                            with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                                await rt.suspend_to_dormant_pane()
+                        finally:
+                            rt.queue.clear()
+                            rt.pending_delivery = None
+                            rt.turn_in_progress = False
+                            rt.failure = None
+                            self._release_aborted_turn_permit()
+                with suppress(OSError, ValueError, sqlite3.Error):
+                    await self.base_workflow.record_member_turn_usage_async(
+                        self,
+                        node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                    )
         if self.state == AgentState.RUNNING:
             with suppress(*TURN_RUNTIME_EXCEPTIONS):
                 await self.set_state(self.idle_state)

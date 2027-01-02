@@ -572,6 +572,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             async with self.changed:
                                 # Remove ONLY the exact merged entries by object identity so
                                 # newly arrived identical steers are never dropped.
+                                accepted_entries = [
+                                    entry for entry in self.steers if id(entry) in merged_steer_ids
+                                ]
                                 remaining_after_merge = [
                                     entry
                                     for entry in self.steers
@@ -579,6 +582,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                                 ]
                                 self.steers.clear()
                                 self.steers.extend(remaining_after_merge)
+                                self._emit_steer_accepted(accepted_entries)
                     except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
                         _close_headless_stdin(process)
                     (

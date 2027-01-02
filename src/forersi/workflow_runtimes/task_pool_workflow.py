@@ -1798,9 +1798,10 @@ class TaskPoolWorkflow(BaseWorkflow):
                             usage_err,
                         )
                     else:
-                        if not refreshed_usage.is_empty:
-                            self.persist_usage_coalesced(refreshed_usage)
-                        self.notify_usage_listeners(refreshed_usage)
+                        if not self.shutting_down and not self.storage_abandoned:
+                            if not refreshed_usage.is_empty:
+                                self.persist_usage_coalesced(refreshed_usage)
+                            self.notify_usage_listeners(refreshed_usage)
                 if (now_mono - last_budget_check_mono) >= 2.0:
                     last_budget_check_mono = now_mono
                     eff = await asyncio.to_thread(

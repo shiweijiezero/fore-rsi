@@ -93,6 +93,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     runtime.workflow_turn_active = False
                     runtime.completed_step_cancelled = False
                     runtime.headless_steer_preempted = False
+                    runtime.headless_awaiting_background = False
                     if runtime.headless_runner_task is current_task:
                         runtime.headless_runner_task = None
                     runtime.changed.notify_all()
@@ -107,6 +108,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 )
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False
+                runtime.headless_awaiting_background = False
                 runtime.headless_stop_error = None
                 runtime.headless_in_flight_steps.clear()
                 runtime.changed.notify_all()
@@ -256,6 +258,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 stop_error = runtime.pop_headless_stop_error()
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False
+                runtime.headless_awaiting_background = False
                 if (
                     not outcome.exited_from_park
                     and was_steer_preempted
@@ -317,6 +320,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             runtime.workflow_turn_active = False
             runtime.completed_step_cancelled = False
             runtime.headless_steer_preempted = False
+            runtime.headless_awaiting_background = False
             runtime.headless_stop_error = None
             runtime.changed.notify_all()
         if runtime.on_model_selection_changed is not None:
@@ -352,6 +356,7 @@ async def stop_agy_headless_turn(runtime: AntigravityAgentRuntime) -> None:
     async with runtime.changed:
         runtime.headless_in_flight_steps.clear()
         runtime.headless_steer_preempted = False
+        runtime.headless_awaiting_background = False
         runtime.headless_stop_error = None
         runtime.subagents.clear_pending_spawns()
         if runtime.headless_active:
@@ -537,6 +542,7 @@ async def _handle_headless_turn_result_stdin(
                     time.monotonic() + runtime.START_ACK_TIMEOUT_SECONDS
                 )
                 runtime.headless_stop_error = None
+                runtime.headless_awaiting_background = False
                 runtime.headless_in_flight_steps.clear()
                 runtime.changed.notify_all()
             else:
@@ -570,6 +576,7 @@ async def _handle_headless_turn_result_stdin(
         runtime.pending_delivery = None
         runtime.awaiting_turn_start = False
         runtime.awaiting_start_deadline = None
+        runtime.headless_awaiting_background = False
         runtime.headless_in_flight_steps.clear()
         runtime.subagents.clear_pending_spawns()
         if not runtime.queue and not runtime.has_ready_steers:
@@ -612,6 +619,7 @@ async def _handle_headless_turn_result_stdin(
                 )
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False
+                runtime.headless_awaiting_background = False
                 runtime.headless_stop_error = None
                 runtime.headless_in_flight_steps.clear()
                 runtime.active_process_started_wall = time.time()
@@ -835,6 +843,7 @@ async def apply_agy_headless_stream_line(
     if kind == "init":
         async with runtime.changed:
             runtime.headless_stop_error = None
+            runtime.headless_awaiting_background = False
             runtime.acknowledge_turn_start()
             runtime.changed.notify_all()
         init_obj = event.get("init")
@@ -892,6 +901,7 @@ async def apply_agy_headless_stream_line(
                     runtime.acknowledge_turn_start()
                     runtime.changed.notify_all()
         runtime.headless_in_flight_steps.clear()
+        runtime.headless_awaiting_background = False
         runtime.record_stream_activity(assistant_output=True)
         status = str(res.get("status") or "").strip().upper()
         if res.get("is_error") is True or (status and status != "SUCCESS") or res.get("error"):

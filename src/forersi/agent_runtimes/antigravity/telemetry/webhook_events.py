@@ -299,6 +299,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
         if event_name == "PreInvocation":
             runtime.acknowledge_turn_start()
             runtime.subagents.clear_pending_spawns()
+            runtime.headless_awaiting_background = False
             runtime.record_stream_activity(assistant_output=False)
             if runtime.headless_active:
                 injected: list[dict[str, object]] = []
@@ -379,20 +380,38 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                         ),
                     }
                 elif tool_name == "define_subagent":
-                    if runtime.subagent_read_only and isinstance(parsed_args, dict):
-                        if bool(parsed_args.get("EnableWriteTools")):
+                    if runtime.subagent_read_only:
+                        if not isinstance(parsed_args, dict):
                             response_payload = {
                                 "decision": "deny",
                                 "reason": (
                                     "This seat is read-only (`subagent_read_only=True`); "
-                                    "cannot define a subagent with `EnableWriteTools=true`."
+                                    "cannot define a subagent without verifiable arguments."
                                 ),
                             }
                         else:
-                            defined_name = str(parsed_args.get("Name") or "").strip()
-                            if defined_name:
-                                runtime._read_only_defined_subagents.add(defined_name)
-                            response_payload = {"decision": "allow"}
+                            norm_args = {
+                                k.replace("_", "").lower(): v for k, v in parsed_args.items()
+                            }
+                            raw_write = norm_args.get("enablewritetools")
+                            write_enabled = (
+                                raw_write.strip().lower() not in ("", "0", "false", "no", "off")
+                                if isinstance(raw_write, str)
+                                else bool(raw_write)
+                            )
+                            if write_enabled:
+                                response_payload = {
+                                    "decision": "deny",
+                                    "reason": (
+                                        "This seat is read-only (`subagent_read_only=True`); "
+                                        "cannot define a subagent with `EnableWriteTools=true`."
+                                    ),
+                                }
+                            else:
+                                defined_name = str(norm_args.get("name") or "").strip()
+                                if defined_name:
+                                    runtime._read_only_defined_subagents.add(defined_name)
+                                response_payload = {"decision": "allow"}
                     else:
                         response_payload = {"decision": "allow"}
                 elif runtime.subagent_read_only and tool_name == "browser_subagent":
@@ -404,11 +423,12 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                         ),
                     }
                 elif runtime.subagent_read_only and tool_name == "invoke_subagent":
-                    requested_type = (
-                        str(parsed_args.get("TypeName") or "").strip()
+                    norm_invoke_args = (
+                        {k.replace("_", "").lower(): v for k, v in parsed_args.items()}
                         if isinstance(parsed_args, dict)
-                        else ""
+                        else {}
                     )
+                    requested_type = str(norm_invoke_args.get("typename") or "").strip()
                     if (
                         requested_type != "research"
                         and requested_type not in runtime._read_only_defined_subagents
