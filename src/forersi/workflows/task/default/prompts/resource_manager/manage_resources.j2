@@ -15,7 +15,7 @@ Paths: catalog `{{ catalog_path }}` | resources `{{ resources_dir }}/` | version
 
 {% if is_initial_setup | default(false) %}
 Get the team unblocked right away so Explorers get `<1s` zero-wait grants:
-- Check the real hardware (GPUs/CPUs/RAM/NUMA, disk headroom, endpoints, and any external labmate processes) and jot objective hardware bounds into `{{ target_profile_path }}` if useful.
+- Check the real hardware (GPUs/CPUs/RAM/NUMA, disk headroom, endpoints, and any external labmate processes) and save objective hardware topology or baseline notes under `{{ profiling_dir }}/` if useful.
 - Write and test a `<1s` read-only JSON probe script in `{{ resources_dir }}/` mapping each `unit_id` to `{"free": bool, "busy_reason": "..."}` (plus an optional stop-only `cleanup_script` if you start any shared warm daemons).
 - If `{{ private_eval_dir }}` holds hidden evaluation data, build a versioned aggregate-only wrapper in `{{ infra_dir }}/private_eval_v1/` (keeping raw holdout items/answers outside `<session>`) and smoke-test it. For public evaluators or profiling helpers you put in `{{ infra_dir }}/<name>_v1/`, wire raw per-item/per-slice outputs into each node's `explorations/<id>/artifacts/` (and profiling outputs into `{{ profiling_dir }}/`).
 - Call `publish_resource_catalog(...)`, then call `schedule_checkin(...)` (e.g. `900`s) to go to sleep at `$0`.

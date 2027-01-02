@@ -54,9 +54,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_reference_landmarks,
     write_discovered_landmarks,
 )
-from forersi.workflow_runtimes.knowledge.research_corpus import (
-    append_research_manifest_entry,
-)
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.git_repo import (
     SessionGitStore,
@@ -298,42 +295,6 @@ def _normalize_external_refs(external_refs: Sequence[str] | None) -> list[str]:
     )
 
 
-def _record_external_refs_in_manifest(
-    workflow: TaskDefaultWorkflow,
-    refs: Sequence[str],
-    *,
-    added_by: str,
-) -> None:
-    """Append newly cited URLs or `runtime/research/` paths into `runtime/research/manifest.jsonl`."""
-    if not refs:
-        return
-    research_root = workflow.research_directory.resolve()
-    session_root = workflow.session_directory.resolve()
-    for src in refs:
-        local_path = ""
-        kind = "other"
-        cand = Path(src).expanduser()
-        with suppress(OSError):
-            resolved_cand = (
-                cand.resolve() if cand.is_absolute() else (session_root / cand).resolve()
-            )
-            if resolved_cand.is_relative_to(research_root):
-                local_path = resolved_cand.relative_to(session_root).as_posix()
-                if "repos" in resolved_cand.parts:
-                    kind = "repo"
-                elif "literature" in resolved_cand.parts:
-                    kind = "paper"
-        if local_path or src.startswith(("http://", "https://", "arXiv:", "arxiv:")):
-            with suppress(OSError):
-                append_research_manifest_entry(
-                    workflow.session_directory,
-                    source=src,
-                    local_path=local_path,
-                    kind=kind,
-                    added_by=added_by,
-                )
-
-
 def task_requires_resource_manager(
     workflow: TaskDefaultWorkflow,
     submission: TaskSubmission,
@@ -547,7 +508,6 @@ class ExplorerAgent(BaseAgent):
 
     role_name = "Explorer"
     mounts_playwright_mcp = True
-    enables_knowledge_search = True
 
     def __init__(
         self,
@@ -1003,14 +963,6 @@ class ExplorerAgent(BaseAgent):
                             remove_provisioned_workspace(target_ws)
                 raise
 
-        # Auto-append external_refs to `<session>/runtime/research/manifest.jsonl`.
-        if sub.external_refs:
-            await asyncio.to_thread(
-                _record_external_refs_in_manifest,
-                self.workflow,
-                sub.external_refs,
-                added_by=self.get_full_name(),
-            )
         if discovered_landmarks is not None or superseded_landmark_labels or no_external_benchmarks:
             await asyncio.to_thread(
                 persist_discovered_reference_landmarks,
@@ -1450,13 +1402,6 @@ class ExplorerAgent(BaseAgent):
         if external_refs is not None:
             norm_ext = _normalize_external_refs(external_refs)
             updates["external_refs"] = list(dict.fromkeys([*item.external_refs, *norm_ext]))
-            if norm_ext:
-                await asyncio.to_thread(
-                    _record_external_refs_in_manifest,
-                    self.workflow,
-                    norm_ext,
-                    added_by=self.get_full_name(),
-                )
         if knowledge_refs is not None:
             updates["knowledge_refs"] = list(
                 dict.fromkeys(
@@ -1762,7 +1707,6 @@ class ResourceManagerAgent(BaseAgent):
     role_name = "ResourceManager"
     system_template_dir = "resource_manager"
     activity_kind = "measuring"
-    enables_knowledge_search = True
 
     def __init__(
         self,

@@ -175,7 +175,6 @@ forersi --session multi-acct --harness agy \
 ```text
 <output-dir>/<session>/
 ├── operator_intent.md       # 当前激活的任务需求与用户指令
-├── target_profile.md        # 瓶颈画像与能力边界
 ├── reference_landmarks.json # 外部参考基准标定
 ├── report.md                # 实时更新的任务进展、成本与节点汇总报告
 ├── report_assets/           # 自动生成的 SVG 与 PNG 进展图表

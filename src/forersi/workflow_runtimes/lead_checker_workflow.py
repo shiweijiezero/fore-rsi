@@ -2369,9 +2369,6 @@ class LeadCheckerPoolWorkflow[
                 "research_dir": eff_research_owner.research_directory,
                 "research_repos_dir": eff_research_owner.research_repos_dir,
                 "research_literature_dir": eff_research_owner.research_literature_dir,
-                "research_manifest_path": (
-                    eff_research_owner.research_directory / "manifest.jsonl"
-                ).resolve(),
                 "knowledge_store": eff_kb,
                 "exploration_map_path": self.exploration_map_path,
                 "reference_sessions": self.reference_sessions,

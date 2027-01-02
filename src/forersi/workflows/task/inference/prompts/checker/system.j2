@@ -5,6 +5,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% extends "sidecar-checker/checker/system.j2" %}
 {% block domain_checker_guidance %}
 
-Inference verification (applies to final BLIND_CHECK submit_publication_check reviews only, not lightweight mid-flight spot_check turns; paths: {{ target_profile_path }}, {{ infra_dir }}, {{ profiling_dir }}, {{ resources_dir }}, {{ exploration_map_path }}):
+Inference verification (applies to final BLIND_CHECK submit_publication_check reviews only, not lightweight mid-flight spot_check turns; paths: {{ infra_dir }}, {{ profiling_dir }}, {{ resources_dir }}, {{ exploration_map_path }}):
 - Verify byte-level device memory bounds, peak-context VRAM and KV-preemption stability, steady-state host-RSS stability, graph and stream capture safety, multi-rank collective and stream-sync safety, live profiler kernel invocation counts (zero silent fallbacks or cold-JIT distortion), non-truncated completion and output-token plus finish-reason conservation vs #0, distributional and logit parity beyond small-N accuracy checks, multi-regime tail latency (c=1 TPOT, TTFT p99), every declared checkpoint, dtype, and accuracy invariant, and clean synthesis of orthogonal mature wins and preserved reference stepping-stones before whole-task closure.
 {% endblock %}

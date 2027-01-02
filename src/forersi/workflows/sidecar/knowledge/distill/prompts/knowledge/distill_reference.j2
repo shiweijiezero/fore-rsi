@@ -22,10 +22,10 @@ Refine and organize knowledge from `--reference` session(s) {{ reference_session
 {% if paired_overlay_dir %}- Paired local companion overlay: `{{ paired_overlay_dir }}` (never create `index.md` here)
 {% endif %}- Primary evidence coordinates (inspect first):
   - Reference session transcripts: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/harnesses/`{% if not loop.last %}, {% endif %}{% endfor %}
-  - Session research & offline cache: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/research/` (manifest: `{{ ref_dir }}/runtime/research/manifest.jsonl`){% if not loop.last %}, {% endif %}{% endfor %} (fallback cache: `{{ shared_cache.root }}`)
+  - Session research & offline cache: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/research/`{% if not loop.last %}, {% endif %}{% endfor %} (fallback cache: `{{ shared_cache.root }}`)
 {% if primary_node_lines %}{% for line in primary_node_lines %}  {{ line }}
 {% endfor %}{% endif %}
-1. Inspect primary workspace modules, patches, raw `artifacts/`, transcripts, and cached repos/papers first alongside your task charter `{{ operator_intent_path }}`, `{{ target_index_path }}`, and `search_knowledge(query=..., path_prefix=...)`.
+1. Inspect primary workspace modules, patches, raw `artifacts/`, transcripts, and cached repos/papers first alongside your task charter `{{ operator_intent_path }}`, `{{ target_index_path }}`, and `rg` across `{{ target_knowledge_dir }}/`.
 2. Author, refine, and garden the whole target batch directly inside `{{ target_knowledge_dir }}/` per your system prompt: merge duplicate cards, split bloated multi-topic cards into focused single-topic siblings, retire invalidated or superseded cards, repair broken relative links, and keep counterexamples carefully scoped to their tested premises (after you submit, an independent zero-context `Checker` reviews the entire batch in one pass).
 3. Before calling `{{ tool }}`, do a quick standalone-readability pass over every touched card to confirm someone outside this session can read and understand it completely on its own, with zero undefined abbreviations, bare node IDs, or one-off session jargon.
 4. Explain what you verified from primary sources and what you merged, split, rewrote, added, or retired, then call `{{ tool }}` in this same turn.

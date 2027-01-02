@@ -4,7 +4,7 @@
 """Single-track knowledge-package discovery, five-tier resolution, subtopic slicing, and snapshotting.
 
 Supports public and private arbitrary-depth recursive (plus classic two-level and legacy flat)
-9-section knowledge packages across five priority tiers alongside each session's writable
+structured Markdown knowledge packages across five priority tiers alongside each session's writable
 `<session>/knowledge/` directory (session `<session>/knowledge/` is never auto-mounted into
 future tasks by default):
 - Any package root containing `index.md` + `<dir/...>/<slug>.md` articles (with per-directory
@@ -145,7 +145,7 @@ class ResolvedKnowledge:
 
     @property
     def total_count(self) -> int:
-        """Return total indexed 9-section articles in the underlying package."""
+        """Return total indexed cards in the underlying package."""
         return self.entry_count
 
     @property
@@ -177,7 +177,7 @@ class SnapshottedKnowledge:
 
     @property
     def total_count(self) -> int:
-        """Return total indexed 9-section articles inside the snapshotted package."""
+        """Return total indexed cards inside the snapshotted package."""
         return self.entry_count
 
     @property

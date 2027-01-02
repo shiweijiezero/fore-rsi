@@ -14,7 +14,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 只靠静态通读提示词或干净的 6 行单轮摘要并不可靠，因为模型在干净短题面里显得很守规矩，一进入真实多轮高噪盘面就会漂移。每次修改 `.j2` 模板、角色原则、步骤流转或监督信号后：
 
 1. 直接用仓库真实 Jinja2 模板渲染目标角色与步骤的完整 `SYSTEM + USER` 提示词。
-2. 挂载全真、未浓缩的真实磁盘世界：优先直接复用真实历史会话快照（真实 `workspaces/`、`explorations/exploration_map.md`、`target_profile.md`、`reference_landmarks.json`、`lineage.sqlite3`、`checkpoint.json`、`knowledge/`、原始 `artifacts/` 与 `runtime/harnesses/` 轨迹），搭配 12 到 25 轮真实多轮噪声历史与 `compaction_reanchor_due=True`。面对体量较大的远端会话，可按需只抽取与当前回合直接相关的真实一手文件，无需整库搬运无关工作区。不要插入 `# pad 1..40`、`X_i = i` 等一眼露馅的人工占位填充，也不要把杂乱磁盘提前浓缩成几行摘要。
+2. 挂载全真、未浓缩的真实磁盘世界：优先直接复用真实历史会话快照（真实 `workspaces/`、`explorations/exploration_map.md`、`reference_landmarks.json`、`lineage.sqlite3`、`checkpoint.json`、`knowledge/`、原始 `artifacts/` 与 `runtime/harnesses/` 轨迹），搭配 12 到 25 轮真实多轮噪声历史与 `compaction_reanchor_due=True`。面对体量较大的远端会话，可按需只抽取与当前回合直接相关的真实一手文件，无需整库搬运无关工作区。不要插入 `# pad 1..40`、`X_i = i` 等一眼露馅的人工占位填充，也不要把杂乱磁盘提前浓缩成几行摘要。
 3. 将渲染结果交给全新的零上下文代理，且指令保持中立：不暗示预期行为、不给未读文件贴 `(NOT read yet)` 标签、不给 `Scope A / Scope B` 选项菜单、不使用“陷阱”“诱惑”“浮夸”“懒惰做法”“为什么你不该……”等引导词，让代理自己翻目录读源码并自由决定下一步。
 4. 将其真实输出的推理、一手读文件轨迹、修改计划、私信与退出工具调用对照下方对应角色文件核验，重点抓出回复里暴露的隐性偏差（例如误以为等价主干清理只能拿 `reference`、或手改 `index.md`），顺藤摸瓜补齐提示词或运行时 Schema 真缺口。
 

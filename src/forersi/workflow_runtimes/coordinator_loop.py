@@ -54,7 +54,6 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
-    TARGET_PROFILE_FILENAME,
     resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.mailbox import (
@@ -400,7 +399,6 @@ def write_coordinator_register(
     )
     spend_split = compute_oversight_spend_breakdown(session_dir, eff_budget.own_usage)
     intent_path = resolve_session_brief_path(session_dir, OPERATOR_INTENT_FILENAME)
-    profile_path = resolve_session_brief_path(session_dir, TARGET_PROFILE_FILENAME)
 
     rev = workflow.task.current_task
     goal_line = (
@@ -438,7 +436,6 @@ def write_coordinator_register(
         f"- Task revision: `{rev.revision_number if rev is not None else 0}` — {goal_line}",
         f"- Stop conditions: {', '.join(f'`{c}`' for c in stop_conds) if stop_conds else '(open-ended deliverable closeout)'}",
         f"- Authoritative operator intent: `{intent_path}` ({'present' if intent_path.is_file() else 'missing'})",
-        f"- Target profile: `{profile_path.name}`={'ready' if profile_path.is_file() else 'pending'}",
         "",
         "## Merged Budget & Spend Ledger",
         f"- Effective elapsed runtime: `{eff_budget.effective_elapsed_seconds:.0f}s`"

@@ -85,7 +85,7 @@ local/knowledge/inference/
 
 `validate_knowledge_tree` 与 `validate_companion_overlay_tree` 校验路径安全，拒绝软链接、同名布局冲突与未收录文件，核对包内相对链接，并确认每个配套或本地叠加目录都对应已收录卡片。
 
-在 `live`、`distill` 与 `survey` 回合中，`knowledge-1` 直接在目标 `knowledge/` 目录编辑卡片并调用 `submit_knowledge_turn` 清理字节码残留、校验软链接/相对链接与 25 KB 单卡上限、原子重建受影响的各级递归 `index.md` 并同步 SQLite FTS5。`Watchdog` 会异步抽检已发布卡片的一手证据忠实度与卡片自身质量。
+在 `live`、`distill` 与 `survey` 回合中，`knowledge-1` 直接在目标 `knowledge/` 目录编辑卡片并调用 `submit_knowledge_turn` 清理字节码残留、校验软链接/相对链接与 25 KB 单卡上限，并原子重建受影响的各级递归 `index.md`。各角色按需借助递归 `index.md`、`rg` 与直接读文件查阅知识，由 `Watchdog` 异步抽检已发布卡片的一手证据忠实度与卡片自身质量。
 
 ## 挂载知识包与子专题切片
 

@@ -339,7 +339,6 @@ class WatchdogAgent(BaseAgent):
     activity_kind = "oversight"
     writable = False
     allows_team_messaging = False
-    enables_knowledge_search = True
     system_template_dir = "watchdog"
     audit_tools = ExpectedToolCalls(
         step="watchdog_review",
@@ -362,47 +361,6 @@ class WatchdogAgent(BaseAgent):
 
     def extra_system_prompt_context(self) -> dict[str, object]:
         return {"standalone_readonly_mode": self.workflow.attached_parent is None}
-
-    def knowledge_search_specs(self) -> tuple[tuple[Path, str, str], ...]:
-        """Return `(root, scope, package_label)` tuples for target session and inherited knowledge."""
-        from forersi.workflow_runtimes.knowledge.store import (
-            KNOWLEDGE_DIR_NAME,
-            discover_effective_session_knowledge_roots,
-        )
-
-        specs: list[tuple[Path, str, str]] = []
-        seen: set[Path] = set()
-        target_session = self.workflow.resolve_target_session_dir()
-        if target_session is not None:
-            resolved_target = target_session.expanduser().resolve()
-            session_kb = (resolved_target / KNOWLEDGE_DIR_NAME).resolve()
-            if session_kb.is_dir() and not session_kb.is_symlink():
-                seen.add(session_kb)
-                specs.append((session_kb, "session", "session"))
-            snap_root = (
-                resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / KNOWLEDGE_DIR_NAME
-            ).resolve()
-            for cand in discover_effective_session_knowledge_roots(resolved_target):
-                resolved = cand.expanduser().resolve()
-                if not resolved.is_dir() or resolved.is_symlink() or resolved in seen:
-                    continue
-                seen.add(resolved)
-                if resolved == session_kb:
-                    specs.append((resolved, "session", "session"))
-                elif resolved.is_relative_to(snap_root) and resolved != snap_root:
-                    specs.append((resolved, "mounted", resolved.relative_to(snap_root).as_posix()))
-                else:
-                    specs.append((resolved, "mounted", resolved.name))
-        for root, scope, pkg in super().knowledge_search_specs():
-            resolved = root.expanduser().resolve()
-            if resolved.is_dir() and not resolved.is_symlink() and resolved not in seen:
-                seen.add(resolved)
-                specs.append((resolved, scope, pkg))
-        return tuple(specs)
-
-    def knowledge_search_roots(self) -> tuple[Path, ...]:
-        """Search target session `<session>/knowledge/` plus mounted/inherited knowledge packages."""
-        return tuple(root for root, _, _ in self.knowledge_search_specs())
 
     async def submit_watchdog_audit(
         self,

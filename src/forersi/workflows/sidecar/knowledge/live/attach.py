@@ -9,7 +9,7 @@ Event-driven wakeup lifecycle with 30-minute auto-reset routine cadence:
        and explicit `flush_knowledge_curation=true` calls (each resetting the 30m timer).
     2. Routine progress batching: once 30m have elapsed since the last curation pass (when
        `knowledge_curation_interval > 0`; `0` = message-only), any new settled node or
-       `runtime/research/manifest.jsonl` entry wakes one batched pass; zero progress stays at $0.
+       `runtime/research/` addition wakes one batched pass; zero progress stays at $0.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ from forersi.workflow_runtimes.subworkflows import (
 from ..agents import KnowledgeAgent
 from .workflow import (
     SidecarKnowledgeLiveWorkflow,
-    count_research_manifest_entries,
+    count_research_corpus_entries,
     evaluate_live_wake,
     has_settled_baseline,
     is_pure_acknowledgement_message,
@@ -213,7 +213,7 @@ class AttachedKnowledgeLiveSidecar:
 
         items = await asyncio.to_thread(self.parent.exploration_pool.list)
         research_count = await asyncio.to_thread(
-            count_research_manifest_entries, self.parent.session_directory
+            count_research_corpus_entries, self.parent.session_directory
         )
         async with sub_wf._steering_lock:
             baseline_positive, migrated = resolve_last_positive_settled_count(
@@ -459,7 +459,7 @@ class AttachedKnowledgeLiveSidecar:
             )
             baseline_settled = has_settled_baseline(items)
             research_count = await asyncio.to_thread(
-                count_research_manifest_entries, self.parent.session_directory
+                count_research_corpus_entries, self.parent.session_directory
             )
             wake_eval = evaluate_live_wake(
                 items,

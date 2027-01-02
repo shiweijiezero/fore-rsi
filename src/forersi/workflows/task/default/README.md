@@ -39,7 +39,7 @@ forersi check --workflow task-default --task house-prices-cpu
 | Area | Paths and contents |
 | --- | --- |
 | Task inputs | `--task` file or Coordinator chat goal, plus optional read-only `--reference` sessions |
-| Session briefs | `operator_intent.md`, `target_profile.md`, `reference_landmarks.json`, `report.md`, and `report_assets/` at the session root |
+| Session briefs | `operator_intent.md`, `reference_landmarks.json`, `report.md`, and `report_assets/` at the session root |
 | Exploration store | Isolated checkouts in `workspaces/<id>/`, summaries and `artifacts/` in `explorations/<id>/`, `explorations/exploration_map.md`, and `explorations/lineage.sqlite3` |
 | Shared resources & infra | Hardware catalog/leases in `runtime/resources/`, versioned shared tools in `runtime/infra/<name>_vN/`, profiling outputs in `runtime/profiling/`; raw private holdouts stay outside `<session>` under `<output-dir>/.private_eval/<session>/` |
 | Knowledge | Mounted package snapshots in `runtime/knowledge/` and session-curated structured Markdown cards (`TL;DR` + sections as needed, text-only or folder bundles) with recursive `index.md` files under `knowledge/` |

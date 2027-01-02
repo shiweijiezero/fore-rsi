@@ -33,7 +33,8 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
                                    targets into versioned `TaskSubmission`s and `operator_intent.md`
         Explorers              --> 3-step StateGraph (`EXPLORE <-> REFLECT` + unique `BLIND_CHECK` exit)
                                    launching at `t = 0` full concurrency across orthogonal kernel/runtime
-                                   tracks, leasing hardware via `request_resource`/`release_resource` and
+                                   tracks, consulting `knowledge/` and `runtime/profiling/` as falsifiable
+                                   priors, leasing hardware via `request_resource`/`release_resource`, and
                                    reporting objective measurements in-turn via `submit_result`
         ResourceManager        --> single-step (`MANAGE_RESOURCES <-> AWAIT_EVENT`) probing live chip SKU,
                                    interconnect (`topo`), NUMA, caches, warm daemons, and `<1s` hardware
@@ -69,7 +70,7 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
         return (self.runtime_directory / "captures").resolve()
 
     def extra_prompt_context(self) -> dict[str, object]:
-        """Expose session `target_profile.md`, captures, and persistent inference cache paths."""
+        """Expose session captures, inference knowledge, and persistent inference cache paths."""
         snap_inf = next(
             (
                 kb.directory

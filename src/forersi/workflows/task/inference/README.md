@@ -24,7 +24,7 @@ Specify `task-inference` inside a task file passed to `rsi-default` when you wan
 ## Startup discovery and caches
 
 - Task specification: Define the target model ID, precision and context limits, interactivity and throughput concurrency tiers, hardware limits, and server plus benchmark commands (see [SGLang Throughput Optimization](../../../../../tasks/inference/sglang-throughput.md)).
-- Startup profiling: At `t = 0`, `ResourceManager` inspects accelerator SKUs, interconnects, NUMA topology, and compiler caches and publishes `<1s` hardware probes in `runtime/resources/catalog.json`, while Explorers launch in parallel to establish `#0` and map Roofline bounds into `<session>/target_profile.md`.
+- Startup profiling: At `t = 0`, `ResourceManager` inspects accelerator SKUs, interconnects, NUMA topology, and compiler caches and publishes `<1s` hardware probes in `runtime/resources/catalog.json`, while Explorers launch in parallel to establish `#0` and map layer hotspots and Roofline bounds into `<session>/runtime/profiling/` and node `artifacts/`.
 - Reference reuse: Compatible `--reference` sessions can seed `#0` directly or share verified profiles when hardware and task constraints match.
 - Session research and captures: `<session>/runtime/research/` (`research_dir`) stores session-scoped literature and reference repos, `<session>/runtime/profiling/` stores profiling outputs, and `<session>/runtime/captures/` (`inference_captures_dir`) stores session-scoped Rank-0 `.pt` sublayer captures.
 - Persistent caches: `<cache-dir>/workflows/task-inference/` (`inference_cache_dir`) preserves compiler/JIT caches (isolated per host and build slot on shared filesystems) and warm weight caches across `forersi delete`.

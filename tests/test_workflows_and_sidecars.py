@@ -248,9 +248,6 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            items = pool.list()\n"
         "            ids = {it.exploration_id for it in items}\n"
         "            if '0' not in ids:\n"
-        "                tp = SESS_DIR / 'target_profile.md'\n"
-        "                tp.parent.mkdir(parents=True, exist_ok=True)\n"
-        "                tp.write_text('# Target Profile\\n- HBM roof calibrated.\\n', encoding='utf-8')\n"
         "                ws0 = SESS_DIR / 'workspaces' / '0-baseline'\n"
         "                ws0.mkdir(parents=True, exist_ok=True)\n"
         "                subprocess.run(['git', '-C', str(ws0), 'init', '-q'], check=True)\n"
@@ -582,7 +579,6 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert "knowledge/inference/naive-unroll.md" in win_record_text
         assert {
             "operator_intent.md",
-            "target_profile.md",
             "report.md",
         }.issubset({p.name for p in sess_dir.glob("*.md")})
         assert (sess_dir / "report.md").is_file()
@@ -833,10 +829,6 @@ async def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     shutil.rmtree(ws3)
     prior_wf.shared_cache.prune_worktrees()
     write_private_text(
-        orig_prior_dir / "target_profile.md",
-        "# Target Profile\n- Fast probe: `python eval_probe.py --quick`\n",
-    )
-    write_private_text(
         orig_prior_dir / "runtime" / "messages" / "global.md",
         "Old team broadcast chatter\n",
     )
@@ -1038,7 +1030,6 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
         finally:
             await bad_wf.close_workflow()
 
-        write_private_text(wf.target_profile_path, "# Target Profile\n")
         wf.save_checkpoint()
         ckpt_json = json.loads(
             (sess_dir / "runtime" / "workflow" / "checkpoint.json").read_text(encoding="utf-8")

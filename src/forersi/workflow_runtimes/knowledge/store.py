@@ -356,7 +356,7 @@ class KnowledgeStore:
 
 
 def knowledge_template_path(*, language: Literal["en", "zh"] = "en") -> Path:
-    """Return the packaged 9-section Markdown reference template path in `'en'` or `'zh'`."""
+    """Return the packaged structured Markdown card template path in `'en'` or `'zh'`."""
     if language not in ("en", "zh"):
         raise ValueError(f"Invalid template language {language!r}; expected 'en' or 'zh'.")
     return _TEMPLATES_DIR / f"article{'_zh' if language == 'zh' else ''}.md"

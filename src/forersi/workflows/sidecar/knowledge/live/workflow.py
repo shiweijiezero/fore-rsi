@@ -33,10 +33,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 from forersi.workflow_runtimes.knowledge.research_corpus import (
     NATIVE_SEARCH_HARNESSES,
     NETWORK_REACHABILITY_ENV_VAR,
+    count_cached_corpus_entries,
     probe_network_reachability,
 )
 from forersi.workflow_runtimes.knowledge.session_briefs import (
-    TARGET_PROFILE_FILENAME,
     resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
@@ -61,7 +61,7 @@ __all__ = [
     "SidecarKnowledgeLiveCheckpoint",
     "SidecarKnowledgeLiveWorkflow",
     "count_positive_settled_nodes",
-    "count_research_manifest_entries",
+    "count_research_corpus_entries",
     "count_settled_nodes",
     "evaluate_live_wake",
     "has_settled_baseline",
@@ -132,19 +132,14 @@ class LiveWakeEvaluation:
     next_due_in_seconds: float | None = None
 
 
-def count_research_manifest_entries(target_session_dir: Path) -> int:
-    """Count non-empty JSONL rows in `<target>/runtime/research/manifest.jsonl`."""
-    manifest = target_session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "research" / "manifest.jsonl"
-    if not manifest.is_file():
-        return 0
-    try:
-        return sum(
-            1
-            for line in manifest.read_text(encoding="utf-8", errors="replace").splitlines()
-            if line.strip()
-        )
-    except OSError:
-        return 0
+def count_research_corpus_entries(target_session_dir: Path) -> int:
+    """Count non-hidden cached literature and repo entries under `<target>/runtime/research/`."""
+    research_dir = target_session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "research"
+    papers, repos = count_cached_corpus_entries(
+        literature_dir=research_dir / "literature",
+        repos_dir=research_dir / "repos",
+    )
+    return papers + repos
 
 
 def normalize_focus_note(raw_focus: str | None) -> str:
@@ -249,7 +244,7 @@ def evaluate_live_wake(
         have elapsed since `last_curation_completed_at` — batching high-concurrency settlements
         into one high-signal pass instead of churning every few minutes.
       - Once `>= cadence_seconds` have elapsed, ANY new settled progress (`>= 1` settled node or
-        `>= 1` new `runtime/research/manifest.jsonl` entry) triggers a routine pass immediately
+        `>= 1` new `runtime/research/` corpus entry) triggers a routine pass immediately
         (preventing starvation on slow tasks). If zero new progress arrived, stay asleep at $0.
       - Event-driven wakes (`#0` opening pass, teammate/Watchdog 1-to-1 messages, Coordinator
         `flush_knowledge_curation=true`) bypass the 30m timer and reset `last_curation_completed_at`
@@ -340,9 +335,9 @@ class SidecarKnowledgeLiveWorkflow(
           (1) immediate event: `#0` opening pass, direct teammate / `Watchdog` / `Coordinator` / operator
               message, or explicit flush (each resets the 30m timer upon completion), OR
           (2) routine 30m cadence (`knowledge_curation_interval > 0`): once 30m have elapsed since the
-              last completed pass and `>= 1` new settled node or `runtime/research/manifest.jsonl` entry exists
-        --> inspect primary workspaces / `artifacts/` / transcripts / `runtime/research/manifest.jsonl`
-        --> edit target `knowledge/` directly (merge/rewrite/retire first), rebuild indexes & sync FTS5
+              last completed pass and `>= 1` new settled node or `runtime/research/` addition exists
+        --> inspect primary workspaces / `artifacts/` / transcripts / `runtime/research/`
+        --> edit target `knowledge/` directly (merge/rewrite/retire first) and rebuild `index.md` atomically
     """
 
     workflow_name = "sidecar-knowledge-live"
@@ -493,7 +488,7 @@ class SidecarKnowledgeLiveWorkflow(
                 if raw_kb_interval is None
                 else max(0, int(raw_kb_interval))
             )
-            research_count = await asyncio.to_thread(count_research_manifest_entries, target_dir)
+            research_count = await asyncio.to_thread(count_research_corpus_entries, target_dir)
             wake_eval = evaluate_live_wake(
                 items,
                 last_seen_settled_count=self.checkpoint.last_seen_settled_count,
@@ -627,9 +622,6 @@ class SidecarKnowledgeLiveWorkflow(
                 "primary_node_lines": primary_lines,
                 "record_claim_lines": record_lines,
                 "active_teammates": teammates,
-                "target_profile_exists": resolve_session_brief_path(
-                    target_session, TARGET_PROFILE_FILENAME
-                ).is_file(),
             },
         )
 
@@ -639,7 +631,7 @@ class SidecarKnowledgeLiveWorkflow(
         completed_research_count = (
             research_entries_count
             if research_entries_count is not None
-            else await asyncio.to_thread(count_research_manifest_entries, target_session)
+            else await asyncio.to_thread(count_research_corpus_entries, target_session)
         )
         async with self._steering_lock:
             self.drain_lead_wake_reasons()

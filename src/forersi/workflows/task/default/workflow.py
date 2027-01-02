@@ -122,7 +122,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     workflow_name = "task-default"
     OPERATOR_INTENT_FILENAME: ClassVar[str] = "operator_intent.md"
-    TARGET_PROFILE_FILENAME: ClassVar[str] = "target_profile.md"
     REFERENCE_LANDMARKS_FILENAME: ClassVar[str] = "reference_landmarks.json"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
     knowledge: ClassVar[tuple[str | Path, ...]] = ("general",)
@@ -158,7 +157,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.operator_intent_path = (
             self.session_directory / self.OPERATOR_INTENT_FILENAME
         ).resolve()
-        self.target_profile_path = (self.session_directory / self.TARGET_PROFILE_FILENAME).resolve()
         self.reference_landmarks_path = (
             self.session_directory / self.REFERENCE_LANDMARKS_FILENAME
         ).resolve()
@@ -1127,7 +1125,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         priority = [
             path
             for path in (
-                self.target_profile_path,
                 self.knowledge_store.session_index_path,
                 self.reference_landmarks_path,
                 self.exploration_map_path,
@@ -2055,15 +2052,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "research_dir": self.research_directory,
             "research_repos_dir": self.research_repos_dir,
             "research_literature_dir": self.research_literature_dir,
-            "research_manifest_path": (self.research_directory / "manifest.jsonl").resolve(),
             "infra_dir": self.infra_directory,
             "profiling_dir": self.profiling_directory,
             "resources_dir": self.resources.broker.resources_dir,
             "catalog_path": self.resources.broker.catalog_path,
             "operator_intent_path": self.operator_intent_path,
             "operator_intent_exists": self.operator_intent_path.is_file(),
-            "target_profile_path": self.target_profile_path,
-            "target_profile_exists": self.target_profile_path.is_file(),
             "reference_landmarks_path": self.reference_landmarks_path,
             "reference_landmarks_exists": self.reference_landmarks_path.is_file(),
             "knowledge_index_exists": self.knowledge_store.session_index_path.is_file(),

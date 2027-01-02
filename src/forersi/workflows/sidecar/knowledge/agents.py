@@ -56,21 +56,12 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
 )
-from forersi.workflow_runtimes.knowledge.research_corpus import research_manifest_path
 from forersi.workflow_runtimes.knowledge.resolver import (
     KnowledgeOutputScope,
     SnapshottedKnowledge,
     load_snapshotted_session_knowledge,
     parse_knowledge_slice_spec,
     resolve_knowledge_output_target,
-)
-from forersi.workflow_runtimes.knowledge.search import (
-    resolve_knowledge_search_session_dir,
-    sync_knowledge_search_index,
-)
-from forersi.workflow_runtimes.knowledge.session_briefs import (
-    TARGET_PROFILE_FILENAME,
-    resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.knowledge.store import (
     FENCE_RE,
@@ -589,7 +580,6 @@ class KnowledgeAgent(BaseAgent):
 
     role_name = "Knowledge"
     mounts_playwright_mcp = True
-    enables_knowledge_search = True
     curation_tools = ExpectedToolCalls(
         step="curate_knowledge",
         tools=frozenset({"submit_knowledge_turn"}),
@@ -620,30 +610,6 @@ class KnowledgeAgent(BaseAgent):
             tools=[register_agent_tool(self.submit_knowledge_turn), *extra_tools],
         )
         self.refresh_system_prompt()
-
-    def knowledge_search_specs(self) -> tuple[tuple[Path, str, str], ...]:
-        """Search published target wiki (`session`) plus mounted reference slices (`mounted`)."""
-        specs: list[tuple[Path, str, str]] = []
-        seen: set[Path] = set()
-        primary = (
-            (self.active_target_knowledge_dir or self.workflow.resolve_target_knowledge_dir())
-            .expanduser()
-            .resolve()
-        )
-        if primary.is_dir() and not primary.is_symlink():
-            seen.add(primary)
-            specs.append((primary, "session", "session"))
-        for kb, sub, focus_dir in self.mounted_knowledge_slices():
-            resolved = focus_dir.expanduser().resolve()
-            if resolved.is_dir() and not resolved.is_symlink() and resolved not in seen:
-                seen.add(resolved)
-                pkg_label = f"{kb.slug}/{sub}" if sub else kb.slug
-                specs.append((resolved, "mounted", pkg_label))
-        return tuple(specs)
-
-    def knowledge_search_roots(self) -> tuple[Path, ...]:
-        """Search target wiki plus mounted reference packages."""
-        return tuple(root for root, _, _ in self.knowledge_search_specs())
 
     def mounted_knowledge_slices(
         self,
@@ -737,7 +703,7 @@ class KnowledgeAgent(BaseAgent):
             Field(
                 min_length=1,
                 description=(
-                    "Concise factual summary of 9-section articles merged, rewritten, added, or "
+                    "Concise factual summary of cards merged, rewritten, added, or "
                     "deleted (or why zero durable cards warranted change)."
                 ),
             ),
@@ -754,7 +720,7 @@ class KnowledgeAgent(BaseAgent):
             ),
         ],
     ) -> dict[str, object]:
-        """Validate symlinks/links/25KB cap directly on target `knowledge/`, rebuild indexes, and sync FTS5."""
+        """Validate symlinks/links/25KB cap directly on target `knowledge/` and rebuild recursive `index.md` atomically."""
         self.require_tool_submission("submit_knowledge_turn")
         try:
             submission = KnowledgeTurnSubmission(
@@ -908,15 +874,6 @@ class KnowledgeAgent(BaseAgent):
             unified_diff="",
         )
 
-        if dirty_kb_rels or force_full:
-            with suppress(OSError, sqlite3.Error, ValueError):
-                await asyncio.to_thread(
-                    sync_knowledge_search_index,
-                    target_dir,
-                    session_directory=resolve_knowledge_search_session_dir(self.workflow),
-                    dirty_paths=None if force_full else dirty_kb_rels,
-                )
-
         self.workflow.refresh_mounted_knowledge_stores()
 
         self.pending_turn_submission = submission
@@ -1000,7 +957,6 @@ class KnowledgeCheckerAgent(BaseAgent):
     role_name = "Checker"
     mounts_session_skills = False
     mounts_session_knowledge = False
-    enables_knowledge_search = False
     allows_team_messaging = False
     review_tools = ExpectedToolCalls(
         step="batch_blind_review",
@@ -1466,12 +1422,8 @@ class KnowledgeWorkflowBase[
             "research_dir": research_dir,
             "research_repos_dir": research_repos_dir,
             "research_literature_dir": research_literature_dir,
-            "research_manifest_path": research_manifest_path(effective_owner.session_directory),
             "repos_cache_dir": research_repos_dir,
             "literature_cache_dir": research_literature_dir,
-            "target_profile_path": resolve_session_brief_path(
-                target_session, TARGET_PROFILE_FILENAME
-            ),
             "infra_dir": (target_session / WorkflowConfig.RUNTIME_DIR_NAME / "infra").resolve(),
             "profiling_dir": (
                 target_session / WorkflowConfig.RUNTIME_DIR_NAME / "profiling"
@@ -1609,7 +1561,6 @@ class KnowledgeWorkflowBase[
         """Run one `knowledge-1` turn editing `target_dir` directly with atomic index rebuilds and safe rollback."""
         target_dir = self.resolve_target_knowledge_dir()
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_dir)
-        search_session_dir = resolve_knowledge_search_session_dir(self)
 
         def _stat_target() -> tuple[
             dict[str, tuple[int, int, int]],
@@ -1663,11 +1614,6 @@ class KnowledgeWorkflowBase[
                     or before_overlay_snapshot
                 ):
                     restore_knowledge_files(paired_overlay_dir, before_overlay_snapshot)
-                with suppress(OSError, sqlite3.Error, ValueError):
-                    sync_knowledge_search_index(
-                        target_dir,
-                        session_directory=search_session_dir,
-                    )
                 last_rolled_back_attempt = attempt_id
 
         async def _rollback_uncommitted_async(attempt_id: int) -> None:
@@ -2258,7 +2204,6 @@ class KnowledgeWorkflowBase[
     ) -> list[str]:
         """Delete newly added rejected cards (single or full page-bundle) or restore pre-run bytes atomically."""
         dropped: list[str] = []
-        dirty_fts_paths: list[str] = []
         resolved_target = target_kb_dir.expanduser().resolve()
         for rel in cards_to_drop:
             if not rel or _is_auto_index_rel(rel):
@@ -2295,7 +2240,6 @@ class KnowledgeWorkflowBase[
                             mode=0o644,
                             dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
                         )
-                        dirty_fts_paths.append(prior_legacy_single_rel)
                 if paired_overlay_dir is not None and (
                     paired_overlay_dir.is_dir() or prior_overlay_files
                 ):
@@ -2304,7 +2248,6 @@ class KnowledgeWorkflowBase[
                     )
                 if existed_now or rel in pre_run_bytes:
                     dropped.append(rel)
-                    dirty_fts_paths.extend((rel, comp_dir_rel))
                 continue
 
             prior_content = pre_run_bytes.get(rel)
@@ -2324,13 +2267,11 @@ class KnowledgeWorkflowBase[
                         paired_overlay_dir, comp_prefix, prior_overlay_files
                     )
                 dropped.append(rel)
-                dirty_fts_paths.extend((rel, comp_dir_rel))
             else:
                 # Newly added single-file card in this batch: remove card file and restore/remove companion + overlay dirs.
                 if card_path.is_file() or card_path.is_symlink():
                     card_path.unlink(missing_ok=True)
                     dropped.append(rel)
-                    dirty_fts_paths.extend((rel, comp_dir_rel))
                 self._restore_subtree_from_snapshot(resolved_target, comp_prefix, prior_comp_files)
                 if paired_overlay_dir is not None and (
                     paired_overlay_dir.is_dir() or prior_overlay_files
@@ -2349,14 +2290,8 @@ class KnowledgeWorkflowBase[
                         break
                     cur_parent = cur_parent.parent
         if dropped:
-            sanitized_rels = self._sanitize_broken_relative_links_in_tree(resolved_target)
+            self._sanitize_broken_relative_links_in_tree(resolved_target)
             rebuild_knowledge_index(resolved_target)
-            with suppress(OSError, sqlite3.Error, ValueError):
-                sync_knowledge_search_index(
-                    resolved_target,
-                    session_directory=resolve_knowledge_search_session_dir(self),
-                    dirty_paths=[*dict.fromkeys((*dirty_fts_paths, *sanitized_rels))],
-                )
         return dropped
 
     def _batch_review_baseline_dir(self) -> Path:
