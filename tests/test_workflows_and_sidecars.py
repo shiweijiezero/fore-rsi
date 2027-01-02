@@ -561,6 +561,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert ret_item.code_workspace_path and not Path(ret_item.code_workspace_path).exists()
         assert win_item.status == "mature"
         assert win_item.code_workspace_path and Path(win_item.code_workspace_path).name == "3"
+        assert (Path(win_item.code_workspace_path) / "profiler.py").is_file()
         assert win_item.measurements[0].value == 168.0
         assert "c1 edge-batch fp16 regression check" in win_item.probe_summary
         assert "knowledge/inference/naive-unroll.md" in win_item.causal_notes
@@ -654,7 +655,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert "Session knowledge dir:" in telemetry_hdr
         assert "Key nodes:" not in telemetry_hdr
 
-        # 4. Verify parsimonious frontier ranking (`45L` outranks `420L` within `<= 1e-4` equivalence).
+        # 4. Verify parsimonious frontier ranking (`46L` merged `#0+#1` outranks `420L` within `<= 1e-4` equivalence).
         ws_bloated = sess_dir / "workspaces" / "4-bloated-tie"
         ws_bloated.mkdir(parents=True, exist_ok=True)
         write_private_text(ws_bloated / "kernel.py", "tile = 64\n" * 420)
@@ -685,7 +686,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         brief_text = write_exploration_map(
             rw_pool, goal="Maximize c16 kernel throughput"
         ).read_text(encoding="utf-8")
-        assert "LOC: 45L" in brief_text and "LOC: 420L" in brief_text
+        assert "LOC: 46L, max: `kernel.py` 45L" in brief_text and "LOC: 420L" in brief_text
         assert "## Reference Nodes" in brief_text and "#1" in brief_text
 
 

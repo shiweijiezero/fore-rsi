@@ -132,7 +132,6 @@ _CANONICAL_ROLE_WORKGROUP: dict[str, tuple[str, str]] = {
     "watchdog": ("watchdogs", "watchdog"),
     "knowledge": ("knowledge", "knowledge"),
     "supervisor": ("supervisors", "supervisor"),
-    "maintainer": ("maintainers", "maintainer"),
     "auditor": ("auditors", "auditor"),
 }
 _WORKGROUP_DISPLAY_ORDER = {

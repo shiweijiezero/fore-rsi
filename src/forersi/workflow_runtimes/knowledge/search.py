@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import Field
 
+from forersi.workflow_runtimes.knowledge.resolver import packaged_builtin_knowledge_roots
 from forersi.workflow_runtimes.knowledge.store import (
     _BUNDLE_INDEX_BULLET_RE,
     _CATEGORY_INDEX_BULLET_RE,
@@ -64,6 +66,12 @@ _MAX_PITFALLS_CHARS = 6000
 _MAX_COMPANION_DOC_CHARS = 6000
 _MAX_SNIPPET_CHARS = 260
 _MAX_QUERY_TOKENS = 24
+
+_DB_SYNC_STATE_LOCK = threading.Lock()
+_DB_SYNC_LOCKS: dict[Path, threading.Lock] = {}
+# Maps resolved `db_path` -> `{root_str: (index_mtime_ns, index_size, is_immutable)}`.
+_DB_ROOT_FRESHNESS: dict[Path, dict[str, tuple[int, int, bool]]] = {}
+_INITIALIZED_DBS: set[Path] = set()
 
 _SQLITE_BUSY = 5
 _SQLITE_LOCKED = 6
@@ -273,10 +281,94 @@ def _is_corrupt_sqlite_error(error: sqlite3.DatabaseError) -> bool:
     )
 
 
+def _db_sync_lock(db_path: Path) -> threading.Lock:
+    """Return the per-DB single-flight lock serializing WAL/schema bootstrap and FTS5 sync."""
+    with _DB_SYNC_STATE_LOCK:
+        lock = _DB_SYNC_LOCKS.get(db_path)
+        if lock is None:
+            lock = threading.Lock()
+            _DB_SYNC_LOCKS[db_path] = lock
+        return lock
+
+
+def _invalidate_db_sync_state(db_path: Path) -> None:
+    """Clear in-process initialization and freshness markers for `db_path`."""
+    with _DB_SYNC_STATE_LOCK:
+        _INITIALIZED_DBS.discard(db_path)
+        _DB_ROOT_FRESHNESS.pop(db_path, None)
+
+
+def _is_immutable_mounted_root(
+    root: Path,
+    *,
+    session_directory: Path | None,
+) -> bool:
+    """Return `True` for read-only mounted session snapshots or installed wheel built-in knowledge dirs."""
+    if session_directory is not None:
+        snap_root = (
+            session_directory.expanduser().resolve() / "runtime" / KNOWLEDGE_DIR_NAME
+        ).resolve()
+        if root.is_relative_to(snap_root) and root != snap_root:
+            return True
+    parts = root.parts
+    for idx in range(len(parts) - 2):
+        if parts[idx] == "runtime" and parts[idx + 1] == KNOWLEDGE_DIR_NAME:
+            return True
+    for builtin_root in packaged_builtin_knowledge_roots():
+        resolved_builtin = builtin_root.expanduser().resolve()
+        if (resolved_builtin.parent / "pyproject.toml").is_file():
+            continue
+        if root == resolved_builtin or root.is_relative_to(resolved_builtin):
+            return True
+    return False
+
+
+def _root_is_fresh_in_memory(db_path: Path, root: Path) -> bool:
+    """Return `True` strictly for an already-indexed immutable root whose `index.md` stat is unchanged."""
+    with _DB_SYNC_STATE_LOCK:
+        cached = _DB_ROOT_FRESHNESS.get(db_path, {}).get(str(root))
+    if cached is None:
+        return False
+    prev_mtime, prev_size, is_immutable = cached
+    if not is_immutable:
+        return False
+    idx_mtime, idx_size = _stat_root_index(root)
+    return idx_mtime == prev_mtime and idx_size == prev_size
+
+
+def _record_root_freshness(
+    db_path: Path,
+    root: Path,
+    *,
+    idx_mtime: int,
+    idx_size: int,
+    is_immutable: bool,
+) -> None:
+    with _DB_SYNC_STATE_LOCK:
+        _DB_ROOT_FRESHNESS.setdefault(db_path, {})[str(root)] = (
+            idx_mtime,
+            idx_size,
+            is_immutable,
+        )
+
+
 def _remove_sqlite_files(db_path: Path) -> None:
+    _invalidate_db_sync_state(db_path)
     for suffix in ("", "-wal", "-shm"):
         with suppress(OSError):
             Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+
+
+def _open_query_db(db_path: Path) -> sqlite3.Connection:
+    """Open an already-initialized WAL search DB for concurrent read-only FTS5 queries."""
+    conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS};")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 @contextmanager
@@ -1198,6 +1290,83 @@ def _sync_single_root(
     return added, updated, removed, unchanged
 
 
+def _ensure_roots_synced(
+    target_db: Path,
+    roots: Sequence[Path],
+    *,
+    sync: _SyncMode,
+    session_directory: Path | None,
+) -> None:
+    """Single-flight DB init and incremental sync so 30+ `t=0` readers never race WAL/FTS5 writes."""
+    with _DB_SYNC_STATE_LOCK:
+        is_init = target_db in _INITIALIZED_DBS
+        known_roots = set(_DB_ROOT_FRESHNESS.get(target_db, ()))
+    if is_init and target_db.is_file():
+        if sync == "never" and all(str(r) in known_roots for r in roots):
+            return
+        if sync == "auto" and all(_root_is_fresh_in_memory(target_db, r) for r in roots):
+            return
+
+    with _db_sync_lock(target_db):
+        with _DB_SYNC_STATE_LOCK:
+            is_init = target_db in _INITIALIZED_DBS
+            known_roots = set(_DB_ROOT_FRESHNESS.get(target_db, ()))
+        if is_init and not target_db.is_file():
+            _invalidate_db_sync_state(target_db)
+            is_init = False
+            known_roots = set()
+        if is_init and sync == "never" and all(str(r) in known_roots for r in roots):
+            return
+        if (
+            is_init
+            and sync == "auto"
+            and all(_root_is_fresh_in_memory(target_db, r) for r in roots)
+        ):
+            return
+
+        conn = _open_search_db(target_db)
+        try:
+            with _DB_SYNC_STATE_LOCK:
+                _INITIALIZED_DBS.add(target_db)
+            mutated = False
+            for root in roots:
+                root_str = str(root)
+                immutable = _is_immutable_mounted_root(root, session_directory=session_directory)
+                idx_mtime, idx_size = _stat_root_index(root)
+                row = conn.execute(
+                    "SELECT index_mtime_ns, index_size, doc_count FROM kb_roots WHERE root_path = ?",
+                    (root_str,),
+                ).fetchone()
+                needs_sync = False
+                if row is None or sync == "always":
+                    needs_sync = True
+                elif sync == "auto":
+                    prev_mtime, prev_size, prev_count = int(row[0]), int(row[1]), int(row[2])
+                    if (
+                        idx_mtime != prev_mtime
+                        or idx_size != prev_size
+                        or (not immutable and prev_count <= _AUTO_FAST_SYNC_DOC_THRESHOLD)
+                    ):
+                        needs_sync = True
+                if needs_sync:
+                    added, updated, removed, _ = _sync_single_root(conn, root)
+                    if row is None or added > 0 or updated > 0 or removed > 0:
+                        mutated = True
+                    idx_mtime, idx_size = _stat_root_index(root)
+                if row is not None or needs_sync:
+                    _record_root_freshness(
+                        target_db,
+                        root,
+                        idx_mtime=idx_mtime,
+                        idx_size=idx_size,
+                        is_immutable=immutable,
+                    )
+            if mutated:
+                _prune_orphan_roots(conn)
+        finally:
+            conn.close()
+
+
 def sync_knowledge_search_index(
     roots: Sequence[Path | str] | Path | str,
     *,
@@ -1216,18 +1385,32 @@ def sync_knowledge_search_index(
     if not resolved_roots:
         return KnowledgeSearchSyncStats(db_path=target_db)
 
-    conn = _open_search_db(target_db)
-    total_added = total_updated = total_removed = total_unchanged = 0
-    try:
-        for root in resolved_roots:
-            a, u, r, un = _sync_single_root(conn, root, dirty_paths=dirty_paths)
-            total_added += a
-            total_updated += u
-            total_removed += r
-            total_unchanged += un
-        _prune_orphan_roots(conn)
-    finally:
-        conn.close()
+    with _db_sync_lock(target_db):
+        conn = _open_search_db(target_db)
+        total_added = total_updated = total_removed = total_unchanged = 0
+        try:
+            with _DB_SYNC_STATE_LOCK:
+                _INITIALIZED_DBS.add(target_db)
+            for root in resolved_roots:
+                a, u, r, un = _sync_single_root(conn, root, dirty_paths=dirty_paths)
+                total_added += a
+                total_updated += u
+                total_removed += r
+                total_unchanged += un
+                idx_mtime, idx_size = _stat_root_index(root)
+                _record_root_freshness(
+                    target_db,
+                    root,
+                    idx_mtime=idx_mtime,
+                    idx_size=idx_size,
+                    is_immutable=_is_immutable_mounted_root(
+                        root, session_directory=session_directory
+                    ),
+                )
+            if dirty_paths is None or total_added > 0 or total_updated > 0 or total_removed > 0:
+                _prune_orphan_roots(conn)
+        finally:
+            conn.close()
     return KnowledgeSearchSyncStats(
         db_path=target_db,
         added=total_added,
@@ -1336,29 +1519,6 @@ def search_knowledge(
     )
 
     def _run_query(conn: sqlite3.Connection) -> list[KnowledgeSearchHit]:
-        did_sync = False
-        for root, _ in filtered_roots:
-            root_str = str(root)
-            row = conn.execute(
-                "SELECT index_mtime_ns, index_size, doc_count FROM kb_roots WHERE root_path = ?",
-                (root_str,),
-            ).fetchone()
-            if row is None or sync == "always":
-                _sync_single_root(conn, root)
-                did_sync = True
-            elif sync == "auto":
-                idx_mtime, idx_size = _stat_root_index(root)
-                prev_mtime, prev_size, prev_count = int(row[0]), int(row[1]), int(row[2])
-                if (
-                    prev_count <= _AUTO_FAST_SYNC_DOC_THRESHOLD
-                    or idx_mtime != prev_mtime
-                    or idx_size != prev_size
-                ):
-                    _sync_single_root(conn, root)
-                    did_sync = True
-        if did_sync:
-            _prune_orphan_roots(conn)
-
         active_root_strs = [str(r) for r, _ in filtered_roots]
         root_tokens = [_root_key_token(r) for r in active_root_strs]
         # Only filter `root_key_tok` (BM25 weight 0.0) in FTS5; apply `path_prefix` purely via
@@ -1449,19 +1609,36 @@ def search_knowledge(
 
         return raw_hits[:bounded_limit]
 
+    query_roots = [root for root, _ in filtered_roots]
     for attempt in range(2):
-        conn = _open_search_db(target_db)
+        conn: sqlite3.Connection | None = None
         try:
+            _ensure_roots_synced(
+                target_db,
+                query_roots,
+                sync=sync,
+                session_directory=session_directory,
+            )
+            conn = _open_query_db(target_db)
             return _run_query(conn)
         except sqlite3.DatabaseError as error:
-            conn.close()
-            if attempt == 0 and _is_corrupt_sqlite_error(error):
-                _remove_sqlite_files(target_db)
+            if conn is not None:
+                conn.close()
+                conn = None
+            is_corrupt = _is_corrupt_sqlite_error(error)
+            is_missing_table = "no such table" in str(error).lower()
+            if attempt == 0 and (is_corrupt or is_missing_table):
+                with _db_sync_lock(target_db):
+                    if is_corrupt:
+                        _remove_sqlite_files(target_db)
+                    else:
+                        _invalidate_db_sync_state(target_db)
                 continue
             raise
         finally:
-            with suppress(Exception):
-                conn.close()
+            if conn is not None:
+                with suppress(Exception):
+                    conn.close()
     return []
 
 

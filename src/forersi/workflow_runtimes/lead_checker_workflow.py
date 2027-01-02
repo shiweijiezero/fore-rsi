@@ -844,7 +844,7 @@ class LeadCheckerPoolWorkflow[
 
     @property
     def saved_lead_agent_name(self) -> str | None:
-        """Read the saved lead agent name (`supervisor_name` / `maintainer_name`) from `checkpoint`."""
+        """Read the saved lead agent name (for example `supervisor_name`) from `checkpoint`."""
         saved_name = getattr(self.checkpoint, self.lead_checkpoint_field, None)
         return str(saved_name) if isinstance(saved_name, str) and saved_name else None
 

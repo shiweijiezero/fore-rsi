@@ -431,7 +431,7 @@ def coalesce_inbox_messages(
 
 _DIRECT_SYSTEM_SENDERS = frozenset({"", "workflow", "system", "host"})
 _WATCHDOG_ROLE_PREFIXES = ("watchdog", "auditor")
-_OTHER_OVERSIGHT_ROLE_PREFIXES = ("coordinator", "supervisor", "checker", "maintainer")
+_OTHER_OVERSIGHT_ROLE_PREFIXES = ("coordinator", "supervisor", "checker")
 _DIRECT_OVERSIGHT_ROLE_PREFIXES = (*_WATCHDOG_ROLE_PREFIXES, *_OTHER_OVERSIGHT_ROLE_PREFIXES)
 _MACHINE_SHELL_PREFIX_RE = re.compile(
     r"^(?:"
@@ -489,8 +489,6 @@ def _human_sender_label(sender: str) -> str:
         or short_low.startswith("checker-")
     ):
         return "Checker"
-    if short_low == "maintainer" or short_low.startswith("maintainer-"):
-        return "Maintainer"
     return short
 
 

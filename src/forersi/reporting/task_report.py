@@ -262,10 +262,10 @@ def _write_task_report_with_status(
                 "total_explorations_count": len(explorations),
                 "knowledge_entries": _format_knowledge_entries(
                     directory,
-                    list(kb.list_session()),
+                    list(kb.list_session(include_companions=False)),
                 ),
                 "mounted_knowledge_summary": _format_mounted_kb_summary(
-                    list(kb.list_packages()), is_zh
+                    list(kb.list_packages(include_companions=False)), is_zh
                 ),
                 "comparisons": comparisons,
                 "condition_tables": cond_tables,

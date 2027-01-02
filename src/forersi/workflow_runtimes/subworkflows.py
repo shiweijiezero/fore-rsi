@@ -461,7 +461,7 @@ def subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:
     kb_root = resolved / "knowledge"
     if kb_root.is_dir():
         with suppress(OSError, UnicodeError, ValueError):
-            if KnowledgeStore(resolved, package_roots=()).list_session():
+            if KnowledgeStore(resolved, package_roots=()).list_session(include_companions=False):
                 return True
     db_file = resolved / "explorations" / "lineage.sqlite3"
     if db_file.is_file():
@@ -1020,7 +1020,11 @@ def summarize_subworkflow_outcome(session_directory: Path, fallback_reason: str 
     kb_root = session_directory / "knowledge"
     if kb_root.is_dir():
         with suppress(OSError, UnicodeError, ValueError):
-            kb_total = len(KnowledgeStore(session_directory, package_roots=()).list_session())
+            kb_total = len(
+                KnowledgeStore(session_directory, package_roots=()).list_session(
+                    include_companions=False
+                )
+            )
 
     if latest_mature_summary:
         return latest_mature_summary

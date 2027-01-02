@@ -1643,7 +1643,10 @@ class ExplorerAgent(BaseAgent):
                     live_after_fast: ExplorationItem | None = None
                     with suppress(FileNotFoundError):
                         live_after_fast = self.workflow.exploration_pool.get(eid)
-                    if live_after_fast is None or live_after_fast.status in SETTLED_EXPLORATION_STATUSES:
+                    if (
+                        live_after_fast is None
+                        or live_after_fast.status in SETTLED_EXPLORATION_STATUSES
+                    ):
                         slot.active_item_id = None
                         slot.pending_check = None
                         slot.state = ExplorerStep.EXPLORE

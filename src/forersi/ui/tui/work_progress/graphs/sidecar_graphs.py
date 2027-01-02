@@ -506,7 +506,9 @@ def read_companion_sidecar_bundle(
                     else ""
                 )
         elif family == "knowledge":
-            card_count = len(KnowledgeStore(session_directory).list_session())
+            card_count = len(
+                KnowledgeStore(session_directory).list_session(include_companions=False)
+            )
             settled_count = sum(
                 1
                 for item in items

@@ -1384,8 +1384,8 @@ def _render_knowledge_lines(
     max_entries: int,
 ) -> list[str]:
     """Render concise `path` + `title` pointers for session knowledge without inlining long summaries."""
-    resolved_sess = list(kb.list_session())
-    resolved_pkg = list(kb.list_packages())
+    resolved_sess = list(kb.list_session(include_companions=False))
+    resolved_pkg = list(kb.list_packages(include_companions=False))
     if not (resolved_sess or resolved_pkg):
         return []
     if max_entries <= 0:

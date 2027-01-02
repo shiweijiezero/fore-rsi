@@ -275,7 +275,7 @@ class KnowledgeStore:
         return [
             root / INDEX_FILENAME
             for root in self.package_roots
-            if _read_indexed_entries(root, source="builtin")
+            if _read_indexed_entries(root, source="builtin", include_companions=False)
         ]
 
     def session_signature(self) -> tuple[tuple[str, int, int], ...]:
@@ -300,37 +300,45 @@ class KnowledgeStore:
                 rows.extend(_tree_signature(overlay_dir, prefix=f"overlay:{pkg}"))
         return tuple(rows)
 
-    def list_session(self) -> list[KnowledgeEntry]:
+    def list_session(self, *, include_companions: bool = True) -> list[KnowledgeEntry]:
         """Return published session `KnowledgeEntry` items from `<session>/knowledge/`."""
-        return _read_indexed_entries(self.directory, source="session")
+        return _read_indexed_entries(
+            self.directory,
+            source="session",
+            include_companions=include_companions,
+        )
 
-    def list_packages(self) -> list[KnowledgeEntry]:
+    def list_packages(self, *, include_companions: bool = True) -> list[KnowledgeEntry]:
         """Return mounted package `KnowledgeEntry` items across `self.package_roots`."""
         seen: set[tuple[str, str]] = set()
         entries: list[KnowledgeEntry] = []
         for root in self.package_roots:
-            for entry in _read_indexed_entries(root, source="builtin"):
+            for entry in _read_indexed_entries(
+                root,
+                source="builtin",
+                include_companions=include_companions,
+            ):
                 key = (entry.package_name, entry.relative_path)
                 if key not in seen:
                     seen.add(key)
                     entries.append(entry)
         return entries
 
-    def list_all(self) -> list[KnowledgeEntry]:
+    def list_all(self, *, include_companions: bool = True) -> list[KnowledgeEntry]:
         """Return session entries followed by mounted package entries.
 
         Session entries shadow mounted entries sharing the same logical `(category, slug)` across
         single-file and page-bundle layouts, while distinct mounted packages keep their own cards
         deduplicated by `(package_name, category, slug)` and resolved `path`.
         """
-        session_entries = self.list_session()
+        session_entries = self.list_session(include_companions=include_companions)
         session_logical: frozenset[tuple[str, str]] = frozenset(
             (entry.category, entry.slug) for entry in session_entries
         )
         seen_packages: set[tuple[str, str, str]] = set()
         seen_paths: set[Path] = {entry.path for entry in session_entries}
         merged: list[KnowledgeEntry] = list(session_entries)
-        for entry in self.list_packages():
+        for entry in self.list_packages(include_companions=include_companions):
             if (entry.category, entry.slug) in session_logical:
                 continue
             pkg_logical = (entry.package_name, entry.category, entry.slug)
@@ -2418,7 +2426,7 @@ def _rebuild_multi_package_collection_index(
             else _humanize_category_slug(child.name)
         )
         rebuild_knowledge_index(child, title=effective_pkg_title)
-        pkg_entries = _read_indexed_entries(child, source="builtin")
+        pkg_entries = _read_indexed_entries(child, source="builtin", include_companions=False)
         if not pkg_entries:
             continue
         categories = list(dict.fromkeys(e.category_title for e in pkg_entries))
@@ -2757,7 +2765,10 @@ def _collect_companion_assets(
 
 
 def _read_indexed_entries(
-    root: Path, *, source: Literal["session", "builtin"]
+    root: Path,
+    *,
+    source: Literal["session", "builtin"],
+    include_companions: bool = True,
 ) -> list[KnowledgeEntry]:
     index_path = root / INDEX_FILENAME
     if (
@@ -2809,16 +2820,28 @@ def _read_indexed_entries(
         slug = (
             card_rel_in_dir.split("/", 1)[0] if is_bundle else card_rel_in_dir.removesuffix(".md")
         )
-        card_prefix = f"{cat}/{slug}/"
-        card_overlay_rels = frozenset(
-            ov[len(card_prefix) :] for ov in manifest_overlays if ov.startswith(card_prefix)
-        )
-        ov_dir: Path | None = None
-        if live_sibling_overlay is not None:
-            cand_ov = live_sibling_overlay / cat / slug
-            with suppress(OSError):
-                if cand_ov.is_dir() and not cand_ov.is_symlink():
-                    ov_dir = cand_ov.resolve()
+        companions: tuple[CompanionAsset, ...] = ()
+        if include_companions:
+            card_prefix = f"{cat}/{slug}/"
+            card_overlay_rels = frozenset(
+                ov[len(card_prefix) :] for ov in manifest_overlays if ov.startswith(card_prefix)
+            )
+            ov_dir: Path | None = None
+            if live_sibling_overlay is not None:
+                cand_ov = live_sibling_overlay / cat / slug
+                with suppress(OSError):
+                    if cand_ov.is_dir() and not cand_ov.is_symlink():
+                        ov_dir = cand_ov.resolve()
+            companions = _collect_companion_assets(
+                article_path=resolved_target,
+                containment_root=resolved_root,
+                source=source,
+                package_origin=pkg_origin,
+                overlay_assets_directory=ov_dir,
+                overlay_containment_root=live_sibling_overlay,
+                local_overlay_relpaths=card_overlay_rels,
+                is_bundle=is_bundle,
+            )
         entries.append(
             KnowledgeEntry(
                 category=cat,
@@ -2830,16 +2853,7 @@ def _read_indexed_entries(
                 source=source,
                 package_name=pkg_name,
                 package_origin=pkg_origin,
-                companion_assets=_collect_companion_assets(
-                    article_path=resolved_target,
-                    containment_root=resolved_root,
-                    source=source,
-                    package_origin=pkg_origin,
-                    overlay_assets_directory=ov_dir,
-                    overlay_containment_root=live_sibling_overlay,
-                    local_overlay_relpaths=card_overlay_rels,
-                    is_bundle=is_bundle,
-                ),
+                companion_assets=companions,
                 is_bundle=is_bundle,
             )
         )

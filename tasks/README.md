@@ -18,14 +18,14 @@ Pass `--harness` (to select your CLI backend) and `--model` as needed. Edit a lo
 
 | Task | Goal and hardware | Team and budget |
 | --- | --- | --- |
-| [House Prices Regression (Local CPU)](kaggle/house-prices-cpu.md) | Minimize 5-fold and locked-holdout log-RMSE on the bundled MIT-licensed `tidymodels/modeldata` Ames Housing dataset (`--task house-prices-cpu`) on a 4-thread laptop CPU, with optional Kaggle `submission.csv` output | 2 Explorers, 1 Experimenter, 1 Checker, 1 Watchdog, 10 min |
+| [House Prices Regression (Local CPU)](kaggle/house-prices-cpu.md) | Minimize 5-fold and locked-holdout log-RMSE on the bundled MIT-licensed `tidymodels/modeldata` Ames Housing dataset (`--task house-prices-cpu`) on a 4-thread laptop CPU, with optional Kaggle `submission.csv` output | 2 Explorers, 1 Checker, 1 Watchdog, 10 min |
 
 ## Inference optimization (inner workflow: `task-inference`)
 
 | Task | Goal and hardware | Team and budget |
 | --- | --- | --- |
-| [SGLang Throughput Optimization (TP2)](inference/sglang-throughput.md) | Optimize BF16 `Qwen/Qwen3.5-35B-A3B` serving throughput and TPOT on SGLang at concurrency 1 and 16 (2 A100 GPUs per server, up to 4 A100 GPUs across parallel runs) | 4 Explorers, 4 Experimenters, 1 Checker, 1 Watchdog, 24 h |
-| [SGLang Single-A100 Optimization (AgentX)](inference/sglang-single-a100.md) | Optimize 256K-context BF16 `Qwen/Qwen3.5-35B-A3B` streaming inference on 1 A100 80GB GPU (up to 4 idle cluster A100s in parallel) under AgentX coding traces | 4 Explorers, 4 Experimenters, 1 Checker, 1 Watchdog, 8 h |
+| [SGLang Throughput Optimization (TP2)](inference/sglang-throughput.md) | Optimize BF16 `Qwen/Qwen3.5-35B-A3B` serving throughput and TPOT on SGLang at concurrency 1 and 16 (2 A100 GPUs per server, up to 4 A100 GPUs across parallel runs) | 4 Explorers, 1 ResourceManager, 1 Checker, 1 Watchdog, 24 h |
+| [SGLang Single-A100 Optimization (AgentX)](inference/sglang-single-a100.md) | Optimize 256K-context BF16 `Qwen/Qwen3.5-35B-A3B` streaming inference on 1 A100 80GB GPU (up to 4 idle cluster A100s in parallel) under AgentX coding traces | 4 Explorers, 1 ResourceManager, 1 Checker, 1 Watchdog, 8 h |
 
 ## Workflow evolution (`--workflow rsi-default`)
 

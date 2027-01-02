@@ -621,7 +621,7 @@ def _child_stats(sdir: Path, cache: ChildSessionStatsCache | None = None) -> Cac
                 summ = f"#{mat[-1].exploration_id} {mat[-1].name}".strip()
     if kb_store is not None:
         with suppress(OSError, ValueError, TypeError, KeyError):
-            kbn = len(kb_store.list_session())
+            kbn = len(kb_store.list_session(include_companions=False))
     if stop_sig is not None:
         with suppress(OSError, ValueError):
             stop = read_task_stop(sdir)

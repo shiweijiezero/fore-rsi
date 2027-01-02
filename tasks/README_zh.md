@@ -18,14 +18,14 @@ forersi --session house-prices --task house-prices-cpu_zh
 
 | 任务 | 目标与硬件 | 团队与预算 |
 | --- | --- | --- |
-| [房价回归预测（本地 CPU）](kaggle/house-prices-cpu_zh.md) | 在本机 4 线程 CPU 上基于随包内置的 MIT 许可 `tidymodels/modeldata` Ames 房价数据集（`--task house-prices-cpu_zh`）降低 5 折与留出集对数均方根误差，支持可选导出 Kaggle 提交文件 | 2 Explorer、1 Experimenter、1 Checker、1 Watchdog，10 分钟 |
+| [房价回归预测（本地 CPU）](kaggle/house-prices-cpu_zh.md) | 在本机 4 线程 CPU 上基于随包内置的 MIT 许可 `tidymodels/modeldata` Ames 房价数据集（`--task house-prices-cpu_zh`）降低 5 折与留出集对数均方根误差，支持可选导出 Kaggle 提交文件 | 2 Explorer、1 Checker、1 Watchdog，10 分钟 |
 
 ## 推理优化（内层工作流：`task-inference`）
 
 | 任务 | 目标与硬件 | 团队与预算 |
 | --- | --- | --- |
-| [SGLang 吞吐优化（TP2）](inference/sglang-throughput_zh.md) | 优化 SGLang 上 BF16 `Qwen/Qwen3.5-35B-A3B` 在并发 1 与 16 下的输出吞吐与 TPOT（单实例最多 2 张 A100，并行评测最多 4 张 A100） | 4 Explorer、4 Experimenter、1 Checker、1 Watchdog，24 小时 |
-| [SGLang 单卡 A100 推理优化（AgentX）](inference/sglang-single-a100_zh.md) | 优化单张 A100 80GB 上 BF16 `Qwen/Qwen3.5-35B-A3B`（256K 上下文）在 AgentX 多轮编码负载下的流式推理性能（共享集群最多并行借用 4 张空闲 A100） | 4 Explorer、4 Experimenter、1 Checker、1 Watchdog，8 小时 |
+| [SGLang 吞吐优化（TP2）](inference/sglang-throughput_zh.md) | 优化 SGLang 上 BF16 `Qwen/Qwen3.5-35B-A3B` 在并发 1 与 16 下的输出吞吐与 TPOT（单实例最多 2 张 A100，并行评测最多 4 张 A100） | 4 Explorer、1 ResourceManager、1 Checker、1 Watchdog，24 小时 |
+| [SGLang 单卡 A100 推理优化（AgentX）](inference/sglang-single-a100_zh.md) | 优化单张 A100 80GB 上 BF16 `Qwen/Qwen3.5-35B-A3B`（256K 上下文）在 AgentX 多轮编码负载下的流式推理性能（共享集群最多并行借用 4 张空闲 A100） | 4 Explorer、1 ResourceManager、1 Checker、1 Watchdog，8 小时 |
 
 ## 工作流演进（`--workflow rsi-default`）
 

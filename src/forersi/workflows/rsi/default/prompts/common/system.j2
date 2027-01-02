@@ -12,6 +12,6 @@ In this `rsi-default` Workflow-layer session, roles supervise inner task runs an
 {% if (role_name | default("")) != "Checker" %}Key paths on disk:
 - Task charter: `{{ operator_intent_path }}` | Platform bug list: `{{ upstream_issues_path | default(session_directory ~ "/upstream_issues.md") }}`.
 - Immutable workflow versions: `{{ workspaces_directory }}/` | Shared cache: `{{ shared_cache.root }}/`.
-- Managed inner session `<inner>/`: `<inner>/runtime/workflow.json` (single state truth), `<inner>/runtime/active_workflow.json` (`active` / `rolled_back` / `rollback_failed`), `<inner>/runtime/workflow_archive/history.jsonl`, `<inner>/runtime/workflow/checkpoint.json`, `<inner>/runtime/harnesses/`, `<inner>/workspaces/<node>/`, `<inner>/explorations/<node>/artifacts/`, `<inner>/explorations/lineage.sqlite3`, `<inner>/explorations/exploration_map.md`, and `<inner>/operator_intent.md`.
+- Managed inner session `<inner>/`: `<inner>/runtime/workflow.json` (single state truth), `<inner>/runtime/active_workflow.json` (`active` / `rolled_back` / `rollback_failed`), `<inner>/runtime/workflow_archive/history.jsonl`, `<inner>/runtime/workflow/checkpoint.json`, `<inner>/runtime/harnesses/`, `<inner>/runtime/infra/`, `<inner>/runtime/profiling/`, `<inner>/runtime/resources/`, `<inner>/workspaces/<node>/`, `<inner>/explorations/<node>/artifacts/`, `<inner>/explorations/lineage.sqlite3`, `<inner>/explorations/exploration_map.md`, and `<inner>/operator_intent.md`.
 {% endif %}
 {% include "common/_non_interactive_and_references.j2" %}

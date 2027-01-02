@@ -2347,6 +2347,39 @@ def apply_cli_session_account_profiles(
         configure_session_oauth_mode(harness, session_directory)
 
 
+def _has_persisted_session_oauth_config(session_directory: Path) -> bool:
+    """Return `True` when any harness has persisted session pool or profile routing on disk."""
+    policy_keys = ("enabled_profiles", "pool_order", "pool_name", "explicit_all")
+    for harness in _HARNESS_ORDER:
+        raw_policy, raw_assignments, _ = _locate_pool_payloads(harness, session_directory)
+        if isinstance(raw_policy, Mapping) and any(k in raw_policy for k in policy_keys):
+            return True
+        if isinstance(raw_assignments, Mapping) and bool(
+            _parse_str_map(raw_assignments.get("assignments"))
+        ):
+            return True
+    return False
+
+
+def _normalize_exported_specs(
+    specs: Sequence[str],
+    *,
+    include_assignments: bool = True,
+) -> tuple[str, ...]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in specs:
+        spec = raw.strip()
+        if not spec:
+            continue
+        if not include_assignments and "=" in spec:
+            continue
+        if spec not in seen:
+            seen.add(spec)
+            cleaned.append(spec)
+    return tuple(cleaned)
+
+
 def export_session_account_pool_specs(
     session_directory: Path,
     *,
@@ -2362,7 +2395,11 @@ def export_session_account_pool_specs(
             output.append(f"{short_name}:all")
         elif pool.pool_order:
             output.append(f"{short_name}:{','.join(pool.pool_order)}")
-    return tuple(output) if output else tuple(fallback_specs)
+    if output:
+        return _normalize_exported_specs(output)
+    if _has_persisted_session_oauth_config(session_directory):
+        return ()
+    return _normalize_exported_specs(fallback_specs)
 
 
 def export_session_account_profile_specs(
@@ -2383,7 +2420,11 @@ def export_session_account_profile_specs(
         if include_assignments:
             for seat, profile_id in sorted(pool.assignments.items()):
                 output.append(f"{short_name}:{seat}={profile_id}")
-    return tuple(output) if output else tuple(fallback_specs)
+    if output:
+        return _normalize_exported_specs(output, include_assignments=include_assignments)
+    if _has_persisted_session_oauth_config(session_directory):
+        return ()
+    return _normalize_exported_specs(fallback_specs, include_assignments=include_assignments)
 
 
 def seed_child_session_oauth_profiles(
