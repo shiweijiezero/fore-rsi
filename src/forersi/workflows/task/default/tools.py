@@ -44,10 +44,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationNameInput,
     ExplorationSubmission,
     StaleNodeStateError,
-    is_multi_parent_synthesis,
     normalize_external_ref_entry,
     record_markdown,
-    summarize_synthesis_cadence,
     validate_and_select_parent_anchors,
 )
 from forersi.workflow_runtimes.exploration_pool.task import ReferenceBenchmark, TaskSubmission
@@ -102,10 +100,6 @@ __all__ = [
 ]
 
 DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, FileNotFoundError)
-_SINGLE_ANCHOR_BRANCH_GUIDANCE = (
-    "Branch from a single settled anchor (a mature branch, an earlier branch, or `#0`) "
-    "and submit a fresh-mechanism exploration instead."
-)
 _INFRA_GUARD_SUFFIXES = frozenset({".py", ".sh", ".bash", ".zsh"})
 _INFRA_GUARD_SKIP_DIRS = frozenset(
     {
@@ -799,20 +793,6 @@ class ExplorerAgent(BaseAgent):
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
 
-        if not is_baseline and parents:
-            pool_items_now = self.workflow.exploration_pool.list()
-            items_by_id = {
-                item_id: existing
-                for existing in pool_items_now
-                if (item_id := (existing.exploration_id or "").strip())
-            }
-            if is_multi_parent_synthesis(parents, items_by_id):
-                self._enforce_synthesis_cadence_guard(
-                    parents,
-                    pool_items=pool_items_now,
-                    items_by_id=items_by_id,
-                )
-
         rev = self.workflow.task.current_task
         rev_num = rev.revision_number if rev is not None else 1
 
@@ -820,6 +800,11 @@ class ExplorerAgent(BaseAgent):
             await alloc_stack.enter_async_context(self.workflow.explorers.node_allocation_lock)
             if is_baseline and self.workflow.has_baseline_item():
                 is_baseline = False
+            if not is_baseline and parents:
+                self._enforce_duplicate_inflight_multi_parent_guard(
+                    parents,
+                    pool_items=self.workflow.exploration_pool.list(),
+                )
             eid = self.workflow.exploration_pool.add(
                 ExplorationItem(
                     exploration_id=BASELINE_ID if is_baseline else None,
@@ -1224,23 +1209,11 @@ class ExplorerAgent(BaseAgent):
             updates["expected_outcome"] = clean_expected
 
         if parents:
-            pool_items_now = self.workflow.exploration_pool.list()
-            items_by_id = {
-                item_id: existing
-                for existing in pool_items_now
-                if (item_id := (existing.exploration_id or "").strip())
-            }
-            was_merge = is_multi_parent_synthesis(item.parent_exploration_ids, items_by_id)
-            if is_multi_parent_synthesis(parents, items_by_id) and (
-                not was_merge or set(parents) != set(item.parent_exploration_ids)
-            ):
-                self._enforce_synthesis_cadence_guard(
-                    parents,
-                    pool_items=pool_items_now,
-                    items_by_id=items_by_id,
-                    exclude_exploration_id=eid,
-                    check_cadence_limits=not was_merge,
-                )
+            self._enforce_duplicate_inflight_multi_parent_guard(
+                parents,
+                pool_items=self.workflow.exploration_pool.list(),
+                exclude_exploration_id=eid,
+            )
         try:
             updated = self.workflow.exploration_pool.update(eid, updates)
         except DOMAIN_TOOL_ERRORS as error:
@@ -1739,70 +1712,48 @@ class ExplorerAgent(BaseAgent):
             "next_step": str(ExplorerStep.BLIND_CHECK),
         }
 
-    def _enforce_synthesis_cadence_guard(
+    def _enforce_duplicate_inflight_multi_parent_guard(
         self,
         parents: Sequence[str],
         *,
         pool_items: Sequence[ExplorationItem],
-        items_by_id: dict[str, ExplorationItem],
         exclude_exploration_id: str | None = None,
-        check_cadence_limits: bool = True,
     ) -> None:
-        excluded_ids: set[str] = set()
-        if exclude_exploration_id:
-            excluded_ids.add(exclude_exploration_id.strip().lstrip("#"))
-        filtered = [
-            it for it in pool_items if (it.exploration_id or "").strip() not in excluded_ids
-        ]
-        cand_set = set(parents)
-        for existing in filtered:
+        """Block only an exact-duplicate in-flight multi-parent set without over-blocking distinct combinations."""
+        cand_anchors = frozenset(
+            cleaned
+            for raw in parents
+            if isinstance(raw, str)
+            and (cleaned := raw.strip().lstrip("#"))
+            and cleaned != BASELINE_ID
+        )
+        if len(cand_anchors) < 2:
+            return
+        excluded_id = exclude_exploration_id.strip().lstrip("#") if exclude_exploration_id else ""
+        for existing in pool_items:
             ex_id = (existing.exploration_id or "").strip()
             if (
                 not ex_id
-                or ex_id == BASELINE_ID
+                or ex_id in (BASELINE_ID, excluded_id)
                 or existing.status not in ACTIVE_EXPLORATION_STATUSES
             ):
                 continue
-            ex_parents = tuple(
-                dict.fromkeys(
-                    clean_p
-                    for raw_p in existing.parent_exploration_ids
-                    if isinstance(raw_p, str) and (clean_p := raw_p.strip().lstrip("#"))
-                )
+            ex_anchors = frozenset(
+                cleaned
+                for raw in existing.parent_exploration_ids
+                if isinstance(raw, str)
+                and (cleaned := raw.strip().lstrip("#"))
+                and cleaned != BASELINE_ID
             )
-            if is_multi_parent_synthesis(ex_parents, items_by_id) and cand_set <= set(ex_parents):
+            if ex_anchors == cand_anchors:
+                parents_txt = "+".join(
+                    f"#{p}" for p in sorted(cand_anchors, key=lambda x: (len(x), x))
+                )
                 raise ToolError(
-                    f"Multi-parent synthesis is already covered by `#{ex_id}` (`{existing.status}`). "
-                    f"{_SINGLE_ANCHOR_BRANCH_GUIDANCE}"
+                    f"An active in-flight multi-parent branch `#{ex_id}` (`{existing.status}`) "
+                    f"already uses the exact same parent set ({parents_txt}). Wait for `#{ex_id}` "
+                    "to settle, choose a distinct parent combination, or branch from a single settled anchor."
                 )
-        if not check_cadence_limits:
-            return
-        policy = self.workflow.effective_exploration_policy()
-        cadence = summarize_synthesis_cadence(
-            filtered,
-            max_inflight_merges=policy.max_inflight_syntheses,
-            min_non_merge_spacing=policy.min_non_merge_nodes_between_syntheses,
-        )
-        if policy.max_inflight_syntheses == 0:
-            raise ToolError(
-                f"Multi-parent synthesis is currently paused (`max_inflight_syntheses=0`). {_SINGLE_ANCHOR_BRANCH_GUIDANCE}"
-            )
-        if cadence.active_merge_count >= policy.max_inflight_syntheses:
-            raise ToolError(
-                f"Synthesis cap reached ({cadence.active_merge_count}/{policy.max_inflight_syntheses}). "
-                f"{_SINGLE_ANCHOR_BRANCH_GUIDANCE}"
-            )
-        if (
-            policy.min_non_merge_nodes_between_syntheses > 0
-            and cadence.last_merge_id is not None
-            and cadence.non_merge_nodes_since_last_merge
-            < policy.min_non_merge_nodes_between_syntheses
-        ):
-            raise ToolError(
-                f"Synthesis spacing requires {policy.min_non_merge_nodes_between_syntheses} non-merge "
-                f"nodes since `#{cadence.last_merge_id}` (have {cadence.non_merge_nodes_since_last_merge}). "
-                f"{_SINGLE_ANCHOR_BRANCH_GUIDANCE}"
-            )
 
 
 class ResourceManagerAgent(BaseAgent):

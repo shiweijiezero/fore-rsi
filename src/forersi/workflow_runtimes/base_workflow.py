@@ -1741,7 +1741,6 @@ class BaseWorkflow(ABC):
         outcome: str | None = None,
         items: Sequence[ExplorationItem] | None = None,
         usage: SessionUsageSummary | None = None,
-        knowledge_store: KnowledgeStore | None = None,
     ) -> None:
         """Render `<session>/explorations/exploration_map.md` via the default map publisher."""
         from forersi.reporting.exploration_map import write_exploration_map
@@ -1752,7 +1751,6 @@ class BaseWorkflow(ABC):
             outcome=outcome,
             items=items,
             usage=usage,
-            knowledge_store=knowledge_store,
         )
 
     @classmethod

@@ -228,7 +228,7 @@ super().__init__(
 - 3 步 `Explorer` 状态图：覆盖 `EXPLORE`、`REFLECT` 与 `BLIND_CHECK`，`t = 0` 即全并发启动。探索者在 `EXPLORE` 回合内直接调用 `open_node` 开出独立工作区（支持任意已结项父节点、多父合流或虚拟 `start` 独立根 `parent_exploration_ids=[]`），退役导出 `workspace.patch` 后自动回收大体积目录。
 - 双源一手调研与错卡即时修订：结合会话隔离的 `runtime/research/{repos,literature}`（以及可选离线预置的 `SharedCache`）外部源码论文与已挂载 `knowledge/` 卡片（纯文本 `<topic>/<slug>.md` 或目录卡 `<topic>/<slug>/<slug>.md` 及可选附属文件）。全角色将卡片、技能、论文、第三方库与前序结论都视为带前提的可证伪假设；一旦结算节点证伪已引用卡片，`sidecar-knowledge-live` 立即异步唤醒审慎界定前提、原地修订或淘汰。
 - 第一性建模、自跑评测与干净重构并重：结合外部一手调研、领域自然瓶颈分析与清晰模块化工程品味。在 `EXPLORE` 内按需向宿主申请共享硬件租约（`request_resource`/`release_resource`），直接自跑诊断与正式评测并通过 `submit_result` 落库客观指标，最终经独立 `Checker` 写下官方结论。
-- 单一 SQLite 谱系投影：`ExplorationPool` 基于 `lineage.sqlite3` 生成 8 KB 以内的 `record.md`，并将全树因果总览表投影到 `explorations/exploration_map.md`。
+- 单一 SQLite 谱系投影：`ExplorationPool` 基于 `lineage.sqlite3` 生成 8 KB 以内的 `record.md`，并将纯派生谱系树与指标索引投影到 `explorations/exploration_map.md`。
 
 ```python
 from pathlib import Path
@@ -280,7 +280,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/explore.j2" %}`（或 `reflect.j2` / `resource_manager/manage_resources.j2`）覆盖指定模板块。
 
-内置交接块与热索引汇总前沿节点相对 `#0` 的增删行数、最大修改模块体量、实验周转耗时比与 `TaskConstraints` 合流参数，同时列出在途候选预期净增幅、待合流垫脚石、头号未闭合瓶颈占比及已证伪死路三元组。
+运行时直接从 SQLite 只读计算实时搜索形态摘要并注入 Explorer 与 Watchdog 回合，汇报四项客观事实：在途结构占比（深度 1 新根、主干深化、参考节点深化、多父组合）、各谱系近期边际收益斜率与零子节点饥饿 `reference` 地基、近期多父合流占比与结算胜率，以及近期结算效率；`explorations/exploration_map.md` 则严格聚焦为纯派生谱系树与指标索引。
 
 ### 评测编排与垫脚石晋级
 
@@ -292,7 +292,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 暂停会话（含 `--pause-after-cost`）不中断在跑后台实验与热服务，仅在显式停止或删除会话时执行 `ResourceManager` 可选的停机 `cleanup_script` 并清理会话租约/席位 Cookie。采纳全局 `mature` 工况须具备对齐正式数据并通过跨家族独立审查。
 
-垫脚石成果、已验可复用算子及剖析与诊断工具、旧父节点上的正交子模块突破、正确性或评测保真度修复以及高上限新范式的干净首版地基均以 `reference` 参考节点入树，完整保留工作区与 `git_lineage`（默认不折叠），不覆盖正式 `mature` 前沿节点；不含可复用代码或工具的纯负结果证伪实验直接结算为 `retire`，并在 `reason` 中清晰记录证伪结论。`starting_anchors` 与 `explorations/exploration_map.md` 会单列未合流参考节点与正交成熟分支，直到被新主干吸纳。
+垫脚石成果、已验可复用算子及剖析与诊断工具、旧父节点上的正交子模块突破、正确性或评测保真度修复以及高上限新范式的干净首版地基均以 `reference` 参考节点入树，完整保留工作区与 `git_lineage`（默认不折叠），不覆盖正式 `mature` 前沿节点；不含可复用代码或工具的纯负结果证伪实验直接结算为 `retire`，并在 `reason` 中清晰记录证伪结论。`explorations/exploration_map.md` 无截断索引完整谱系树、核心指标与各状态节点，实时 SQLite 搜索形态摘要则标出零子节点饥饿 `reference` 地基，方便探索者接续深化或跨父组合。
 
 基类提交钩子默认核验父节点锚点、硬件释放状态、有效测量对应的非空 `artifacts/` 目录及工作区一致性。子类覆盖时先调 `super()`，对不合规参数抛 `WorkflowValidationError` 即可当轮修正重试；未捕获异常会在 1 ms 内把热切换工作流回滚到上一版快照。
 

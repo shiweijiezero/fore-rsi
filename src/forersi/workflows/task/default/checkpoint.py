@@ -52,8 +52,6 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     coordinator_name: str | None = None
     baseline_owner_slot_index: int = 0
     network_reachability: str = ""
-    max_inflight_syntheses_override: int | None = None
-    min_non_merge_nodes_between_syntheses_override: int | None = None
     knowledge_curation_interval_override: int | None = None
     resource_manager_initialized: bool = False
     explorer_pool_agents: list[str] = Field(default_factory=list)

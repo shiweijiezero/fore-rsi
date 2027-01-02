@@ -114,8 +114,6 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
         "token_budget": True,
         "cost_budget": True,
         "harness_budgets": True,
-        "max_inflight_syntheses": True,
-        "min_non_merge_nodes_between_syntheses": True,
         "knowledge_curation_interval": True,
     },
     "extra_knowledge": True,
@@ -957,46 +955,18 @@ class TaskPoolWorkflow(BaseWorkflow):
     def _apply_watchdog_cadence_overrides(
         self,
         *,
-        max_inflight_syntheses: int | None = None,
-        min_non_merge_nodes_between_syntheses: int | None = None,
         knowledge_curation_interval: int | None = None,
-        persist_synthesis_fields: bool = False,
     ) -> dict[str, int]:
         """Validate Watchdog cadence values and persist supported `*_override` fields onto `self.checkpoint`."""
-        specs: tuple[tuple[str, int | None, int, bool, bool], ...] = (
-            ("max_inflight_syntheses", max_inflight_syntheses, 0, persist_synthesis_fields, False),
-            (
-                "min_non_merge_nodes_between_syntheses",
-                min_non_merge_nodes_between_syntheses,
-                0,
-                persist_synthesis_fields,
-                False,
-            ),
-            ("knowledge_curation_interval", knowledge_curation_interval, 0, True, False),
-        )
-        applied: dict[str, int] = {}
-        persisted_any = False
+        if knowledge_curation_interval is None:
+            return {}
+        cleaned = max(0, int(knowledge_curation_interval))
         ckpt: Any = getattr(self, "checkpoint", None)
-        for field_name, raw_val, floor, should_persist, zero_resets_override in specs:
-            if raw_val is None:
-                continue
-            parsed = int(raw_val)
-            if zero_resets_override and parsed <= 0:
-                applied[field_name] = 0
-                if should_persist and ckpt is not None and hasattr(ckpt, f"{field_name}_override"):
-                    setattr(ckpt, f"{field_name}_override", None)
-                    persisted_any = True
-                continue
-            cleaned = max(floor, parsed)
-            applied[field_name] = cleaned
-            if should_persist and ckpt is not None and hasattr(ckpt, f"{field_name}_override"):
-                setattr(ckpt, f"{field_name}_override", cleaned)
-                persisted_any = True
-        if persisted_any and ckpt is not None:
+        if ckpt is not None and hasattr(ckpt, "knowledge_curation_interval_override"):
+            ckpt.knowledge_curation_interval_override = cleaned
             self.save_checkpoint()
-        if "knowledge_curation_interval" in applied:
-            self.notify_knowledge_curation_progress()
-        return applied
+        self.notify_knowledge_curation_progress()
+        return {"knowledge_curation_interval": cleaned}
 
     def _sync_checkpoint_cadence_overrides(
         self,
@@ -1971,7 +1941,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                     outcome=effective_outcome,
                     items=items,
                     usage=usage,
-                    knowledge_store=self.knowledge_store,
                 )
                 return usage
 

@@ -28,6 +28,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
     StaleNodeStateError,
+    compute_search_shape_snapshot,
+    format_search_shape_snapshot,
 )
 from forersi.workflow_runtimes.exploration_pool import task_state as _ts
 from forersi.workflow_runtimes.handoffs import briefing as _br
@@ -1358,6 +1360,9 @@ class ExplorerPoolDriver:
         slot.turn_saw_baseline = has_baseline
         owner_idx = self.effective_baseline_owner_slot_index()
         is_baseline_owner = (slot.slot_index == owner_idx) and not has_baseline
+        search_shape_summary = format_search_shape_snapshot(
+            compute_search_shape_snapshot(pool, items=items)
+        )
         ctx: dict[str, Any] = {
             "feedback": slot.feedback,
             "network_reachability": net_state,
@@ -1365,6 +1370,7 @@ class ExplorerPoolDriver:
             "peer_slot_activities": collect_peer_slot_activities(
                 self.slots, items, viewer_slot_index=slot.slot_index
             ),
+            "search_shape_summary": search_shape_summary,
             "reference_directories": [str(r.directory.resolve()) for r in wf.reference_sessions],
             "time_budget_seconds": _ts.resolve_effective_time_budget(wf.session_directory),
             "has_baseline": has_baseline,

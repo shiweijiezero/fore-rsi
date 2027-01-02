@@ -284,7 +284,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 Templates in `PACKAGE_DIR / "prompts"` override named blocks from `task-default` via `{% extends "task-default/explorer/explore.j2" %}` (or `reflect.j2` / `resource_manager/manage_resources.j2`).
 
-Built-in handoff blocks and hot indexes summarize frontier line-count deltas against `#0`, largest modified modules, evaluation turnaround ratios, and `TaskConstraints` cadence settings. They also surface expected gains over strongest parents, unabsorbed stepping stones, top unclosed bottlenecks, and verified dead-end triples.
+Live read-only SQLite search-shape summaries injected into Explorer and Watchdog turns report four objective portfolio facts: active mix (`roots_d1`, `trunk_deepening`, `reference_deepening`, `multi_parent`), per-lineage recent marginal return slopes alongside zero-child starved `reference` bases, recent multi-parent merge share and settlement win rate, and recent settlement efficiency. `explorations/exploration_map.md` stays focused on a single responsibility as the pure derived lineage tree and metrics index.
 
 ### Evaluation orchestration and stepping stones
 
@@ -298,7 +298,7 @@ Pausing a session (including `--pause-after-cost`) leaves running background exp
 
 Stepping-stone assets, verified reusable kernels, profilers, and diagnostic tools, orthogonal sub-module wins on older parents, verified bug or eval-fidelity fixes, and clean higher-ceiling prototypes settle as `reference` nodes with their workspaces and `git_lineage` preserved intact (never folded by default) without overwriting the top canonical `mature` frontier. Pure negative-result disproof runs with no reusable code or tooling settle as `retire` with the disproof recorded cleanly in `reason`.
 
-Both `starting_anchors` and `explorations/exploration_map.md` surface unabsorbed `reference` nodes and orthogonal `mature` branches until a new trunk merges them.
+`explorations/exploration_map.md` indexes the full lineage tree, metric progress, and `mature`, `reference`, live in-flight, and retired nodes without arbitrary truncation, while live SQLite search-shape summaries highlight zero-child starved `reference` bases so Explorers can build on or combine them cleanly.
 
 Base submission hooks check parent anchors, released hardware resources, non-empty `artifacts/` on valid measurements, and workspace integrity before calling your overrides. Call `super()` first and raise `WorkflowValidationError` for same-turn retries; unexpected runtime exceptions roll back a live-switched workflow overlay to its previous verified snapshot in under 1 ms.
 

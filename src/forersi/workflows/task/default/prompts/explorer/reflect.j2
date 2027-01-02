@@ -9,13 +9,15 @@ Take a short read-only pause in `reflect` before writing more code or opening th
 {% endif %}{% if feedback is defined and feedback %}What brought you here: {{ feedback }}
 {% endif %}Full tree map: `{{ exploration_map_path }}` | Shared infra: `{{ infra_dir }}/` | Profiling outputs: `{{ profiling_dir }}/`{% if knowledge_index_exists | default(false) %} | Knowledge index: `{{ knowledge_store.directory }}/index.md`{% endif %}.
 {% if peer_slot_activities is defined and peer_slot_activities %}Active peers: {{ peer_slot_activities | join("; ") }}.
+{% endif %}{% if search_shape_summary is defined and search_shape_summary %}
+{{ search_shape_summary }}
 {% endif %}
 Look at raw `artifacts/` and failed cases (not just headline numbers) and be blunt with yourself about what actually happened:
 - Did the miss or stall come from insufficient understanding of the true dominant bottleneck (tuning a minor piece without profiling, cost/time share, failure attribution, or an ablation upper bound)?
 - Or from local micro-tweaking and skipping active external primary research (staying anchored to `#0` or `knowledge/` cards instead of checking real open-source repos, specs, and papers)?
-- Or from a bug, a proxy/eval mismatch, a wrong method/representation fit, or tangled patched code that needs clean modular simplification (Ousterhout/Hickey/Torvalds-Carmack) before real gains can land?
+- Or from a bug, a proxy/eval mismatch, a wrong method/representation fit, or accumulated tangled cross-module mutable state, defensive error-swallowing shims, deep branching, or hand-rolled wheels where rebuilding into deep cohesive modules with a single source of truth and flat data-first control flow would beat another patch?
 
-Step back from assumptions shared by the trunk and public baselines. Check what tools and profiles already exist in `{{ infra_dir }}/` and `{{ profiling_dir }}/`, weigh Gen-2/Gen-3 depth compounding on promising `reference` foundations and `mature` trunks against a fresh root (`parent_exploration_ids=[]`) or a mature external library, and decide the exact bottleneck measurement and primary external source(s) you'll inspect first back in `explore`. If firsthand evidence disproved a knowledge card under your tested premises, send `knowledge/knowledge-1` a quick 1-to-1 note with the premises and counter-evidence path.
+Step back from assumptions shared by the trunk and public baselines. Check what tools and profiles already exist in `{{ infra_dir }}/` and `{{ profiling_dir }}/`, weigh live search shape, starved `reference` bases, Gen-2/Gen-3 depth compounding on promising `reference` foundations and `mature` trunks, complementary parent combinations, and fresh roots (`parent_exploration_ids=[]`) or mature external libraries, and decide the exact bottleneck measurement and primary external source(s) you'll inspect first back in `explore`. If firsthand evidence disproved a knowledge card under your tested premises, send `knowledge/knowledge-1` a quick 1-to-1 note with the premises and counter-evidence path.
 
 Exit `reflect` with:
 - `complete_reflection(summary=..., next_step="explore")` carrying your structural shift and next bottleneck/research plan back into `explore`.

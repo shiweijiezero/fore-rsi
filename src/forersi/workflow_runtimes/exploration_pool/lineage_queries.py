@@ -13,7 +13,6 @@ import threading
 from collections import OrderedDict
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -34,27 +33,20 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
 )
-from forersi.workflow_runtimes.exploration_pool.task_state import (
-    DEFAULT_MAX_INFLIGHT_SYNTHESES,
-    DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
-)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.pool import ExplorationPool
     from forersi.workflow_runtimes.exploration_pool.task_state import ReferenceLandmark
 
 __all__ = [
-    "SynthesisCadenceSummary",
-    "UnabsorbedAdoptableNodes",
     "build_comparison_catalog",
     "collect_workspace_code_footprint",
     "find_affected_descendants",
-    "find_unabsorbed_adoptable_nodes",
-    "format_synthesis_cadence_summary",
     "is_multi_parent_synthesis",
     "is_unprobed_draft_retirement",
+    "item_settlement_order_key",
     "resolve_top_level_root_map",
-    "summarize_synthesis_cadence",
+    "unique_parent_ids",
     "validate_and_select_parent_anchors",
 ]
 
@@ -118,19 +110,6 @@ def resolve_top_level_root_map(items: Sequence[ExplorationItem]) -> dict[str, st
             cur_id = parent_id
         roots[eid] = cur_id
     return roots
-
-
-@dataclass(frozen=True, slots=True)
-class SynthesisCadenceSummary:
-    """Typed search-tree multi-parent synthesis occupancy, spacing, and subset-overlap snapshot."""
-
-    active_merge_count: int
-    max_inflight_merges: int
-    active_merges: tuple[tuple[str, tuple[str, ...], str], ...]
-    last_merge_id: str | None
-    non_merge_nodes_since_last_merge: int
-    min_non_merge_spacing: int
-    subset_overlaps: tuple[str, ...]
 
 
 FOOTPRINT_SKIP_DIRS = frozenset(
@@ -459,16 +438,16 @@ def build_comparison_catalog(
             settled_since_best = len(settled_session_non_base_indices)
             mature_since_best = len(mature_session_non_base_indices)
         else:
-            best_key = _item_settlement_order_key(best_obs.index, items[best_obs.index])
+            best_key = item_settlement_order_key(best_obs.index, items[best_obs.index])
             settled_since_best = sum(
                 1
                 for idx in settled_session_non_base_indices
-                if idx != best_obs.index and _item_settlement_order_key(idx, items[idx]) > best_key
+                if idx != best_obs.index and item_settlement_order_key(idx, items[idx]) > best_key
             )
             mature_since_best = sum(
                 1
                 for idx in mature_session_non_base_indices
-                if idx != best_obs.index and _item_settlement_order_key(idx, items[idx]) > best_key
+                if idx != best_obs.index and item_settlement_order_key(idx, items[idx]) > best_key
             )
         gap_summary = evaluate_landmark_gaps(key, best_value, landmarks)
         catalog.append(
@@ -574,7 +553,7 @@ def is_unprobed_draft_retirement(item: ExplorationItem) -> bool:
     return _is_zero_hardware_local_retirement(item) and not _has_local_probe_disproof(item)
 
 
-def _unique_parent_ids(item: ExplorationItem) -> tuple[str, ...]:
+def unique_parent_ids(item: ExplorationItem) -> tuple[str, ...]:
     """Return deduplicated non-empty parent exploration IDs preserving order."""
     return tuple(
         dict.fromkeys(
@@ -604,14 +583,14 @@ def _ancestor_set_for_id(
 ) -> set[str]:
     """Return all strict ancestor IDs of `node_id` in `items_by_id`."""
     ancestors: set[str] = set()
-    stack = list(_unique_parent_ids(items_by_id[node_id])) if node_id in items_by_id else []
+    stack = list(unique_parent_ids(items_by_id[node_id])) if node_id in items_by_id else []
     while stack:
         cur = stack.pop()
         if cur in ancestors or cur == node_id:
             continue
         ancestors.add(cur)
         if (anc_item := items_by_id.get(cur)) is not None:
-            stack.extend(_unique_parent_ids(anc_item))
+            stack.extend(unique_parent_ids(anc_item))
     return ancestors
 
 
@@ -650,155 +629,6 @@ def _is_superseded_zero_hw_draft(item: ExplorationItem) -> bool:
         return False
     reason = (item.branch_stop_reason or "").strip()
     return reason.startswith(SUPERSEDED_STOP_PREFIX) or "superseded" in reason.lower()
-
-
-def summarize_synthesis_cadence(
-    items: Sequence[ExplorationItem],
-    *,
-    max_inflight_merges: int = DEFAULT_MAX_INFLIGHT_SYNTHESES,
-    min_non_merge_spacing: int = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
-) -> SynthesisCadenceSummary:
-    """Measure live multi-parent synthesis occupancy, non-merge node spacing, and subset-merge overlaps."""
-    items_by_id = {eid: item for item in items if (eid := (item.exploration_id or "").strip())}
-    active_merges: list[tuple[str, tuple[str, ...], str]] = []
-    mature_merges: list[tuple[str, tuple[str, ...]]] = []
-    counted_session_nodes: list[tuple[tuple[int, float, int, int, str], str, bool, str]] = []
-
-    for idx, item in enumerate(items):
-        eid = (item.exploration_id or "").strip()
-        if not eid or eid == BASELINE_ID:
-            continue
-        parents = _unique_parent_ids(item)
-        is_merge = is_multi_parent_synthesis(parents, items_by_id)
-        if item.status in ACTIVE_EXPLORATION_STATUSES and is_merge:
-            active_merges.append((eid, parents, item.status))
-        elif item.status == "mature" and is_merge:
-            mature_merges.append((eid, parents))
-
-        if (
-            item.reused_from is not None
-            or item.status == "rejected"
-            or _is_superseded_zero_hw_draft(item)
-            or is_unprobed_draft_retirement(item)
-        ):
-            continue
-        numeric_id = int(eid) if eid.isdigit() else 10**9
-        order_key = (
-            (0, float(item.started_at_seconds), numeric_id, idx, eid)
-            if item.started_at_seconds is not None
-            else (1, float(numeric_id), numeric_id, idx, eid)
-        )
-        counted_session_nodes.append((order_key, eid, is_merge, item.status))
-
-    counted_session_nodes.sort(key=lambda entry: entry[0])
-    last_merge_id: str | None = None
-    non_merge_since_last = 0
-    for _, eid, is_merge, status in counted_session_nodes:
-        if is_merge:
-            if status == "retired":
-                continue
-            last_merge_id = eid
-            non_merge_since_last = 0
-        else:
-            non_merge_since_last += 1
-
-    subset_overlaps: list[str] = []
-    reference_merges: list[tuple[int, str, set[str], str]] = [
-        *((idx, mid, set(mparents), "mature") for idx, (mid, mparents) in enumerate(mature_merges)),
-        *(
-            (len(mature_merges) + idx, aid, set(aparents), astatus)
-            for idx, (aid, aparents, astatus) in enumerate(active_merges)
-        ),
-    ]
-    for a_idx, (aid, aparents, _) in enumerate(active_merges):
-        aset = set(aparents)
-        a_rank = len(mature_merges) + a_idx
-        for b_rank, bid, bset, bstatus in reference_merges:
-            if bid == aid:
-                continue
-            if aset < bset or (aset == bset and b_rank < a_rank):
-                a_txt = "+".join(f"#{p}" for p in aparents)
-                b_txt = "+".join(f"#{p}" for p in sorted(bset, key=lambda x: (len(x), x)))
-                subset_overlaps.append(
-                    f"`#{aid}` ({a_txt}) covered by `#{bid}` ({b_txt}, `{bstatus}`)"
-                )
-                break
-
-    return SynthesisCadenceSummary(
-        active_merge_count=len(active_merges),
-        max_inflight_merges=max(0, int(max_inflight_merges)),
-        active_merges=tuple(active_merges),
-        last_merge_id=last_merge_id,
-        non_merge_nodes_since_last_merge=non_merge_since_last,
-        min_non_merge_spacing=max(0, int(min_non_merge_spacing)),
-        subset_overlaps=tuple(subset_overlaps),
-    )
-
-
-def format_synthesis_cadence_summary(
-    items: Sequence[ExplorationItem],
-    *,
-    max_inflight_merges: int = DEFAULT_MAX_INFLIGHT_SYNTHESES,
-    min_non_merge_spacing: int = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
-) -> str:
-    """Format in-flight multi-parent merge occupancy, spacing since last merge, and subset overlaps."""
-    info = summarize_synthesis_cadence(
-        items,
-        max_inflight_merges=max_inflight_merges,
-        min_non_merge_spacing=min_non_merge_spacing,
-    )
-    act_n = info.active_merge_count
-    max_n = info.max_inflight_merges
-    min_gap = info.min_non_merge_spacing
-    if info.active_merges:
-        tags = ", ".join(
-            f"`#{eid}` ({'+'.join('#' + p for p in parents)}, `{status}`)"
-            for eid, parents, status in info.active_merges
-        )
-        over = (
-            " [merges currently paused (`max_inflight_syntheses=0`)]"
-            if max_n == 0
-            else (f" [over <={max_n} cap]" if act_n > max_n else "")
-        )
-        active_clause = f"{act_n}/{max_n} max in-flight multi-parent merge(s){over} ({tags})"
-    elif max_n == 0:
-        active_clause = (
-            "0/0 max in-flight multi-parent merges (multi-parent merges currently paused)"
-        )
-    else:
-        active_clause = f"0/{max_n} max in-flight multi-parent merges"
-
-    gap_n = info.non_merge_nodes_since_last_merge
-    if info.last_merge_id:
-        if max_n == 0:
-            spacing_state = (
-                "multi-parent merges paused; focus on single-anchor mechanism breakthroughs"
-            )
-        elif gap_n >= min_gap:
-            spacing_state = (
-                "ready for next orthogonal merge when >=2 complementary `mature` wins exist"
-            )
-        else:
-            spacing_state = (
-                f"keep >={min_gap} non-merge exploration node(s) between merges "
-                f"({min_gap - gap_n} more needed)"
-            )
-        spacing_clause = (
-            f"{gap_n} non-merge exploration node(s) since last merge `#{info.last_merge_id}` "
-            f"({spacing_state})"
-        )
-    else:
-        spacing_clause = (
-            f"0 multi-parent merges opened yet across {gap_n} non-merge node(s) "
-            f"(min spacing `{min_gap}`)"
-        )
-
-    overlap_clause = (
-        f"; subset/duplicate merge overlap: {'; '.join(info.subset_overlaps)}"
-        if info.subset_overlaps
-        else ""
-    )
-    return f"{active_clause}; {spacing_clause}{overlap_clause}"
 
 
 _FOOTPRINT_CACHE_MAXSIZE = 512
@@ -940,194 +770,7 @@ def collect_workspace_code_footprint(
     }
 
 
-@dataclass(frozen=True, slots=True)
-class UnabsorbedAdoptableNodes:
-    """Settled stepping-stone and orthogonal `mature` nodes not yet in leading trunk ancestry."""
-
-    primary_leader_id: str
-    absorbed_ancestor_ids: frozenset[str]
-    stepping_stones: tuple[ExplorationItem, ...] = ()
-    orthogonal_mature: tuple[ExplorationItem, ...] = ()
-
-    @property
-    def has_any(self) -> bool:
-        """Return True when at least one unabsorbed adoptable node awaits synthesis or branching."""
-        return bool(self.stepping_stones or self.orthogonal_mature)
-
-
-def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
-    """Resolve the leading measured `mature` trunk ID (or strict-win `reference` fallback) without importing `forersi.reporting`."""
-    item_list = list(items)
-    base_idx, m_groups = group_measurements(item_list)
-    comp_groups = comparable_groups(item_list, m_groups)
-    baselines = {k: comparison_baseline(obs, base_idx) for k, obs in comp_groups.items()}
-
-    def _strictly_outperforms_baseline(cand: ExplorationItem) -> bool:
-        for m in cand.measurements:
-            if m.status != "valid" or m.value is None:
-                continue
-            mk = (m.condition, m.metric, m.unit, m.direction)
-            base = baselines.get(mk)
-            if base is None:
-                continue
-            cand_oriented = float(m.value) if m.direction == "higher" else -float(m.value)
-            base_oriented = float(base.value) if m.direction == "higher" else -float(base.value)
-            if cand_oriented > base_oriented + 1e-12:
-                return True
-        return False
-
-    scored_mature = [
-        (idx, it)
-        for idx, it in enumerate(item_list)
-        if it.status == "mature"
-        and it.exploration_id not in (None, BASELINE_ID)
-        and not it.cleanup_pending
-        and any(m.status == "valid" and m.value is not None for m in it.measurements)
-    ]
-    ranked_candidates = scored_mature
-    using_reference_fallback = False
-    if not ranked_candidates:
-        any_mature = [
-            (idx, it)
-            for idx, it in enumerate(item_list)
-            if it.status == "mature"
-            and it.exploration_id not in (None, BASELINE_ID)
-            and not it.cleanup_pending
-        ]
-        if any_mature:
-            newest = max(any_mature, key=lambda pair: _item_settlement_order_key(pair[0], pair[1]))
-            return newest[1].exploration_id or BASELINE_ID
-        scored_reference = [
-            (idx, it)
-            for idx, it in enumerate(item_list)
-            if it.status == "reference"
-            and it.exploration_id not in (None, BASELINE_ID)
-            and not it.cleanup_pending
-            and _strictly_outperforms_baseline(it)
-        ]
-        if not scored_reference:
-            return BASELINE_ID
-        ranked_candidates = scored_reference
-        using_reference_fallback = True
-
-    eligible_ids = {cand.exploration_id for _, cand in ranked_candidates if cand.exploration_id}
-    best_wins: dict[str, int] = {}
-    for (_, _, _, direction), obs_rows in comp_groups.items():
-        group_valid = [
-            obs
-            for obs in obs_rows
-            if (obs.exploration_id in eligible_ids if using_reference_fallback else obs.adopted)
-            and obs.measurement.status == "valid"
-            and obs.measurement.value is not None
-        ]
-        if not group_valid:
-            continue
-        best_val = (
-            max(float(o.measurement.value) for o in group_valid if o.measurement.value is not None)
-            if direction == "higher"
-            else min(
-                float(o.measurement.value) for o in group_valid if o.measurement.value is not None
-            )
-        )
-        for obs in group_valid:
-            if (
-                obs.measurement.value is not None
-                and abs(float(obs.measurement.value) - best_val) <= 1e-12
-            ):
-                best_wins[obs.exploration_id] = best_wins.get(obs.exploration_id, 0) + 1
-
-    def rank_key(
-        pair: tuple[int, ExplorationItem],
-    ) -> tuple[int, int, float, tuple[int, float, int]]:
-        idx, cand = pair
-        cid = cand.exploration_id or ""
-        valid_conds: set[str] = set()
-        gains: list[float] = []
-        for m in cand.measurements:
-            if m.status == "valid" and m.value is not None:
-                valid_conds.add(m.condition)
-                mk = (m.condition, m.metric, m.unit, m.direction)
-                g = improvement_percent(m, baselines.get(mk))
-                if g is not None:
-                    gains.append(g)
-        mean_gain = (sum(gains) / len(gains)) if gains else float("-inf")
-        return (
-            best_wins.get(cid, 0),
-            len(valid_conds),
-            mean_gain,
-            _item_settlement_order_key(idx, cand),
-        )
-
-    best_pair = max(ranked_candidates, key=rank_key)
-    return best_pair[1].exploration_id or BASELINE_ID
-
-
-def find_unabsorbed_adoptable_nodes(
-    items: Sequence[ExplorationItem],
-    *,
-    primary_leader_id: str | None = None,
-) -> UnabsorbedAdoptableNodes:
-    """Identify settled stepping stones, orthogonal `mature` branches, and reusable `retired` nodes not yet absorbed into the leading `mature` trunk.
-
-    A settled node retires naturally from the unabsorbed adoptable sets once it enters the
-    transitive `parent_exploration_ids` ancestor closure of `primary_leader_id` (or once a newer
-    `mature` descendant already supersedes it on its own branch).
-    """
-    item_list = list(items)
-    ancestors_by_id = compute_ancestors_map(item_list)
-    resolved_leader = (
-        primary_leader_id.strip().lstrip("#")
-        if primary_leader_id and primary_leader_id.strip()
-        else _infer_primary_mature_leader_id(item_list)
-    )
-    leader_closure: frozenset[str] = (
-        frozenset({resolved_leader, *ancestors_by_id.get(resolved_leader, frozenset())})
-        if resolved_leader
-        else frozenset({BASELINE_ID})
-    )
-    all_mature_ancestors: set[str] = set()
-    for it in item_list:
-        if it.status == "mature" and it.exploration_id and not it.cleanup_pending:
-            for aid in ancestors_by_id.get(it.exploration_id, ()):
-                if aid != BASELINE_ID:
-                    all_mature_ancestors.add(aid)
-
-    ordered_newest_first = sorted(
-        enumerate(item_list),
-        key=lambda pair: _item_settlement_order_key(pair[0], pair[1]),
-        reverse=True,
-    )
-    stepping_stones: list[ExplorationItem] = []
-    orthogonal_mature: list[ExplorationItem] = []
-
-    for _, cand in ordered_newest_first:
-        eid = cand.exploration_id
-        if (
-            not eid
-            or eid == BASELINE_ID
-            or cand.cleanup_pending
-            or eid in leader_closure
-            or eid in all_mature_ancestors
-        ):
-            continue
-        if cand.status == "mature":
-            if not any(m.status == "valid" and m.value is not None for m in cand.measurements):
-                stepping_stones.append(cand)
-            else:
-                orthogonal_mature.append(cand)
-            continue
-        if cand.status == "reference":
-            stepping_stones.append(cand)
-
-    return UnabsorbedAdoptableNodes(
-        primary_leader_id=resolved_leader,
-        absorbed_ancestor_ids=leader_closure,
-        stepping_stones=tuple(stepping_stones),
-        orthogonal_mature=tuple(orthogonal_mature),
-    )
-
-
-def _item_settlement_order_key(index: int, item: ExplorationItem) -> tuple[int, float, int]:
+def item_settlement_order_key(index: int, item: ExplorationItem) -> tuple[int, float, int]:
     """Return a deterministic `(tier, timestamp_or_step, pool_index)` settlement order key.
 
     Imported `--reference` nodes (`reused_from`) settled in an earlier session and rank oldest.
