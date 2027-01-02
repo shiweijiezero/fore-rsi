@@ -214,10 +214,10 @@ async def resume_root_session(
         cfg.cache_dir = resolved_cache
         return ("spawn", cfg)
 
-    # Hold `session_startup(session_name)` across the entire check + `start_interactive_host` so
-    # concurrent resume requests can never race-spawn two hosts.
+    # Hold `session_startup(session_name, timeout_seconds=0.0)` non-blocking on the UI event loop
+    # across the entire check + `start_interactive_host` so concurrent resume clicks never race.
     try:
-        with session_startup(session_name):
+        with session_startup(session_name, timeout_seconds=0.0):
             outcome, resolved_cfg = await asyncio.to_thread(_prepare_resume)
             if outcome == "already_running":
                 return 0.1

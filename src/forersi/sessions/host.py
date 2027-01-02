@@ -31,6 +31,7 @@ from forersi.config import CanonicalHarness, Config, LoggingConfig, WorkflowConf
 from forersi.logging import setup_logging, validate_log_file_path
 from forersi.sessions.location import (
     cleanup_session_agent_working_directories,
+    discover_managed_inner_session_dirs,
     ensure_saved_session_agent_working_directory,
     resolve_local_workflow_spec_dir,
     split_workflow_spec_class_suffix,
@@ -44,7 +45,12 @@ from forersi.sessions.manager import (
     unbind_session_storage,
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.utils.paths import remove_directory_tree, resolve_project_path, safe_expanduser
+from forersi.utils.paths import (
+    remove_directory_tree,
+    resolve_project_path,
+    safe_expanduser,
+    write_private_bytes,
+)
 from forersi.utils.process import (
     BACKGROUND_PROCESS_FLAGS,
     process_create_time,
@@ -52,6 +58,7 @@ from forersi.utils.process import (
 )
 from forersi.utils.terminal import (
     run_terminal,
+    send_forersi_command,
     terminal_attached_clients,
 )
 from forersi.workflow_runtimes.types import WorkflowState
@@ -85,14 +92,17 @@ async def run_new_workflow(
     arguments: Sequence[str],
     *,
     lock_held: bool = False,
+    prevalidated_workflow: bool = False,
+    prevalidated_references: bool = False,
 ) -> None:
     """Validate a new session, prepare CLI credentials, and start the detached workflow host.
 
     Startup flow:
-        lock session name --> validate workflow & unused session/terminal records
+        lock session name --> validate workflow, references, accounts & unused terminal
                           --> ensure CLI installed --> auth check || start terminal server
-                          --> bind storage --> prepare Work progress pane
-                          --> spawn detached host --> wait for runtime/workflow.json
+                          --> commit session account overrides & bind storage
+                          --> prepare Work progress pane --> spawn detached host
+                          --> wait for runtime/workflow.json
         [any startup error] --> rollback_failed_launch
     """
     from forersi.agent_runtimes import get_agent_runtime_class
@@ -114,12 +124,14 @@ async def run_new_workflow(
             raise CliUsageError(
                 f"Session {name!r} already exists; use 'forersi resume' or choose a new session name."
             )
-        validate_workflow_spec(config.workflow.workflow_name)
-        WorkflowRunner.resolve_reference_sessions(
-            config.workflow.references,
-            config.output_dir,
-            cache_dir=config.cache_dir if "--cache-dir" in config.explicit_fields else None,
-        )
+        if not prevalidated_workflow:
+            validate_workflow_spec(config.workflow.workflow_name)
+        if not prevalidated_references and config.workflow.references:
+            WorkflowRunner.resolve_reference_sessions(
+                config.workflow.references,
+                config.output_dir,
+                cache_dir=config.cache_dir if "--cache-dir" in config.explicit_fields else None,
+            )
         snapshot = await _ensure_unused_terminal_session(name)
 
         setup_logging(replace(config.logging, file=None))
@@ -132,6 +144,12 @@ async def run_new_workflow(
             and (sys.stderr.isatty() or sys.stdout.isatty())
         ):
             config.workflow.harness = await _prompt_initial_harness_choice()
+        _validate_cli_account_overrides(
+            config,
+            default_harness=config.workflow.harness_or_default,
+            supplied_options=config.explicit_fields,
+            require_explicit=False,
+        )
         runtime_class = get_agent_runtime_class(config.workflow.harness_or_default)
         executable = await runtime_class.ensure_installed() if needs_runtime else Path()
         if (task := config.workflow.task) is not None:
@@ -140,7 +158,11 @@ async def run_new_workflow(
                 resolve_task_path,
             )
 
-            resolved_task = resolve_task_path(task) or task.resolve()
+            resolved_task = (
+                task
+                if (task.is_absolute() and task.is_file())
+                else (resolve_task_path(task) or task.resolve())
+            )
             config.workflow.task = resolved_task
             if builtin_task_name_for_path(resolved_task) is not None:
                 config.workflow.workflow_name = _resolve_local_workflow_spec_for_host(
@@ -159,27 +181,14 @@ async def run_new_workflow(
         )
         runtime_dir_existed = WorkflowRunner.runtime_directory(session_dir).exists()
         harnesses_dir_existed = WorkflowRunner.harnesses_directory(session_dir).exists()
+        restore_account_overrides = _stage_cli_account_overrides(
+            config,
+            session_dir,
+            default_harness=config.workflow.harness_or_default,
+            supplied_options=config.explicit_fields,
+            require_explicit=False,
+        )
         try:
-            if config.workflow.account_pools:
-                from forersi.agent_runtimes.account_profiles import (
-                    apply_cli_session_account_pools,
-                )
-
-                apply_cli_session_account_pools(
-                    session_dir,
-                    config.workflow.account_pools,
-                    default_harness=config.workflow.harness_or_default,
-                )
-            if config.workflow.account_profiles:
-                from forersi.agent_runtimes.account_profiles import (
-                    apply_cli_session_account_profiles,
-                )
-
-                apply_cli_session_account_profiles(
-                    session_dir,
-                    config.workflow.account_profiles,
-                    default_harness=config.workflow.harness_or_default,
-                )
             if needs_runtime:
                 ready, _ = await asyncio.gather(
                     runtime_class.can_open_standby(
@@ -224,6 +233,7 @@ async def run_new_workflow(
             startup.close()
         finally:
             if not started:
+                restore_account_overrides()
                 await _rollback_failed_launch(
                     name,
                     config.output_dir,
@@ -288,41 +298,26 @@ async def resume_existing_workflow(
         if config.logging.file is not None:
             config.logging.file = validate_log_file_path(resolve_project_path(config.logging.file))
 
-        # Already running: attach directly without restarting the host or terminal panes.
+        # Already running: validate read-only first, then commit overrides and wake live standby host.
         if observed_state == WorkflowState.RUNNING:
             if activate:
-                _apply_saved_session_budget_and_pause_state(config, session_dir)
                 default_harness = str(session.get("harness") or config.workflow.harness_or_default)
-                if "--account-pool" in supplied_options and config.workflow.account_pools:
-                    from forersi.agent_runtimes.account_profiles import (
-                        apply_cli_session_account_pools,
-                    )
-
-                    apply_cli_session_account_pools(
-                        session_dir,
-                        config.workflow.account_pools,
-                        default_harness=default_harness,
-                    )
-                if "--account-concurrency-cap" in supplied_options:
-                    from forersi.agent_runtimes.account_profiles import (
-                        set_session_account_concurrency_cap,
-                    )
-
-                    set_session_account_concurrency_cap(
-                        session_dir,
-                        config.workflow.account_concurrency_cap,
-                        sync_coupled_sessions=True,
-                    )
-                if "--account-profile" in supplied_options and config.workflow.account_profiles:
-                    from forersi.agent_runtimes.account_profiles import (
-                        apply_cli_session_account_profiles,
-                    )
-
-                    apply_cli_session_account_profiles(
-                        session_dir,
-                        config.workflow.account_profiles,
-                        default_harness=default_harness,
-                    )
+                validate_saved_session_budget_limits(config, session_dir)
+                _validate_cli_account_overrides(
+                    config,
+                    default_harness=default_harness,
+                    supplied_options=supplied_options,
+                    require_explicit=True,
+                )
+                _apply_saved_session_budget_and_pause_state(config, session_dir)
+                _apply_cli_account_overrides(
+                    config,
+                    session_dir,
+                    default_harness=default_harness,
+                    supplied_options=supplied_options,
+                    require_explicit=True,
+                    apply_concurrency_cap=True,
+                )
             from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS
 
             applied_live = (
@@ -350,6 +345,8 @@ async def resume_existing_workflow(
             await terminal.start_server(saved=True)
             bind_session_storage(name, config.output_dir)
             await terminal.prepare()
+            if activate:
+                await send_forersi_command(name, "resume", session_dir=session_dir)
             return True
 
         try:
@@ -373,7 +370,6 @@ async def resume_existing_workflow(
             and Path(saved_wd).is_dir()
         ):
             os.chdir(saved_wd)
-        ensure_saved_session_agent_working_directory(session_dir)
 
         setup_logging(replace(config.logging, file=None))
         if not activate:
@@ -390,38 +386,39 @@ async def resume_existing_workflow(
             )
             return False
 
-        # Validate budget/timeout limits before mutating disk, and apply account-pool/profile +
-        # budget/pause mutations only after workflow/session checks pass.
-        validate_saved_session_budget_limits(config, session_dir)
+        # Validate budget/timeout and account specs read-only BEFORE auth; stage account-pool /
+        # account-profile overrides with exact byte-level rollback so auth probes the requested
+        # profiles cleanly, and commit concurrency cap + CWD + budget/pause strictly post-auth.
         default_harness = str(session.get("harness") or config.workflow.harness_or_default)
-        if "--account-pool" in supplied_options and config.workflow.account_pools:
-            from forersi.agent_runtimes.account_profiles import apply_cli_session_account_pools
+        validate_saved_session_budget_limits(config, session_dir)
+        _validate_cli_account_overrides(
+            config,
+            default_harness=default_harness,
+            supplied_options=supplied_options,
+            require_explicit=True,
+        )
 
-            apply_cli_session_account_pools(
-                session_dir,
-                config.workflow.account_pools,
-                default_harness=default_harness,
-            )
-        if "--account-concurrency-cap" in supplied_options:
-            from forersi.agent_runtimes.account_profiles import (
-                set_session_account_concurrency_cap,
-            )
+        def _commit_post_auth_resume_state() -> None:
+            ensure_saved_session_agent_working_directory(session_dir)
+            if "--account-concurrency-cap" in supplied_options:
+                from forersi.agent_runtimes.account_profiles import (
+                    set_session_account_concurrency_cap,
+                )
 
-            set_session_account_concurrency_cap(
-                session_dir,
-                config.workflow.account_concurrency_cap,
-                sync_coupled_sessions=True,
-            )
-        if "--account-profile" in supplied_options and config.workflow.account_profiles:
-            from forersi.agent_runtimes.account_profiles import (
-                apply_cli_session_account_profiles,
-            )
+                set_session_account_concurrency_cap(
+                    session_dir,
+                    config.workflow.account_concurrency_cap,
+                    sync_coupled_sessions=True,
+                )
+            _apply_saved_session_budget_and_pause_state(config, session_dir)
 
-            apply_cli_session_account_profiles(
-                session_dir,
-                config.workflow.account_profiles,
-                default_harness=default_harness,
-            )
+        restore_account_overrides = _stage_cli_account_overrides(
+            config,
+            session_dir,
+            default_harness=default_harness,
+            supplied_options=supplied_options,
+            require_explicit=True,
+        )
         started = False
         try:
             await _prepare_resume_runtimes(
@@ -431,9 +428,7 @@ async def resume_existing_workflow(
                 session_dir,
                 workflow_spec=workflow_spec,
                 merged_workflow=merged_workflow,
-                post_auth_commit=lambda: _apply_saved_session_budget_and_pause_state(
-                    config, session_dir
-                ),
+                post_auth_commit=_commit_post_auth_resume_state,
             )
             bind_session_storage(name, config.output_dir)
             workspace_id = await terminal.prepare()
@@ -447,6 +442,7 @@ async def resume_existing_workflow(
             started = True
         finally:
             if not started:
+                restore_account_overrides()
                 try:
                     current = await find_terminal_session(name)
                     if current and (
@@ -656,7 +652,7 @@ async def reset_stopped_terminal_session(name: str) -> None:
     (session_dir / "session-history.json").unlink(missing_ok=True)
 
 
-async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequence[str]) -> None:
+async def _run_interactive_host(mode: str, workspace_id: str) -> None:
     """Run or resume the selected workflow inside `workspace_id` from the detached host subprocess."""
     from forersi.ui.tui.work_progress.runtime import consume_staged_runtime_pythonpath
     from forersi.workflow_runtimes.loader import create_workflow_runner
@@ -1061,6 +1057,164 @@ def validate_saved_session_budget_limits(config: Config, session_dir: Path) -> N
         )
 
 
+def _validate_cli_account_overrides(
+    config: Config,
+    *,
+    default_harness: str,
+    supplied_options: frozenset[str],
+    require_explicit: bool,
+) -> None:
+    """Validate `--account-pool` and `--account-profile` specs read-only before auth or disk writes."""
+    if config.workflow.account_pools and (
+        not require_explicit or "--account-pool" in supplied_options
+    ):
+        from forersi.agent_runtimes.account_profiles import validate_cli_account_pool_specs
+
+        try:
+            validate_cli_account_pool_specs(
+                config.workflow.account_pools,
+                default_harness=default_harness,
+            )
+        except ValueError as error:
+            raise CliUsageError(str(error)) from error
+    if config.workflow.account_profiles and (
+        not require_explicit or "--account-profile" in supplied_options
+    ):
+        from forersi.agent_runtimes.account_profiles import validate_cli_account_profile_specs
+
+        try:
+            validate_cli_account_profile_specs(
+                config.workflow.account_profiles,
+                default_harness=default_harness,
+            )
+        except ValueError as error:
+            raise CliUsageError(str(error)) from error
+
+
+_STAGED_ACCOUNT_AUTH_FILENAMES: tuple[str, ...] = (
+    "account_profiles.json",
+    "api_keys.json",
+    "api_key",
+    ".env_api_keys_disabled.json",
+    "auth.json",
+)
+
+
+def _stage_cli_account_overrides(
+    config: Config,
+    session_dir: Path,
+    *,
+    default_harness: str,
+    supplied_options: frozenset[str],
+    require_explicit: bool,
+) -> Callable[[], None]:
+    """Snapshot harness auth/pool files, apply CLI overrides for auth probing, and return rollback."""
+    has_pools = bool(
+        config.workflow.account_pools
+        and (not require_explicit or "--account-pool" in supplied_options)
+    )
+    has_profiles = bool(
+        config.workflow.account_profiles
+        and (not require_explicit or "--account-profile" in supplied_options)
+    )
+    if not has_pools and not has_profiles:
+        return lambda: None
+
+    from forersi.agent_runtimes import HARNESS_STORAGE_DIRS
+    from forersi.agent_runtimes.account_profiles.session_keys import (
+        candidate_session_harness_dirs,
+        invalidate_stat_cached_json,
+    )
+
+    candidate_dirs: list[Path] = []
+    seen_dirs: set[Path] = set()
+    roots = [session_dir.resolve(), *discover_managed_inner_session_dirs(session_dir)]
+    for root in roots:
+        for harness_key in HARNESS_STORAGE_DIRS:
+            for hdir in candidate_session_harness_dirs(harness_key, root):
+                resolved_hdir = hdir.resolve()
+                if resolved_hdir not in seen_dirs:
+                    seen_dirs.add(resolved_hdir)
+                    candidate_dirs.append(resolved_hdir)
+
+    preexisting_dirs = {hdir for hdir in candidate_dirs if hdir.is_dir()}
+    snapshots: dict[Path, bytes | None] = {}
+    for hdir in candidate_dirs:
+        for fname in _STAGED_ACCOUNT_AUTH_FILENAMES:
+            fpath = hdir / fname
+            snapshots[fpath] = fpath.read_bytes() if fpath.is_file() else None
+
+    def _restore() -> None:
+        for fpath, prior_bytes in snapshots.items():
+            with suppress(OSError):
+                if prior_bytes is not None:
+                    write_private_bytes(fpath, prior_bytes)
+                else:
+                    fpath.unlink(missing_ok=True)
+                invalidate_stat_cached_json(fpath)
+        for hdir in candidate_dirs:
+            if hdir not in preexisting_dirs and hdir.is_dir():
+                with suppress(OSError):
+                    if not any(hdir.iterdir()):
+                        hdir.rmdir()
+
+    try:
+        _apply_cli_account_overrides(
+            config,
+            session_dir,
+            default_harness=default_harness,
+            supplied_options=supplied_options,
+            require_explicit=require_explicit,
+            apply_concurrency_cap=False,
+        )
+    except BaseException:
+        _restore()
+        raise
+    return _restore
+
+
+def _apply_cli_account_overrides(
+    config: Config,
+    session_dir: Path,
+    *,
+    default_harness: str,
+    supplied_options: frozenset[str],
+    require_explicit: bool,
+    apply_concurrency_cap: bool,
+) -> None:
+    """Persist validated `--account-pool`, `--account-concurrency-cap`, and `--account-profile` settings."""
+    if config.workflow.account_pools and (
+        not require_explicit or "--account-pool" in supplied_options
+    ):
+        from forersi.agent_runtimes.account_profiles import apply_cli_session_account_pools
+
+        apply_cli_session_account_pools(
+            session_dir,
+            config.workflow.account_pools,
+            default_harness=default_harness,
+        )
+    if apply_concurrency_cap and "--account-concurrency-cap" in supplied_options:
+        from forersi.agent_runtimes.account_profiles import (
+            set_session_account_concurrency_cap,
+        )
+
+        set_session_account_concurrency_cap(
+            session_dir,
+            config.workflow.account_concurrency_cap,
+            sync_coupled_sessions=True,
+        )
+    if config.workflow.account_profiles and (
+        not require_explicit or "--account-profile" in supplied_options
+    ):
+        from forersi.agent_runtimes.account_profiles import apply_cli_session_account_profiles
+
+        apply_cli_session_account_profiles(
+            session_dir,
+            config.workflow.account_profiles,
+            default_harness=default_harness,
+        )
+
+
 def _apply_saved_session_budget_and_pause_state(config: Config, session_dir: Path) -> None:
     """Validate and apply `--budget`, `--timeout`, and `--pause-after-cost` via shared `sessions.controls`."""
     from forersi.sessions.controls import apply_session_budget_and_pause_overrides
@@ -1096,8 +1250,6 @@ if __name__ == "__main__":
 
     raise SystemExit(
         asyncio.run(
-            run_with_shutdown_signals(
-                lambda: _run_interactive_host(sys.argv[1], sys.argv[2], sys.argv[3:])
-            )
+            run_with_shutdown_signals(lambda: _run_interactive_host(sys.argv[1], sys.argv[2]))
         )
     )

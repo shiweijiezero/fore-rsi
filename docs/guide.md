@@ -326,7 +326,7 @@ Every backend row in Accounts & Budgets also includes an `[API Key]` toggle for 
 
 ### Drain seats across ordered subscription account pools
 
-When two or more saved OAuth profiles are enabled for a session, ForeRSI drains accounts in your specified pool order (`--account-pool`) and waterfall-drains accounts inside each pool by `min(weekly_reset, subscription_expiry)` up to `--account-concurrency-cap` (default `25` weighted seats per account; control seats count as `0.25`) before spilling incoming seats to the next healthy account. Sticky leases live in `<session>/runtime/harnesses/<harness>/account_profiles.json` so each base seat (`explorer-1` across `-2` and `-3` rotations) keeps local transcripts and cloud prompt caches warm across turns.
+When two or more saved OAuth profiles are enabled for a session, ForeRSI drains accounts in your specified pool order (`--account-pool`) and waterfall-drains accounts inside each pool by `min(weekly_reset, subscription_expiry)` up to `--account-concurrency-cap` (default `64` weighted seats per account; control seats count as `0.25`) before spilling incoming seats to the next healthy account. Sticky leases live in `<session>/runtime/harnesses/<harness>/account_profiles.json` so each base seat (`explorer-1` across `-2` and `-3` rotations) keeps local transcripts and cloud prompt caches warm across turns.
 
 When one account hits a `429` quota limit, ForeRSI cools only the depleted model-family bucket on that account (for example, Antigravity Gemini and third-party Claude/OpenAI buckets cool independently) and moves affected seats in place with the same member name and conversation ID. Short per-minute burst `429` rate limits apply a brief burst cooldown and shift seats onto a healthy sibling account without contaminating long-window exhaustion state.
 
@@ -343,7 +343,7 @@ Managed inner sessions launched by `rsi-default` share the outer session's enabl
 ```bash
 forersi --session multi-acct --harness agy \
   --account-pool agy:primary \
-  --account-concurrency-cap 25 \
+  --account-concurrency-cap 64 \
   --account-profile agy:explorers/explorer-1=alice@example.com \
   --account-profile codex:default,bob@example.com
 ```

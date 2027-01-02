@@ -7,7 +7,7 @@ Single state owner for:
   - User-defined named ordered pools in `<state_root>/account_profiles/<harness>/pools.json`.
   - Orthogonal session routing in `<session>/runtime/harnesses/<harness>/account_profiles.json`:
     `pool_order`, `explicit_all`, `enabled_profiles`, `assignments` (per-seat pins), and local
-    `seat_leases`, plus per-session `account_concurrency_cap` (default 25) in `workflow.json`.
+    `seat_leases`, plus per-session `account_concurrency_cap` (default 64) in `workflow.json`.
   - Per-process exclusive `<state_root>/account_profiles/<harness>/leases/<host>--<pid>--<session_hash>.json`
     lease files with dead-PID pruning and immediate slot release on member retirement (`#71/#94`).
   - Pure functional drain ranking: user-specified `pool_order` first, within-pool waterfall by
@@ -316,7 +316,7 @@ def _effective_concurrency_cap_limit(session_directory: Path | None) -> float:
 
 
 def effective_account_concurrency_cap(session_directory: Path | None) -> int:
-    """Return the active per-account weighted concurrency cap (default 25) for `session_directory`."""
+    """Return the active per-account weighted concurrency cap (default 64) for `session_directory`."""
     limit = _effective_concurrency_cap_limit(session_directory)
     if not math.isfinite(limit):
         return 1_000_000

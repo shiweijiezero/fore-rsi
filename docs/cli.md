@@ -111,7 +111,7 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--knowledge TARGET [...]` | None | Run / Resume / Check | Mount read-only knowledge packages or `<pkg>/<category>` slices by explicit path or name in five-tier priority order (`local/knowledge/`, project `knowledge/`, `<user_config_dir>/knowledge/`, and packaged `knowledge/`). Validates recursive `index.md` trees (single-file and folder-bundle cards), merges matching `local/knowledge/` private companion overlays into `<session>/runtime/knowledge/` (additive on `resume`), and excludes blind `Checker` reviews and `check` walkthroughs (see [Knowledge Guide](../knowledge/README.md)) |
 | `--account-profile SPEC [...]` | All saved profiles | Run / Resume | Select this session's enabled OAuth profile subset in explicit priority order or pin `<seat>=<profile>` (`<seat>=all` to unpin, `<harness>:all` to enable all saved accounts) by email label or profile ID (`default`, `acct-*`), with optional `agy:`, `codex:`, `claude:`, or `pi:` prefixes |
 | `--account-pool SPEC [...]` | Saved default pool or all profiles | Run / Resume | Select one or more user-defined named ordered account pools (`[<harness>:]<pool_name>[,...]` or `<harness>:all`) from `<user_state_dir>/account_profiles/<harness>/pools.json`; repeated flags coalesce preserving drain order |
-| `--account-concurrency-cap INT` | `25` | Run / Resume | Soft weighted concurrency cap per account before spilling incoming seats to the next healthy account in pool order (at least `1`) |
+| `--account-concurrency-cap INT` | `64` | Run / Resume | Soft weighted concurrency cap per account before spilling incoming seats to the next healthy account in pool order (at least `1`) |
 | `--harness {pi,codex,claude,agy}` | Auto-detected | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias; omits to pick the first installed and signed-in local CLI) |
 | `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`; omits to default to `gemini-4-neon` on `agy`, or the selected CLI's own native default model on `codex`, `claude`, and `pi`) |
 | `--effort LEVEL` | Backend default | Run / Resume / Check | Reasoning effort level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) for the entry role or read-only walkthrough reviewer (`agy` defaults to `high`, others to `medium`) |
@@ -124,7 +124,7 @@ Each `--account-profile` or `--account-pool` entry writes `<session>/runtime/har
 ```bash
 forersi --session multi-acct --harness agy \
   --account-pool agy:primary \
-  --account-concurrency-cap 25 \
+  --account-concurrency-cap 64 \
   --account-profile agy:explorers/explorer-1=alice@example.com \
   --account-profile codex:default,acct-99a1b2c3
 ```

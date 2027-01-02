@@ -70,7 +70,7 @@ class WorkflowConfig:
 
     DEFAULT_WORKFLOW_NAME: ClassVar[str] = "rsi-default"
     LEGACY_SAVED_WORKFLOW_FALLBACK: ClassVar[str] = "task-default"
-    DEFAULT_ACCOUNT_CONCURRENCY_CAP: ClassVar[int] = 25
+    DEFAULT_ACCOUNT_CONCURRENCY_CAP: ClassVar[int] = 64
     GLOBAL_WORKGROUP_NAME: ClassVar[str] = "global"
     WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
     SUBWORKFLOWS_DIR_NAME: ClassVar[str] = "subworkflows"
