@@ -31,15 +31,13 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
     Specialization architecture:
         Coordinator            --> lock fixed model/dtype, chip & deployment budget, and live cluster/workload
                                    targets into versioned `TaskSubmission`s and `operator_intent.md`
-        Explorers              --> 5-step nonlinear StateGraph (`STUDY <-> REFLECT <-> WORK <-> AWAIT_EXPERIMENT`
-                                   and unique `BLIND_CHECK` exit) scaling `1 -> K -> 1` across orthogonal
-                                   kernel/runtime tracks (with read-only `--reference` session directories)
-        Experimenter           --> inspect live chip SKU, interconnect (`topo`), NUMA, & caches in parallel
-                                   inside `runtime/eval/workers/<seat>/`
-        Workgroups             --> maintain continuous warm conversations, consult `knowledge/` +
-                                   `target_profile.md` as falsifiable priors
-                                   --> screen kernels/slices fast --> verify warm-server parity
-                                   --> synthesize orthogonal `mature` wins into one customized inference codebase
+        Explorers              --> 3-step StateGraph (`EXPLORE <-> REFLECT` + unique `BLIND_CHECK` exit)
+                                   launching at `t = 0` full concurrency across orthogonal kernel/runtime
+                                   tracks, leasing hardware via `request_resource`/`release_resource` and
+                                   reporting objective measurements in-turn via `submit_result`
+        ResourceManager        --> single-step (`MANAGE_RESOURCES <-> AWAIT_EVENT`) probing live chip SKU,
+                                   interconnect (`topo`), NUMA, caches, warm daemons, and `<1s` hardware
+                                   probe catalog in `runtime/resources/` and `runtime/infra/`
         sidecar-checker        --> 1-step isolated cross-family blind `Checker` verification
         sidecar-watchdog       --> zero-idle-token Priority-0 `Watchdog` pulse circuit-breaker (`preempt_and_steer`)
         sidecar-knowledge-live --> zero-idle-token empirical `Knowledge` curation into `<session>/knowledge/`
@@ -49,7 +47,7 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
     skills: ClassVar[tuple[str | Path, ...]] = ("inference",)
     default_high_reasoning_roles: ClassVar[tuple[str, ...]] = (
         "Explorer",
-        "Experimenter",
+        "ResourceManager",
         "Checker",
         "Watchdog",
     )

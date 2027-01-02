@@ -145,7 +145,7 @@ def _prune_low_level_constraint_schema(schema: dict[str, Any]) -> None:
 
 
 class ExperimentResources(BaseModel):
-    """Total measurement budget and independently assignable resource units shared by Experimenters."""
+    """Total measurement budget and independently assignable resource units managed by `ResourceManager`."""
 
     model_config = ConfigDict(extra="allow", strict=True)
     units: dict[RequiredText, RequiredText] = Field(

@@ -81,7 +81,7 @@ from forersi.workflow_runtimes.workspaces.reclamation import acquire_live_clone_
 if TYPE_CHECKING:
     from .workflow import SidecarCheckerWorkflow
 
-type CheckerNextStep = Literal["study", "work", "reflect"]
+type CheckerNextStep = Literal["explore", "reflect"]
 type CheckerOutcome = Literal["mature", "reference", "retire", "revise"]
 type SpotCheckAction = Literal["pass", "revise", "retire"]
 type ConclusionValidator = Callable[[ExplorationItem, CheckerOutcome, str], None]
@@ -156,14 +156,14 @@ class PublicationVerdict(BaseModel):
 
     exploration_item_id: RequiredText
     next_step: CheckerNextStep = Field(
-        description="'study', 'reflect', or 'work' (revise only).",
+        description="'explore' or 'reflect'.",
     )
 
     @field_validator("next_step", mode="before")
     @classmethod
     def _normalize_legacy_next_step(cls, value: object) -> object:
-        if value == "select_direction":
-            return "study"
+        if value in ("select_direction", "study", "work"):
+            return "explore"
         return value
 
     outcome: CheckerOutcome = Field(
@@ -595,8 +595,13 @@ class CheckerAgent(BaseAgent):
         )
         stops_txt = format_human_list(stop_conditions, empty="none declared", code=True)
 
-        eval_workers_cand = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "eval" / "workers"
-        eval_workers_dir = eval_workers_cand.resolve() if eval_workers_cand.is_dir() else None
+        runtime_root = target_dir / WorkflowConfig.RUNTIME_DIR_NAME
+        infra_cand = runtime_root / "infra"
+        infra_dir = infra_cand.resolve() if infra_cand.is_dir() else None
+        profiling_cand = runtime_root / "profiling"
+        profiling_dir = profiling_cand.resolve() if profiling_cand.is_dir() else None
+        resources_cand = runtime_root / "resources"
+        resources_dir = resources_cand.resolve() if resources_cand.is_dir() else None
         private_eval_dir = resolve_existing_private_eval_directory(target_dir)
         landmarks_cand = target_dir / REFERENCE_LANDMARKS_FILENAME
         reference_landmarks_path = landmarks_cand.resolve() if landmarks_cand.is_file() else None
@@ -693,7 +698,9 @@ class CheckerAgent(BaseAgent):
                 ).resolve(),
                 "reference_landmarks_path": reference_landmarks_path,
                 "concurrent_reviews": concurrent_reviews,
-                "eval_workers_dir": eval_workers_dir,
+                "infra_dir": infra_dir,
+                "profiling_dir": profiling_dir,
+                "resources_dir": resources_dir,
                 "private_eval_dir": private_eval_dir,
                 "candidate_entries": candidate_entries,
                 "all_zero_code_diff": all_zero_code_diff,
@@ -1209,21 +1216,10 @@ class CheckerAgent(BaseAgent):
                         f"Candidate #{cid} `inspected_files` contains path(s) not found on disk: "
                         f"{missing_paths!r}."
                     )
-            if verdict.outcome in ("mature", "reference", "retire") and verdict.next_step not in (
-                "study",
-                "reflect",
-            ):
+            if verdict.next_step not in ("explore", "reflect"):
                 raise ToolError(
-                    f"Candidate #{cid} has outcome={verdict.outcome!r}; route next_step to "
-                    "'study' or 'reflect' (use outcome='revise' to keep working on it)."
-                )
-            if verdict.outcome == "revise" and verdict.next_step not in (
-                "work",
-                "reflect",
-                "study",
-            ):
-                raise ToolError(
-                    f"Candidate #{cid} has outcome='revise'; route next_step to one of ('work', 'reflect', 'study')."
+                    f"Candidate #{cid} has invalid next_step={verdict.next_step!r}; route "
+                    "next_step to 'explore' or 'reflect'."
                 )
             if (
                 verdict.outcome in ("mature", "reference")

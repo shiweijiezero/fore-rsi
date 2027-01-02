@@ -63,14 +63,18 @@ if TYPE_CHECKING:
 __all__ = ["AgentTeamGraph"]
 
 _PAD_X, _PAD_Y, _CARD_H, _PENDING_H, _ROW_GAP, _NARROW_W = 2, 0, 4, 3, 1, 86
+_RESOURCE_WORKGROUPS = ("resource_managers", "experimenters")
 _POOL_TITLES = {
     "explorers": "Exploration pool",
+    "resource_managers": "Resource pool",
     "experimenters": "Experiment pool",
     "checkers": "Review pool",
     "watchdogs": "Oversight pool",
     "knowledge": "Knowledge pool",
 }
 _RUNNING_STEPS = {
+    "explore": "Exploring…",
+    "manage_resources": "Managing resources…",
     "parse_task": "Parsing task…",
     "handle_team_inbox": "Handling escalation…",
     "arbitrate_escalation": "Handling escalation…",
@@ -253,10 +257,12 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 )
             )
         for idx, (wg, ms) in enumerate(stages):
-            is_res = wg == "experimenters" or any(m.leased_units or m.monitoring_gpu for m in ms)
+            is_res = wg in _RESOURCE_WORKGROUPS or any(
+                m.leased_units or m.monitoring_gpu for m in ms
+            )
             w = (
                 auth_w
-                if (idx == 0 and wg not in ("experimenters", "checkers"))
+                if (idx == 0 and wg not in (*_RESOURCE_WORKGROUPS, "checkers"))
                 else (exp_w if is_res else stg_w)
             )
             cols.append(_TeamColumnSpec("stage", wg, w, tuple(ms)))
@@ -275,7 +281,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 mins = [
                     29
                     if c.kind == "control"
-                    else (36 if i == 1 else (34 if c.key == "experimenters" else 29))
+                    else (36 if i == 1 else (34 if c.key in _RESOURCE_WORKGROUPS else 29))
                     for i, c in enumerate(cols)
                 ]
                 while ex > 0:
@@ -677,7 +683,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
 
         slot_txt, slot_st = "", "dim"
         if (
-            workgroup == "experimenters"
+            workgroup in _RESOURCE_WORKGROUPS
             and (res := getattr(self.app, "resource_telemetry", None))
             and res.configured_count > 0
         ):
@@ -1412,7 +1418,9 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     "Waiting on {item} review" if act_c else "{item} queued for review"
                 ).format(item=it_tag)
             if (
-                member.leased_units or member.monitoring_gpu or member.workgroup == "experimenters"
+                member.leased_units
+                or member.monitoring_gpu
+                or member.workgroup in _RESOURCE_WORKGROUPS
             ) and it_tag:
                 return tr("Monitoring {item}").format(item=it_tag)
             if (
@@ -1452,6 +1460,8 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                         or member.role == "Explorer"
                     ):
                         return tr("{item} awaiting slot").format(item=it_tag)
+                if member.workgroup == "resource_managers" or member.role == "ResourceManager":
+                    return tr("Awaiting resource events")
                 if member.workgroup == "experimenters" or member.role == "Experimenter":
                     return (
                         tr("Awaiting {item} eval").format(item=f"#{queued_ids[0]}")

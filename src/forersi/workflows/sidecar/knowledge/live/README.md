@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-knowledge-live`
 
-`sidecar-knowledge-live` maintains `<session>/knowledge/` in the background during an active task or workflow-evolution session without blocking `Explorer` or `Experimenter`. You can also run it standalone against a read-only `--reference` session.
+`sidecar-knowledge-live` maintains `<session>/knowledge/` in the background during an active task or workflow-evolution session without blocking `Explorer` or `ResourceManager`. You can also run it standalone against a read-only `--reference` session.
 
 ## Quick start
 

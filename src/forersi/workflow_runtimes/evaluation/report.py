@@ -135,16 +135,16 @@ def _trim_result_record_validation_schema(schema: dict[str, JsonValue]) -> None:
 class ExperimentResultRecord(BaseModel):
     """Universal, verdict-free objective experiment result for one candidate under a run `label`.
 
-    Experimenters submit pure factual observations and never decide promotion (`passed` is
-    deliberately absent and rejected by `extra="forbid"`). Multiple records may be appended to the
-    same candidate across labels (such as `"fast"`, `"dev_150"`, `"blind_90"`, `"cuda_fp8"`, or
-    `"ablation_1"`) or repeated re-runs.
+    Explorers submit pure factual observations from self-run evaluations and never decide promotion
+    (`passed` is deliberately absent and rejected by `extra="forbid"`). Multiple records may be
+    appended to the same candidate across labels (such as `"fast"`, `"dev_150"`, `"blind_90"`,
+    `"cuda_fp8"`, or `"ablation_1"`) or repeated re-runs.
 
     Visibility invariant:
         `lineage.sqlite3` strips `hidden_detail_paths` on write so the pool stays Explorer-safe by
-        construction; `Experimenter` persists hidden detail paths to
-        `.private_eval/<session>/results_index.jsonl`, which `Experimenter`, `Checker`, and
-        `Watchdog` join via `(candidate_id, label, submitted_at)` or
+        construction; privileged roles (`ResourceManager`, `Checker`, `Watchdog`, `Coordinator`)
+        persist and inspect hidden detail paths under `.private_eval/<session>/results_index.jsonl`,
+        joined via `(candidate_id, label, submitted_at)` or
         `read_private_eval_hidden_detail_paths(session_directory, candidate_id)`.
     """
 
@@ -224,7 +224,7 @@ class ExperimentResultRecord(BaseModel):
         default_factory=list,
         description=(
             "Paths inside `.private_eval/<session>/` (`private_eval_dir`) visible only to "
-            "`Experimenter`, `Checker`, and `Watchdog`; never exposed to `Explorer`."
+            "`ResourceManager`, `Checker`, and `Watchdog`; never exposed to `Explorer`."
         ),
     )
     submitted_by: str = Field(

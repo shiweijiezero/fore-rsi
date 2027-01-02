@@ -327,6 +327,7 @@ class BaseWorkflow(ABC):
         self.research_repos_dir = self.research_directory / "repos"
         self.research_literature_dir = self.research_directory / "literature"
         self.infra_directory = (self.runtime_directory / "infra").resolve()
+        self.profiling_directory = (self.runtime_directory / "profiling").resolve()
         saved_record = read_session_workflow_record(self.session_directory)
         raw_saved_wd = saved_record.get("working_directory") if saved_record is not None else None
         resolved_saved_wd = (
@@ -515,10 +516,14 @@ class BaseWorkflow(ABC):
         return session_uuid, repo_root, repo_root
 
     def ensure_agent_working_directory(self) -> Path:
-        """Materialize `<user_state_dir>/session-cwds/<session_uuid>`, `.owner.json`, and `runtime/infra/` on launch."""
+        """Materialize `<user_state_dir>/session-cwds/<session_uuid>`, `.owner.json`, `runtime/infra/`, and `runtime/profiling/` on launch."""
         if not self.storage_abandoned:
             with suppress(OSError):
                 self.infra_directory.mkdir(
+                    mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
+                )
+            with suppress(OSError):
+                self.profiling_directory.mkdir(
                     mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
                 )
         if not self.binds_launch_repository_cwd:
@@ -1156,6 +1161,10 @@ class BaseWorkflow(ABC):
         if not self.storage_abandoned:
             with suppress(OSError):
                 self.infra_directory.mkdir(
+                    mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
+                )
+            with suppress(OSError):
+                self.profiling_directory.mkdir(
                     mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
                 )
         try:
@@ -2393,8 +2402,8 @@ class BaseWorkflow(ABC):
 
         Visibility and delivery contract:
             - Only 1-to-1 `scope="member"` is supported; shared findings belong in durable disk
-              files (`record.md`, `target_profile.md`, `runtime/eval/workers/`) rather than
-              broadcast channels.
+              files (`record.md`, `target_profile.md`, `runtime/infra/`, `runtime/profiling/`) rather
+              than broadcast channels.
             - Writes `runtime/messages/direct/<wg>--<agent>.md` and delivers into the addressed
               teammate's inbox (`<workgroup>/<agent>` or unambiguous `<agent>`), honoring
               `urgent=True` preemption only for orchestration and oversight senders.
@@ -2403,8 +2412,8 @@ class BaseWorkflow(ABC):
             raise ValueError(
                 "send_team_message only supports 1-to-1 `scope='member'` with a specific "
                 "`target='<workgroup>/<member>'`. Record shared findings, falsifications, and "
-                "evaluation scripts on disk in `record.md`, `target_profile.md`, or "
-                "`runtime/eval/workers/`."
+                "shared utilities on disk in `record.md`, `target_profile.md`, `runtime/infra/`, "
+                "or `runtime/profiling/`."
             )
         clean_msg = normalize_team_message_newlines(message).strip()
         if not clean_msg:
@@ -2412,7 +2421,7 @@ class BaseWorkflow(ABC):
         if len(clean_msg) > 4000:
             raise ValueError(
                 "message exceeds 4000 characters; write detailed artifacts on disk "
-                "(e.g. `record.md`, `target_profile.md`, or `runtime/eval/workers/`) "
+                "(e.g. `record.md`, `target_profile.md`, `runtime/infra/`, or `runtime/profiling/`) "
                 "and reference the file path in your message."
             )
 
@@ -2780,6 +2789,8 @@ class BaseWorkflow(ABC):
             return ""
         if role_name == "Checker":
             return "review"
+        if role_name == "ResourceManager":
+            return "resources"
         if role_name == "Experimenter":
             return "eval"
         if role_name == "Knowledge":

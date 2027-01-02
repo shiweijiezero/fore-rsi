@@ -565,6 +565,12 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "inner_session_directory": inner_target_dir,
                     "snapshot_brief": snapshot_brief,
                     "inner_snapshot_brief": inner_brief,
+                    "resources_dir": snapshot.resources_dir
+                    or (inner_snap.resources_dir if inner_snap is not None else None),
+                    "infra_dir": snapshot.infra_dir
+                    or (inner_snap.infra_dir if inner_snap is not None else None),
+                    "profiling_dir": snapshot.profiling_dir
+                    or (inner_snap.profiling_dir if inner_snap is not None else None),
                     "eval_workers_dir": snapshot.eval_workers_dir
                     or (inner_snap.eval_workers_dir if inner_snap is not None else None),
                     "private_eval_dir": snapshot.private_eval_dir
@@ -1131,7 +1137,10 @@ async def _apply_watchdog_decision(
         for entry in decision.role_quotas:
             if resolved_inner_dir is not None and (
                 entry.layer == "inner"
-                or (entry.layer is None and entry.role in ("Explorer", "Experimenter", "Knowledge"))
+                or (
+                    entry.layer is None
+                    and entry.role in ("Explorer", "ResourceManager", "Experimenter", "Knowledge")
+                )
             ):
                 inner_quotas[entry.role] = entry.quota
             else:
@@ -1401,8 +1410,14 @@ def _target_belongs_to_inner_session(inner_dir: Path, target: str) -> bool:
             return True
     wg_prefix = low.partition("/")[0]
     short = low.rsplit("/", 1)[-1]
-    return wg_prefix in ("explorers", "experimenters", "checkers", "knowledge") or short.startswith(
-        ("explorer", "experimenter", "checker", "knowledge")
+    return wg_prefix in (
+        "explorers",
+        "resource_managers",
+        "experimenters",
+        "checkers",
+        "knowledge",
+    ) or short.startswith(
+        ("explorer", "resource-manager", "resource_manager", "experimenter", "checker", "knowledge")
     )
 
 

@@ -217,10 +217,10 @@ def collect_agent_active_workspace_paths(agent: BaseAgent) -> tuple[Path, ...]:
                     ws = Path(item.code_workspace_path).expanduser().resolve()
                     if ws.is_dir() and ws not in found:
                         found.append(ws)
-    if agent.role_name == "Experimenter":
-        worker_dir = agent.seat_eval_worker_directory()
-        if worker_dir.is_dir() and worker_dir not in found:
-            found.append(worker_dir)
+    if agent.role_name == "ResourceManager":
+        res_dir = agent.seat_resources_directory()
+        if res_dir.is_dir() and res_dir not in found:
+            found.append(res_dir)
     return tuple(found)
 
 

@@ -32,6 +32,7 @@ from forersi.agent_runtimes.authentication import (
     default_effort_for_harness_model,
 )
 from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
+from forersi.agent_runtimes.usage.store import role_seat_prefix
 from forersi.config import AgentConfig, AgentHarness, CanonicalHarness, ReasoningEffort
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
@@ -755,7 +756,7 @@ class AgentScheduler:
                         if not pg.is_member_retired(n)
                     )
                 prior_role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
-                role_prefix = agent_class.role_name.lower()
+                role_prefix = role_seat_prefix(agent_class.role_name)
                 agent_name, wrote_saved, next_counter = workgroup.allocate_member_name_for_role(
                     agent_class.role_name,
                     is_entry_agent=is_entry_agent,

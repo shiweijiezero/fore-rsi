@@ -39,6 +39,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 from forersi.agent_runtimes.usage.store import (
     parse_member_seat_and_generation,
     resolve_canonical_member_target,
+    role_seat_prefix,
 )
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, write_private_text
@@ -1155,7 +1156,7 @@ class LeadCheckerPoolWorkflow[
             if await self.retire_member_if_over_quota(member, persist_checkpoint=False):
                 mutated = True
 
-        role_prefix = role_cls.role_name.lower()
+        role_prefix = role_seat_prefix(role_cls.role_name)
         cap = self._configured_role_quota_cap(role_cls)
         if cap is not None:
             cap_int = max(0, int(cap))
@@ -1624,7 +1625,7 @@ class LeadCheckerPoolWorkflow[
         role_cls: type[BaseAgent],
     ) -> tuple[str, ...]:
         """Return ordered non-retired live and saved member names for `(workgroup_name, role_cls)`."""
-        role_prefix = role_cls.role_name.lower()
+        role_prefix = role_seat_prefix(role_cls.role_name)
         collected: list[str] = []
         group = self.workgroups.workgroups_by_name.get(workgroup_name)
         if group is not None:
@@ -1689,7 +1690,7 @@ class LeadCheckerPoolWorkflow[
             return None
         return self.resolve_workgroup_seat_name(
             self.lead_workgroup_name,
-            self.lead_role_cls.role_name.lower(),
+            role_seat_prefix(self.lead_role_cls.role_name),
             1,
             rebase_paths=True,
         )
@@ -2057,7 +2058,7 @@ class LeadCheckerPoolWorkflow[
         self.operator_interrupt.set()
 
     def _lead_logical_seat(self) -> str:
-        default_short = f"{self.lead_role_cls.role_name.lower()}-1"
+        default_short = f"{role_seat_prefix(self.lead_role_cls.role_name)}-1"
         saved_name = getattr(self.checkpoint, self.lead_checkpoint_field, None) or default_short
         return f"{self.lead_workgroup_name}/{saved_name}"
 
@@ -2536,7 +2537,7 @@ class LeadCheckerPoolWorkflow[
         role_quota_caps: dict[str, int | None] | None = None
         if self.task.current_task is not None and not self.subworkflow_reparse_task:
             role_quota_caps = {
-                role_cls.role_name.lower(): self._configured_role_quota_cap(role_cls)
+                role_seat_prefix(role_cls.role_name): self._configured_role_quota_cap(role_cls)
                 for _, role_cls in role_workgroups
             }
         discovered = (
@@ -2589,7 +2590,7 @@ class LeadCheckerPoolWorkflow[
 
         for wg_name, role_cls in role_workgroups:
             group = self.workgroups.workgroups_by_name.get(wg_name)
-            role_prefix = role_cls.role_name.lower()
+            role_prefix = role_seat_prefix(role_cls.role_name)
             first_match = (
                 next(
                     (
@@ -2623,7 +2624,7 @@ class LeadCheckerPoolWorkflow[
         for wg_name, group in tuple(self.workgroups.items()):
             if wg_name == self.config.GLOBAL_WORKGROUP_NAME:
                 if group.saved_agent_names.get(self.coordinator_role_cls.role_name):
-                    role_low = self.coordinator_role_cls.role_name.lower()
+                    role_low = role_seat_prefix(self.coordinator_role_cls.role_name)
                     self.agent_scheduler.agent_name_counters[role_low] = max(
                         self.agent_scheduler.agent_name_counters.get(role_low, 0),
                         1,
@@ -2670,7 +2671,7 @@ class LeadCheckerPoolWorkflow[
         workgroup_members = self.workgroups.snapshot_member_names(
             exclude_workgroups=(self.config.GLOBAL_WORKGROUP_NAME,),
         )
-        lead_prefix = self.lead_role_cls.role_name.lower()
+        lead_prefix = role_seat_prefix(self.lead_role_cls.role_name)
         lead_members = [
             name
             for name in workgroup_members.get(self.lead_workgroup_name, ())
@@ -2687,7 +2688,7 @@ class LeadCheckerPoolWorkflow[
             )
         )
         if self.has_distinct_checker_role:
-            checker_prefix = self.checker_role_cls.role_name.lower()
+            checker_prefix = role_seat_prefix(self.checker_role_cls.role_name)
             checker_members = [
                 name
                 for name in workgroup_members.get(self.checker_workgroup_name, ())
@@ -2738,6 +2739,7 @@ class LeadCheckerPoolWorkflow[
                 self.session_directory,
                 self.telemetry_progress_lines(),
                 uses_experimenter="Experimenter" in self.agent_roles,
+                uses_resource_manager="ResourceManager" in self.agent_roles,
             )
 
     def save_checkpoint(self) -> None:

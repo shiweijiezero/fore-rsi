@@ -220,13 +220,13 @@ PAGE_SPECS: tuple[PageSpec, ...] = (
         "docs/role-expectations/explorer_zh.md",
     ),
     PageSpec(
-        "role-expectations/experimenter",
+        "role-expectations/resource-manager",
         "Role Expectations",
         "角色预期与盲演",
-        "Experimenter",
-        "Experimenter 实验员",
-        "docs/role-expectations/experimenter.md",
-        "docs/role-expectations/experimenter_zh.md",
+        "ResourceManager",
+        "ResourceManager 资源管理者",
+        "docs/role-expectations/resource-manager.md",
+        "docs/role-expectations/resource-manager_zh.md",
     ),
     PageSpec(
         "role-expectations/checker",

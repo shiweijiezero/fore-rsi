@@ -36,6 +36,14 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | Jinja2 与可视化 | 提示词与结构化长文本统一走 Jinja2 模板继承（`extends`、`include`）与宏渲染；界面或图表改动后亲眼读取 `1440px` 与 `375px` 真实渲染图 | 在 Python 代码里手拼几百行自然语言提示词，或只看退出码不看真实渲染画面 |
 | Rust（`terminal/`） | Tokio 取消安全的持久化流式读取缓冲区与 Serde 派生协议结构 | 持同步 `MutexGuard` 跨越 `.await` 挂起点，或往 `terminal/vendor/` 塞业务逻辑 |
 
+## 工程品味准则（Ousterhout、Hickey、Torvalds/Carmack）
+
+重构与模块设计遵循三条具体工程原则，而非空泛的风格提醒：
+
+- **深模块与薄接口（John Ousterhout）**：把复杂机制（如硬件探针、并发等待队列与 Cookie 进程回收）收敛在极简稳定的接口之后；拒绝浅层透传包装、跨边界泄露内部状态以及把复杂度推给调用方的开关堆叠。
+- **解缠单一归属状态（Rich Hickey）**：每份可变状态只归唯一自然宿主，纯校验/对齐逻辑与 I/O、并发调度清楚分离；发现缠绕耦合时直接拆清结构，而非在旧泥潭外继续打补丁。
+- **数据结构优先、平铺控制流与果断做减法（Linus Torvalds / John Carmack）**：用干净的数据结构消除特殊分支，保持主路径平铺直白、一眼可读；替换旧架构时一次性删净死代码、废弃参数与兼容垫片。
+
 ## 核心逻辑置顶与模块内聚
 
 每个文件按“先主干、后细节”自顶向下排布，让读者打开第一屏就能看清主流程：

@@ -4,10 +4,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {% include "coordinator/_startup_intake_header.j2" %}
 Keep intake fast and direct:
-- Skip exploratory codebase or host shell commands during intake when `{{ startup_task_file }}` is self-contained; leave codebase and environment setup to `Explorer` and `Experimenter` (mount evaluation/profiling skills on `Experimenter` and subsystem skills on matching `Explorer` seats when applicable).
+- Skip exploratory codebase or host shell commands during intake when `{{ startup_task_file }}` is self-contained; leave codebase and hardware setup to `Explorer` and `ResourceManager`.
 - Preserve every user requirement verbatim across one deduplicated charter (`goal` + `task_comments`) without prescribing code patches, clarifying four things cleanly:
   1. Genuine victory criteria, net evaluation against parent and `#0`, `mature` vs preserved `reference` stepping stones, and tempting fake-compliance traps. When populating `reference_benchmarks`, match `(condition, metric)` to the declared evaluation schema (or mark external-split targets clearly so local calibration reconciles them).
-  2. Key input paths, datasets, evaluation rules, and whether an isolated hidden holdout split is needed (stored outside `<session>` under `.private_eval/<session>/` via `Experimenter`'s `private_eval_dir`) to guard against overfitting.
-  3. Objective `experiment_resources.units` matching available compute without artificial score caps.
+  2. Key input paths, datasets, evaluation rules, and whether an isolated hidden holdout split is needed (managed by `ResourceManager` outside `<session>` under `.private_eval/<session>/` with an aggregate-only wrapper in `runtime/infra/private_eval_vN/`).
+  3. Objective `experiment_resources.units` matching available compute without artificial score caps (allocate `ResourceManager` with `quota >= 1` whenever shared compute, benchmarks, or hidden holdouts apply; omit `ResourceManager` on pure local SWE/UI/research tasks).
   4. Hard isolation, data leakage boundaries, and any visual or documentation parity requirements.
 - If passing `submission_file`, pass workflow-specific kwargs (`flush_knowledge_curation`, `knowledge_scout_focus`) as top-level `submit_task` arguments rather than keys inside the JSON file.

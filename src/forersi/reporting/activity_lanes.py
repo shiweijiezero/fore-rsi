@@ -21,6 +21,8 @@ from forersi.agent_runtimes.usage.store import (
     infer_role_name,
     localize_role_noun,
     parse_member_seat_and_generation,
+    role_seat_prefix,
+    role_snake_name,
     stat_sig,
     workgroup_rank,
 )
@@ -520,7 +522,9 @@ def _extract_lanes(
         for role_name in _read_configured_roles(inp.directory):
             if role_name.lower() not in active_roles and _rkind(role_name) != "coordinating":
                 _ensure(
-                    role_name.lower(), role_name.lower(), role=role_name
+                    f"{role_snake_name(role_name)}s",
+                    role_seat_prefix(role_name),
+                    role=role_name,
                 ).is_configured_idle = True
     else:
         for it in inp.items:

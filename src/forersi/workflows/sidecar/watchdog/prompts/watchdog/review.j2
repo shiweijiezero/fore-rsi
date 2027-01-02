@@ -12,21 +12,21 @@ Managed inner session:
 {{ watchdog_self_telemetry }}
 
 Check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_session_directory %} (inner `{{ inner_session_directory }}`){% endif %}; woke on {{ wake_reasons | human_wake_reasons }}. Task charter: `{% if operator_intent_exists %}{{ operator_intent_path }}{% else %}{{ raw_task_declaration_path }}{% endif %}`{% if target_profile_path is defined and target_profile_path %}; target profile: `{{ target_profile_path }}`{% endif %}; principles: {{ principle_paths | human_list(code=true) }}.
-{%- if eval_workers_dir %} Eval workers dir: `{{ eval_workers_dir }}`.{% endif %}{% if private_eval_dir %} Private holdout dir: `{{ private_eval_dir }}`.{% endif %}{% if checker_review_history_dir %} Checker verdict history: `{{ checker_review_history_dir }}`.{% endif %}{% if session_knowledge_dir %} Session knowledge dir: `{{ session_knowledge_dir }}`.{% endif %}{% if reversible_invalidations %} Active reversible invalidations: {{ reversible_invalidations | join(", ") }}.{% endif %}
+{%- if private_eval_dir %} Private holdout dir: `{{ private_eval_dir }}`.{% endif %}{% if checker_review_history_dir %} Checker verdict history: `{{ checker_review_history_dir }}`.{% endif %}{% if session_knowledge_dir %} Session knowledge dir: `{{ session_knowledge_dir }}`.{% endif %}{% if reversible_invalidations %} Active reversible invalidations: {{ reversible_invalidations | join(", ") }}.{% endif %}
 {% if is_opening_check -%}
-### Opening Reality Check (`#0` First Result)
+Opening reality check (`#0` first result):
 
-`#0` just produced its first result before full exploration fans out. State your healthy expectation first, then verify directly on disk:
-1. Baseline `#0` authenticity: raw `artifacts/` and code show real, non-degenerate outputs and metrics.
-2. Evaluation speed and hygiene: `runtime/eval/workers/` scripts and logs show sensible turnaround and clean isolation.
-3. Private holdout isolation: if `private_eval_dir` exists, hidden items and per-item logs stay physically outside Explorer workspaces while aggregate metrics remain visible.
+`#0` just produced its first result. State your healthy expectation first, then verify directly on disk:
+1. Baseline `#0` authenticity: raw `artifacts/` and complete owning modules show real, non-degenerate outputs and metrics matching Explorer's `submit_result`.
+2. Shared resources & hygiene: if `ResourceManager` is enabled, `runtime/resources/catalog.json`, `<1s` probe script, `runtime/infra/`, and `runtime/profiling/` are cleanly structured and healthy.
+3. Private holdout isolation: if `private_eval_dir` exists, hidden items and per-item logs stay physically outside `<session>` while only aggregate metrics are exposed via `runtime/infra/private_eval_vN/`.
 {% elif is_reflection -%}
 {% include "watchdog/owner_reflection.j2" %}
 {%- else -%}
 1. State your healthy expectation for this moment before opening files.
-2. Inspect primary originals across the full timeline per your system prompt: selective full-arc transcript views, `exploration_map.md`, recent diffs, raw `artifacts/`, `runtime/eval/workers/`, `private_eval_dir` (if present), recent `Checker` `review_history/`, and `<session>/knowledge/` cards (via `search_knowledge` and direct reads, checking both primary-evidence fidelity and card self-quality).
-3. Compare reality against expectation across incremental deltas and cumulative `#0` trajectory: confirm prior interventions landed on disk, inspect any long `work` turn with zero submitted experiments firsthand, check evaluation saturation/early-stopping/concurrency caps and lineage/codebase health, and wake teammates with direct factual evidence only when real action is warranted.
+2. Inspect primary originals across the full timeline per your system prompt: selective full-arc transcript views, `exploration_map.md`, complete owning modules, raw `artifacts/`, `runtime/infra/`, `runtime/profiling/`, `runtime/resources/`, `private_eval_dir` (if present), recent `Checker` `review_history/`, and `<session>/knowledge/` cards.
+3. Compare reality against expectation across incremental deltas and cumulative `#0` trajectory: verify self-reported `submit_result` entries and `.private_eval/` compliance, confirm prior interventions landed on disk, inspect any long `explore` turn with zero `submit_result` progress firsthand, check resource lease hygiene and lineage/codebase health, and wake teammates with direct factual evidence only when real action is warranted.
 {%- endif %}
 
-Explain your findings plainly in visible prose matching the task's language, then call `submit_watchdog_audit` listing at least one existing firsthand primary file (source code, raw `artifacts/`, `transcript.jsonl`, or eval script, never summary reports alone) in `inspected_paths` ({% if standalone_readonly_mode %}provide a forensic `summary` with empty action fields{% else %}leave `summary=""` when healthy and choose a calm `next_check_after_seconds`, or apply only needed interventions{% endif %}).
+Explain your findings plainly in visible prose matching the task's language, then call `submit_watchdog_audit` listing at least one existing firsthand primary file (source code, raw `artifacts/`, `transcript.jsonl`, or probe/infra script, never summary reports alone) in `inspected_paths` ({% if standalone_readonly_mode %}provide a forensic `summary` with empty action fields{% else %}leave `summary=""` when healthy and choose a calm `next_check_after_seconds`, or apply only needed interventions{% endif %}).
 {% block extra_review_guidance %}{% endblock %}

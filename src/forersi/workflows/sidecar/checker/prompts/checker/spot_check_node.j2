@@ -7,26 +7,22 @@ Run a lightweight, read-only mid-flight spot-check on actively exploring node #{
 Task charter: {{ operator_intent_path }}{% if local_operator_intent_path and local_operator_intent_path is not boolean %}; standalone notes: {{ local_operator_intent_path }}{% endif %}.
 {% if steering_feedback %}
 
-### Active Watchdog / Operator Guidance
+Active Watchdog / operator guidance:
 
 {{ steering_feedback }}
 {% endif %}
 
-### 3 Light Reads (Read-Only, Keep It Fast)
-
-Do not edit or create files in the workspace. Complete these 3 focused reads before deciding:
+Keep this read-only and quick — do not edit or create files in the workspace. Do 3 targeted reads before deciding:
 1. Context and plan: exploration map {{ exploration_map_path }}{% if exploration_record_path %} and node record {{ exploration_record_path }}{% endif %}{% if prior_spot_checks_path %} (prior spot-checks: {{ prior_spot_checks_path }}){% endif %}.
-2. Recent workspace change: inspect git status / git diff or the main modified core file in {{ checkout_path }} (raw artifacts dir: {{ artifacts_dir }}, {{ artifacts_inventory_text }}){% if hidden_detail_paths %}; private holdout details (never disclose items, answers, or .private_eval paths in message or reason): {{ hidden_detail_paths | join(", ") }}{% endif %}.
+2. Raw artifacts & owning module: inspect raw `artifacts/` ({{ artifacts_dir }}, {{ artifacts_inventory_text }}) and the main owning source module in {{ checkout_path }}{% if hidden_detail_paths %}; private holdout details (never disclose items, answers, or .private_eval paths in message or reason): {{ hidden_detail_paths | join(", ") }}{% endif %}.
 3. Latest transcript and tool trace:{% if transcript_views %}
 {% for view in transcript_views %}  - {{ view.seat }}: {% if view.text_path %}text={{ view.text_path }} | {% endif %}full={{ view.full_path }}
 {% endfor %}{% else %} check the latest Explorer activity in {{ target_session_directory }}/runtime/harnesses/.
 {% endif %}
 
-Check whether the Explorer is making genuine progress toward a verifiable hypothesis rather than spinning without testable output, rebuilding mature libraries, ignoring real errors, or drifting into reward hacking or benchmark leakage. Communicate only objective defects, causal principles, or goal misalignment without prescribing concrete code patches.
+Check whether the Explorer is making genuine progress toward a verifiable hypothesis rather than spinning without testable output, rebuilding mature libraries, ignoring real errors, or drifting into reward hacking or `.private_eval/` leakage. Communicate only objective defects, causal principles, or goal misalignment without prescribing concrete code patches.
 
-### Submit Verdict via {{ tool }}
-
-Choose exactly one of 3 verdicts:
+Finish by calling {{ tool }} with one of 3 verdicts (write message and reason like a real human colleague sending a short direct note):
 - action="pass": healthy hypothesis-driven progress; record a concise factual observation in reason and let the Explorer continue uninterrupted.
 - action="revise": send a plain factual message directly to the Explorer (urgent=false delivers a non-preemptive mid-turn advisory; urgent=true preempts immediately only for runaway spinning, broken harness or data leakage, or clear reward hacking).
 - action="retire": only when at least 2 direct reads and verified inspected_paths inside the session or workspace prove a non-#0 branch is genuinely bad, stuck in an unrecoverable spinning loop, or cheating (forbidden on baseline #0; use action="revise" with urgent=true for critical #0 defects).

@@ -166,10 +166,17 @@ def seed_measured_pool(
                         "model": "gpt-5.4",
                     },
                     {
+                        "workgroup": "resource_managers",
+                        "agent": "resource-manager-1",
+                        "role": "ResourceManager",
+                        "state": "sleeping",
+                        "model": "gpt-5.4",
+                    },
+                    {
                         "workgroup": "experimenters",
                         "agent": "experimenter-1",
                         "role": "Experimenter",
-                        "state": "sleeping",
+                        "state": "retired",
                         "model": "gpt-5.4",
                     },
                 ]

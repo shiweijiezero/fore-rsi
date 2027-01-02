@@ -183,6 +183,9 @@ class SessionSnapshot:
     checker_review_history_dir: Path | None
     session_knowledge_dir: Path | None
     watchdog_reports_count: int
+    resources_dir: Path | None = None
+    infra_dir: Path | None = None
+    profiling_dir: Path | None = None
     knowledge_card_count: int = 0
     recent_knowledge_changes: tuple[str, ...] = ()
     settled_node_p50_seconds: float = 0.0
@@ -497,7 +500,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
             if cycle_start is None and (
                 role_str == "Explorer"
                 and state_str == "running"
-                and step_str.lower() in ("study", "reflect")
+                and step_str.lower() in ("explore", "study", "reflect")
                 and turn_ts is not None
             ):
                 cycle_start = turn_ts
@@ -524,6 +527,9 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         )
 
     runtime_dir = resolved / WorkflowConfig.RUNTIME_DIR_NAME
+    resources_dir = runtime_dir / "resources"
+    infra_dir = runtime_dir / "infra"
+    profiling_dir = runtime_dir / "profiling"
     eval_workers = runtime_dir / "eval" / "workers"
     private_eval = resolve_existing_private_eval_directory(resolved)
     checker_hist = (
@@ -560,6 +566,9 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         members=tuple(members),
         usage=usage,
         eval_workers_dir=eval_workers.resolve() if eval_workers.is_dir() else None,
+        resources_dir=resources_dir.resolve() if resources_dir.is_dir() else None,
+        infra_dir=infra_dir.resolve() if infra_dir.is_dir() else None,
+        profiling_dir=profiling_dir.resolve() if profiling_dir.is_dir() else None,
         private_eval_dir=private_eval,
         checker_review_history_dir=checker_hist.resolve() if checker_hist.is_dir() else None,
         session_knowledge_dir=kb_dir.resolve() if kb_dir.is_dir() else None,
@@ -940,8 +949,14 @@ def format_session_snapshot(
         lines.append(fam_line)
     if snapshot.pool_read_error:
         lines.append(f"SQLite pool warning: {_scrub(snapshot.pool_read_error)}")
+    if snapshot.resources_dir is not None:
+        lines.append(f"Resource catalog & leases directory: `{snapshot.resources_dir}`")
+    if snapshot.infra_dir is not None:
+        lines.append(f"Shared infra directory: `{snapshot.infra_dir}`")
+    if snapshot.profiling_dir is not None:
+        lines.append(f"Shared profiling directory: `{snapshot.profiling_dir}`")
     if snapshot.eval_workers_dir is not None:
-        lines.append(f"Eval workers directory: `{snapshot.eval_workers_dir}`")
+        lines.append(f"Legacy eval workers directory: `{snapshot.eval_workers_dir}`")
     if include_private_eval and snapshot.private_eval_dir is not None:
         lines.append(f"Private holdout eval directory (restricted): `{snapshot.private_eval_dir}`")
         node_private_bits: list[str] = []
@@ -1166,6 +1181,7 @@ def write_workflow_telemetry_summary(
     summary_lines: Sequence[str],
     *,
     uses_experimenter: bool = False,
+    uses_resource_manager: bool = False,
 ) -> Path:
     """Write lightweight `<session>/runtime/workflow/telemetry_summary.json`."""
     out_dir = (
@@ -1177,6 +1193,7 @@ def write_workflow_telemetry_summary(
     target = out_dir / WORKFLOW_TELEMETRY_SUMMARY_FILENAME
     payload = {
         "uses_experimenter": bool(uses_experimenter),
+        "uses_resource_manager": bool(uses_resource_manager),
         "summary_lines": [str(line) for line in summary_lines if str(line).strip()],
     }
     write_private_text(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")

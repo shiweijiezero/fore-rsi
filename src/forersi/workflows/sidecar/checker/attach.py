@@ -448,7 +448,7 @@ class AttachedCheckerSidecar:
                         synthetic_verdicts.append(
                             PublicationVerdict(
                                 exploration_item_id=spec.exploration_id,
-                                next_step="study",
+                                next_step="explore",
                                 outcome=mapped_outcome,
                                 feedback=(
                                     f"Skipped blind review for #{spec.exploration_id}: "
@@ -1221,11 +1221,7 @@ class AttachedCheckerSidecar:
                     pool = self.parent.exploration_pool
                     with suppress(FileNotFoundError):
                         live_item = pool.get(exploration_id)
-                        if live_item.status in (
-                            "exploring",
-                            "queued_for_experiment",
-                            "experimenting",
-                        ):
+                        if live_item.status == "exploring":
                             pool.update(
                                 exploration_id,
                                 status="retired",
@@ -1236,18 +1232,6 @@ class AttachedCheckerSidecar:
                                 checker_name=checker_name,
                             )
                             retired = True
-                            notify_exp = getattr(
-                                self.parent, "notify_experimenters_of_node_retirement", None
-                            )
-                            if callable(notify_exp):
-                                await notify_exp(
-                                    exploration_id,
-                                    reason=verdict.reason,
-                                    sender=checker_name,
-                                )
-                            experiments = getattr(self.parent, "experiments", None)
-                            if experiments is not None:
-                                experiments.remove_from_queue(exploration_id)
                             self.parent.notify_knowledge_curation_progress()
                             self.parent.request_report_refresh()
 

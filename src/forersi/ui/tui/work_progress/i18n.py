@@ -78,7 +78,14 @@ __all__ = [
     "translate",
 ]
 
-type DisplayStatus = ExplorationItemStatus | Literal["blocked"]
+type DisplayStatus = (
+    ExplorationItemStatus
+    | Literal[
+        "blocked",
+        "queued_for_experiment",
+        "experimenting",
+    ]
+)
 type LiveItemSubphase = Literal[
     "reviewing",
     "queued_for_review",
@@ -165,6 +172,7 @@ STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
 _WORKGROUP_LABELS: dict[str, tuple[str, str]] = {
     "global": ("Global", "全局"),
     "explorers": ("Explorers", "探索组"),
+    "resource_managers": ("Resource managers", "资源组"),
     "experimenters": ("Experimenters", "实验组"),
     "checkers": ("Checkers", "审查组"),
     "watchdogs": ("Watchdogs", "巡检组"),
@@ -202,10 +210,12 @@ STUDY_STEPS: frozenset[str] = frozenset(
 )
 BASELINE_STEPS: frozenset[str] = frozenset({"prepare_baseline", "bootstrap_baseline"})
 WORK_STEPS: frozenset[str] = frozenset(
-    {"work", "exploration", "implement_and_probe", "implement_slice_and_verify"}
+    {"explore", "work", "exploration", "implement_and_probe", "implement_slice_and_verify"}
 )
 SETTLE_STEPS: frozenset[str] = frozenset({"conclude_exploration", "settle_turn"})
-EXPERIMENT_STEPS: frozenset[str] = frozenset({"run_experiment", "check_experiments"})
+EXPERIMENT_STEPS: frozenset[str] = frozenset(
+    {"manage_resources", "run_experiment", "check_experiments"}
+)
 CHECKER_REVIEW_STEPS: frozenset[str] = frozenset(
     {"check_publication", "blind_check", "check_workflow"}
 )
@@ -213,6 +223,8 @@ SUPERVISE_STEPS: frozenset[str] = frozenset(
     {"supervise", "supervise_workflow", "scope_and_design", "diagnose_inner", "evolve_or_observe"}
 )
 _PROVISIONAL_STEPS: dict[str, tuple[str, str, str]] = {
+    "explore": ("Exploring", "Exploring", "探索实验"),
+    "manage_resources": ("Managing resources", "Resources", "管理资源"),
     "reflect": ("Reflecting", "Reflecting", "反思复盘"),
     "study": ("Studying sources", "Studying", "调研学习"),
     "study_primary": ("Studying sources", "Studying", "调研学习"),
@@ -234,6 +246,9 @@ _PROVISIONAL_STEPS: dict[str, tuple[str, str, str]] = {
 }
 _AUTHOR_STEMS = {
     "explorer": "exp",
+    "resource-manager": "rm",
+    "resource_manager": "rm",
+    "resourcemanager": "rm",
     "experimenter": "eval",
     "coordinator": "coord",
     "supervisor": "sup",
@@ -253,7 +268,7 @@ _AUTO_WG_RE = re.compile(r"^workgroup-\d+$")
 _FAULT_SPLIT_RE = re.compile(r"(?m)^(?=\[\d+/\d+\]\s)")
 _BUDGET_FIGURES_RE = re.compile(r"\(([^()]*\d[^()]*)\)")
 _ACTOR_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])([a-z][a-z0-9_-]{1,31})/([a-z][a-z0-9_]*(?:-\d+)*)(?![A-Za-z0-9_./-])"
+    r"(?<![A-Za-z0-9_./-])([a-z][a-z0-9_-]{1,31})/([a-z][a-z0-9_-]*(?:-\d+)*)(?![A-Za-z0-9_./-])"
 )
 _DISCONN_KW = (
     "server_not_running",
@@ -1636,6 +1651,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Designer": "设计",
     "Watchdog": "巡检",
     "Checker": "审查",
+    "ResourceManager": "资源",
     "Experimenter": "实验",
     "Design & iteration log": "方案与推进记录",
     "Review conclusion": "审查结论与推进复盘",
@@ -1773,6 +1789,11 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Workflow log": "运行日志",
     "Recent workflow.log error excerpt": "workflow.log 尾部异常摘录",
     "New node": "新节点",
+    "Resource pool": "资源池",
+    "Exploring…": "探索中…",
+    "Managing resources…": "资源调度中…",
+    "Managing resources": "资源调度",
+    "Awaiting resource events": "等待资源事件",
     "Reflecting": "反思复盘中",
     "Studying sources": "调研学习中",
     "Preparing baseline": "准备基线中",

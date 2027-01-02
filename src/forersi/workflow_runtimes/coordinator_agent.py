@@ -800,7 +800,11 @@ def build_default_healthy_role_skeleton(
     }
 
 
-def default_role_skeleton_quotas(workflow: TaskPoolWorkflow) -> tuple[tuple[str, int], ...]:
+def default_role_skeleton_quotas(
+    workflow: TaskPoolWorkflow,
+    *,
+    include_resource_manager: bool | None = None,
+) -> tuple[tuple[str, int], ...]:
     """Return the single-source default `(role, quota)` skeleton shared by intake previews and `submit_task`."""
     available_roles = {*workflow.agent_roles, *workflow.companion_role_names}
     if workflow.workflow_name == "rsi-default":
@@ -810,8 +814,13 @@ def default_role_skeleton_quotas(workflow: TaskPoolWorkflow) -> tuple[tuple[str,
         return tuple(quotas)
     if "Explorer" in available_roles and "Checker" in available_roles:
         quotas = [("Explorer", 1)]
-        if "Experimenter" in available_roles:
-            quotas.append(("Experimenter", 1))
+        needs_rm = (
+            include_resource_manager
+            if include_resource_manager is not None
+            else (workflow.workflow_name == "task-inference")
+        )
+        if needs_rm and "ResourceManager" in available_roles:
+            quotas.append(("ResourceManager", 1))
         quotas.append(("Checker", 1))
         if "Watchdog" in available_roles:
             quotas.append(("Watchdog", 1))

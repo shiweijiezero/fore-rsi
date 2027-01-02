@@ -62,7 +62,7 @@ def build_sample_submission(goal: str) -> TaskSubmission:
                 "Explorer": [
                     AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)
                 ],
-                "Experimenter": [
+                "ResourceManager": [
                     AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)
                 ],
                 "Checker": [
@@ -113,7 +113,7 @@ def test_session_stores_and_git_lineage_lifecycle(
     docs.append_message(
         sender="explorers/explorer-1",
         scope="workgroup",
-        audience="experimenters",
+        audience="resource_managers",
         message="Warm server harness ready.",
     )
     docs.append_message(
@@ -126,8 +126,8 @@ def test_session_stores_and_git_lineage_lifecycle(
     assert {
         entry.scope
         for entry in docs.list_entries(
-            viewer_workgroup="experimenters",
-            viewer_member="experimenters/experimenter-1",
+            viewer_workgroup="resource_managers",
+            viewer_member="resource_managers/resource-manager-1",
         )
     } == {"global", "workgroup"}
     assert {

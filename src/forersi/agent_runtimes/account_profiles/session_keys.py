@@ -198,6 +198,7 @@ _GROUP_SLOT_OFFSETS = {
     "global": 0,
     "explorers": 0,
     "maintainers": 0,
+    "resource_managers": 1,
     "experimenters": 1,
     "supervisors": 1,
     "checkers": 2,

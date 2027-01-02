@@ -184,10 +184,10 @@ Each local session stores its deliverables and runtime checkpoints under `<outpu
 ├── knowledge/               # Verified pure-Markdown domain articles curated in this session
 ├── watchdog/                # Published Watchdog review reports and published.json index
 ├── subworkflows/            # Attached sidecars and child subflows (inner rsi-default is sibling)
-└── runtime/                 # eval/workers/<seat>/, mailbox.sqlite3, heritage, logs, checkpoints
+└── runtime/                 # resources/, infra/, profiling/, mailbox.sqlite3, heritage, logs, checkpoints
 ```
 
-Optional blind holdout data stays physically outside `<output-dir>/<session>/` under `<output-dir>/.private_eval/<session>/` (`private_eval_dir`, accessible only to `Experimenter`, `Checker`, and `Watchdog`).
+Optional blind holdout data stays physically outside `<output-dir>/<session>/` under `<output-dir>/.private_eval/<session>/` (`private_eval_dir`, accessible only to `ResourceManager`, `Checker`, and `Watchdog`), exposed to Explorers strictly via aggregate-only wrappers in `runtime/infra/private_eval_vN/`.
 
 Shared user-level files outside individual sessions live in standard OS directories (`~/.config/forersi/` and `~/.local/state/forersi/` on Linux and macOS; `%APPDATA%\forersi` and `%LOCALAPPDATA%\forersi` on Windows):
 

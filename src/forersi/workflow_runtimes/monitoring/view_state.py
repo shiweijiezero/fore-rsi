@@ -116,6 +116,7 @@ _WORKGROUP_ZH: dict[str, str] = {
     "verifiers": "核验池",
     "designers": "设计池",
     "checkers": "审查池",
+    "resource_managers": "资源池",
     "experimenters": "实验池",
 }
 
@@ -130,6 +131,9 @@ _ROLE_SORT_RANK: dict[str, int] = {
     "verifier": 2,
     "designer": 2,
     "checker": 3,
+    "resource-manager": 4,
+    "resource_manager": 4,
+    "resourcemanager": 4,
     "experimenter": 4,
 }
 

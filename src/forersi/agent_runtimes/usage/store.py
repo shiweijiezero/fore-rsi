@@ -72,6 +72,8 @@ __all__ = [
     "read_binding_text_strict",
     "read_checkpoint_retired_records",
     "resolve_canonical_member_target",
+    "role_seat_prefix",
+    "role_snake_name",
     "sort_usage_map",
     "split_member_reference",
     "stat_sig",
@@ -94,6 +96,11 @@ BUILTIN_ROLE_NAMES: dict[str, str] = {
     "explorer": "Explorer",
     "checker": "Checker",
     "experimenter": "Experimenter",
+    "resource-manager": "ResourceManager",
+    "resource_manager": "ResourceManager",
+    "resourcemanager": "ResourceManager",
+    "resource-managers": "ResourceManager",
+    "resource_managers": "ResourceManager",
     "watchdog": "Watchdog",
     "knowledge": "Knowledge",
 }
@@ -102,6 +109,7 @@ ROLE_LABELS_ZH: dict[str, str] = {
     "Coordinator": "协调",
     "Explorer": "探索",
     "Experimenter": "实验",
+    "ResourceManager": "资源",
     "Checker": "审查",
     "Watchdog": "巡检",
     "Auditor": "稽核",
@@ -116,6 +124,7 @@ ROLE_NOUNS_ZH: dict[str, str] = {
     "Coordinator": "协调者",
     "Explorer": "探索者",
     "Experimenter": "实验者",
+    "ResourceManager": "资源管理者",
     "Checker": "审查者",
     "Watchdog": "巡检者",
     "Auditor": "稽核者",
@@ -125,6 +134,22 @@ ROLE_NOUNS_ZH: dict[str, str] = {
     "Designer": "设计者",
     "Knowledge": "知识",
 }
+
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<!^)(?=[A-Z])")
+
+
+def role_seat_prefix(role_name: str) -> str:
+    """Convert a role title (`ResourceManager`, `Explorer`) to its kebab-case seat prefix (`resource-manager`, `explorer`)."""
+    cleaned = role_name.strip()
+    if not cleaned:
+        return ""
+    return _CAMEL_BOUNDARY_RE.sub("-", cleaned).lower().replace("_", "-").strip("-")
+
+
+def role_snake_name(role_name: str) -> str:
+    """Convert a role title (`ResourceManager`, `Explorer`) to its snake_case identifier (`resource_manager`, `explorer`)."""
+    return role_seat_prefix(role_name).replace("-", "_")
+
 
 MAX_CACHED_TRANSCRIPTS = 1_024
 MAX_CACHED_MEMBERS = 2_048
@@ -1336,7 +1361,7 @@ def workgroup_rank(workgroup_name: str) -> int:
         return 2
     if workgroup_name == "checkers":
         return 3
-    if workgroup_name == "experimenters":
+    if workgroup_name in ("resource_managers", "experimenters"):
         return 4
     return 999_999
 

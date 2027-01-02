@@ -1658,16 +1658,19 @@ class AgentRuntime(ABC):
         ).mode
 
     def member_session_key_overrides(self) -> dict[str, str | None]:
-        """Return environment and slot-home overrides enforcing this member's session auth and policy."""
+        """Return environment and slot-home overrides enforcing this member's session auth, seat cookie, and policy."""
         overrides = session_key_launch_overrides(
             self.harness_name,
             self.workflow_directory,
             entry=self.resolve_member_api_key_entry(),
             auth_mode=self.session_auth_mode(),
         )
+        merged: dict[str, str | None] = dict(overrides)
+        if self.agent_name:
+            merged["FORERSI_SEAT_COOKIE"] = f"{self.workflow_directory.name}:{self.agent_name}"
         if self.extra_env_overrides:
-            return {**overrides, **self.extra_env_overrides}
-        return overrides
+            merged.update(self.extra_env_overrides)
+        return merged
 
     async def _prepare_member_oauth_lease_and_quotas(self) -> None:
         """Schedule non-blocking quota probes and bind this member seat's OAuth lease off-loop.

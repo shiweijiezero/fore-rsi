@@ -717,7 +717,14 @@ def build_knowledge_live_sidecar_submission(
     if not raw_allocs:
         donors = [
             a
-            for donor_role in ("Explorer", "Supervisor", "Maintainer", "Experimenter", "Watchdog")
+            for donor_role in (
+                "Explorer",
+                "Supervisor",
+                "Maintainer",
+                "ResourceManager",
+                "Experimenter",
+                "Watchdog",
+            )
             for a in effective_roles.get(donor_role, ())
             if a.quota != 0
         ]

@@ -1313,7 +1313,7 @@ async def delegate_subagent(
         (session_root / WorkflowConfig.RUNTIME_DIR_NAME / "private_eval").resolve(),
     )
     caller_role = str(getattr(caller, "role_name", "") or "").strip().lower()
-    if caller_role not in {"experimenter", "checker", "watchdog"} and (
+    if caller_role not in {"resourcemanager", "experimenter", "checker", "watchdog"} and (
         any(cwd.is_relative_to(priv_root) for priv_root in private_eval_roots)
         or _is_private_eval_path(str(cwd))
     ):

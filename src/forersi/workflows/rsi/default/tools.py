@@ -426,7 +426,7 @@ class InnerRoleAllocation(BaseModel):
     """Structured inner Task-layer role entry avoiding free-key JSON maps under MCP schemas."""
 
     model_config = ConfigDict(extra="forbid")
-    role: Literal["Explorer", "Experimenter", "Checker", "Watchdog", "Knowledge"]
+    role: Literal["Explorer", "ResourceManager", "Checker", "Watchdog", "Knowledge"]
     allocations: list[AgentAllocation] = Field(min_length=1)
 
 
@@ -2175,7 +2175,6 @@ async def stage_managed_inner_session_files(
             update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
         )
         roles.setdefault("Checker", [chk])
-        roles.setdefault("Experimenter", [alloc.model_copy()])
         roles = _zero_inner_watchdog_roles(roles, fallback_alloc=alloc)
         base_sub = outer_sub.model_copy(
             update={"agent_team": outer_sub.agent_team.model_copy(update={"roles": roles})}

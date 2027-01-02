@@ -101,6 +101,7 @@ def derive_checker_sidecar_allocations(
             "Maintainer",
             "Knowledge",
             "Watchdog",
+            "ResourceManager",
             "Experimenter",
         )
         for a in effective_roles.get(donor_role, ())
@@ -310,8 +311,11 @@ def reconcile_checkpoint_seat_rosters(
         if coord_pair not in retired_pairs:
             active_pairs.add(coord_pair)
 
-    has_task_pools = isinstance(raw_checkpoint.get("explorer_pool_slots"), list) or isinstance(
-        raw_checkpoint.get("experimenter_pool_agents"), (list, Mapping)
+    has_task_pools = (
+        isinstance(raw_checkpoint.get("explorer_pool_slots"), list)
+        or isinstance(raw_checkpoint.get("explorer_pool_agents"), (list, Mapping))
+        or isinstance(raw_checkpoint.get("resource_manager_pool_agents"), (list, Mapping))
+        or isinstance(raw_checkpoint.get("experimenter_pool_agents"), (list, Mapping))
     )
     if has_task_pools:
         if isinstance(expl_slots := raw_checkpoint.get("explorer_pool_slots"), list):
@@ -763,7 +767,7 @@ def _extract_checkpoint_scalar_role_names(
 
 
 def _stem_to_workgroup_and_prefix(role_stem: str) -> tuple[str, str]:
-    """Map a checkpoint role stem (`auditor`, `checker`, `knowledge`, ...) to `(workgroup, prefix)`."""
+    """Map a checkpoint role stem (`auditor`, `checker`, `resource_manager`, ...) to `(workgroup, prefix)`."""
     clean = role_stem.strip().lower()
     if clean == "coordinator":
         return ("global", "coordinator")
@@ -771,6 +775,8 @@ def _stem_to_workgroup_and_prefix(role_stem: str) -> tuple[str, str]:
         return ("watchdogs", "watchdog")
     if clean == "knowledge":
         return ("knowledge", "knowledge")
+    if clean in ("resource_manager", "resource-manager", "resourcemanager"):
+        return ("resource_managers", "resource-manager")
     return (f"{clean}s", clean)
 
 
@@ -824,15 +830,20 @@ def _read_latest_revision_payload(
 
 
 def _role_caps_from_revision_payload(payload: Mapping[str, object]) -> dict[str, int | None]:
-    """Extract raw lowercase role quota caps (`None` for `'unlimited'`) from a revision payload."""
+    """Extract canonical role-prefix quota caps (`None` for `'unlimited'`) from a revision payload."""
+    from forersi.agent_runtimes.usage.store import role_seat_prefix
+
     agent_team = payload.get("agent_team")
     roles = agent_team.get("roles") if isinstance(agent_team, Mapping) else None
     if not isinstance(roles, Mapping):
         return {}
     caps: dict[str, int | None] = {}
     for raw_role, allocs in roles.items():
-        role_key = str(raw_role or "").strip().lower()
-        if not role_key or not isinstance(allocs, list):
+        clean_role = str(raw_role or "").strip()
+        if not clean_role or not isinstance(allocs, list):
+            continue
+        role_key = role_seat_prefix(clean_role)
+        if not role_key:
             continue
         if any(isinstance(a, Mapping) and a.get("quota") == "unlimited" for a in allocs):
             caps[role_key] = None
@@ -925,6 +936,7 @@ def _derive_companion_caps_from_parent(
                     "Explorer",
                     "Supervisor",
                     "Maintainer",
+                    "ResourceManager",
                     "Experimenter",
                     "Watchdog",
                 )

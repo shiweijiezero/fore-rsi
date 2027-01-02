@@ -325,7 +325,12 @@ def index_activity_records(
                 for nid in r.node_ids:
                     rev_m[nid] += share
             continue
-        if kind == "measuring" or rlow == "experimenter":
+        if kind == "measuring" or rlow in (
+            "experimenter",
+            "resourcemanager",
+            "resource_manager",
+            "resource-manager",
+        ):
             pre_iv.pop(sk, None)
             if n == 1:
                 tgt = in_iv if r.step == "inline_fast_screen" else meas_iv
@@ -509,7 +514,12 @@ def build_phase_timing_context(
             phase: ActiveNodePhase | None = None
             if kind in _REV_KINDS or role == "checker":
                 phase = "reviewing"
-            elif kind == "measuring" or role == "experimenter":
+            elif kind == "measuring" or role in (
+                "experimenter",
+                "resourcemanager",
+                "resource_manager",
+                "resource-manager",
+            ):
                 phase = "experimenting"
             elif kind in _EXP_KINDS:
                 phase = "exploring"

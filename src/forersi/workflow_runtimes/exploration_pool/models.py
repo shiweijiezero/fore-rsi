@@ -125,8 +125,6 @@ type ExplorationItemStatus = Literal[
     "approved",
     "rejected",
     "exploring",
-    "queued_for_experiment",
-    "experimenting",
     "reference",
     "retired",
     "mature",
@@ -137,8 +135,6 @@ ACTIVE_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
         "pending_confirmation",
         "approved",
         "exploring",
-        "queued_for_experiment",
-        "experimenting",
     }
 )
 
@@ -455,8 +451,8 @@ class ExplorationItem(ExplorationSubmission):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_legacy_status(cls, value: object) -> object:
-        """Map retired `'selecting'` rows from legacy sessions transparently onto `'exploring'`."""
-        if value == "selecting":
+        """Map retired `'selecting'`, `'queued_for_experiment'`, and `'experimenting'` rows onto `'exploring'`."""
+        if value in ("selecting", "queued_for_experiment", "experimenting"):
             return "exploring"
         return value
 

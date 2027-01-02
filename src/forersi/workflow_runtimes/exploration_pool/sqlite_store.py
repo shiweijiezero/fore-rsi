@@ -492,7 +492,7 @@ def item_from_row(
         fields["experiment_results"] = []
     if "cleanup_pending" in fields:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
-    if fields.get("status") == "selecting":
+    if fields.get("status") in ("selecting", "queued_for_experiment", "experimenting"):
         fields["status"] = "exploring"
     raw_topo = str(fields.get("topology_key") or "").strip()
     fields["topology_key"] = raw_topo or "default"

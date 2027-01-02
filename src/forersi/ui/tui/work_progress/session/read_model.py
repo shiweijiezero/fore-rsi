@@ -1265,6 +1265,7 @@ class SessionReadModel:
             isinstance(ckpt, Mapping)
             and ckpt.get("workgroup_members") is None
             and "explorer_pool_slots" not in ckpt
+            and "resource_manager_pool_agents" not in ckpt
             and "experimenter_pool_agents" not in ckpt
         )
         done = (self.last_raw_state or "").strip().lower() in COMPLETED_WORKFLOW_TOKENS

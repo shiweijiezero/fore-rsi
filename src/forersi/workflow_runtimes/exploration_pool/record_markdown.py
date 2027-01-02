@@ -401,7 +401,7 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
     parents_txt = (
         ", ".join(f"`#{pid}`" for pid in item.parent_exploration_ids)
         if item.parent_exploration_ids
-        else "none (root baseline)"
+        else ("none (root baseline)" if item.exploration_id == BASELINE_ID else "start (root)")
     )
     primary_parent = item.parent_exploration_ids[0] if item.parent_exploration_ids else None
     parent_notes: list[str] = []
@@ -595,7 +595,7 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
             prog_parts.append("\n".join(m_lines))
         if item.experiment_summary:
             prog_parts.append(
-                f"Experimenter summary: {_clip_prose_bytes(item.experiment_summary, max_bytes=max(120, round(480 * author_scale)))}"
+                f"Experiment summary: {_clip_prose_bytes(item.experiment_summary, max_bytes=max(120, round(480 * author_scale)))}"
             )
         if item.analysis_summary:
             prog_parts.append(

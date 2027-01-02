@@ -1392,7 +1392,7 @@ class KnowledgeWorkflowBase[
         return prune_covered_directories(dirs)
 
     def active_teammate_names(self) -> list[str]:
-        """Return active parent `Explorer`/`Experimenter` member targets (`<wg>/<agent>`) for direct tips."""
+        """Return active parent `Explorer`/`ResourceManager` member targets (`<wg>/<agent>`) for direct tips."""
         parent = self.attached_parent
         if parent is None:
             return []
@@ -1402,7 +1402,8 @@ class KnowledgeWorkflowBase[
                 for wg in tuple(parent.workgroups.values())
                 if wg.workgroup_name not in (parent.config.GLOBAL_WORKGROUP_NAME, "checkers")
                 for ag in tuple(wg.agents.values())
-                if ag.role_name in ("Explorer", "Experimenter", "Maintainer", "Supervisor")
+                if ag.role_name
+                in ("Explorer", "ResourceManager", "Experimenter", "Maintainer", "Supervisor")
             }
         )
 
@@ -1458,8 +1459,12 @@ class KnowledgeWorkflowBase[
             "target_profile_path": resolve_session_brief_path(
                 target_session, TARGET_PROFILE_FILENAME
             ),
-            "eval_workers_directory": (
-                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "eval" / "workers"
+            "infra_dir": (target_session / WorkflowConfig.RUNTIME_DIR_NAME / "infra").resolve(),
+            "profiling_dir": (
+                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "profiling"
+            ).resolve(),
+            "resources_dir": (
+                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "resources"
             ).resolve(),
             "exploration_map_path": (
                 target_session / "explorations" / "exploration_map.md"

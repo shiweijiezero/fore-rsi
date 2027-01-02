@@ -134,7 +134,7 @@ Four choices shape how your run executes:
 - Choose a workflow: Omit `--workflow` to run default two-layer `rsi-default`, which launches the inner task session with zero outer cold-start LLM overhead and keeps outer supervision asleep at 0 tokens unless workflow-level friction or a full settled wave wakes it (pass `--attach-inner <session>` to adopt an existing mid-run Layer-1 session directly without restarting it). Pass `--workflow task-default` for single-layer coding, competition, or ML tasks, or `--workflow task-inference` for single-layer LLM serving optimization where built-in inference skills mount automatically.
 - Write `my-task.md`: State the target metric and fairness rules, the evaluation command writing outputs to `$ARTIFACTS_DIR`, local GPU limits or remote SSH plus `rsync` container access, and role concurrency with runtime or USD budgets (see [Write a task](docs/guide.md#write-a-task) and [Example Tasks](tasks/README.md)).
 - Mount skills and knowledge: Pass `--skill` or `--knowledge` with a folder path or a name stored under Git-ignored `local/skills/` and `local/knowledge/` (or your user config directory) so ForeRSI snapshots them into `runtime/skills/` and `runtime/knowledge/` (see [Mount custom and private skills](docs/guide.md#mount-custom-and-private-skills) and [Mount custom and private knowledge](docs/guide.md#mount-custom-and-private-knowledge)).
-- Enable `--elastic-slots` on shared queues: When multiple `Explorer` directions share one bottleneck `Experimenter` rig or remote container, `--elastic-slots` opens up to 2x role slots so new branches keep coding while earlier branches wait for benchmarks.
+- Enable `--elastic-slots` when waiting on review: When multiple `Explorer` directions wait passively on blind `Checker` settlement, `--elastic-slots` opens up to 2x role slots so new branches keep moving while earlier branches finish review.
 
 ### Inspect progress and control sessions
 
@@ -191,9 +191,9 @@ Six built-in roles divide that work:
 | Role | Scope | Responsibility |
 | --- | --- | --- |
 | Coordinator | Session entry | Parses goals and constraints, updates team size and budgets live, and relays user directions |
-| Explorer | Exploration pool | Studies external primary sources and mounted knowledge, probes hypotheses in isolated workspaces, and concludes branches from measurements |
-| Checker | Blind verification | Independently checks baselines, code edits, evaluation parity, and stop conditions in a fresh context |
-| Experimenter | Experiment pool | Owns evaluation infrastructure, schedules fair concurrent batches to saturate shared hardware slots, researches faster evaluation/serving practices, and confirms processes and devices are released |
+| Explorer | Exploration pool | Runs a 3-step loop (`explore`, `reflect`, `blind_check`) from `t = 0`: studies primary sources and bottlenecks, codes in isolated workspaces, leases shared compute via host `ResourceBroker`, runs evaluations directly, records `submit_result`, and settles through blind `Checker` |
+| Checker | Blind verification | Independently checks baselines, code edits, self-run `submit_result` integrity, evaluation parity, and stop conditions in a fresh context |
+| ResourceManager | Resource pool (optional) | Maintains the hardware catalog and `<1s` live probe script (`runtime/resources/`), versioned eval/profiling helpers (`runtime/infra/` -> `runtime/profiling/`), aggregate-only `.private_eval/` wrappers, warm daemons, and contended lease arbitration |
 | Watchdog | Session oversight | Runs self-scheduled patrols and anomaly wakeups to check raw diffs and exit codes, steer drifted seats with objective facts, adjust role quotas, and repair invalid pool records |
 | Knowledge | Knowledge pool | Synthesizes empirical trajectories and primary sources into verified structured Markdown cards (`TL;DR` + sections as needed), prunes disproved claims at write time, and scouts uncovered primary bottlenecks non-blockingly |
 

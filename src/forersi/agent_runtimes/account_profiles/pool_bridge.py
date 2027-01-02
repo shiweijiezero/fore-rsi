@@ -122,6 +122,9 @@ _CANONICAL_ROLE_WORKGROUP: dict[str, tuple[str, str]] = {
     "coordinator": ("global", "coordinator"),
     "lead": ("global", "lead"),
     "explorer": ("explorers", "explorer"),
+    "resource-manager": ("resource_managers", "resource-manager"),
+    "resource_manager": ("resource_managers", "resource-manager"),
+    "resourcemanager": ("resource_managers", "resource-manager"),
     "experimenter": ("experimenters", "experimenter"),
     "checker": ("checkers", "checker"),
     "watchdog": ("watchdogs", "watchdog"),
@@ -133,6 +136,7 @@ _CANONICAL_ROLE_WORKGROUP: dict[str, tuple[str, str]] = {
 _WORKGROUP_DISPLAY_ORDER = {
     "global": 0,
     "explorers": 10,
+    "resource_managers": 20,
     "experimenters": 20,
     "checkers": 30,
     "knowledge": 40,
@@ -1149,13 +1153,15 @@ def _collect_scope_raw_seats(
         live_profile_id: str | None = None,
         node_label: str = default_node,
     ) -> dict[str, Any]:
+        from forersi.agent_runtimes.usage.store import infer_role_name
+
         return {
             "rank": rank,
             "session_dir": session_dir,
             "workgroup": workgroup,
             "base_agent": base_agent,
             "active_agent": active_agent,
-            "role_name": role_name or base_agent.split("-", 1)[0].capitalize(),
+            "role_name": role_name or infer_role_name(base_agent, {}),
             "model": model,
             "state": state,
             "item_ids": item_ids,
@@ -1656,7 +1662,9 @@ def infer_paused_session_harnesses(
                 (
                     str(role_name)
                     for role_name in roles
-                    if parsed_member and str(role_name).lower() == parsed_member.lower()
+                    if parsed_member
+                    and str(role_name).lower()
+                    == parsed_member.lower().replace("-", "").replace("_", "")
                 ),
                 None,
             )

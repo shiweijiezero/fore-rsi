@@ -210,7 +210,7 @@ class WatchdogRoleQuota(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     role: SingleLineText = Field(
-        description="Role name (`Explorer`, `Experimenter`, `Checker`, `Knowledge`, etc.)."
+        description="Role name (`Explorer`, `ResourceManager`, `Checker`, `Knowledge`, etc.)."
     )
     quota: NonNegativeInt | Literal["unlimited"] = Field(
         description="Seat count (`0` stops) or `'unlimited'`."
@@ -412,8 +412,8 @@ class WatchdogAgent(BaseAgent):
                 min_length=1,
                 description=(
                     "Firsthand primary files inspected on disk during this check-in (source files, "
-                    "raw `artifacts/`, `transcript.jsonl`, `runtime/eval/workers/`, or the isolated "
-                    "holdout directory), never summary reports alone."
+                    "raw `artifacts/`, `transcript.jsonl`, `runtime/infra/`, `runtime/profiling/`, "
+                    "`runtime/resources/`, or the isolated holdout directory), never summary reports alone."
                 ),
             ),
         ],
@@ -571,9 +571,12 @@ class WatchdogAgent(BaseAgent):
                 )
                 role_map = targets.inner_roles if resolved_layer == "inner" else targets.outer_roles
                 target_role = role_map.get(resolved_seat, _infer_role_from_seat(resolved_seat))
-                if target_role not in {"Experimenter", "Checker", "Watchdog"} and (
-                    _text_leaks_private_eval(entry.message, private_eval_dirs)
-                ):
+                if target_role not in {
+                    "ResourceManager",
+                    "Experimenter",
+                    "Checker",
+                    "Watchdog",
+                } and (_text_leaks_private_eval(entry.message, private_eval_dirs)):
                     raise ToolError(
                         f"Message to {target_role or 'seat'} `{resolved_seat}` must not mention "
                         "or leak `.private_eval` or `runtime/private_eval` paths; summarize only "
@@ -703,7 +706,7 @@ class WatchdogAgent(BaseAgent):
                     )
                 q_layer: _WatchdogTargetLayer = entry.layer or "outer"
                 if inner_dir is not None and entry.layer is None:
-                    if entry.role in ("Explorer", "Experimenter", "Knowledge"):
+                    if entry.role in ("Explorer", "ResourceManager", "Experimenter", "Knowledge"):
                         q_layer = "inner"
                     elif entry.role in ("Supervisor", "Watchdog"):
                         q_layer = "outer"
@@ -824,6 +827,7 @@ def _is_reclaimed_retired_workspace_path(raw_path: str, session_dirs: tuple[Path
 
 _WORKGROUP_TO_ROLE: dict[str, str] = {
     "explorers": "Explorer",
+    "resource_managers": "ResourceManager",
     "experimenters": "Experimenter",
     "supervisors": "Supervisor",
     "maintainers": "Maintainer",
@@ -962,6 +966,7 @@ def _resolve_steerable_target_members(
                         register("outer", "knowledge/knowledge-1", "knowledge-1", role="Knowledge")
         for driver_attr, wg_name, role_label in (
             ("explorers", "explorers", "Explorer"),
+            ("resources", "resource_managers", "ResourceManager"),
             ("experiments", "experimenters", "Experimenter"),
         ):
             driver = getattr(parent, driver_attr, None)

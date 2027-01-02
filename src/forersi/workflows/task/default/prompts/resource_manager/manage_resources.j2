@@ -1,0 +1,28 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+{% if is_initial_setup | default(false) %}Initial `t = 0` resource setup{% else %}Woke up for: {{ wake_reason or "resource event" }}{% endif %} (task charter: `{{ operator_intent_path }}`).
+Paths: catalog `{{ catalog_path }}` | resources `{{ resources_dir }}/` | versioned shared infra `{{ infra_dir }}/<name>_vN/` | profiling outputs `{{ profiling_dir }}/` | private holdout dir (ResourceManager/Checker/Watchdog only) `{{ private_eval_dir }}`.
+{% if experiment_resources and experiment_resources.units %}Declared hardware units: {% for uid, desc in experiment_resources.units.items() %}`{{ uid }}` ({{ desc }}){% if not loop.last %}; {% endif %}{% endfor %}.
+{% endif %}{% if lease_state is defined and lease_state %}Current state: {{ lease_state.units | length }} catalog unit(s), {{ lease_state.active_leases | length }} active lease(s), {{ lease_state.pending_requests | length }} pending request(s){% if lease_state.probe_error %}; probe error: `{{ lease_state.probe_error }}`{% endif %}.
+{% if lease_state.pending_requests %}Waiting for resources:
+{% for req in lease_state.pending_requests %}- `{{ req.request_id }}`: `{{ req.requester_seat }}`{% if req.exploration_id %} (#{{ req.exploration_id }}){% endif %} needs `{{ req.need }}`{% if req.purpose %} ({{ req.purpose }}){% endif %}
+{% endfor %}{% endif %}{% if lease_state.active_leases %}Currently held leases:
+{% for ls in lease_state.active_leases %}- `{{ ls.lease_id }}`: unit `{{ ls.unit_id }}` held by `{{ ls.holder_seat }}`{% if ls.exploration_id %} (#{{ ls.exploration_id }}){% endif %} since {{ ls.granted_at_iso }}{% if ls.purpose %} ({{ ls.purpose }}){% endif %}
+{% endfor %}{% endif %}{% endif %}
+
+{% if is_initial_setup | default(false) %}
+Get the team unblocked right away so Explorers get `<1s` zero-wait grants:
+- Check the real hardware (GPUs/CPUs/RAM/NUMA, disk headroom, endpoints, and any external labmate processes) and jot objective hardware bounds into `{{ target_profile_path }}` if useful.
+- Write and test a `<1s` read-only JSON probe script in `{{ resources_dir }}/` mapping each `unit_id` to `{"free": bool, "busy_reason": "..."}` (plus an optional stop-only `cleanup_script` if you start any shared warm daemons).
+- If `{{ private_eval_dir }}` holds hidden evaluation data, build a versioned aggregate-only wrapper in `{{ infra_dir }}/private_eval_v1/` (keeping raw holdout items/answers outside `<session>`) and smoke-test it. For public evaluators or profiling helpers you put in `{{ infra_dir }}/<name>_v1/`, wire raw per-item/per-slice outputs into each node's `explorations/<id>/artifacts/` (and profiling outputs into `{{ profiling_dir }}/`).
+- Call `publish_resource_catalog(...)`, then call `schedule_checkin(...)` (e.g. `900`s) to go to sleep at `$0`.
+{% else %}
+Handle what woke you, then go back to sleep:
+- Call `list_resource_leases()` if you need a fresh `<1s` live probe snapshot.
+- Resolve any waiting requests with `manage_resource_lease(action="grant"|"deny"|"requeue", ...)` and reclaim genuinely stalled/leaked leases via `action="reclaim"` without touching shared warm daemons or external labmates.
+- Check that warm daemons, `{{ infra_dir }}/` helpers, and your probe script are healthy. If things are quiet, look for ways to cut Explorer turnaround or surface sharper bottleneck data by adding or upgrading a versioned eval-acceleration or profiling helper in `{{ infra_dir }}/<name>_vN/` (routing profile outputs to `{{ profiling_dir }}/` and per-item public eval outputs to `explorations/<id>/artifacts/`, while keeping `.private_eval/` aggregate-only), and update `publish_resource_catalog(...)` if anything changed.
+- Call `schedule_checkin(...)` (auto-reset on the next event) to sleep at `$0`.
+{% endif %}{% block extra_resource_manager_guidance %}{% endblock %}

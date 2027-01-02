@@ -198,7 +198,7 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
     # Jinja2 syntax errors, and missing `index.md` inside a sibling `knowledge/` directory.
     broken_dir = isolated_forersi_sandbox.root / "broken-custom-wf"
     (broken_dir / "prompts" / "explorer").mkdir(parents=True, exist_ok=True)
-    (broken_dir / "prompts" / "experimenter").mkdir(parents=True, exist_ok=True)
+    (broken_dir / "prompts" / "resource_manager").mkdir(parents=True, exist_ok=True)
     (broken_dir / "knowledge").mkdir(parents=True, exist_ok=True)
     write_private_text(broken_dir / "README.md", "# Broken Custom Workflow\n")
     write_private_text(
@@ -219,22 +219,22 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
         "        StepSpec(\n"
         "            state=BrokenStep.START,\n"
         "            purpose='start',\n"
-        "            template='explorer/work.j2',\n"
-        "            exit_tools=frozenset({'submit_experiment'}),\n"
+        "            template='explorer/explore.j2',\n"
+        "            exit_tools=frozenset({'submit_for_check'}),\n"
         "            allowed_next=frozenset({BrokenStep.START, BrokenStep.TRAP}),\n"
         "        ),\n"
         "        StepSpec(\n"
         "            state=BrokenStep.TRAP,\n"
         "            purpose='trapped state',\n"
-        "            template='explorer/work.j2',\n"
-        "            exit_tools=frozenset({'submit_experiment'}),\n"
+        "            template='explorer/explore.j2',\n"
+        "            exit_tools=frozenset({'submit_for_check'}),\n"
         "            allowed_next=frozenset({BrokenStep.TRAP}),\n"
         "        ),\n"
         "        StepSpec(\n"
         "            state=BrokenStep.DEAD,\n"
         "            purpose='unreachable zero-in-degree state',\n"
-        "            template='explorer/work.j2',\n"
-        "            exit_tools=frozenset({'submit_experiment'}),\n"
+        "            template='explorer/explore.j2',\n"
+        "            exit_tools=frozenset({'submit_for_check'}),\n"
         "            allowed_next=frozenset({BrokenStep.START}),\n"
         "        ),\n"
         "    ),\n"
@@ -248,12 +248,12 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
         "    )\n",
     )
     write_private_text(
-        broken_dir / "prompts" / "explorer" / "work.j2",
-        '{% extends "task-default/explorer/work.j2" %}\n'
+        broken_dir / "prompts" / "explorer" / "explore.j2",
+        '{% extends "task-default/explorer/explore.j2" %}\n'
         "{% block typo_nonexistent_hook %}Dead override{% endblock %}\n",
     )
     write_private_text(
-        broken_dir / "prompts" / "experimenter" / "run_experiment.j2",
+        broken_dir / "prompts" / "resource_manager" / "manage_resources.j2",
         "{% if missing_endif %}Broken template syntax\n",
     )
 

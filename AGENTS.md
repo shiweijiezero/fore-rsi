@@ -20,7 +20,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 ## Core Principles and Conflict Priority
 
 1. Own end-user outcomes, separate evaluation from building, and guide by principles over code prescriptions:
-   - Every role (`Coordinator`, `Explorer`, `Experimenter`, `Checker`, `Watchdog`, `Knowledge`, `Supervisor`, `Maintainer`) answers to the user paying for compute, optimizing real deliverable quality and progress per unit cost over rituals or ticket closure.
+   - Every role (`Coordinator`, `Explorer`, `ResourceManager`, `Checker`, `Watchdog`, `Knowledge`, `Supervisor`, `Maintainer`) answers to the user paying for compute, optimizing real deliverable quality and progress per unit cost over rituals or ticket closure.
    - Define user expectations upfront, keep evaluation independent of the builder, stress-test evaluators against defective counterexamples, and iterate on independent feedback plus zero-context blind review until raw deliverables pass.
    - Treat slowness, zero-output spinning, and heavy wrapper scaffolding built before `#0` runs as Priority-0 circuit breakers. Pace ceremony continuously to physical evaluation-to-budget ratios with zero hardcoded time, line, or percentage cliffs.
    - Distrust shallow scans, AST/DOM probes, preflight passes, CI green lights, and unverified subagent reports as zero proof. Treat subagent findings and proposed fixes strictly as unverified leads: read complete post-edit modules, call chains outside `git diff`, transcripts, raw `artifacts/`, and `1440px`/`375px` visuals firsthand, then decide independently from first principles whether to subtract, root-fix, or reject over-engineered patches.

@@ -18,6 +18,7 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage.store import (
     next_seat_member_name,
     parse_member_seat_and_generation,
+    role_seat_prefix,
     split_member_reference,
 )
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
@@ -136,7 +137,7 @@ class Workgroup:
         """Resolve the saved seat name a new `role_name` member would reuse under current occupancy."""
         if explicit_saved_name is not None:
             return explicit_saved_name if explicit_saved_name not in self.agents else None
-        if (pooled := self.peek_saved_member_name(role_name.lower())) is not None:
+        if (pooled := self.peek_saved_member_name(role_seat_prefix(role_name))) is not None:
             return pooled
         if allow_role_saved_fallback:
             role_saved = self.saved_agent_names.get(role_name)
@@ -176,7 +177,7 @@ class Workgroup:
         allow_role_saved_fallback: bool = True,
     ) -> tuple[str, bool, int]:
         """Allocate a member seat name and return `(agent_name, wrote_role_saved, next_counter)`."""
-        role_prefix = role_name.lower()
+        role_prefix = role_seat_prefix(role_name)
         wrote_saved = False
         if explicit_saved_name is not None and explicit_saved_name not in self.agents:
             saved_name: str | None = (

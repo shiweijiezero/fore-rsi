@@ -63,7 +63,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     has_substantive_saved_member_work,
     list_saved_member_transcript_files,
 )
-from forersi.agent_runtimes.usage.store import MemberUsage
+from forersi.agent_runtimes.usage.store import MemberUsage, role_seat_prefix, role_snake_name
 from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.agent_runtimes.usage.turn_attribution import (
     init_turn_senders_ledger,
@@ -317,7 +317,7 @@ class BaseAgent:
         # Migrate any legacy in-memory workgroup inbox buffer into `mailbox.sqlite3`.
         workgroup.pop_saved_inbox(
             agent_name,
-            role_prefix=self.role_name.lower(),
+            role_prefix=role_seat_prefix(self.role_name),
             extra_reserved_names=workflow.saved_workgroup_member_names(workgroup.workgroup_name),
         )
         self._active_mailbox_claim_tokens: list[str] = []
@@ -463,7 +463,7 @@ class BaseAgent:
 
     @property
     def logical_seat_name(self) -> str:
-        """Return the generation-invariant logical seat name (e.g. `explorer-1`, `experimenter-1`)."""
+        """Return the generation-invariant logical seat name (e.g. `explorer-1`, `resource-manager-1`)."""
         return resolve_logical_seat_identity(self.workgroup.workgroup_name, self.agent_name)[0]
 
     @property
@@ -471,14 +471,12 @@ class BaseAgent:
         """Return the generation-invariant qualified seat address (e.g. `explorers/explorer-1`)."""
         return resolve_logical_seat_identity(self.workgroup.workgroup_name, self.agent_name)[1]
 
-    def seat_eval_worker_directory(self) -> Path:
-        """Return `<session>/runtime/eval/workers/<logical_seat_name>/` invariant across `-2/-3` shifts."""
+    def seat_resources_directory(self) -> Path:
+        """Return `<session>/runtime/resources/` owned by `ResourceManager`."""
         return (
             self.base_workflow.session_directory.expanduser().resolve()
             / WorkflowConfig.RUNTIME_DIR_NAME
-            / "eval"
-            / "workers"
-            / self.logical_seat_name
+            / "resources"
         )
 
     @staticmethod
@@ -1121,7 +1119,7 @@ class BaseAgent:
         ):
             self.step_tool_calls = None
 
-        step_label = expected.step if expected is not None else (step or "study")
+        step_label = expected.step if expected is not None else (step or "explore")
         started = time.monotonic()
         self.active_step_name = step_label
         self.turn_attempt_generation += 1
@@ -1300,7 +1298,7 @@ class BaseAgent:
                 node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
             )
         expected = state.expected
-        eff_step = expected.step if expected is not None else (state.step_label or "study")
+        eff_step = expected.step if expected is not None else (state.step_label or "explore")
         calls = self.step_tool_calls if expected is not None else None
         if (
             expected is not None
@@ -1603,7 +1601,7 @@ class BaseAgent:
         self,
         prompt: str,
         *,
-        step: str = "study",
+        step: str = "explore",
         turn_timeout_seconds: float | None = None,
     ) -> None:
         """Execute an unstructured turn without required tool submissions."""
@@ -3583,7 +3581,7 @@ class BaseAgent:
         from forersi.utils.prompt_renderer import merge_prompts
 
         workflow = self.base_workflow
-        template_dir = self.system_template_dir or self.role_name.lower()
+        template_dir = self.system_template_dir or role_snake_name(self.role_name)
         base_ctx: dict[str, Any] = {"role_name": self.role_name}
         role_ctx: dict[str, Any] = {
             **base_ctx,

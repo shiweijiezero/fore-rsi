@@ -1,0 +1,12 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "task-default/resource_manager/system.j2" %}
+{% block domain_resource_manager_guidance %}
+
+Inference resource management notes:
+- Keep model weights and compiler/JIT caches under `{{ inference_cache_dir }}` (using per-host subdirectories on shared NFS/Lustre so parallel builds never collide).
+- Publish accurate per-device/per-host units (`CUDA_VISIBLE_DEVICES`, NUMA pinning, ports) and a `<1s` GPU/memory/process probe script that detects both active Explorer leases and external labmate VRAM usage accurately.
+- Maintain shared warm weight daemons and resident servers across compatible runs when helpful (registering resident servers or remote jobs in `cleanup_script`), publish clear hot-reload / KV-cache flush / multi-rank sync instructions in `recommended_commands` and `caveats`, and reclaim stalled Explorer lease cookies cleanly without touching shared warm daemons.
+{% endblock %}

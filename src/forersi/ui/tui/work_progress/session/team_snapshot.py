@@ -334,6 +334,8 @@ def build_agent_team_snapshot(
         "watchdog": "watchdogs",
         "checker": "checkers",
         "explorer": "explorers",
+        "resource-manager": "resource_managers",
+        "resource_manager": "resource_managers",
         "experimenter": "experimenters",
         "knowledge": "knowledge",
     }
@@ -564,7 +566,7 @@ def build_agent_team_snapshot(
         step = str(raw["step"]) if raw.get("step") else None
         lids = tuple(c for x in _as_list(raw, "item_ids") if (c := _clean_id(x)))
 
-        if wg == "experimenters" or units:
+        if wg in ("resource_managers", "experimenters") or units:
             mids = eids or lids
         elif wg == "checkers":
             step_low = (step or "").strip().lower()
@@ -613,7 +615,7 @@ def build_agent_team_snapshot(
                 ):
                     stage = "await_experiment"
 
-        is_res = wg == "experimenters" or bool(units)
+        is_res = wg in ("resource_managers", "experimenters") or bool(units)
         if state == "ready" and wg != "global" and role != "Coordinator" and step:
             state = "running"
         rtc = _strict_int(raw.get("tool_calls"))
@@ -682,7 +684,7 @@ def build_agent_team_snapshot(
             fbc = siid or ckpt_items.get(ag)
             sids, is_res = (
                 eids or ((fbc,) if fbc is not None else ()),
-                wg == "experimenters" or bool(units),
+                wg in ("resource_managers", "experimenters") or bool(units),
             )
             im, ie = wg_uni.get(wg, (None, None))
             stv = (
@@ -1311,10 +1313,20 @@ def layout_pool_columns(
     for s, d in active_links:
         if s in bn and s not in ord_w and s != "checkers":
             ord_w.append(s)
-        if d in bn and d not in ord_w and d not in ("experimenters", "checkers"):
+        if (
+            d in bn
+            and d not in ord_w
+            and d not in ("resource_managers", "experimenters", "checkers")
+        ):
             ord_w.append(d)
-    ord_w.extend(w for w, _ in sraw if w not in ("experimenters", "checkers") and w not in ord_w)
-    ord_w.extend(t for t in ("experimenters", "checkers") if t in bn and t not in ord_w)
+    ord_w.extend(
+        w
+        for w, _ in sraw
+        if w not in ("resource_managers", "experimenters", "checkers") and w not in ord_w
+    )
+    ord_w.extend(
+        t for t in ("resource_managers", "experimenters", "checkers") if t in bn and t not in ord_w
+    )
     return aux, [(w, bn[w]) for w in ord_w]
 
 
@@ -1818,8 +1830,8 @@ def _subphase(
     auths = [
         m
         for m in bound
-        if m.workgroup not in ("experimenters", "checkers")
-        and m.role not in ("Experimenter", "Checker")
+        if m.workgroup not in ("resource_managers", "experimenters", "checkers")
+        and m.role not in ("ResourceManager", "Experimenter", "Checker")
     ]
     if not auths and not item.reused_from and item.explorer_name:
         wh, bare = split_member_reference(item.explorer_name)

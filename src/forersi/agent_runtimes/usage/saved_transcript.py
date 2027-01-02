@@ -1584,6 +1584,8 @@ def agent_sort_key(agent_name: str) -> tuple[int, str, int, int]:
         "explorer": 2,
         "knowledge": 2,
         "checker": 3,
+        "resource-manager": 4,
+        "resource_manager": 4,
         "experimenter": 4,
     }
     prefix, seat, generation = parse_member_seat_and_generation(agent_name)
