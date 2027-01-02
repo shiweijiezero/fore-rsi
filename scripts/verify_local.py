@@ -195,6 +195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_fast_pulse_check(
             resolved_root,
             register_file=parsed.register_file,
+            export_handoff_path=parsed.export_handoff,
         )
 
     if parsed.hygiene_only:
@@ -465,8 +466,9 @@ def run_fast_pulse_check(
         lines.extend(["", effective_register.read_text(encoding="utf-8", errors="replace").strip()])
     summary_text = "\n".join(lines).rstrip() + "\n"
     if export_handoff_path is not None:
-        export_handoff_path.parent.mkdir(parents=True, exist_ok=True)
-        export_handoff_path.write_text(summary_text, encoding="utf-8")
+        resolved_handoff = export_handoff_path.expanduser()
+        resolved_handoff.parent.mkdir(parents=True, exist_ok=True)
+        resolved_handoff.write_text(summary_text, encoding="utf-8")
     if emit_pulse_stdout:
         print(summary_text, end="")
     return 0

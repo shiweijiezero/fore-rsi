@@ -149,7 +149,7 @@ jobs:
           VERSION=$(/opt/python/cp313-cp313/bin/python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           uv build --wheel --python /opt/python/cp313-cp313/bin/python --out-dir raw-dist
           auditwheel repair --plat "manylinux_2_28_${TARGET_ARCH}" raw-dist/*.whl -w dist
-          uvx twine check --strict dist/*.whl
+          uvx --python /opt/python/cp313-cp313/bin/python twine check --strict dist/*.whl
           WHEEL=$(ls "$GITHUB_WORKSPACE"/dist/*.whl)
           cd /tmp
           FORERSI_EXPECT_VERSION="$VERSION" uv run --isolated --no-project \

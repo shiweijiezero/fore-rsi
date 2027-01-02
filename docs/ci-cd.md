@@ -25,7 +25,7 @@ uv run pytest tests/
 
 Each test runs inside a short-path disposable OS sandbox (`tests/conftest.py`) with isolated home and XDG state directories so local sessions, SQLite bindings, and developer configs remain untouched:
 
-1. CLI, stores, and runtime contracts: checks `forersi --version` and CLI aliases, invalid-flag exit code `2`, built-in workflow discovery, loopback MCP tool calls, process-tree cleanup, out-of-band mid-turn preemption and wall-clock turn-timeout abort/archive, incremental `InFlightPulseMonitor` wakeups, `ExplorationPool` SQLite and Git snapshot lineage, relocation rebasing, and `--ssh` delta batching.
+1. CLI, stores, and runtime contracts: checks `forersi --version` and CLI aliases, invalid-flag exit code `2`, built-in workflow discovery, loopback MCP tool calls, process-tree cleanup, out-of-band mid-turn preemption and wall-clock turn-timeout abort/archive, `ExplorationPool` SQLite and Git snapshot lineage, relocation rebasing, and `--ssh` delta batching.
 2. Workflow state graphs, overlays, and reporting: verifies declarative multi-branch `StateGraph` transition guards, situational dynamic slot scaling, zero-prose physical telemetry headers and global Stigmergy snapshots, deduplicated Turn-1 seat handoffs, `--reference` frontier adoption, live `runtime/active_workflow.json` overlays with sub-millisecond fault rollback, `report.md` and progress charts, and headless `WorkProgressApp` rendering.
 3. Packaged terminal daemon lifecycle: verifies `forersi-terminal` server startup, socket unlinking self-exit, and clean process-tree teardown.
 
@@ -37,9 +37,9 @@ Each test runs inside a short-path disposable OS sandbox (`tests/conftest.py`) w
 pull_request / push (main)
   |
   --> pre-commit (YAML/JSON/TOML, actionlint, ruff, 3-OS ty check, repo hygiene;
-                  plus 3-OS rustfmt & clippy when terminal/ or docs/assets/ changes)
-  --> [when knowledge/, verify_local.py, ci.yaml, or e2e-triggering code changed]
-        scripts/verify_local.py --knowledge-probes-only
+                  plus 3-OS rustfmt & clippy when terminal/ or packaging/CI files change)
+  --> [when site/, scripts/build_site.py, docs/, tasks/, READMEs, or ci/pages.yaml changed]
+        scripts/build_site.py --out "$RUNNER_TEMP/site-smoke" (verify HTML & search JSON)
   --> [when terminal/ or packaging files changed]
         cargo test --locked
   --> [skipped when only Markdown docs, non-packaged tasks/*.md, or site/ changed]
