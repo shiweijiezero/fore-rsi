@@ -17,6 +17,7 @@ from time import monotonic
 from forersi.config import Config, WorkflowConfig
 from forersi.logging import setup_logging
 from forersi.sessions.host import reset_stopped_terminal_session
+from forersi.sessions.location import win_long_path
 from forersi.sessions.manager import (
     SessionLockedError,
     bind_session_storage,
@@ -28,6 +29,7 @@ from forersi.sessions.remote_mirror import (
     RemoteSessionMirror,
     prune_stale_remote_mirrors,
     run_oneshot_remote_query,
+    validate_ssh_target,
 )
 from forersi.ui.tui.host_terminal import maybe_handoff_to_gpu_terminal
 from forersi.ui.tui.tui_runner import TuiRunner, nested_forersi_blocked
@@ -44,6 +46,11 @@ __all__ = ["dispatch_remote_ssh_command"]
 async def dispatch_remote_ssh_command(config: Config, arguments: Sequence[str]) -> None:
     """Route `forersi [list|stop|resume] --ssh <host>` CLI commands."""
     assert config.ssh is not None
+    try:
+        config.ssh = validate_ssh_target(config.ssh)
+    except ValueError as error:
+        print(f"forersi: {error}", file=sys.stderr)
+        raise SystemExit(2) from None
     session_name = config.session if config.session is not None else Config.DEFAULT_SESSION_NAME
     explicit_out = _extract_explicit_remote_output_dir(arguments)
 
@@ -85,7 +92,9 @@ async def _view_remote_ssh_session(
     terminal = TuiRunner(mirror.local_session_name)
     sync_task: asyncio.Task[None] | None = None
     storage_bound = False
-    viewer_lock_path = mirror.mirror_directory / WorkflowConfig.RUNTIME_DIR_NAME / ".viewer.lock"
+    viewer_lock_path = win_long_path(
+        mirror.mirror_directory / WorkflowConfig.RUNTIME_DIR_NAME / ".viewer.lock"
+    )
     viewer_lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     viewer_lock_handle = open_lock_file_handle(viewer_lock_path)
     viewer_locked = try_lock_file_nonblocking(viewer_lock_handle)
@@ -139,7 +148,7 @@ async def _view_remote_ssh_session(
                         sqlite3.Error,
                         RuntimeError,
                     ),
-                    session_startup(mirror.local_session_name),
+                    session_startup(mirror.local_session_name, timeout_seconds=5.0),
                 ):
                     drain_deadline = monotonic() + 0.3
                     attached = await terminal_attached_clients(mirror.local_session_name)

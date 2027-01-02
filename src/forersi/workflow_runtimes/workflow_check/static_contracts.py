@@ -26,6 +26,7 @@ from jinja2 import nodes as jnodes
 
 from forersi.agent_runtimes.tools.tool_mcp import create_tool_mcp
 from forersi.config import AgentConfig, WorkflowConfig
+from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import build_prompt_environment
 from forersi.workflow_runtimes import loader
 from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -334,17 +335,21 @@ def verify_workflow_templates(
                     issues.append(f"{tag} Broken template ref `{target.value}`: {error}")
                     continue
                 if isinstance(link, jnodes.Extends):
-                    parent_blocks, cycle_path = _inspect_extends_chain(
+                    parent_blocks, cycle_path, chain_errors = _inspect_extends_chain(
                         prompt_env,
                         relative_name,
                         target.value,
                     )
+                    if chain_errors:
+                        issues.extend(f"{tag} {err}" for err in chain_errors)
                     if cycle_path is not None:
                         issues.append(
                             f"{tag} Cyclic template inheritance detected: {' -> '.join(cycle_path)}."
                         )
-                    elif dead_blocks := (
-                        {block.name for block in tree.find_all(jnodes.Block)} - parent_blocks
+                    elif not chain_errors and (
+                        dead_blocks := (
+                            {block.name for block in tree.find_all(jnodes.Block)} - parent_blocks
+                        )
                     ):
                         issues.append(
                             f"{tag} Dead block override(s) {sorted(dead_blocks)} in `{target.value}`."
@@ -356,14 +361,15 @@ def _inspect_extends_chain(
     prompt_env: Environment,
     root_template: str,
     first_parent: str,
-) -> tuple[set[str], list[str] | None]:
-    """Collect inherited block names from `first_parent` while detecting cyclic `{% extends %}` chains."""
+) -> tuple[set[str], list[str] | None, list[str]]:
+    """Collect inherited block names from `first_parent`, surfacing cyclic or broken ancestors loudly."""
     loader_obj = prompt_env.loader
     if loader_obj is None:
-        return set(), None
+        return set(), None, []
     blocks: set[str] = set()
     visited: set[str] = set()
     cycle: list[str] | None = None
+    errors: list[str] = []
 
     def _walk(current: str, stack: list[str]) -> None:
         nonlocal cycle
@@ -375,27 +381,21 @@ def _inspect_extends_chain(
             return
         visited.add(current)
         next_stack = [*stack, current]
-        with suppress(TemplateError):
-            parsed = prompt_env.parse(loader_obj.get_source(prompt_env, current)[0], name=current)
-            blocks.update(block.name for block in parsed.find_all(jnodes.Block))
-            for extends_node in parsed.find_all(jnodes.Extends):
-                if isinstance(extends_node.template, jnodes.Const) and isinstance(
-                    extends_node.template.value, str
-                ):
-                    _walk(extends_node.template.value, next_stack)
+        try:
+            source_text = loader_obj.get_source(prompt_env, current)[0]
+            parsed = prompt_env.parse(source_text, name=current)
+        except TemplateError as error:
+            errors.append(f"Broken ancestor template `{current}` in extends chain: {error}")
+            return
+        blocks.update(block.name for block in parsed.find_all(jnodes.Block))
+        for extends_node in parsed.find_all(jnodes.Extends):
+            if isinstance(extends_node.template, jnodes.Const) and isinstance(
+                extends_node.template.value, str
+            ):
+                _walk(extends_node.template.value, next_stack)
 
     _walk(first_parent, [root_template])
-    return blocks, cycle
-
-
-def _collapse_nested_directories(directories: Sequence[Path]) -> tuple[Path, ...]:
-    """Remove directories already contained inside another listed parent directory."""
-    resolved = list(dict.fromkeys(path.resolve() for path in directories if path.is_dir()))
-    return tuple(
-        candidate
-        for candidate in resolved
-        if not any(other != candidate and candidate.is_relative_to(other) for other in resolved)
-    )
+    return blocks, cycle, errors
 
 
 def _resolve_coupled_inner_package_dir(
@@ -492,16 +492,6 @@ def _verify_loaded_workflow(
                     single_source_file = candidate_file
 
     violations: list[str] = []
-    if include_hygiene and package_dir is not None and package_dir.is_dir():
-        hygiene = check_workflow_hygiene(package_dir, knowledge_source="builtin")
-        violations.extend(f"[{workflow_name}::hygiene] {item}" for item in hygiene.violations)
-    elif single_source_file is not None:
-        hygiene = check_workflow_hygiene(
-            single_source_file.parent,
-            target_paths=(single_source_file,),
-            knowledge_source="builtin",
-        )
-        violations.extend(f"[{workflow_name}::hygiene] {item}" for item in hygiene.violations)
 
     workflow_obj: BaseWorkflow | None = None
     for reference_names in ((), ("synthetic-ref",)):
@@ -573,7 +563,34 @@ def _verify_loaded_workflow(
         prompts_dirs = tuple(
             dict.fromkeys(Path(path).resolve() for path in raw_prompt_dirs if Path(path).is_dir())
         )
+        if include_hygiene and package_dir is not None and package_dir.is_dir():
+            hygiene = check_workflow_hygiene(
+                package_dir,
+                knowledge_source="builtin",
+                skip_template_dirs=prompts_dirs,
+            )
+            violations.extend(f"[{workflow_name}::hygiene] {item}" for item in hygiene.violations)
+        elif single_source_file is not None:
+            hygiene = check_workflow_hygiene(
+                single_source_file.parent,
+                target_paths=(single_source_file,),
+                knowledge_source="builtin",
+                skip_template_dirs=prompts_dirs,
+            )
+            violations.extend(f"[{workflow_name}::hygiene] {item}" for item in hygiene.violations)
+
         prompt_env = build_prompt_environment(prompts_dirs) if prompts_dirs else None
+        if prompt_env is not None and prompt_env.loader is not None:
+            for role_name, role_cls in workflow_obj.agent_roles.items():
+                template_dir = getattr(role_cls, "system_template_dir", None) or role_name.lower()
+                system_template = f"{template_dir}/system.j2"
+                try:
+                    prompt_env.loader.get_source(prompt_env, system_template)
+                except TemplateError as error:
+                    violations.append(
+                        f"[{workflow_name}::{role_name}] Missing role system template "
+                        f"`{system_template}`: {error}"
+                    )
         uses_resident_coordinator = bool(
             getattr(workflow_cls, "uses_resident_coordinator", False)
             and getattr(workflow_obj, "attached_parent", None) is None
@@ -686,13 +703,15 @@ def _verify_loaded_workflow(
             workflow_spec=workflow_spec,
             workflow_name=workflow_name,
             package_dir=package_dir,
-            source_dirs=_collapse_nested_directories(source_dirs),
+            source_dirs=prune_covered_directories([d for d in source_dirs if d.is_dir()]),
             source_files=(single_source_file,) if single_source_file is not None else (),
             templates_checked=templates_checked,
             mcp_schemas=role_schemas,
             state_graphs=tuple(state_graphs),
             violations=tuple(dict.fromkeys(violations)),
             task_path=user_task_path,
+            skills=tuple(skills),
+            knowledge=tuple(knowledge),
         )
     finally:
         _close_workflow_sync(workflow_obj)

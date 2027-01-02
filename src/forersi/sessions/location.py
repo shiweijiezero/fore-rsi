@@ -15,6 +15,7 @@ import time
 from collections.abc import Collection, Generator, Mapping
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 from forersi.config import WorkflowConfig, user_state_dir
@@ -23,6 +24,7 @@ from forersi.utils.paths import (
     read_json_object,
     read_jsonl_objects,
     remove_directory_tree,
+    replace_path,
     safe_expanduser,
     write_private_text,
 )
@@ -38,7 +40,10 @@ __all__ = [
     "PORTABLE_TASK_FILENAME",
     "PORTABLE_WORKFLOW_DIR_NAME",
     "SESSION_CWDS_DIR_NAME",
+    "SESSION_LOCK_TIMEOUT_SECONDS",
     "STARTER_CWD_DIR_NAME",
+    "WINDOWS_EXTENDED_PATH_THRESHOLD",
+    "backup_sqlite_database",
     "cleanup_session_agent_working_directories",
     "cleanup_session_mcp_address_directories",
     "clear_host_heartbeat",
@@ -48,6 +53,7 @@ __all__ = [
     "ensure_isolated_session_cwd",
     "ensure_saved_session_agent_working_directory",
     "find_live_foreign_host_heartbeat_in_tree",
+    "format_windows_extended_path",
     "is_directory_usable_for_cache",
     "is_foreign_os_path",
     "is_inside",
@@ -79,6 +85,7 @@ __all__ = [
     "session_mcp_address_dir",
     "split_workflow_spec_class_suffix",
     "to_session_relative_path",
+    "win_long_path",
     "write_host_heartbeat",
 ]
 
@@ -94,7 +101,9 @@ PORTABLE_WORKFLOW_DIR_NAME = "portable_workflow"
 PORTABLE_ACTIVE_WORKFLOW_DIR_NAME = "portable_active_workflow"
 PORTABLE_BASELINE_WORKSPACE_NAME = "0-portable"
 SESSION_CWDS_DIR_NAME = "session-cwds"
+SESSION_LOCK_TIMEOUT_SECONDS = 30.0
 STARTER_CWD_DIR_NAME = "starter_cwd"
+WINDOWS_EXTENDED_PATH_THRESHOLD = 248
 _SAFE_SESSION_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _WORKSPACES_SEGMENT_RE = re.compile(r"(?:^|[/\\])workspaces[/\\]([^/\\]+)$")
 
@@ -173,10 +182,16 @@ def _read_live_foreign_host_heartbeat_at(
         or not isinstance(remote_path, str)
         or remote_path != str(root)
         or not isinstance(remote_pid, int)
+        or isinstance(remote_pid, bool)
+        or remote_pid <= 0
     ):
         return None
     hb_at = parsed.get("heartbeat_at")
-    if isinstance(hb_at, (int, float)) and not isinstance(hb_at, bool):
+    if (
+        isinstance(hb_at, (int, float))
+        and not isinstance(hb_at, bool)
+        and math.isfinite(float(hb_at))
+    ):
         fresh = abs(now - float(hb_at)) <= ttl_seconds
     else:
         fresh = False
@@ -412,12 +427,109 @@ def read_only_sqlite_uri(database_path: Path, *, zero_touch: bool = False) -> st
     )
 
 
+def format_windows_extended_path(
+    raw_path: str,
+    *,
+    threshold: int = WINDOWS_EXTENDED_PATH_THRESHOLD,
+) -> str:
+    """Convert an absolute Windows path at/above `threshold` chars into `\\\\?\\` extended form."""
+    if not raw_path or len(raw_path) < threshold:
+        return raw_path
+    if raw_path.startswith(("\\\\?\\", "\\\\.\\")):
+        return raw_path
+    normalized = raw_path.replace("/", "\\")
+    if normalized.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + normalized[2:]
+    if (
+        len(normalized) >= 3
+        and normalized[0].isalpha()
+        and normalized[1] == ":"
+        and normalized[2] == "\\"
+    ):
+        return "\\\\?\\" + normalized
+    return raw_path
+
+
+def win_long_path(path: Path) -> Path:
+    """Return a `\\\\?\\`-prefixed `Path` on Windows when exceeding `MAX_PATH` headroom."""
+    if os.name != "nt":
+        return path
+    raw = os.fspath(path)
+    if raw.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    abs_raw = os.path.abspath(raw)
+    extended = format_windows_extended_path(abs_raw)
+    return Path(extended) if extended != abs_raw else path
+
+
+def backup_sqlite_database(
+    source: Path,
+    destination: Path,
+    *,
+    timeout: float = SESSION_LOCK_TIMEOUT_SECONDS,
+) -> None:
+    """Safely copy a live WAL SQLite database using `sqlite3.backup()` without raw `-wal`/`-shm` copies."""
+    busy_ms = max(1000, int(timeout * 1000))
+    win_long_path(destination.parent).mkdir(mode=0o700, parents=True, exist_ok=True)
+    if destination.is_file():
+        with (
+            closing(
+                sqlite3.connect(read_only_sqlite_uri(source), uri=True, timeout=timeout)
+            ) as src,
+            closing(sqlite3.connect(destination, timeout=timeout)) as dst,
+        ):
+            with closing(src.execute(f"PRAGMA busy_timeout = {busy_ms}")):
+                pass
+            with closing(dst.execute(f"PRAGMA busy_timeout = {busy_ms}")):
+                pass
+            with closing(dst.execute("PRAGMA journal_mode = WAL")):
+                pass
+            with closing(dst.execute("PRAGMA synchronous = NORMAL")):
+                pass
+            with closing(dst.execute("PRAGMA foreign_keys = ON")):
+                pass
+            src.backup(dst)
+        return
+
+    temp_path: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            prefix=".sqlite-backup-",
+            suffix=".sqlite3",
+            dir=str(win_long_path(destination.parent)),
+            delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+        with (
+            closing(
+                sqlite3.connect(read_only_sqlite_uri(source), uri=True, timeout=timeout)
+            ) as src,
+            closing(sqlite3.connect(temp_path, timeout=timeout)) as dst,
+        ):
+            with closing(src.execute(f"PRAGMA busy_timeout = {busy_ms}")):
+                pass
+            with closing(dst.execute(f"PRAGMA busy_timeout = {busy_ms}")):
+                pass
+            src.backup(dst)
+        for sidecar_suffix in ("-wal", "-shm", "-journal"):
+            with suppress(OSError):
+                win_long_path(destination.with_name(f"{destination.name}{sidecar_suffix}")).unlink(
+                    missing_ok=True
+                )
+        replace_path(temp_path, destination)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            with suppress(OSError):
+                temp_path.unlink(missing_ok=True)
+
+
 @contextmanager
 def open_session_sqlite(
     db_path: Path,
     *,
     writable: bool = False,
-    timeout: float = 15.0,
+    timeout: float = SESSION_LOCK_TIMEOUT_SECONDS,
 ) -> Generator[sqlite3.Connection]:
     """Open `lineage.sqlite3` with WAL, `synchronous=NORMAL`, `busy_timeout`, `foreign_keys`, and `BEGIN IMMEDIATE`."""
     busy_ms = max(1000, int(timeout * 1000))

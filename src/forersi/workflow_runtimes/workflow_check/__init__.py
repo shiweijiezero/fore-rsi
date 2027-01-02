@@ -15,7 +15,6 @@ from .hygiene import (
     EXCLUDED_WALK_DIRECTORIES,
     WorkflowHygieneReport,
     check_workflow_hygiene,
-    find_stray_build_artifacts,
     has_excluded_directory,
 )
 from .models import (
@@ -48,7 +47,6 @@ __all__ = [
     "build_source_walkthrough_prompt",
     "check_workflow_hygiene",
     "extract_and_lint_mcp_schemas",
-    "find_stray_build_artifacts",
     "format_walkthrough_terminal_report",
     "has_excluded_directory",
     "parse_pillar_verdicts",

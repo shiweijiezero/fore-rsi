@@ -506,20 +506,49 @@ def _render_comparisons(
         base_meta = replace(base_meta, total_explorations=total_explorations)
 
     sorted_entries = sorted(groups.items())
-    # Cap chart rendering to top series so sessions with dozens of metrics never spawn 64-chart storms.
+    # Lock declared task primary `target_metrics` ahead of auxiliary metrics with tiered matching
+    # (Tier 0 exact 4-tuple -> Tier 1 case-insensitive `(condition, metric)` -> Tier 2 case-insensitive
+    # `metric` -> Tier 3 auxiliary metrics by `-valid_count, key`) without altering display order.
+    exact_target_rank: dict[ComparisonKey, int] = {}
+    cond_metric_target_rank: dict[tuple[str, str], int] = {}
+    metric_target_rank: dict[str, int] = {}
+    for item in items:
+        if item.status == "rejected":
+            continue
+        for target in item.target_metrics:
+            tkey = target.comparison_key()
+            if tkey not in exact_target_rank:
+                exact_target_rank[tkey] = len(exact_target_rank)
+            cm_key = (target.condition.strip().lower(), target.metric.strip().lower())
+            if cm_key not in cond_metric_target_rank:
+                cond_metric_target_rank[cm_key] = len(cond_metric_target_rank)
+            m_key = target.metric.strip().lower()
+            if m_key not in metric_target_rank:
+                metric_target_rank[m_key] = len(metric_target_rank)
+
+    def _chart_series_sort_key(
+        kv: tuple[ComparisonKey, list[Observation]],
+    ) -> tuple[int, int, int, ComparisonKey]:
+        key, observations = kv
+        condition, metric, _unit, _direction = key
+        valid_count = sum(
+            1
+            for o in observations
+            if o.exploration_id != BASELINE_ID and o.measurement.status == "valid"
+        )
+        if key in exact_target_rank:
+            return (0, exact_target_rank[key], -valid_count, key)
+        cm_key = (condition.strip().lower(), metric.strip().lower())
+        if cm_key in cond_metric_target_rank:
+            return (1, cond_metric_target_rank[cm_key], -valid_count, key)
+        m_key = metric.strip().lower()
+        if m_key in metric_target_rank:
+            return (2, metric_target_rank[m_key], -valid_count, key)
+        return (3, 0, -valid_count, key)
+
     chart_keys = {
         key
-        for key, _ in sorted(
-            sorted_entries,
-            key=lambda kv: (
-                -sum(
-                    1
-                    for o in kv[1]
-                    if o.exploration_id != BASELINE_ID and o.measurement.status == "valid"
-                ),
-                kv[0],
-            ),
-        )[:MAX_REPORT_CHART_SERIES]
+        for key, _ in sorted(sorted_entries, key=_chart_series_sort_key)[:MAX_REPORT_CHART_SERIES]
     }
 
     pending_jobs: list[dict[str, object]] = []

@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Opt-in 4-state resident `Coordinator` event loop, cross-process event bus, and live register.
+"""Opt-in 3-state resident `Coordinator` event loop, cross-process event bus, and live register.
 
 Drives the single continuous operator-facing `Coordinator` conversation (`operator_chat_owned=True`)
 for workflows declaring `uses_resident_coordinator = True` (when `attached_parent is None`):
 
     PARSE_TASK (initial `--task` or `subworkflow_reparse_task`; skipped at 0 tokens when pre-seeded)
-        --> RESIDENT_WATCH (0-token sleep on in-process `asyncio.Event` + cross-process `coordinator_events.jsonl`)
+        --> SUPERVISE (0-token sleep on in-process `asyncio.Event` + cross-process `coordinator_events.jsonl`)
             +-- intent_notice ---------> mirror to Coordinator inbox & relay to active team (0 LLM tokens)
             +-- escalation_request ----> ARBITRATE_ESCALATION (`complete_escalation_arbitration`)
-            +-- closeout_request ------> VERIFY_CLOSEOUT (`complete_closeout_verification`)
-            +-- 60s operator-idle + post-compaction high-water --> lossless flat handoff auto-rotation
+            +-- 60s operator-idle + post-compaction high-water (or pending Turn-1 handoff retry)
+                --> lossless flat handoff auto-rotation
 
 Courtesy yield invariant:
-    Before dispatching any background `ARBITRATE_ESCALATION` or `VERIFY_CLOSEOUT` turn, checks
-    optional `is_operator_turn_busy()` and terminal pane `last_input_unix_ms` (yielding until
-    `>= 25s` of operator input quietude) so background turns never collide with live human typing
-    in the Coordinator pane.
+    Before dispatching any background `ARBITRATE_ESCALATION` turn, checks optional
+    `is_operator_turn_busy()` and terminal pane `last_input_unix_ms` (yielding until `>= 25s`
+    of operator input quietude) so background turns never collide with live human typing in the
+    Coordinator pane.
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
 )
+from forersi.workflow_runtimes.handoffs.briefing import has_pending_turn1_briefing
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentQuotaExhaustedError,
@@ -68,7 +69,6 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import build_session_overview
 from forersi.workflow_runtimes.state_graph import (
-    ExpectedToolCalls,
     StateGraph,
     StepSpec,
     format_direct_speaker_note,
@@ -83,22 +83,20 @@ _COORDINATOR_REGISTER_FILENAME = "coordinator_register.md"
 _COURTESY_INPUT_QUIET_SECONDS = 25.0
 _AUTO_ROTATE_IDLE_SECONDS = 60.0
 _EVENT_POLL_INTERVAL_SECONDS = 2.0
-_MAX_CLOSEOUT_TURN_RETRIES = 3
+_MAX_ESCALATION_TURN_RETRIES = 3
 
 type CoordinatorEventKind = Literal[
     "intent_notice",
     "escalation_request",
-    "closeout_request",
 ]
 
 
 class CoordinatorStep(StrEnum):
-    """4-state resident `Coordinator` lifecycle anchored on zero-token `RESIDENT_WATCH`."""
+    """3-state resident `Coordinator` lifecycle anchored on zero-token `SUPERVISE`."""
 
     PARSE_TASK = "parse_task"
-    RESIDENT_WATCH = "resident_watch"
+    SUPERVISE = "supervise"
     ARBITRATE_ESCALATION = "arbitrate_escalation"
-    VERIFY_CLOSEOUT = "verify_closeout"
 
 
 class CoordinatorEvent(BaseModel):
@@ -122,7 +120,7 @@ class CoordinatorEvent(BaseModel):
 def build_coordinator_state_graph(
     workflow_name: str = "workflow",
 ) -> StateGraph[CoordinatorStep]:
-    """Build the 4-state WF-net `StateGraph` for workflows opting into `uses_resident_coordinator`."""
+    """Build the 3-state WF-net `StateGraph` for workflows opting into `uses_resident_coordinator`."""
     prefix = workflow_name.strip() or "workflow"
     return StateGraph(
         f"{prefix}/coordinator",
@@ -132,18 +130,17 @@ def build_coordinator_state_graph(
                 purpose="Parse initial `--task` into `TaskSubmission`, `operator_intent.md`, and role allocations.",
                 template="coordinator/parse_task.j2",
                 exit_tools=frozenset({"submit_task"}),
-                allowed_next=frozenset({CoordinatorStep.RESIDENT_WATCH}),
+                allowed_next=frozenset({CoordinatorStep.SUPERVISE}),
             ),
             StepSpec(
-                state=CoordinatorStep.RESIDENT_WATCH,
-                purpose="Zero-token event watch over `asyncio.Event` and cross-process `coordinator_events.jsonl`.",
+                state=CoordinatorStep.SUPERVISE,
+                purpose="Zero-token supervision watch over `asyncio.Event` and cross-process `coordinator_events.jsonl`.",
                 template=None,
                 exit_tools=frozenset(),
                 allowed_next=frozenset(
                     {
-                        CoordinatorStep.RESIDENT_WATCH,
+                        CoordinatorStep.SUPERVISE,
                         CoordinatorStep.ARBITRATE_ESCALATION,
-                        CoordinatorStep.VERIFY_CLOSEOUT,
                     }
                 ),
             ),
@@ -152,22 +149,10 @@ def build_coordinator_state_graph(
                 purpose="Arbitrate a genuine user-intent ambiguity or cross-layer escalation against primary evidence.",
                 template="coordinator/arbitrate_escalation.j2",
                 exit_tools=frozenset({"complete_escalation_arbitration"}),
-                allowed_next=frozenset(
-                    {
-                        CoordinatorStep.RESIDENT_WATCH,
-                        CoordinatorStep.VERIFY_CLOSEOUT,
-                    }
-                ),
-            ),
-            StepSpec(
-                state=CoordinatorStep.VERIFY_CLOSEOUT,
-                purpose="Audit raw deliverables on disk against user intent before running final closeout hooks and `TaskStop`.",
-                template="coordinator/verify_closeout.j2",
-                exit_tools=frozenset({"complete_closeout_verification"}),
-                allowed_next=frozenset({CoordinatorStep.RESIDENT_WATCH}),
+                allowed_next=frozenset({CoordinatorStep.SUPERVISE}),
             ),
         ),
-        reset_origins=frozenset({CoordinatorStep.RESIDENT_WATCH}),
+        reset_origins=frozenset({CoordinatorStep.SUPERVISE}),
     )
 
 
@@ -175,9 +160,6 @@ _COORDINATOR_STATE_GRAPH: StateGraph[CoordinatorStep] = build_coordinator_state_
 
 _ARBITRATE_ESCALATION_TOOLS = _COORDINATOR_STATE_GRAPH.get(
     CoordinatorStep.ARBITRATE_ESCALATION
-).expected_tool_calls()
-_VERIFY_CLOSEOUT_TOOLS = _COORDINATOR_STATE_GRAPH.get(
-    CoordinatorStep.VERIFY_CLOSEOUT
 ).expected_tool_calls()
 
 __all__ = [
@@ -673,7 +655,7 @@ async def run_resident_coordinator_loop(
     workflow: TaskPoolWorkflow,
     coordinator: BaseCoordinatorAgent,
 ) -> None:
-    """Drive the 4-state resident `Coordinator` loop from `PARSE_TASK` through `VERIFY_CLOSEOUT`."""
+    """Drive the 3-state resident `Coordinator` loop (`PARSE_TASK` -> `SUPERVISE` <-> `ARBITRATE_ESCALATION`)."""
     graph = build_coordinator_state_graph(workflow.workflow_name)
     state = CoordinatorStep.PARSE_TASK
     needs_parse = workflow.config.task is not None and (
@@ -685,7 +667,7 @@ async def run_resident_coordinator_loop(
         return
     state = graph.validate_transition(
         state,
-        CoordinatorStep.RESIDENT_WATCH,
+        CoordinatorStep.SUPERVISE,
         trigger="submit_task" if needs_parse else "preseeded_or_resumed_task",
     ).next_state
     await _safe_write_coordinator_register(workflow, active_state=state)
@@ -721,8 +703,7 @@ async def run_resident_coordinator_loop(
             )
         return len(settled_in_batch) == len(ids)
 
-    closeout_failures = 0
-    non_closeout_failures = 0
+    escalation_failures = 0
     idle_since_monotonic = time.monotonic()
     while (
         not workflow.shutting_down
@@ -745,38 +726,6 @@ async def run_resident_coordinator_loop(
                 )
                 pending_events = [ev for ev in pending_events if ev.event_id not in settled_ids]
 
-        # Reconcile stale closeout rows and re-hydrate crash/pause-interrupted closeout from checkpoint.
-        closeout_due = workflow.has_pending_closeout_request()
-        pending_closeout_cid = workflow.pending_closeout_candidate_id()
-        stale_closeout_ids = [
-            ev.event_id
-            for ev in pending_events
-            if ev.kind == "closeout_request"
-            and (not closeout_due or ev.candidate_id != pending_closeout_cid)
-        ]
-        if stale_closeout_ids:
-            await asyncio.to_thread(
-                ack_coordinator_events,
-                workflow.session_directory,
-                stale_closeout_ids,
-            )
-            stale_set = set(stale_closeout_ids)
-            pending_events = [ev for ev in pending_events if ev.event_id not in stale_set]
-        if closeout_due and not any(ev.kind == "closeout_request" for ev in pending_events):
-            await asyncio.to_thread(
-                enqueue_coordinator_event,
-                workflow.session_directory,
-                kind="closeout_request",
-                source="resume_recovery",
-                candidate_id=pending_closeout_cid,
-                coalesce_key="active_closeout",
-                summary=workflow.describe_pending_closeout_request(),
-            )
-            pending_events = await asyncio.to_thread(
-                peek_coordinator_events,
-                workflow.session_directory,
-            )
-
         # 1. Drain zero-token `intent_notice` events immediately without interrupting the operator.
         if any(ev.kind == "intent_notice" for ev in pending_events):
             await drain_coordinator_notices(workflow, coordinator)
@@ -788,17 +737,7 @@ async def run_resident_coordinator_loop(
             if settled_ids:
                 pending_events = [ev for ev in pending_events if ev.event_id not in settled_ids]
 
-        next_kind: CoordinatorEventKind | None = None
-        priority_kinds: tuple[CoordinatorEventKind, ...] = (
-            "closeout_request",
-            "escalation_request",
-        )
-        for priority_kind in priority_kinds:
-            if any(ev.kind == priority_kind for ev in pending_events):
-                next_kind = priority_kind
-                break
-
-        if next_kind is not None:
+        if any(ev.kind == "escalation_request" for ev in pending_events):
             is_busy, secs_since_input = await _query_coordinator_courtesy_state(coordinator)
             if is_busy or (
                 secs_since_input is not None and secs_since_input < _COURTESY_INPUT_QUIET_SECONDS
@@ -806,12 +745,11 @@ async def run_resident_coordinator_loop(
                 await asyncio.sleep(1.0)
                 continue
 
-            coalesce_batch = next_kind == "closeout_request"
             batch = await asyncio.to_thread(
                 peek_coordinator_events,
                 workflow.session_directory,
-                kind=next_kind,
-                coalesce_all_of_kind=coalesce_batch,
+                kind="escalation_request",
+                coalesce_all_of_kind=False,
             )
             settled_ids = workflow.settled_coordinator_event_ids()
             if settled_ids:
@@ -820,37 +758,22 @@ async def run_resident_coordinator_loop(
                 continue
 
             batch_ids = tuple(ev.event_id for ev in batch)
-            if next_kind == "closeout_request" and not workflow.has_pending_closeout_request():
-                await asyncio.to_thread(
-                    ack_coordinator_events,
-                    workflow.session_directory,
-                    batch_ids,
-                )
-                continue
-
             if _is_coordinator_dispatch_blocked(coordinator):
                 await asyncio.sleep(1.0)
                 continue
 
-            target_state = (
-                CoordinatorStep.VERIFY_CLOSEOUT
-                if next_kind == "closeout_request"
-                else CoordinatorStep.ARBITRATE_ESCALATION
-            )
             state = graph.validate_transition(
                 state,
-                target_state,
-                trigger=next_kind,
+                CoordinatorStep.ARBITRATE_ESCALATION,
+                trigger="escalation_request",
             ).next_state
             await _safe_write_coordinator_register(workflow, active_state=state)
 
-            should_exit_loop = False
             cancelled_during_turn = False
             try:
                 await _dispatch_coordinator_event_turn(
                     workflow,
                     coordinator,
-                    step=state,
                     events=batch,
                 )
                 await asyncio.to_thread(
@@ -858,10 +781,7 @@ async def run_resident_coordinator_loop(
                     workflow.session_directory,
                     batch_ids,
                 )
-                if target_state == CoordinatorStep.VERIFY_CLOSEOUT:
-                    closeout_failures = 0
-                else:
-                    non_closeout_failures = 0
+                escalation_failures = 0
             except asyncio.CancelledError:
                 cancelled_during_turn = True
                 settled_now = workflow.settled_coordinator_event_ids()
@@ -873,27 +793,12 @@ async def run_resident_coordinator_loop(
             except AgentQuotaExhaustedError as quota_err:
                 if await _ack_settled_batch_ids(batch_ids):
                     logger.warning(
-                        "Resident Coordinator `{}` raised quota error after checkpointing settlement; acknowledged without replay: {}",
-                        target_state.value,
+                        "Resident Coordinator `arbitrate_escalation` raised quota error after checkpointing settlement; acknowledged without replay: {}",
                         quota_err,
                     )
-                    if target_state == CoordinatorStep.VERIFY_CLOSEOUT:
-                        closeout_failures = 0
-                    else:
-                        non_closeout_failures = 0
+                    escalation_failures = 0
                 elif await coordinator.try_recover_coordinator_quota(quota_err):
                     pass
-                elif target_state == CoordinatorStep.VERIFY_CLOSEOUT:
-                    logger.warning(
-                        "Resident Coordinator quota exhausted during `{}`; pausing session cleanly for resume: {}",
-                        target_state.value,
-                        quota_err,
-                    )
-                    workflow.request_operator_stop(
-                        f"Resident Coordinator quota exhausted during closeout verification: {quota_err}",
-                        finish_task=False,
-                    )
-                    should_exit_loop = True
                 else:
                     _preserve_degraded_escalation(
                         workflow,
@@ -907,63 +812,34 @@ async def run_resident_coordinator_loop(
                         batch_ids,
                     )
                     logger.warning(
-                        "Resident Coordinator quota exhausted during `{}`; preserved escalation in inbox and returning to RESIDENT_WATCH: {}",
-                        target_state.value,
+                        "Resident Coordinator quota exhausted during `arbitrate_escalation`; preserved escalation in inbox and returning to SUPERVISE: {}",
                         quota_err,
                     )
             except TURN_RUNTIME_EXCEPTIONS as turn_err:
                 if await _ack_settled_batch_ids(batch_ids):
                     logger.warning(
-                        "Resident Coordinator `{}` faulted after checkpointing settlement; acknowledged without replay: {}",
-                        target_state.value,
+                        "Resident Coordinator `arbitrate_escalation` faulted after checkpointing settlement; acknowledged without replay: {}",
                         turn_err,
                     )
-                    if target_state == CoordinatorStep.VERIFY_CLOSEOUT:
-                        closeout_failures = 0
-                    else:
-                        non_closeout_failures = 0
-                elif target_state == CoordinatorStep.VERIFY_CLOSEOUT:
-                    closeout_failures += 1
-                    if closeout_failures >= _MAX_CLOSEOUT_TURN_RETRIES:
-                        logger.error(
-                            "Resident Coordinator failed `{}` after {} attempts; pausing session cleanly: {}",
-                            target_state.value,
-                            closeout_failures,
-                            turn_err,
-                        )
-                        workflow.request_operator_stop(
-                            f"Resident Coordinator failed closeout verification after {closeout_failures} attempts: {turn_err}",
-                            finish_task=False,
-                        )
-                        should_exit_loop = True
-                    else:
-                        logger.warning(
-                            "Resident Coordinator `{}` fault ({}/{}); retrying after backoff: {}",
-                            target_state.value,
-                            closeout_failures,
-                            _MAX_CLOSEOUT_TURN_RETRIES,
-                            turn_err,
-                        )
-                        await asyncio.sleep(min(30.0, 5.0 * closeout_failures))
+                    escalation_failures = 0
                 else:
-                    non_closeout_failures += 1
+                    escalation_failures += 1
                     if workflow.shutting_down or workflow.stop_requested.is_set():
                         pass
-                    elif non_closeout_failures < _MAX_CLOSEOUT_TURN_RETRIES:
+                    elif escalation_failures < _MAX_ESCALATION_TURN_RETRIES:
                         logger.warning(
-                            "Resident Coordinator background turn `{}` fault ({}/{}); keeping queued for retry: {}",
-                            target_state.value,
-                            non_closeout_failures,
-                            _MAX_CLOSEOUT_TURN_RETRIES,
+                            "Resident Coordinator background turn `arbitrate_escalation` fault ({}/{}); keeping queued for retry: {}",
+                            escalation_failures,
+                            _MAX_ESCALATION_TURN_RETRIES,
                             turn_err,
                         )
-                        await asyncio.sleep(min(30.0, 5.0 * non_closeout_failures))
+                        await asyncio.sleep(min(30.0, 5.0 * escalation_failures))
                     else:
                         _preserve_degraded_escalation(
                             workflow,
                             coordinator,
                             batch,
-                            reason=f"failed after {non_closeout_failures} attempts ({turn_err})",
+                            reason=f"failed after {escalation_failures} attempts ({turn_err})",
                         )
                         await asyncio.to_thread(
                             ack_coordinator_events,
@@ -971,26 +847,23 @@ async def run_resident_coordinator_loop(
                             batch_ids,
                         )
                         logger.warning(
-                            "Resident Coordinator background turn `{}` failed after {} attempts; preserved escalation in inbox and returning to RESIDENT_WATCH: {}",
-                            target_state.value,
-                            non_closeout_failures,
+                            "Resident Coordinator background turn `arbitrate_escalation` failed after {} attempts; preserved escalation in inbox and returning to SUPERVISE: {}",
+                            escalation_failures,
                             turn_err,
                         )
-                        non_closeout_failures = 0
+                        escalation_failures = 0
             finally:
                 idle_since_monotonic = time.monotonic()
                 state = graph.validate_transition(
                     state,
-                    CoordinatorStep.RESIDENT_WATCH,
+                    CoordinatorStep.SUPERVISE,
                     trigger="turn_settled",
                 ).next_state
                 if not cancelled_during_turn:
                     await _safe_write_coordinator_register(workflow, active_state=state)
-            if should_exit_loop:
-                return
             continue
 
-        # 2. Idle overnight lossless auto-rotation at post-compaction high-water mark (60s quiet).
+        # 2. Idle overnight lossless auto-rotation (and failed Turn-1 handoff retry) during operator quiet.
         await _maybe_auto_rotate_idle_coordinator(
             workflow,
             coordinator,
@@ -1051,25 +924,15 @@ async def _dispatch_coordinator_event_turn(
     workflow: TaskPoolWorkflow,
     coordinator: BaseCoordinatorAgent,
     *,
-    step: CoordinatorStep,
     events: Sequence[CoordinatorEvent],
 ) -> None:
-    """Render and execute one resident `Coordinator` state-graph step (`ARBITRATE_ESCALATION`, `VERIFY_CLOSEOUT`)."""
-    template_map: dict[CoordinatorStep, tuple[str, ExpectedToolCalls, str]] = {
-        CoordinatorStep.ARBITRATE_ESCALATION: (
-            "coordinator/arbitrate_escalation.j2",
-            _ARBITRATE_ESCALATION_TOOLS,
-            "Submit your arbitration decision via `complete_escalation_arbitration`.",
-        ),
-        CoordinatorStep.VERIFY_CLOSEOUT: (
-            "coordinator/verify_closeout.j2",
-            _VERIFY_CLOSEOUT_TOOLS,
-            "Inspect the primary deliverables on disk and submit your verdict via `complete_closeout_verification`.",
-        ),
-    }
-    template_name, expected_tools, retry_hint = template_map[step]
+    """Render and execute one resident `Coordinator` `ARBITRATE_ESCALATION` turn."""
+    step = CoordinatorStep.ARBITRATE_ESCALATION
+    template_name = "coordinator/arbitrate_escalation.j2"
+    expected_tools = _ARBITRATE_ESCALATION_TOOLS
+    retry_hint = "Submit your arbitration decision via `complete_escalation_arbitration`."
     latest_event = events[-1]
-    candidate_id = latest_event.candidate_id or workflow.pending_closeout_candidate_id()
+    candidate_id = latest_event.candidate_id
     candidate_context = workflow.build_coordinator_candidate_context(candidate_id)
 
     primary_summary = "\n\n".join(
@@ -1102,19 +965,7 @@ async def _dispatch_coordinator_event_turn(
     )
     step_body = workflow.render_role_prompt(template_name, context)
     prev_event_ids = coordinator.active_coordinator_event_ids
-    prev_closeout_cid = coordinator.active_closeout_candidate_id
-    prev_closeout_intent_rev = getattr(coordinator, "active_closeout_intent_revision", None)
-    prev_closeout_in_flight = getattr(coordinator, "verify_closeout_in_flight", False)
     coordinator.active_coordinator_event_ids = tuple(ev.event_id for ev in events)
-    if step == CoordinatorStep.VERIFY_CLOSEOUT:
-        from forersi.workflow_runtimes.knowledge.shared_docs import read_operator_intent_revision
-
-        coordinator.verify_closeout_in_flight = True
-        coordinator.active_closeout_candidate_id = candidate_id
-        coordinator.active_closeout_intent_revision = await asyncio.to_thread(
-            read_operator_intent_revision,
-            workflow.session_directory,
-        )
     try:
         with suppress(OSError, ValueError, sqlite3.Error):
             await asyncio.to_thread(workflow.record_member_turn_usage, coordinator)
@@ -1132,10 +983,6 @@ async def _dispatch_coordinator_event_turn(
         )
     finally:
         coordinator.active_coordinator_event_ids = prev_event_ids
-        if step == CoordinatorStep.VERIFY_CLOSEOUT:
-            coordinator.verify_closeout_in_flight = prev_closeout_in_flight
-            coordinator.active_closeout_candidate_id = prev_closeout_cid
-            coordinator.active_closeout_intent_revision = prev_closeout_intent_rev
     if not submitted:
         raise AgentStepSubmissionError(
             f"{coordinator.get_full_name()} did not call {sorted(expected_tools.tools)} in `{step.value}`.",
@@ -1150,37 +997,42 @@ async def _maybe_auto_rotate_idle_coordinator(
     *,
     idle_since_monotonic: float = 0.0,
 ) -> None:
-    """Losslessly rotate `Coordinator` at the post-4-compaction 55% watermark (force 5) during 60s operator idle."""
+    """Losslessly rotate `Coordinator` at compaction high-water or retry a failed Turn-1 handoff greeting."""
     if (
         _is_coordinator_dispatch_blocked(coordinator)
         or coordinator.agent_runtime.turn_active
         or time.monotonic() < float(getattr(coordinator, "_rotation_backoff_until", 0.0) or 0.0)
     ):
         return
+    with suppress(OSError, ValueError, sqlite3.Error):
+        await asyncio.to_thread(workflow.record_member_turn_usage, coordinator)
+    trigger = coordinator.evaluate_window_lifecycle_decision().reason
+    pending_briefing = await asyncio.to_thread(has_pending_turn1_briefing, coordinator)
+    if trigger is None and not pending_briefing:
+        return
+
+    required_quiet = (
+        _AUTO_ROTATE_IDLE_SECONDS if trigger is not None else _COURTESY_INPUT_QUIET_SECONDS
+    )
     recent_activity_at = max(
         float(idle_since_monotonic),
         float(getattr(coordinator.agent_runtime, "last_stream_activity_at", 0.0) or 0.0),
     )
-    if (
-        recent_activity_at > 0.0
-        and (time.monotonic() - recent_activity_at) < _AUTO_ROTATE_IDLE_SECONDS
-    ):
-        return
-    with suppress(OSError, ValueError, sqlite3.Error):
-        await asyncio.to_thread(workflow.record_member_turn_usage, coordinator)
-    trigger = coordinator.evaluate_window_lifecycle_decision().reason
-    if trigger is None:
+    if recent_activity_at > 0.0 and (time.monotonic() - recent_activity_at) < required_quiet:
         return
 
     is_busy, secs_since_input = await _query_coordinator_courtesy_state(coordinator)
-    if is_busy or (secs_since_input is not None and secs_since_input < _AUTO_ROTATE_IDLE_SECONDS):
+    if is_busy or (secs_since_input is not None and secs_since_input < required_quiet):
         return
 
     try:
-        await coordinator.execute_operator_confirmed_rotation()
+        if trigger is not None:
+            await coordinator.execute_operator_confirmed_rotation()
+        elif pending_briefing:
+            await coordinator.retry_pending_rotation_handoff()
     except TURN_RUNTIME_EXCEPTIONS as exc:
         logger.warning(
-            "Resident Coordinator idle auto-rotation failed for {}: {}",
+            "Resident Coordinator idle auto-rotation/handoff retry failed for {}: {}",
             coordinator.get_full_name(),
             exc,
         )

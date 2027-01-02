@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -21,6 +22,7 @@ from forersi.sessions.location import (
     is_inside,
     open_session_sqlite,
     resolve_session_path,
+    win_long_path,
 )
 from forersi.utils.paths import write_private_bytes, write_private_text
 from forersi.workflow_runtimes.exploration_pool.git_lineage import (
@@ -340,32 +342,46 @@ def _materialize_standalone_git_workspace(
     commit_snapshot: bool,
 ) -> bool:
     """Initialize `workspace_dir` as a standalone Git repo anchored on `parent_workspace` if available."""
+    longpath_flags: tuple[str, ...] = ("-c", "core.longpaths=true") if os.name == "nt" else ()
     try:
-        (workspace_dir / ".git").unlink(missing_ok=True)
-        run_git(workspace_dir, ["init", "-q"], timeout=15, check=True)
+        win_long_path(workspace_dir / ".git").unlink(missing_ok=True)
+        run_git(workspace_dir, ["init", "-q"], git_flags=longpath_flags, timeout=15, check=True)
         anchored = False
         if (
             parent_workspace is not None
             and parent_workspace != workspace_dir
             and (parent_workspace / ".git").is_dir()
             and run_git(
-                workspace_dir, ["fetch", "-q", str(parent_workspace), "HEAD"], timeout=30
+                workspace_dir,
+                ["fetch", "-q", str(parent_workspace), "HEAD"],
+                git_flags=longpath_flags,
+                timeout=30,
             ).returncode
             == 0
         ):
             anchored = (
                 run_git(
-                    workspace_dir, ["reset", "--mixed", "-q", "FETCH_HEAD"], timeout=15
+                    workspace_dir,
+                    ["reset", "--mixed", "-q", "FETCH_HEAD"],
+                    git_flags=longpath_flags,
+                    timeout=15,
                 ).returncode
                 == 0
             )
         if commit_snapshot or not anchored:
             if anchored:
-                run_git(workspace_dir, ["add", "-u"], timeout=30, check=True)
+                run_git(
+                    workspace_dir,
+                    ["add", "-u"],
+                    git_flags=longpath_flags,
+                    timeout=30,
+                    check=True,
+                )
             # Honors `.gitignore` automatically; never blindly strips `build/target/dist` (#35).
             status_proc = run_git(
                 workspace_dir,
                 ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                git_flags=longpath_flags,
                 timeout=30,
                 check=True,
                 binary=True,
@@ -384,7 +400,7 @@ def _materialize_standalone_git_workspace(
                 run_git(
                     workspace_dir,
                     ["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                    git_flags=("--literal-pathspecs",),
+                    git_flags=(*longpath_flags, "--literal-pathspecs"),
                     input_bytes=b"\x00".join(untracked_to_stage) + b"\x00",
                     timeout=30,
                     check=True,
@@ -400,7 +416,13 @@ def _materialize_standalone_git_workspace(
                     "--no-gpg-sign",
                     "--no-verify",
                 ],
-                git_flags=("-c", "user.name=ForeRSI", "-c", "user.email=forersi@localhost"),
+                git_flags=(
+                    *longpath_flags,
+                    "-c",
+                    "user.name=ForeRSI",
+                    "-c",
+                    "user.email=forersi@localhost",
+                ),
                 timeout=30,
                 check=True,
             )

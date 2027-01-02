@@ -383,10 +383,16 @@ class CodexAgentRuntime(AgentRuntime):
             on_model_selection=self.record_model_selection,
             on_subagent_changed=self.notify_subagent_activity,
             on_subagent_thread=self.record_subagent_thread,
-            on_tool_call_started=self.notify_post_completion_tool_call,
+            on_tool_call_started=lambda tool_name=None, tool_call_id=None: (
+                self.notify_post_completion_tool_call(
+                    tool_name=tool_name,
+                    tool_call_id=tool_call_id,
+                )
+            ),
             on_compaction_completed=self.notify_compaction_completed,
             on_prompt_usage=self.notify_prompt_usage,
-            writable_roots=writable_roots,
+            writable_roots=() if self.subagent_read_only else writable_roots,
+            read_only=self.subagent_read_only,
         )
         key_entry = self.resolve_member_api_key_entry()
         member_profile_id = self.resolve_member_oauth_profile_id()
@@ -466,7 +472,9 @@ class CodexAgentRuntime(AgentRuntime):
         return server
 
     def permission_settings(self) -> list[str]:
-        """Return native Codex `-c` writable-root overrides for this member."""
+        """Return native Codex `-c` sandbox overrides (read-only lock or writable roots)."""
+        if self.subagent_read_only:
+            return ["-c", 'sandbox_mode="read-only"']
         writable_roots = [str(directory) for directory in self.accessible_directories()]
         if not writable_roots:
             return []
@@ -476,7 +484,7 @@ class CodexAgentRuntime(AgentRuntime):
         ]
 
     def subagent_settings(self) -> list[str]:
-        """Return native Codex `-c` overrides enforcing `self.agent_config.max_subagents`."""
+        """Return native Codex `-c` overrides enforcing `max_subagents` and single-level depth."""
         limit = (
             self.agent_config.max_subagents
             if self.agent_config.max_subagents is not None
@@ -489,7 +497,7 @@ class CodexAgentRuntime(AgentRuntime):
                 "-c",
                 "features.multi_agent_v2=false",
             ]
-        return ["-c", f"agents.max_threads={limit}"]
+        return ["-c", f"agents.max_threads={limit}", "-c", "agents.max_depth=1"]
 
     def build_launch_command(
         self,

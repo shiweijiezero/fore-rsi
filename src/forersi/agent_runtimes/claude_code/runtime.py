@@ -341,6 +341,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
         if self.agent_config.max_subagents == 0:
             disallowed_tools.extend(["Task", "Agent"])
+        if self.subagent_read_only:
+            disallowed_tools.extend(["Edit", "Write", "MultiEdit", "NotebookEdit"])
         allowed_mcp_tools = tuple(
             dict.fromkeys(
                 (
@@ -379,7 +381,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if settings_payload := build_claude_isolated_settings_payload(
             profile,
             self.context_scope_root,
-            writable=True,
+            writable=not self.subagent_read_only,
         ):
             write_private_text(
                 settings_file,
@@ -411,6 +413,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     HEADLESS_STREAM_POLL_INTERVAL_SECONDS: ClassVar[float] = 30.0
     HEADLESS_IDLE_STALL_TIMEOUT_SECONDS: ClassVar[float] = 900.0
     HEADLESS_TOOL_STALL_TIMEOUT_SECONDS: ClassVar[float] = 1_800.0
+    HEADLESS_POST_EXIT_LINGER_SECONDS: ClassVar[float] = 20.0
     HEADLESS_LEADER_EXIT_TIMEOUT_SECONDS: ClassVar[float] = 3.0
     HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS: ClassVar[float] = 2.0
     HEADLESS_PROCESS_WAIT_TIMEOUT_SECONDS: ClassVar[float] = 2.0
@@ -569,6 +572,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             async with self.changed:
                                 # Remove ONLY the exact merged entries by object identity so
                                 # newly arrived identical steers are never dropped.
+                                accepted_entries = [
+                                    entry for entry in self.steers if id(entry) in merged_steer_ids
+                                ]
                                 remaining_after_merge = [
                                     entry
                                     for entry in self.steers
@@ -576,6 +582,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                                 ]
                                 self.steers.clear()
                                 self.steers.extend(remaining_after_merge)
+                                self._emit_steer_accepted(accepted_entries)
                     except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
                         _close_headless_stdin(process)
                     (
@@ -761,10 +768,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     ) -> None:
         """Combine an unstarted queued prompt with pending steers while holding `self.changed`."""
         if dispatched_mode == "queue":
+            merged_entries = list(self.steers)
             steered_notes = "\n\n".join(
-                entry["message"] for entry in self.steers if entry.get("message")
+                entry["message"] for entry in merged_entries if entry.get("message")
             )
             self.clear_steers()
+            self._emit_steer_accepted(merged_entries)
             self.pending_delivery = None
             self.queue.appendleft(f"{prompt}\n\n{steered_notes}" if steered_notes else prompt)
         else:
@@ -958,6 +967,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         read_task: asyncio.Task[bytes] | None = None
         last_activity_mono = time.monotonic()
         last_stdout_mono = last_activity_mono
+        post_exit_seen_mono: float | None = None
         try:
             while True:
                 if not stdin_broken:
@@ -980,10 +990,15 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 wait_set: set[asyncio.Task[object]] = (
                     {read_task, steer_task} if steer_task is not None else {read_task}
                 )
+                poll_timeout = (
+                    min(self.HEADLESS_STREAM_POLL_INTERVAL_SECONDS, 5.0)
+                    if self.step_completed
+                    else self.HEADLESS_STREAM_POLL_INTERVAL_SECONDS
+                )
                 try:
                     done, _ = await asyncio.wait(
                         wait_set,
-                        timeout=self.HEADLESS_STREAM_POLL_INTERVAL_SECONDS,
+                        timeout=poll_timeout,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
@@ -999,6 +1014,21 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             last_activity_mono = time.monotonic()
                         continue
                     now = time.monotonic()
+                    if self.step_completed:
+                        if post_exit_seen_mono is None:
+                            post_exit_seen_mono = now
+                        latest_activity = max(
+                            post_exit_seen_mono,
+                            last_stdout_mono,
+                            self.last_stream_activity_at or 0.0,
+                        )
+                        if (now - latest_activity) >= self.HEADLESS_POST_EXIT_LINGER_SECONDS:
+                            async with self.changed:
+                                self.complete_step_requested = True
+                                self.changed.notify_all()
+                            return True, active_prompt, active_mode, None
+                        continue
+                    post_exit_seen_mono = None
                     if self.headless_in_flight_tool_ids or self.headless_subagent_tool_ids:
                         tool_silent = now - last_stdout_mono
                         if tool_silent >= self.HEADLESS_TOOL_STALL_TIMEOUT_SECONDS:
@@ -1057,6 +1087,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         woke_mono = time.monotonic()
                         last_activity_mono = woke_mono
                         last_stdout_mono = woke_mono
+                        post_exit_seen_mono = None
         finally:
             if read_task is not None and not read_task.done():
                 read_task.cancel()
@@ -1277,11 +1308,15 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         ):
                             saw_tool = True
                             tool_id = str(block.get("id") or f"anon-{time.monotonic_ns()}-{idx}")
+                            tool_name = str(block.get("name") or "") or None
                             self.headless_in_flight_tool_ids.add(tool_id)
-                            if block.get("name") in ("Task", "Agent"):
+                            if tool_name in ("Task", "Agent"):
                                 self.headless_subagent_tool_ids.add(tool_id)
                             if self.step_completed:
-                                self.notify_post_completion_tool_call()
+                                self.notify_post_completion_tool_call(
+                                    tool_name=tool_name,
+                                    tool_call_id=tool_id,
+                                )
                 if (
                     self.on_model_selection_changed is not None
                     and len(self.headless_subagent_tool_ids) != sub_before
@@ -1643,6 +1678,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "FORERSI_MCP_ADDRESS_FILE": str(self.mcp_address_file()),
             "FORERSI_PYTHON": sys.executable,
             "MCP_TOOL_TIMEOUT": str(LOOPBACK_MCP_TIMEOUT_SECONDS * 1000),
+            "FORERSI_SUBAGENT_READ_ONLY": "1" if self.subagent_read_only else None,
             **(
                 {"CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": str(effective_max_subagents)}
                 if effective_max_subagents > 0
@@ -2058,7 +2094,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             elif kind == "tool_start":
                 self.record_stream_activity(assistant_output=False)
                 if self.step_completed:
-                    self.notify_post_completion_tool_call()
+                    self.notify_post_completion_tool_call(
+                        tool_name=str(event.get("toolName") or "") or None,
+                        tool_call_id=str(event.get("toolUseId") or "") or None,
+                    )
             elif kind == "compacted":
                 self.notify_compaction_completed()
             elif kind == "failed":

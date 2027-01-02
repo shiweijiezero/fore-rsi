@@ -22,6 +22,7 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.base_runtime import LOOPBACK_MCP_TIMEOUT_SECONDS
+from forersi.agent_runtimes.isolation import apply_loopback_no_proxy
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.model_catalog import (
     AGY_DISPLAY_NAME_ALIASES as _AGY_DISPLAY_NAME_ALIASES,
@@ -477,7 +478,7 @@ def agy_base_environment(
     }
     compact_tokens = resolve_auto_compact_tokens(model, target=auto_compact_tokens)
     environment.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens))
-    return environment
+    return apply_loopback_no_proxy(environment)
 
 
 def resolve_agy_model_args(model: str | None, effort: str | None) -> list[str]:
@@ -678,7 +679,7 @@ def materialize_agy_member_workspace(
         "allowNonWorkspaceAccess": True,
     }
     if is_isolated_session_cwd(agent_working_directory) or (
-        not has_mounted_skills and member_workspace.resolve() != agent_working_directory.resolve()
+        member_workspace.resolve() != agent_working_directory.resolve()
     ):
         settings["trustedWorkspaces"] = list(
             dict.fromkeys((str(member_workspace.resolve()), str(agent_working_directory)))

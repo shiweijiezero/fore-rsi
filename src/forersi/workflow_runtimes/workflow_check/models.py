@@ -31,8 +31,13 @@ __all__ = [
 PillarGateStatus = Literal["READY", "RISK", "BLOCKED"]
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
+_GATE_STATUS_TOKEN_RE = re.compile(r"\b(READY|RISK|BLOCKED)\b", re.IGNORECASE)
 _FALLBACK_TABLE_ROW_RE = re.compile(
-    r"^\|\s*Pillar\s*([123])(?:\s*\(([^)]{1,80})\))?\s*\|\s*(READY|RISK|BLOCKED)\s*\|\s*(.*?)\s*\|?$",
+    r"^\|\s*(?:\*\*|`)?(?:Pillar|支柱)\s*([123])(?:\s*[(\（]([^)\）]{1,80})[)\）])?(?:\*\*|`)?\s*\|\s*([^|]+?)\s*\|\s*(.*?)\s*\|?$",
+    re.IGNORECASE,
+)
+_FALLBACK_BULLET_RE = re.compile(
+    r"^\s*(?:[-*•]|\d+[.)、])\s*(?:\*\*|`)?(?:Pillar|支柱)\s*([123])(?:\s*[(\（]([^)\）]{1,80})[)\）])?(?:\*\*|`)?\s*[:：\-—–]\s*(.+)$",
     re.IGNORECASE,
 )
 _REPORT_SLUG_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -72,6 +77,8 @@ class WorkflowCheckBundle:
     state_graphs: tuple[StateGraphSummary, ...] = ()
     violations: tuple[str, ...] = ()
     task_path: Path | None = None
+    skills: tuple[str, ...] = ()
+    knowledge: tuple[str, ...] = ()
 
     @property
     def mcp_tools_checked(self) -> int:
@@ -134,8 +141,12 @@ class WorkflowCognitiveCheckResult:
         return 1
 
 
-def _normalize_gate_status(raw_status: str) -> PillarGateStatus:
-    upper = raw_status.upper()
+def _extract_gate_status(raw_status: str) -> PillarGateStatus | None:
+    """Extract canonical `READY`/`RISK`/`BLOCKED` from decorated cells like `✅ READY` or `RISK (low)`."""
+    match = _GATE_STATUS_TOKEN_RE.search(raw_status)
+    if match is None:
+        return None
+    upper = match.group(1).upper()
     if upper == "READY":
         return "READY"
     if upper == "RISK":
@@ -144,7 +155,7 @@ def _normalize_gate_status(raw_status: str) -> PillarGateStatus:
 
 
 def parse_pillar_verdicts(markdown_text: str) -> tuple[PillarVerdict, ...]:
-    """Parse structured `Pillar 1..3` verdicts from the trailing fenced JSON block (with table fallback)."""
+    """Parse structured `Pillar 1..3` verdicts from JSON, the first valid gate table, or EN/ZH bullets."""
     if not markdown_text:
         return ()
 
@@ -159,33 +170,67 @@ def parse_pillar_verdicts(markdown_text: str) -> tuple[PillarVerdict, ...]:
                 if not isinstance(entry, Mapping):
                     continue
                 raw_num = entry.get("number")
-                raw_status = str(entry.get("status") or "").strip().upper()
+                status = _extract_gate_status(str(entry.get("status") or ""))
                 if (
                     isinstance(raw_num, int)
                     and not isinstance(raw_num, bool)
                     and raw_num in (1, 2, 3)
-                    and raw_status in ("READY", "RISK", "BLOCKED")
+                    and status is not None
                 ):
                     by_number[raw_num] = PillarVerdict(
                         number=raw_num,
                         label=str(entry.get("label") or "").strip() or f"Pillar {raw_num}",
-                        status=_normalize_gate_status(raw_status),
+                        status=status,
                         summary=str(entry.get("summary") or "").strip(),
                     )
             if by_number:
                 return tuple(by_number[number] for number in sorted(by_number))
 
-    fallback: dict[int, PillarVerdict] = {}
+    # First valid Markdown gate table wins (later example tables never overwrite).
+    table_verdicts: dict[int, PillarVerdict] = {}
+    in_gate_table = False
     for raw_line in markdown_text.splitlines():
-        if row_match := _FALLBACK_TABLE_ROW_RE.match(raw_line.strip()):
-            num = int(row_match.group(1))
-            fallback[num] = PillarVerdict(
+        stripped = raw_line.strip()
+        if row_match := _FALLBACK_TABLE_ROW_RE.match(stripped):
+            status = _extract_gate_status(row_match.group(3))
+            if status is not None:
+                num = int(row_match.group(1))
+                in_gate_table = True
+                if num not in table_verdicts:
+                    table_verdicts[num] = PillarVerdict(
+                        number=num,
+                        label=(row_match.group(2) or "").strip() or f"Pillar {num}",
+                        status=status,
+                        summary=(row_match.group(4) or "").strip(),
+                    )
+                continue
+        if in_gate_table and not stripped.startswith("|"):
+            break
+    if table_verdicts:
+        return tuple(table_verdicts[number] for number in sorted(table_verdicts))
+
+    # EN / ZH bullet fallback (first occurrence per pillar wins).
+    bullet_verdicts: dict[int, PillarVerdict] = {}
+    for raw_line in markdown_text.splitlines():
+        if bullet_match := _FALLBACK_BULLET_RE.match(raw_line):
+            num = int(bullet_match.group(1))
+            if num in bullet_verdicts:
+                continue
+            rest = bullet_match.group(3).strip()
+            status_match = _GATE_STATUS_TOKEN_RE.search(rest)
+            if status_match is None:
+                continue
+            status = _extract_gate_status(status_match.group(1))
+            if status is None:
+                continue
+            after_status = rest[status_match.end() :].lstrip(" *`)-—–:：，,")
+            bullet_verdicts[num] = PillarVerdict(
                 number=num,
-                label=(row_match.group(2) or "").strip() or f"Pillar {num}",
-                status=_normalize_gate_status(row_match.group(3)),
-                summary=(row_match.group(4) or "").strip(),
+                label=(bullet_match.group(2) or "").strip() or f"Pillar {num}",
+                status=status,
+                summary=after_status.strip(),
             )
-    return tuple(fallback[number] for number in sorted(fallback))
+    return tuple(bullet_verdicts[number] for number in sorted(bullet_verdicts))
 
 
 def format_walkthrough_terminal_report(result: WorkflowCognitiveCheckResult) -> str:

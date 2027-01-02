@@ -23,6 +23,7 @@ from forersi.agent_runtimes.usage.saved_transcript import workgroup_order
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import read_json_object, write_private_text
+from forersi.workflow_runtimes.monitoring.budget_pacing import is_owned_by_outer_session
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -528,6 +529,147 @@ def _compute_has_active_agents(
     )
 
 
+def _resolve_managed_inner_dir(
+    raw_ref: str,
+    *,
+    parent_dir: Path,
+) -> Path | None:
+    """Resolve one `active_inner_session` or `managed_inner_sessions` ref under `parent_dir`."""
+    cleaned = raw_ref.strip()
+    if not cleaned:
+        return None
+    raw_path = Path(cleaned).expanduser()
+    candidates: list[Path] = []
+    if raw_path.is_absolute():
+        candidates.append(raw_path)
+    else:
+        sub_root = parent_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        candidates.append(sub_root / cleaned)
+        candidates.append(parent_dir.parent / cleaned)
+        leaf = cleaned.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        if leaf and leaf != cleaned:
+            candidates.append(parent_dir.parent / leaf)
+    for cand in candidates:
+        with suppress(OSError):
+            if cand.is_dir() and not cand.is_symlink():
+                resolved = cand.resolve()
+                if resolved != parent_dir:
+                    return resolved
+    return None
+
+
+def _collect_nested_inner_sessions(
+    session_dir: Path,
+    *,
+    fallback_workflow_state: str,
+    max_depth: int = 2,
+) -> tuple[tuple[ViewInnerSessionSnapshot, ...], tuple[ViewInnerSessionSnapshot, ...]]:
+    """Collect up to `max_depth` levels of subworkflows & managed inner sessions.
+
+    Returns `(all_inners, direct_subworkflow_inners)` so the sidebar sees 2-layer RSI nested
+    sidecars (e.g. `rsi-default` -> `outputs/<inner>` -> `subworkflows/sidecar-checker`) while
+    `node_overlays` on `session_dir` only includes direct subworkflows sharing `session_dir`'s pool.
+    """
+    all_inners: list[ViewInnerSessionSnapshot] = []
+    direct_sub_inners: list[ViewInnerSessionSnapshot] = []
+    visited: set[Path] = {session_dir.resolve()}
+    seen_names: set[str] = set()
+
+    def _build_child_snapshot(
+        child_name: str,
+        child_dir: Path,
+        *,
+        inherited_wf_state: str,
+    ) -> tuple[ViewInnerSessionSnapshot | None, str]:
+        crt = child_dir / WorkflowConfig.RUNTIME_DIR_NAME
+        cwf = read_json_object(crt / WorkflowConfig.SESSION_RECORD_NAME) or {}
+        cstate = str(cwf.get("state") or "").strip()
+        c_doc = read_json_object(crt / "agent_states.json") or {}
+        c_raw = c_doc.get("members")
+        c_members = [e for e in c_raw if isinstance(e, Mapping)] if isinstance(c_raw, list) else []
+        if not cstate and not c_members:
+            return None, inherited_wf_state
+        effective_state = cstate or inherited_wf_state
+        c_live = effective_state == "running"
+        c_completed = effective_state in _COMPLETED_WORKFLOW_STATES
+        c_groups = consolidate_member_entries(c_members, workflow_state=effective_state)
+        return (
+            ViewInnerSessionSnapshot(
+                name=child_name,
+                node_badge="",
+                live=c_live,
+                completed=c_completed,
+                default_open=c_live,
+                workflow_state=cstate or "unknown",
+                groups=c_groups,
+            ),
+            effective_state,
+        )
+
+    def _walk(owner_dir: Path, *, depth: int, inherited_wf_state: str) -> None:
+        if depth >= max_depth:
+            return
+        sub_root = owner_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        if sub_root.is_dir():
+            for child in sorted(sub_root.iterdir()):
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                resolved_child = child.resolve()
+                if resolved_child in visited or child.name in seen_names:
+                    continue
+                visited.add(resolved_child)
+                snap, eff_state = _build_child_snapshot(
+                    child.name,
+                    resolved_child,
+                    inherited_wf_state=inherited_wf_state,
+                )
+                if snap is not None:
+                    seen_names.add(snap.name)
+                    all_inners.append(snap)
+                    if depth == 0:
+                        direct_sub_inners.append(snap)
+                _walk(resolved_child, depth=depth + 1, inherited_wf_state=eff_state)
+
+        # Managed inner sessions referenced by outer checkpoint (e.g. `rsi-default` -> `outputs/<inner>`).
+        ckpt = (
+            read_json_object(
+                owner_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+            )
+            or {}
+        )
+        ordered_refs: list[str] = []
+        active_ref = ckpt.get("active_inner_session")
+        if isinstance(active_ref, str) and active_ref.strip():
+            ordered_refs.append(active_ref.strip())
+        managed_raw = ckpt.get("managed_inner_sessions")
+        if isinstance(managed_raw, list):
+            for item in managed_raw:
+                if isinstance(item, str) and item.strip() and item.strip() not in ordered_refs:
+                    ordered_refs.append(item.strip())
+
+        for raw_ref in ordered_refs:
+            managed_dir = _resolve_managed_inner_dir(raw_ref, parent_dir=owner_dir)
+            if managed_dir is None or managed_dir in visited:
+                continue
+            if managed_dir.parent != sub_root and not is_owned_by_outer_session(
+                managed_dir, owner_dir
+            ):
+                continue
+            visited.add(managed_dir)
+            snap, eff_state = _build_child_snapshot(
+                managed_dir.name,
+                managed_dir,
+                inherited_wf_state=inherited_wf_state,
+            )
+            if snap is not None and snap.name not in seen_names:
+                seen_names.add(snap.name)
+                all_inners.append(snap)
+            _walk(managed_dir, depth=depth + 1, inherited_wf_state=eff_state)
+
+    _walk(session_dir, depth=0, inherited_wf_state=fallback_workflow_state)
+    return tuple(all_inners), tuple(direct_sub_inners)
+
+
 def build_view_state_from_disk(
     session_directory: Path,
     *,
@@ -535,7 +677,7 @@ def build_view_state_from_disk(
     raw_members: Sequence[Mapping[str, Any]] | None = None,
     wait_targets_by_member: Mapping[tuple[str, str], str] | None = None,
 ) -> ViewStateSnapshot:
-    """Build a canonical read-only `ViewStateSnapshot` from disk state and attached subworkflows."""
+    """Build a canonical read-only `ViewStateSnapshot` from disk state and nested inner sessions."""
     resolved = session_directory.resolve()
     rt = resolved / WorkflowConfig.RUNTIME_DIR_NAME
     wf_state = workflow_state
@@ -559,39 +701,12 @@ def build_view_state_from_disk(
         wait_targets_by_member=wait_targets_by_member,
     )
 
-    inner_out: list[ViewInnerSessionSnapshot] = []
-    sub_root = resolved / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-    if sub_root.is_dir():
-        for child in sorted(sub_root.iterdir()):
-            if not child.is_dir():
-                continue
-            crt = child / WorkflowConfig.RUNTIME_DIR_NAME
-            cwf = read_json_object(crt / WorkflowConfig.SESSION_RECORD_NAME) or {}
-            cstate = str(cwf.get("state") or "").strip()
-            c_doc = read_json_object(crt / "agent_states.json") or {}
-            c_raw = c_doc.get("members")
-            c_members = (
-                [e for e in c_raw if isinstance(e, Mapping)] if isinstance(c_raw, list) else []
-            )
-            if not cstate and not c_members:
-                continue
-            c_live = cstate == "running"
-            c_completed = cstate in _COMPLETED_WORKFLOW_STATES
-            c_groups = consolidate_member_entries(c_members, workflow_state=cstate or wf_state)
-            inner_out.append(
-                ViewInnerSessionSnapshot(
-                    name=child.name,
-                    node_badge="",
-                    live=c_live,
-                    completed=c_completed,
-                    default_open=c_live,
-                    workflow_state=cstate or "unknown",
-                    groups=c_groups,
-                )
-            )
-
-    inner_tuple = tuple(inner_out)
-    overlays = _extract_spot_check_overlays(groups, inner_tuple)
+    inner_tuple, direct_sub_tuple = _collect_nested_inner_sessions(
+        resolved,
+        fallback_workflow_state=wf_state,
+        max_depth=2,
+    )
+    overlays = _extract_spot_check_overlays(groups, direct_sub_tuple)
     glyph, lbl_en, lbl_zh, tone, tinted = canonical_workflow_status_display(wf_state)
     has_panes = any(g.members for g in groups) or any(
         g.members for inner in inner_tuple for g in inner.groups

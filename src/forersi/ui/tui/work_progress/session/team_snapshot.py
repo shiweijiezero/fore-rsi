@@ -72,7 +72,6 @@ _PASSIVE_STEPS = frozenset(
         "blind_check",
         "sleep_monitor_inner",
         "await_queue",
-        "await_closeout",
         "await_instruction",
     }
 )
@@ -87,7 +86,6 @@ _SUBPHASE_KEYS: dict[_i18n.LiveItemSubphase, str] = {
     "reviewing": "Reviewing",
     "queued_for_review": "Queued for review",
     "awaiting_conclusion": "Awaiting conclusion",
-    "awaiting_closeout": "Awaiting closeout",
     "monitoring_inner": "Monitoring inner run",
     "awaiting_instruction": "Awaiting instruction",
     "awaiting_quota": "Awaiting quota",
@@ -226,7 +224,6 @@ class AgentTeamSnapshot:
     oauth_pools: tuple[OAuthPoolSummarySnapshot, ...] = ()
     authored_workgroups: tuple[str, ...] = ()
     observing_candidate_id: str | None = None
-    pending_closeout_candidate_id: str | None = None
     spot_checking_by_node: tuple[tuple[str, str], ...] = ()
 
 
@@ -379,9 +376,9 @@ def build_agent_team_snapshot(
         for it in items
         if it.exploration_id is not None and (it.status in _SETTLED or bool(it.branch_stop_reason))
     }
-    obs_cid, close_cid = None, None
+    obs_cid = None
     if isinstance(raw_checkpoint, Mapping):
-        obs_cid, close_cid = _ingest_ckpt(
+        obs_cid = _ingest_ckpt(
             raw_checkpoint,
             items,
             settled,
@@ -691,13 +688,7 @@ def build_agent_team_snapshot(
             stv = (
                 (
                     "waiting"
-                    if (
-                        eids
-                        or (
-                            siid is not None
-                            and stage in ("await_experiment", "blind_check", "await_closeout")
-                        )
-                    )
+                    if (eids or (siid is not None and stage in ("await_experiment", "blind_check")))
                     else "sleeping"
                 )
                 if has_lm
@@ -809,7 +800,6 @@ def build_agent_team_snapshot(
         tuple(oauth_p),
         tuple(auth_wgs),
         obs_cid,
-        close_cid,
         tuple(sorted(spot_checking_nodes.items())),
     )
 
@@ -832,7 +822,7 @@ def _ingest_ckpt(
     exp_items: dict[str, list[str]],
     exp_units: dict[str, list[str]],
     exp_checkins: set[str],
-) -> tuple[str | None, str | None]:
+) -> str | None:
     p_conf = [
         i.exploration_id
         for i in items
@@ -848,8 +838,6 @@ def _ingest_ckpt(
     ]
     has_z = any(i.exploration_id == "0" for i in items)
     r_blind = _clean_id(ck.get("blind_check_candidate_id")) or None
-    c_due = bool(ck.get("pending_closeout_due") or ck.get("pending_closeout_hook_due"))
-    close_cid = (_clean_id(ck.get("pending_closeout_candidate_id")) or None) if c_due else None
     obs_c = o if (o := _clean_id(ck.get("observing_candidate_id"))) and o not in settled else None
     mnt_c = m if (m := _clean_id(ck.get("active_candidate_id"))) and m not in settled else None
 
@@ -867,11 +855,7 @@ def _ingest_ckpt(
             isinstance(ck.get("pending_cycle_state"), Mapping)
             and bool(ck.get("pending_cycle_state")),
         )
-        if c_due:
-            if close_cid:
-                ckpt_items.setdefault(ag_c, close_cid)
-            slot_meta.setdefault(ag_c, ("await_closeout", close_cid))
-        elif sl == "blind_check":
+        if sl == "blind_check":
             bc = (
                 r_blind
                 or (live_chk[0] if live_chk else None)
@@ -1001,7 +985,7 @@ def _ingest_ckpt(
                     exp_items=exp_items,
                     exp_units=exp_units,
                 )
-    return obs_c, close_cid
+    return obs_c
 
 
 def _parse_pools_and_members(
@@ -1658,7 +1642,6 @@ def _item_visual(
     elif sp in (
         "queued_for_review",
         "awaiting_conclusion",
-        "awaiting_closeout",
         "monitoring_inner",
         "awaiting_instruction",
     ):
@@ -1757,13 +1740,6 @@ def _subphase(
             if al := _alert_sp(pool):
                 return al
         return "queued_for_review" if live else None
-    if eid == team.pending_closeout_candidate_id:
-        return (
-            _alert_sp(
-                [m for m in team.members if m.workgroup == "global" or m.role == "Coordinator"]
-            )
-            or "awaiting_closeout"
-        )
     bound = [m for m in team.members if eid in m.item_ids]
     unleased_obs = (
         st == "experimenting"
@@ -1825,8 +1801,6 @@ def _subphase(
         return None
     if al := _alert_sp(auths):
         return al
-    if any(m.slot_stage == "await_closeout" for m in auths):
-        return "awaiting_closeout"
     rsi_obs = eid == team.observing_candidate_id or any(
         (
             m.workgroup == "supervisors"

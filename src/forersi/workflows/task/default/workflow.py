@@ -17,12 +17,14 @@ Preserves the public Custom Workflow SDK (`docs/workflows.md`), SQLite/JSON stor
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sqlite3
 import sys
 from collections.abc import Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 
@@ -33,7 +35,7 @@ from forersi.agent_runtimes.usage.store import (
 )
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import remove_directory_tree
+from forersi.utils.paths import exclusive_file_lock, remove_directory_tree
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes._run_settlement import (
@@ -43,14 +45,15 @@ from forersi.workflow_runtimes._run_settlement import (
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
-from forersi.workflow_runtimes.coordinator_agent import record_operator_intent
 from forersi.workflow_runtimes.evaluation.report import (
+    ExperimentResultRecord,
     private_eval_directory_for_session,
 )
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationSubmission,
+    find_affected_descendants,
 )
 from forersi.workflow_runtimes.exploration_pool import (
     record_markdown as render_exploration_record_markdown,
@@ -672,7 +675,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             previous=previous,
             current=current,
         )
-        if self.explorers.unpark_faulted_slots():
+        if self.explorers.reset_slot_fault_counters():
             self.ensure_worker_pool_capacity()
 
     def apply_watchdog_exploration_policy(
@@ -710,10 +713,33 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def on_coordinator_resumed(self) -> None:
         """Wake `Explorer` and `Experimenter` pools after `Coordinator.resume_workflow`."""
-        if self.explorers.unpark_faulted_slots():
+        if self.explorers.reset_slot_fault_counters():
             self.ensure_worker_pool_capacity()
         self.explorers.wake_all()
         self.experiments.notify_queue()
+
+    def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
+        """Wake attached Watchdog in-process; mirror to `watchdog_wake_queue.jsonl` only without a local Watchdog."""
+        super().request_watchdog_review(reason, urgent=urgent)
+        cleaned = " ".join(reason.split()).strip()
+        if not cleaned or self.storage_abandoned:
+            return
+        if not self.watchdog_sidecar_running:
+            queue_path = self.workflow_runtime_directory / "watchdog_wake_queue.jsonl"
+            row = {
+                "timestamp_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+                "reason": cleaned,
+                "urgent": bool(urgent),
+                "session": self.session_directory.name,
+            }
+            encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+            with suppress(OSError):
+                queue_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with exclusive_file_lock(queue_path.with_suffix(".jsonl.lock")):
+                    fd = os.open(queue_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    with os.fdopen(fd, "ab") as fh:
+                        fh.write(encoded)
+                        fh.flush()
 
     async def handle_approved_candidate_closeout(
         self,
@@ -724,36 +750,23 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         stop_confirmation: Any,
         reason: str,
     ) -> None:
-        """Route approved `mature` closeout candidates to Coordinator sign-off or `TaskStop`."""
-        _ = is_base
-        cond = stop_confirmation.stop_condition if stop_confirmation else None
-        ev = stop_confirmation.reason if stop_confirmation else reason
-        is_closeout = stop_confirmation is not None
-        if is_closeout and self.is_resident_coordinator_enabled() and self.coordinator is not None:
-            cp = self.checkpoint
-            cp.pending_closeout_candidate_id, cp.pending_stop_condition = eid, cond
-            cp.pending_closeout_due = True
-            cp.pending_stop_evidence = ev
-            self.save_checkpoint()
-            clause = f"confirmed `{cond}`" if cond else "confirmed whole-task closeout"
-            self.emit_coordinator_event(
-                kind="closeout_request",
-                source="blind-checker",
-                candidate_id=eid,
-                coalesce_key="active_closeout",
-                summary=f"Blind Checker promoted `#{eid}` (`{item.name}`) to `mature` and {clause}: {ev}",
+        """Settle immediately into `TaskStop` when blind `Checker` issues `stop_confirmation`."""
+        _ = eid, item, is_base
+        if stop_confirmation is None:
+            return
+        cond = getattr(stop_confirmation, "stop_condition", None)
+        ev = getattr(stop_confirmation, "reason", None) or reason
+        await self.knowledge_live_sidecar.flush_tail_before_closeout()
+        rev = self.task.current_task
+        self.task.record_stop(
+            TaskStop(
+                cause="condition",
+                reason=cond or "Verified final candidate deliverable",
+                revision_number=rev.revision_number if rev is not None else 1,
+                evidence=ev,
             )
-        elif is_closeout:
-            await self.knowledge_live_sidecar.flush_tail_before_closeout()
-            rev = self.task.current_task
-            self.task.record_stop(
-                TaskStop(
-                    cause="condition",
-                    reason=cond or "Verified final candidate deliverable",
-                    revision_number=rev.revision_number if rev is not None else 1,
-                    evidence=ev,
-                )
-            )
+        )
+        self.save_checkpoint()
 
     def _iter_active_saved_member_specs(
         self,
@@ -1193,6 +1206,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "experimenter_pool_agents": self.experiments.snapshot_agent_names(),
                 "explorer_pool_agents": self.explorers.snapshot_agent_names(),
                 "explorer_active_steps": self.explorers.snapshot_active_steps(),
+                "unbound_slot_steps": self.explorers.snapshot_unbound_slot_steps(),
+                "slot_feedbacks": self.explorers.snapshot_slot_feedbacks(),
                 "experiment_return_steps": self.explorers.snapshot_experiment_return_steps(),
                 "pending_checks": self.explorers.snapshot_pending_checks(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
@@ -1222,43 +1237,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if snapshot is not None:
             await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
 
-    def clear_pending_closeout_request(self) -> bool:
-        """Clear persisted closeout flags when a task revision supersedes closeout."""
-        had_pending = (
-            self.checkpoint.pending_closeout_candidate_id is not None
-            or self.checkpoint.pending_stop_condition is not None
-            or self.checkpoint.pending_stop_evidence is not None
-        )
-        if not had_pending:
-            return False
-        self.checkpoint.pending_closeout_candidate_id = None
-        self.checkpoint.pending_stop_condition = None
-        self.checkpoint.pending_stop_evidence = None
-        self.save_checkpoint()
-        return True
-
-    def has_pending_closeout_request(self) -> bool:
-        """Return `True` when a promoted candidate is awaiting `VERIFY_CLOSEOUT` sign-off."""
-        return bool(
-            (self.checkpoint.pending_closeout_due or self.checkpoint.pending_closeout_candidate_id)
-            and self.task.recorded_stop is None
-        )
-
-    def pending_closeout_candidate_id(self) -> str | None:
-        """Return the exploration item ID currently awaiting `VERIFY_CLOSEOUT`, if any."""
-        return self.checkpoint.pending_closeout_candidate_id
-
-    def describe_pending_closeout_request(self) -> str:
-        """Describe a persisted closeout audit request after `forersi resume`."""
-        cid = self.checkpoint.pending_closeout_candidate_id
-        cond = (self.checkpoint.pending_stop_condition or "").strip()
-        ev = (self.checkpoint.pending_stop_evidence or "").strip()
-        if cond:
-            prefix = f"Candidate `#{cid}` stop condition `{cond}`: "
-        else:
-            prefix = f"Candidate `#{cid}` closeout verification: "
-        return prefix + (ev or "Verify deliverables on disk against `operator_intent.md`.")
-
     def enqueue_coordinator_followup_directions(
         self,
         directions: Sequence[str],
@@ -1279,82 +1257,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 self.checkpoint.requested_directions.append(direction)
         _ = source_summary
         self.explorers.wake_all()
-
-    async def apply_coordinator_closeout_verdict(
-        self,
-        *,
-        approved: bool,
-        summary: str,
-        followup_directions: Sequence[str] = (),
-    ) -> dict[str, object]:
-        """Execute `TaskStop` on `approved=True`, or resume slots on `False`."""
-        pending_cid = self.checkpoint.pending_closeout_candidate_id
-        verified_cid = (
-            getattr(self.coordinator, "active_closeout_candidate_id", None)
-            if self.coordinator is not None
-            else None
-        )
-        cid = verified_cid or pending_cid
-        stop_cond = self.checkpoint.pending_stop_condition
-        prior_evidence = (self.checkpoint.pending_stop_evidence or "").strip()
-
-        if approved:
-            await self.knowledge_live_sidecar.flush_tail_before_closeout()
-            if self.task.recorded_stop is None:
-                rev = self.task.current_task
-                matches_pending = (
-                    verified_cid is None or pending_cid is None or pending_cid == verified_cid
-                )
-                merged_evidence = (
-                    f"{prior_evidence}\nCoordinator closeout verification: {summary}".strip()
-                    if (matches_pending and prior_evidence)
-                    else summary
-                )
-                self.task.record_stop(
-                    TaskStop(
-                        cause="condition",
-                        reason=(
-                            (stop_cond if matches_pending else None)
-                            or "Coordinator verified final closeout"
-                        ),
-                        revision_number=rev.revision_number if rev is not None else 1,
-                        evidence=merged_evidence,
-                    )
-                )
-            self.checkpoint.pending_closeout_candidate_id = None
-            self.checkpoint.pending_closeout_due = False
-            self.checkpoint.pending_stop_condition = None
-            self.checkpoint.pending_stop_evidence = None
-            self._record_active_coordinator_event_ids()
-            self.save_checkpoint()
-            return {"approved": True, "candidate_id": cid, "summary": summary}
-
-        preserve_newer_pending = (
-            verified_cid is not None and pending_cid is not None and pending_cid != verified_cid
-        )
-        if not preserve_newer_pending:
-            self.checkpoint.pending_closeout_candidate_id = None
-            self.checkpoint.pending_closeout_due = False
-            self.checkpoint.pending_stop_condition = None
-            self.checkpoint.pending_stop_evidence = None
-        cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()] or [summary]
-        self.enqueue_coordinator_followup_directions(cleaned_dirs, source_summary=summary)
-        await asyncio.to_thread(
-            record_operator_intent,
-            self.session_directory,
-            source="Coordinator closeout follow-up",
-            note=(
-                f"Hold off on closing out `#{cid or '?'}`: items still open:\n{summary}\n"
-                + "\n".join(f"- {d}" for d in cleaned_dirs)
-            ),
-        )
-        await self.relay_operator_intent_update(
-            f"Hold off on closing out `#{cid or '?'}`: items still open:\n{summary}",
-            sender="coordinator",
-        )
-        self._record_active_coordinator_event_ids()
-        self.save_checkpoint()
-        return {"approved": False, "candidate_id": cid, "followup_directions": cleaned_dirs}
 
     def restore_saved_state(self) -> None:
         """Restore `checkpoint.json`, member counters, retired transcripts, and subflow drivers."""
@@ -1818,13 +1720,30 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         demote_mature_node_ids: Sequence[str],
         role_quotas: Mapping[str, int | Literal["unlimited"]],
         reason: str,
+        invalidate_node_labels: Mapping[str, Sequence[str]] | None = None,
     ) -> dict[str, object]:
-        """Apply verified measurement invalidation, `mature` demotion, or quota repair."""
+        """Apply verified whole-node or label-scoped invalidation, `mature` demotion, or quota repair."""
         invalidated, demoted = self._apply_watchdog_pool_mutations(
             invalidate_node_ids=invalidate_node_ids,
             demote_mature_node_ids=demote_mature_node_ids,
             reason=reason,
         )
+        partially_invalidated: dict[str, list[str]] = {}
+        for raw_id, raw_labels in (invalidate_node_labels or {}).items():
+            eid = raw_id.strip().lstrip("#")
+            clean_labels = [lbl.strip() for lbl in raw_labels if str(lbl).strip()]
+            if not eid or not clean_labels:
+                continue
+            with suppress(FileNotFoundError):
+                affected_conds = self.exploration_pool.invalidate_measurements(
+                    eid,
+                    f"Watchdog invalidated label(s) {', '.join(clean_labels)}: {reason}",
+                    conditions=clean_labels,
+                    retire=False,
+                    invalidated_by="watchdogs/watchdog",
+                )
+                if affected_conds:
+                    partially_invalidated[eid] = affected_conds
         affected_ids = {
             raw_id.strip().lstrip("#")
             for raw_id in (*invalidate_node_ids, *demote_mature_node_ids)
@@ -1878,7 +1797,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             required_role_names=self.required_team_role_names,
         )
         if updated_quotas:
-            self.explorers.unpark_faulted_slots()
+            self.explorers.reset_slot_fault_counters()
             self.ensure_worker_pool_capacity()
             if rev := self.task.current_task:
                 await self.checker_sidecar.ensure_ready_if_enabled(rev)
@@ -1888,13 +1807,26 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await self.experiments.rotate_over_quota_idle_agents()
             self.experiments.notify_queue()
         self.explorers.wake_all()
-        if invalidated or demoted or updated_quotas:
+        if invalidated or demoted or partially_invalidated or updated_quotas:
             self.save_checkpoint()
-        if demoted:
+        if demoted or partially_invalidated:
             self.notify_knowledge_curation_progress()
+            self.request_report_refresh()
+        all_mutated = [*invalidated, *demoted, *partially_invalidated]
+        descendants = (
+            [
+                f"#{d.exploration_id} ({d.status})"
+                for d in find_affected_descendants(self.exploration_pool.list(), all_mutated)
+                if d.exploration_id
+            ]
+            if all_mutated
+            else []
+        )
         return {
             "invalidated": invalidated,
+            "partially_invalidated": partially_invalidated,
             "demoted": demoted,
+            "affected_descendants": descendants,
             "updated_role_quotas": updated_quotas,
         }
 
@@ -1998,116 +1930,183 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         outcome: CheckerOutcome | None = None,
         analysis_summary: str = "",
         conclusion_markdown: str | None = None,
+        allow_drifted_retirement: bool = False,
     ) -> None:
-        """Validate workspace integrity and fingerprint alignment for `mature` and `reference` settlements."""
+        """Validate workspace integrity, anti-TOCTOU fingerprints, and fast-screen/holdout promotion gates.
+
+        When `outcome is None` (called as a pre-check by `submit_for_check`), enforces real
+        workspace existence and drift checks immediately so drifted checkouts never waste a blind
+        Checker turn, while never deadlocking the sole `retire` exit when no Experimenter is
+        available to re-run or `allow_drifted_retirement=True` is passed. When `outcome` is
+        `'mature'` or `'reference'`, enforces hard promotion and measurement-alignment invariants.
+        """
         _ = analysis_summary, conclusion_markdown
-        if outcome not in ("mature", "reference"):
+        if outcome in ("retire", "revise"):
             return
-        if item.drifted_during_measurement() or (
-            item.verified_workspace_fingerprint
-            and item.submitted_workspace_fingerprint
-            and item.verified_workspace_fingerprint != item.submitted_workspace_fingerprint
-        ):
+
+        can_reevaluate = self.has_team_experimenter() and self.authorized_experimenter_slots() > 0
+        bypass_precheck_drift = outcome is None and (allow_drifted_retirement or not can_reevaluate)
+        retire_hint = (
+            " Or pass `for_retirement=True` to `submit_for_check` if abandoning this branch for "
+            "blind Checker `retire`."
+            if outcome is None
+            else ""
+        )
+
+        action_label = (
+            "submit"
+            if outcome is None
+            else ("promote" if outcome == "mature" else f"settle as `{outcome}`")
+        )
+        if not bypass_precheck_drift and item.drifted_during_measurement():
             raise WorkflowValidationError(
-                f"Cannot settle `#{item.exploration_id}` as `{outcome}` because its workspace "
-                "fingerprint drifted from the measured checkout "
-                f"(`submitted={item.submitted_workspace_fingerprint}`, "
+                f"Cannot {action_label} `#{item.exploration_id}` because its workspace "
+                "fingerprint drifted from the evaluated checkout "
+                f"(`eval_start={item.eval_start_fingerprint}`, "
+                f"`submitted={item.submitted_workspace_fingerprint}`, "
                 f"`verified={item.verified_workspace_fingerprint}`). Re-evaluate the current "
-                "checkout first."
+                f"checkout via `submit_experiment` first.{retire_hint}"
             )
-        if outcome == "mature":
-            if item.drifted_during_measurement() or (
-                item.verified_workspace_fingerprint
-                and item.submitted_workspace_fingerprint
-                and item.verified_workspace_fingerprint != item.submitted_workspace_fingerprint
-            ):
-                raise WorkflowValidationError(
-                    f"Cannot promote `#{item.exploration_id}` to `mature` because its workspace "
-                    "fingerprint drifted from the measured checkout "
-                    f"(`submitted={item.submitted_workspace_fingerprint}`, "
-                    f"`verified={item.verified_workspace_fingerprint}`). Re-evaluate the current "
-                    "checkout first."
-                )
-            has_results = bool(item.experiment_results)
-            has_measurements = bool(item.measurements)
-            if self.has_team_experimenter() and not (
-                has_results or has_measurements or item.experiment_result == "succeeded"
-            ):
-                raise WorkflowValidationError(
-                    f"Cannot promote `#{item.exploration_id}` to `mature` without settled "
-                    "measurements or objective experiment results from `Experimenter`."
-                )
-            if has_measurements and not any(
-                m.status == "valid" and m.value is not None for m in item.measurements
-            ):
-                raise WorkflowValidationError(
-                    f"Cannot promote `#{item.exploration_id}` to `mature` when recorded "
-                    "measurements contain only diagnostic/`reference`, failed, or empty values; "
-                    "settle as `reference` or send back with `revise` for a full canonical evaluation."
-                )
-            if has_results:
-                if all(
-                    rec.kind != "canonical" or any(v is False for v in rec.checks.values())
-                    for rec in item.experiment_results
-                ):
-                    raise WorkflowValidationError(
-                        f"Cannot promote `#{item.exploration_id}` to `mature` without a passing "
-                        "`kind='canonical'` experiment result (diagnostic, early-stopped, or "
-                        "failing runs settle as `reference` or `revise`)."
-                    )
-                canonical_labels = {
-                    rec.label for rec in item.experiment_results if rec.kind == "canonical"
-                }
-                latest_by_canonical_label: dict[str, Any] = {}
-                for rec in item.experiment_results:
-                    if rec.label in canonical_labels and rec.kind != "diagnostic":
-                        latest_by_canonical_label[rec.label] = rec
-                failed_canonical = [
-                    label
-                    for label, rec in latest_by_canonical_label.items()
-                    if rec.kind != "canonical" or any(v is False for v in rec.checks.values())
-                ]
-                if failed_canonical:
-                    labels_text = ", ".join(f"`{lbl}`" for lbl in failed_canonical)
-                    raise WorkflowValidationError(
-                        f"Cannot promote `#{item.exploration_id}` to `mature` because the latest "
-                        f"canonical experiment result for {labels_text} was `early_stopped` or "
-                        "had failing checks."
-                    )
-            if (
-                self.has_team_experimenter()
-                and item.code_workspace_path
-                and item.verified_workspace_fingerprint is None
-            ):
-                raise WorkflowValidationError(
-                    f"Cannot promote `#{item.exploration_id}` to `mature` without settled measurements "
-                    "or objective experiment results matching its verified workspace fingerprint."
-                )
+
+        live_fp: str | None = None
         if item.code_workspace_path:
             ws_dir = Path(item.code_workspace_path).expanduser()
             if not ws_dir.is_dir():
-                raise WorkflowValidationError(
-                    f"Cannot settle `#{item.exploration_id}` as `{outcome}` because its checkout "
-                    f"`{item.code_workspace_path}` is missing on disk."
+                if not bypass_precheck_drift:
+                    raise WorkflowValidationError(
+                        f"Cannot {action_label} `#{item.exploration_id}` because its checkout "
+                        f"`{item.code_workspace_path}` is missing on disk.{retire_hint}"
+                    )
+            else:
+                has_eval_evidence = bool(
+                    item.verified_workspace_fingerprint
+                    or item.eval_start_fingerprint
+                    or item.submitted_workspace_fingerprint
+                    or item.measurements
+                    or item.experiment_results
                 )
-            check_verified = bool(item.verified_workspace_fingerprint)
-            check_submitted = bool(item.submitted_workspace_fingerprint)
-            if check_verified or check_submitted:
-                live_fp = compute_workspace_fingerprint(ws_dir.resolve())
-                if check_verified and live_fp != item.verified_workspace_fingerprint:
-                    raise WorkflowValidationError(
-                        f"Cannot settle `#{item.exploration_id}` as `{outcome}` because live "
-                        f"checkout `{ws_dir}` (`{live_fp}`) was modified after measurement "
-                        f"(`verified={item.verified_workspace_fingerprint}`). Re-evaluate or "
-                        "revert unmeasured edits first."
-                    )
-                if check_submitted and live_fp != item.submitted_workspace_fingerprint:
-                    raise WorkflowValidationError(
-                        f"Cannot settle `#{item.exploration_id}` as `{outcome}` because live "
-                        f"checkout `{ws_dir}` (`{live_fp}`) was modified after submission "
-                        f"(`submitted={item.submitted_workspace_fingerprint}`). Re-submit and "
-                        "verify the current checkout first."
-                    )
+                if has_eval_evidence and not bypass_precheck_drift:
+                    live_fp = compute_workspace_fingerprint(ws_dir.resolve())
+                    if (
+                        item.verified_workspace_fingerprint
+                        and live_fp != item.verified_workspace_fingerprint
+                    ):
+                        raise WorkflowValidationError(
+                            f"Cannot {action_label} `#{item.exploration_id}` because live "
+                            f"checkout `{ws_dir}` (`{live_fp}`) was modified after measurement "
+                            f"(`verified={item.verified_workspace_fingerprint}`). Re-evaluate or "
+                            f"revert unmeasured edits first.{retire_hint}"
+                        )
+                    if (
+                        item.eval_start_fingerprint
+                        and (item.measurements or item.experiment_results)
+                        and live_fp != item.eval_start_fingerprint
+                    ):
+                        raise WorkflowValidationError(
+                            f"Cannot {action_label} `#{item.exploration_id}` because live "
+                            f"checkout `{ws_dir}` (`{live_fp}`) differs from the evaluated snapshot "
+                            f"(`eval_start={item.eval_start_fingerprint}`). Re-evaluate or revert "
+                            f"unmeasured edits first.{retire_hint}"
+                        )
+                    if (
+                        item.submitted_workspace_fingerprint
+                        and (outcome is not None or item.measurements or item.experiment_results)
+                        and live_fp != item.submitted_workspace_fingerprint
+                    ):
+                        raise WorkflowValidationError(
+                            f"Cannot {action_label} `#{item.exploration_id}` because live "
+                            f"checkout `{ws_dir}` (`{live_fp}`) was modified after submission "
+                            f"(`submitted={item.submitted_workspace_fingerprint}`). Re-evaluate or "
+                            f"revert unmeasured edits first.{retire_hint}"
+                        )
+
+        if outcome is None:
+            return
+
+        if outcome == "reference":
+            has_valid_measurement = any(
+                m.status == "valid" and m.value is not None for m in item.measurements
+            )
+            if (
+                has_valid_measurement
+                and item.code_workspace_path
+                and (
+                    item.verified_workspace_fingerprint is None
+                    or (live_fp is not None and live_fp != item.verified_workspace_fingerprint)
+                )
+            ):
+                raise WorkflowValidationError(
+                    f"Cannot settle `#{item.exploration_id}` as `reference` while retaining "
+                    "`valid` measurements without a matching verified workspace fingerprint "
+                    f"(`live={live_fp}`, `verified={item.verified_workspace_fingerprint}`)."
+                )
+            return
+
+        # `outcome == "mature"` hard gates:
+        has_results = bool(item.experiment_results)
+        has_measurements = bool(item.measurements)
+        if self.has_team_experimenter() and not (
+            has_results or has_measurements or item.experiment_result == "succeeded"
+        ):
+            raise WorkflowValidationError(
+                f"Cannot promote `#{item.exploration_id}` to `mature` without settled "
+                "measurements or objective experiment results from `Experimenter`."
+            )
+        if (
+            not has_results
+            and has_measurements
+            and not any(m.status == "valid" and m.value is not None for m in item.measurements)
+        ):
+            raise WorkflowValidationError(
+                f"Cannot promote `#{item.exploration_id}` to `mature` when recorded "
+                "measurements contain only diagnostic/`reference`, failed, or empty values; "
+                "settle as `reference` or send back with `revise` for a full canonical evaluation."
+            )
+        if has_results:
+            latest_non_diagnostic_by_label: dict[str, ExperimentResultRecord] = {}
+            for rec in item.experiment_results:
+                if rec.kind != "diagnostic":
+                    latest_non_diagnostic_by_label[rec.label] = rec
+            has_passing_canonical = any(
+                rec.kind == "canonical"
+                and not rec.workspace_drifted
+                and not any(v is False for v in rec.checks.values())
+                for rec in latest_non_diagnostic_by_label.values()
+            )
+            if not has_passing_canonical:
+                raise WorkflowValidationError(
+                    f"Cannot promote `#{item.exploration_id}` to `mature` without at least one "
+                    "passing `kind='canonical'` experiment result (diagnostic, fast-screen, "
+                    "early-stopped, or failing runs settle as `reference` or `revise`)."
+                )
+            failed_non_diagnostic = [
+                label
+                for label, rec in latest_non_diagnostic_by_label.items()
+                if rec.kind != "canonical"
+                or rec.workspace_drifted
+                or any(v is False for v in rec.checks.values())
+            ]
+            if failed_non_diagnostic:
+                labels_text = ", ".join(f"`{lbl}`" for lbl in failed_non_diagnostic)
+                raise WorkflowValidationError(
+                    f"Cannot promote `#{item.exploration_id}` to `mature` because the latest "
+                    f"non-diagnostic experiment result for {labels_text} was `early_stopped`, "
+                    "drifted, or had failing checks."
+                )
+        elif self.has_team_experimenter() and item.experiment_result != "succeeded":
+            raise WorkflowValidationError(
+                f"Cannot promote `#{item.exploration_id}` to `mature` without a passing "
+                "`kind='canonical'` experiment result."
+            )
+        if (
+            self.has_team_experimenter()
+            and item.code_workspace_path
+            and item.verified_workspace_fingerprint is None
+        ):
+            raise WorkflowValidationError(
+                f"Cannot promote `#{item.exploration_id}` to `mature` without settled measurements "
+                "or objective experiment results matching its verified workspace fingerprint."
+            )
 
     def effective_sidebar_wait_target(
         self,

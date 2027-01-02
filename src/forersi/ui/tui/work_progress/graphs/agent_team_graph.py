@@ -74,7 +74,6 @@ _RUNNING_STEPS = {
     "parse_task": "Parsing task…",
     "handle_team_inbox": "Handling escalation…",
     "arbitrate_escalation": "Handling escalation…",
-    "verify_closeout": "Verifying closeout…",
     "resume_guidance": "Confirming resume plan…",
     "prepare_baseline": "Preparing #0 baseline…",
     "bootstrap_baseline": "Preparing #0 baseline…",
@@ -1079,7 +1078,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             eff == "waiting"
             or aw_exp
             or (m.slot_stage == "blind_check" and iid is not None)
-            or m.slot_stage == "await_closeout"
             or (
                 (
                     m.workgroup == "supervisors"
@@ -1397,12 +1395,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
 
         if eff_state not in PAUSED_PANE_STATES:
             st = member.slot_stage
-            if st == "await_closeout":
-                return (
-                    tr("Waiting on {item} closeout").format(item=it_tag)
-                    if it_tag
-                    else tr("Awaiting closeout")
-                )
             if st == "await_experiment" and it_tag:
                 if member.item_id in queued_ids:
                     return tr("{item} queued for experiment").format(item=it_tag)

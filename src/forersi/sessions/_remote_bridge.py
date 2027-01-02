@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Thin single-owner SSH remote bridge streaming session deltas and executing acked controls."""
+"""Thin pure-stdlib SSH remote bridge streaming managed session deltas and explicit `req_id` controls."""
 
 from __future__ import annotations
 
 import base64
+import binascii
 import ctypes
 import errno
 import hashlib
@@ -26,7 +27,7 @@ import threading
 import time
 import uuid
 import zlib
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,17 +35,18 @@ from typing import Any
 
 from forersi.config import WorkflowConfig, user_state_dir
 from forersi.sessions.location import (
+    SESSION_LOCK_TIMEOUT_SECONDS,
     discover_managed_inner_session_dirs,
     is_inside,
     is_relocated_session_directory,
     live_foreign_host_heartbeat,
     read_only_sqlite_uri,
     resolve_session_path,
+    win_long_path,
 )
 from forersi.utils.host_resources import sample_host_resources
 from forersi.utils.paths import (
     exclusive_file_lock,
-    is_foreign_os_path,
     read_json_object,
     safe_expanduser,
     write_private_bytes,
@@ -54,23 +56,27 @@ __all__ = [
     "HEARTBEAT_INTERVAL_SECONDS",
     "INNER_MIRROR_PREFIX",
     "PROTOCOL_VERSION",
+    "REMOTE_CONTROLS_FILENAME",
+    "REMOTE_CONTROLS_LOCK_FILENAME",
     "REMOTE_HOST_RESOURCES_RELATIVE_PATH",
     "REMOTE_OPERATOR_PAUSE_RELATIVE_PATH",
     "REMOTE_PROTOCOL_PREFIX",
     "bridge_bundle_filename",
     "bridge_package_version",
     "cli_main",
-    "extract_operator_intent_appended_bytes",
-    "extract_operator_intent_update",
-    "merge_operator_intent_bytes",
+    "consume_remote_control",
+    "enqueue_remote_control",
+    "read_remote_controls",
     "resolve_workflow_record_python",
     "run_remote_bridge",
     "sample_host_resources",
 ]
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 REMOTE_PROTOCOL_PREFIX = "FORERSI_SYNC:"
 INNER_MIRROR_PREFIX = "@inner/"
+REMOTE_CONTROLS_FILENAME = ".remote-controls.jsonl"
+REMOTE_CONTROLS_LOCK_FILENAME = ".remote-controls.jsonl.lock"
 REMOTE_HOST_RESOURCES_RELATIVE_PATH = "runtime/remote_host_resources.json"
 REMOTE_OPERATOR_PAUSE_RELATIVE_PATH = ".operator-pause.json"
 HOST_RESOURCES_POLL_INTERVAL_SECONDS = 5.0
@@ -82,26 +88,12 @@ MAX_SYNCED_FILE_BYTES = 2_097_152
 MAX_DELTA_FRAME_ENCODED_BYTES = 1_048_576
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 MAIN_LOOP_STALL_THRESHOLD_SECONDS = 30.0
-CODEX_MISSING_ROLLOUT_RECHECK_SECONDS = 5.0
-EXTERNAL_HARNESS_SCAN_INTERVAL_SECONDS = 3.0
+_MAX_ACKED_REQ_IDS = 512
 
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 _CACHED_FORERSI_PYTHON: str | None = None
 _ACCOUNT_SNAPSHOT_LOCK = threading.Lock()
 _EMIT_FRAME_LOCK = threading.Lock()
-_CODEX_INDEX_CACHE: (
-    tuple[
-        Path,
-        tuple[int, ...] | None,
-        tuple[
-            dict[tuple[str, str], Path],
-            dict[str, set[str]],
-            dict[tuple[str, str], list[str]],
-            dict[tuple[str, str], list[str]],
-        ],
-    ]
-    | None
-) = None
 
 _STATE_CODES: dict[str, int] = {
     "running": 1,
@@ -142,7 +134,10 @@ _EXCLUDED_FILES = frozenset(
         ".client-ssh-error",
         ".host-location.json",
         ".operator-pause.json",
+        REMOTE_CONTROLS_FILENAME,
+        REMOTE_CONTROLS_LOCK_FILENAME,
         ".ssh-acked-cmd-ids.json",
+        ".ssh-acked-req-ids.json",
         ".viewer.lock",
         ".workflow-switch",
         "account_profiles.json",
@@ -165,9 +160,6 @@ _EXCLUDED_SUFFIXES = (
     ".sqlite3-journal",
     ".tmp",
 )
-_INTENT_BLOCK_RE = re.compile(r"(?m)(?=^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\])")
-_INTENT_HEADING_RE = re.compile(r"^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\]\s+(.+?)\s*$")
-_INTENT_SUBHEADING_RE = re.compile(r"(?m)^###\s+")
 
 _WIN_K32: Any = None
 if os.name == "nt":
@@ -191,6 +183,128 @@ if os.name == "nt":
     _WIN_K32.GetProcessTimes.restype = wintypes.BOOL
     _WIN_K32.CloseHandle.argtypes = (wintypes.HANDLE,)
     _WIN_K32.CloseHandle.restype = wintypes.BOOL
+
+
+# ------------------------------------------------------------------
+# Explicit `.remote-controls.jsonl` structured control queue helpers
+# ------------------------------------------------------------------
+
+
+def _remote_controls_paths(session_directory: Path) -> tuple[Path, Path]:
+    runtime_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME
+    return (
+        win_long_path(runtime_dir / REMOTE_CONTROLS_FILENAME),
+        win_long_path(runtime_dir / REMOTE_CONTROLS_LOCK_FILENAME),
+    )
+
+
+def enqueue_remote_control(
+    session_directory: Path,
+    *,
+    kind: str,
+    payload: Mapping[str, object] | None = None,
+    req_id: str | None = None,
+) -> str:
+    """Append one explicit structured control record to `<session>/runtime/.remote-controls.jsonl`."""
+    clean_kind = kind.strip()
+    if not clean_kind:
+        raise ValueError("Remote control kind must not be empty.")
+    resolved_req_id = (req_id or "").strip() or uuid.uuid4().hex
+    record = {
+        "req_id": resolved_req_id,
+        "kind": clean_kind,
+        "payload": dict(payload) if payload is not None else {},
+    }
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    outbox, lock_path = _remote_controls_paths(session_directory)
+    with exclusive_file_lock(lock_path, timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS):
+        outbox.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with outbox.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+    return resolved_req_id
+
+
+def read_remote_controls(session_directory: Path) -> list[dict[str, object]]:
+    """Read pending structured control records from `<session>/runtime/.remote-controls.jsonl`."""
+    outbox, lock_path = _remote_controls_paths(session_directory)
+    if not outbox.is_file():
+        return []
+    entries: list[dict[str, object]] = []
+    with (
+        suppress(OSError, TimeoutError),
+        exclusive_file_lock(lock_path, timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS),
+    ):
+        if not outbox.is_file():
+            return []
+        for raw_line in outbox.read_text(encoding="utf-8", errors="replace").splitlines():
+            cleaned = raw_line.strip()
+            if not cleaned:
+                continue
+            with suppress(json.JSONDecodeError):
+                parsed = json.loads(cleaned)
+                if (
+                    isinstance(parsed, dict)
+                    and isinstance(parsed.get("req_id"), str)
+                    and parsed["req_id"].strip()
+                    and isinstance(parsed.get("kind"), str)
+                    and parsed["kind"].strip()
+                ):
+                    raw_payload = parsed.get("payload")
+                    entries.append(
+                        {
+                            "req_id": parsed["req_id"].strip(),
+                            "kind": parsed["kind"].strip(),
+                            "payload": dict(raw_payload)
+                            if isinstance(raw_payload, Mapping)
+                            else {},
+                        }
+                    )
+    return entries
+
+
+def consume_remote_control(session_directory: Path, req_id: str) -> bool:
+    """Remove the acknowledged `req_id` entry from `<session>/runtime/.remote-controls.jsonl`."""
+    target_id = req_id.strip()
+    if not target_id:
+        return False
+    outbox, lock_path = _remote_controls_paths(session_directory)
+    if not outbox.is_file():
+        return False
+    removed = False
+    with (
+        suppress(OSError, TimeoutError),
+        exclusive_file_lock(lock_path, timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS),
+    ):
+        if not outbox.is_file():
+            return False
+        remaining: list[str] = []
+        for raw_line in outbox.read_text(encoding="utf-8", errors="replace").splitlines():
+            cleaned = raw_line.strip()
+            if not cleaned:
+                continue
+            matched = False
+            with suppress(json.JSONDecodeError):
+                parsed = json.loads(cleaned)
+                if (
+                    isinstance(parsed, dict)
+                    and str(parsed.get("req_id") or "").strip() == target_id
+                ):
+                    matched = True
+            if matched and not removed:
+                removed = True
+                continue
+            remaining.append(cleaned)
+        if removed:
+            if remaining:
+                write_private_bytes(outbox, ("\n".join(remaining) + "\n").encode("utf-8"))
+            else:
+                outbox.unlink(missing_ok=True)
+    return removed
+
+
+# ------------------------------------------------------------------
+# Bridge versioning, CLI entry point, and main streaming loop
+# ------------------------------------------------------------------
 
 
 def bridge_package_version() -> str:
@@ -324,7 +438,8 @@ def run_remote_bridge(encoded_argument: str | None = None) -> None:
                 with suppress(json.JSONDecodeError):
                     msg = json.loads(decoded)
                     if isinstance(msg, dict):
-                        if str(msg.get("cmd") or "") == "quit":
+                        kind_str = str(msg.get("kind") or msg.get("cmd") or "")
+                        if kind_str == "quit":
                             break
                         cmd_queue.put(msg)
         stop_event.set()
@@ -332,36 +447,39 @@ def run_remote_bridge(encoded_argument: str | None = None) -> None:
         wake_delta.set()
 
     def _control_worker() -> None:
-        acked_cmd_ids_cache: set[str] = set()
+        acked_req_ids_cache: set[str] = set()
         while (msg := cmd_queue.get()) is not None:
-            cmd_name = str(msg.get("cmd") or "")
-            raw_cmd_id = msg.get("cmd_id")
-            cmd_id = (
-                raw_cmd_id.strip() if isinstance(raw_cmd_id, str) and raw_cmd_id.strip() else ""
+            kind = str(msg.get("kind") or msg.get("cmd") or "").strip()
+            raw_req_id = msg.get("req_id") or msg.get("cmd_id")
+            req_id = (
+                raw_req_id.strip() if isinstance(raw_req_id, str) and raw_req_id.strip() else ""
             )
             scope = str(msg.get("subworkflow") or "")
+            raw_payload = msg.get("payload")
+            payload: Mapping[str, object] = raw_payload if isinstance(raw_payload, Mapping) else msg
             cmd_err: str | None = None
             deduplicated = False
             try:
-                if cmd_id and _is_acked_cmd_id(session_dir, cmd_id, acked_cmd_ids_cache):
+                if req_id and _is_acked_req_id(session_dir, req_id, acked_req_ids_cache):
                     deduplicated = True
                 else:
-                    if cmd_name == "resume_request" and scope in failed_revision_scopes:
+                    if kind == "resume_request" and scope in failed_revision_scopes:
                         raise RuntimeError(
                             "Halted resume_request because preceding push_task_revision failed."
                         )
-                    _handle_control_command(msg, session_dir, session_name)
-                    if cmd_name == "push_task_revision":
+                    _handle_control_command(kind, payload, scope, session_dir, session_name)
+                    if kind == "push_task_revision":
                         failed_revision_scopes.discard(scope)
-                    if cmd_id:
-                        _record_acked_cmd_id(session_dir, cmd_id, acked_cmd_ids_cache)
+                    if req_id:
+                        _record_acked_req_id(session_dir, req_id, acked_req_ids_cache)
             except Exception as error:
-                cmd_err = str(error) or f"Remote {cmd_name} failed."
-                if cmd_name == "push_task_revision":
+                cmd_err = str(error) or f"Remote {kind} failed."
+                if kind == "push_task_revision":
                     failed_revision_scopes.add(scope)
-            ack: dict[str, object] = {"type": "ack", "cmd": cmd_name}
-            if cmd_id:
-                ack["cmd_id"] = cmd_id
+            ack: dict[str, object] = {"type": "ack", "kind": kind, "cmd": kind}
+            if req_id:
+                ack["req_id"] = req_id
+                ack["cmd_id"] = req_id
             if deduplicated:
                 ack["deduplicated"] = True
             if cmd_err is not None:
@@ -380,10 +498,8 @@ def run_remote_bridge(encoded_argument: str | None = None) -> None:
 
     known_sigs: dict[str, tuple[int, ...]] = {}
     streamed_offsets: dict[str, tuple[int, int, int, int, int]] = {}
-    codex_cache: dict[str, tuple[Path | None, float]] = {}
     sqlite_state: dict[str, tuple[tuple[int, ...], float]] = {}
     sqlite_conns: dict[str, tuple[tuple[int, int], sqlite3.Connection]] = {}
-    external_scan_cache: dict[str, Any] = {}
     last_workflow_states: dict[str, str] = {}
 
     _refresh_account_pools_snapshot(session_dir, background=False)
@@ -395,12 +511,10 @@ def run_remote_bridge(encoded_argument: str | None = None) -> None:
             session_dir,
             known_sigs,
             streamed_offsets,
-            codex_cache,
             host_res_bytes,
             sqlite_state=sqlite_state,
             sqlite_conns=sqlite_conns,
             last_workflow_states=last_workflow_states,
-            external_scan_cache=external_scan_cache,
             initial=True,
         )
         _emit_delta_frames(u0, a0, r0, initial=True)
@@ -423,12 +537,10 @@ def run_remote_bridge(encoded_argument: str | None = None) -> None:
                 session_dir,
                 known_sigs,
                 streamed_offsets,
-                codex_cache,
                 host_res_bytes,
                 sqlite_state=sqlite_state,
                 sqlite_conns=sqlite_conns,
                 last_workflow_states=last_workflow_states,
-                external_scan_cache=external_scan_cache,
                 initial=False,
             )
             if updates or appends or removed:
@@ -480,6 +592,15 @@ def resolve_workflow_record_python(record: Mapping[str, object], *, session_dire
 # ------------------------------------------------------------------
 # Control handlers (serialized in `_control_worker`)
 # ------------------------------------------------------------------
+
+
+def _decode_base64_field(raw: object, *, field_name: str) -> bytes:
+    if not isinstance(raw, str):
+        raise ValueError(f"Expected base64 string for {field_name}.")
+    try:
+        return base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise ValueError(f"Invalid base64 payload for {field_name}.") from error
 
 
 def _run_subprocess(argv: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
@@ -589,6 +710,47 @@ def _refresh_account_pools_snapshot(session_directory: Path, *, background: bool
             _run_once()
 
 
+_MAX_UNIX_SOCKET_PATH_BYTES = 96
+_SHORT_CLIENT_SOCKET_FILENAME_LEN = 28
+
+
+def _normalize_unix_path_bytes(path: Path) -> bytes:
+    """Lexically normalize POSIX path bytes matching `utils/terminal.py` and Rust `session.rs`."""
+    raw = os.fsencode(path)
+    is_abs = raw.startswith(b"/")
+    segments = [segment for segment in raw.split(b"/") if segment and segment != b"."]
+    if not segments:
+        if is_abs:
+            return b"/"
+        return b"." if raw else b""
+    joined = b"/".join(segments)
+    return b"/" + joined if is_abs else joined
+
+
+def _posix_terminal_socket_path(session_name: str) -> Path:
+    """Compute the POSIX `herdr.sock` path using pure stdlib (zero `psutil` / `utils.terminal`)."""
+    natural_dir = user_state_dir() / "sessions" / session_name
+    tag = hashlib.sha256(_normalize_unix_path_bytes(natural_dir)).hexdigest()[:16]
+    filename = f"{tag}.sock"
+    euid = os.geteuid() if hasattr(os, "geteuid") else 0
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    root = Path(f"/tmp/frsi-{euid}")
+    if xdg_runtime.startswith("/"):
+        base = Path(os.fsdecode(_normalize_unix_path_bytes(Path(xdg_runtime))))
+        st: os.stat_result | None = None
+        with suppress(OSError):
+            st = base.stat()
+        if st is not None and base.is_dir() and st.st_uid == euid:
+            candidate_root = base / "frsi"
+            sample_len = max(len(filename), _SHORT_CLIENT_SOCKET_FILENAME_LEN)
+            if (
+                len(_normalize_unix_path_bytes(candidate_root)) + 1 + sample_len
+                <= _MAX_UNIX_SOCKET_PATH_BYTES
+            ):
+                root = candidate_root
+    return root / filename
+
+
 def _send_remote_forersi_command(
     session_name: str,
     command: str,
@@ -613,9 +775,7 @@ def _send_remote_forersi_command(
     if os.name != "nt":
         import socket
 
-        from forersi.utils.terminal import terminal_socket_path
-
-        sock_path = terminal_socket_path(session_name)
+        sock_path = _posix_terminal_socket_path(session_name)
         if sock_path.exists():
             with suppress(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(5.0)
@@ -625,7 +785,7 @@ def _send_remote_forersi_command(
                 if reply:
                     parsed = json.loads(reply.split(b"\n", 1)[0].decode("utf-8", errors="replace"))
                     return isinstance(parsed, dict) and "error" not in parsed
-    with suppress(OSError, subprocess.SubprocessError, FileNotFoundError):
+    with suppress(ImportError, OSError, subprocess.SubprocessError, FileNotFoundError):
         from forersi.utils.terminal import terminal_command
 
         proc = subprocess.run(
@@ -646,17 +806,20 @@ def _send_remote_forersi_command(
 
 
 def _handle_control_command(
-    msg: Mapping[str, object], session_dir: Path, session_name: str
+    kind: str,
+    payload: Mapping[str, object],
+    scope: str,
+    session_dir: Path,
+    session_name: str,
 ) -> None:
-    kind = str(msg.get("cmd") or "")
-    target_dir = _resolve_target_workflow_dir(session_dir, msg.get("subworkflow"))
+    target_dir = _resolve_target_workflow_dir(session_dir, scope)
     if target_dir is None:
         return
     target_name = session_name if target_dir == session_dir else target_dir.name
     rec_file = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
 
     if kind == "stop_request":
-        stop_mode = "finish" if msg.get("mode") == "finish" else "pause"
+        stop_mode = "finish" if payload.get("mode") == "finish" else "pause"
         raw_rec = read_json_object(rec_file) or {}
         _, eff_state = _reconcile_record(raw_rec, session_directory=target_dir)
         if stop_mode == "finish" and eff_state != "running":
@@ -687,18 +850,17 @@ def _handle_control_command(
                     cmd_name="stop_request",
                     start_new_session=True,
                 )
-        else:
-            if not _send_remote_forersi_command(target_name, stop_mode, session_dir=target_dir):
-                _spawn_checked_background(
-                    _build_cli_cmd(
-                        "stop",
-                        session_name=target_name,
-                        session_directory=target_dir,
-                        record=raw_rec,
-                    ),
-                    cmd_name="stop_request",
-                    start_new_session=True,
-                )
+        elif not _send_remote_forersi_command(target_name, stop_mode, session_dir=target_dir):
+            _spawn_checked_background(
+                _build_cli_cmd(
+                    "stop",
+                    session_name=target_name,
+                    session_directory=target_dir,
+                    record=raw_rec,
+                ),
+                cmd_name="stop_request",
+                start_new_session=True,
+            )
     elif kind == "resume_request":
         raw_rec = read_json_object(rec_file) or {}
         _, eff_state = _reconcile_record(raw_rec, session_directory=target_dir)
@@ -717,7 +879,7 @@ def _handle_control_command(
                 start_new_session=True,
             )
     elif kind == "rotate_coordinator":
-        raw_agent = msg.get("agent")
+        raw_agent = payload.get("agent")
         agent = (
             raw_agent.strip() if isinstance(raw_agent, str) and raw_agent.strip() else "coordinator"
         )
@@ -725,7 +887,7 @@ def _handle_control_command(
             target_name, "rotate_coordinator", target=agent, session_dir=target_dir
         )
     elif kind == "push_task_revision":
-        fname = str(msg.get("filename") or "")
+        fname = str(payload.get("filename") or "")
         stem = fname.removeprefix("revision_").removesuffix(".json")
         if not (
             fname.startswith("revision_")
@@ -736,7 +898,7 @@ def _handle_control_command(
             and int(stem) >= 1
         ):
             raise ValueError(f"Invalid task revision filename: {fname!r}")
-        incoming = base64.b64decode(str(msg.get("content_b64") or ""))
+        incoming = _decode_base64_field(payload.get("content_b64"), field_name="content_b64")
         task_dir = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
         dest = task_dir / fname
         if dest.exists():
@@ -761,10 +923,13 @@ def _handle_control_command(
     elif kind == "clear_task_stop":
         stop_file = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "stop.json"
         if stop_file.parent.is_dir():
-            exp_cause, exp_rev = msg.get("cause"), msg.get("revision_number")
+            exp_cause, exp_rev = payload.get("cause"), payload.get("revision_number")
             has_cause = isinstance(exp_cause, str) and bool(exp_cause)
             has_rev = isinstance(exp_rev, int) and not isinstance(exp_rev, bool)
-            with exclusive_file_lock(stop_file.with_name(".stop.json.lock")):
+            with exclusive_file_lock(
+                stop_file.with_name(".stop.json.lock"),
+                timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS,
+            ):
                 should_clear = True
                 if (has_cause or has_rev) and stop_file.is_file():
                     cur = read_json_object(stop_file) or {}
@@ -775,34 +940,36 @@ def _handle_control_command(
                 if should_clear:
                     with suppress(OSError):
                         stop_file.unlink(missing_ok=True)
-    elif kind == "update_workflow_preferences" and rec_file.is_file():
-        _apply_workflow_preferences(target_dir, rec_file, msg)
+    elif kind == "update_workflow_preferences":
+        if rec_file.is_file():
+            _apply_workflow_preferences(target_dir, rec_file, payload)
     elif kind == "set_operator_pause":
         op_path = _operator_pause_state_path(target_dir)
-        if isinstance(raw_b64 := msg.get("content_b64"), str) and raw_b64:
-            write_private_bytes(op_path, base64.b64decode(raw_b64))
+        if isinstance(raw_b64 := payload.get("content_b64"), str) and raw_b64:
+            write_private_bytes(op_path, _decode_base64_field(raw_b64, field_name="content_b64"))
         else:
             with suppress(OSError):
                 op_path.unlink(missing_ok=True)
     elif kind == "set_operator_intent":
-        if isinstance(raw_b64 := msg.get("content_b64"), str) and raw_b64:
-            raw_base_sha = msg.get("base_sha256")
-            base_sha = raw_base_sha if isinstance(raw_base_sha, str) else None
-            raw_appended_b64 = msg.get("appended_b64")
-            appended_bytes = (
-                base64.b64decode(raw_appended_b64)
-                if isinstance(raw_appended_b64, str) and raw_appended_b64
-                else None
-            )
+        source = str(payload.get("source") or "").strip() or "Operator intent update (TUI)"
+        summary = str(payload.get("summary") or "").strip()
+        raw_content = payload.get("content_b64")
+        content_bytes = (
+            _decode_base64_field(raw_content, field_name="content_b64")
+            if isinstance(raw_content, str) and raw_content
+            else None
+        )
+        if summary or content_bytes is not None:
             _apply_remote_operator_intent(
                 target_dir,
-                base64.b64decode(raw_b64),
-                source=str(msg.get("source") or "").strip(),
-                summary=str(msg.get("summary") or "").strip(),
-                base_sha256=base_sha,
-                appended_bytes=appended_bytes,
+                source=source,
+                summary=summary,
+                content_bytes=content_bytes,
             )
-    elif kind == "account_control" and (payload_b64 := str(msg.get("payload_b64") or "").strip()):
+    elif kind == "account_control":
+        payload_b64 = str(payload.get("payload_b64") or "").strip()
+        if not payload_b64:
+            raise ValueError("Missing payload_b64 for account_control.")
         with _ACCOUNT_SNAPSHOT_LOCK:
             py = resolve_workflow_record_python(
                 read_json_object(rec_file) or {}, session_directory=target_dir
@@ -823,17 +990,20 @@ def _handle_control_command(
                 raise RuntimeError(
                     detail or f"Remote account_control failed (exit status {res.returncode})."
                 )
+    else:
+        raise ValueError(f"Unsupported remote control kind: {kind!r}")
 
 
 def _apply_workflow_preferences(
-    session_dir: Path, rec_file: Path, msg: Mapping[str, object]
+    session_dir: Path, rec_file: Path, payload: Mapping[str, object]
 ) -> None:
-    raw_harness, has_model, raw_model = (
-        msg.get("harness"),
-        "entry_model" in msg,
-        msg.get("entry_model"),
-    )
-    with exclusive_file_lock(rec_file.with_name(".workflow.json.lock")):
+    raw_harness = payload.get("harness")
+    has_model, raw_model = "entry_model" in payload, payload.get("entry_model")
+    has_effort, raw_effort = "entry_effort" in payload, payload.get("entry_effort")
+    with exclusive_file_lock(
+        rec_file.with_name(".workflow.json.lock"),
+        timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS,
+    ):
         prior_stat: os.stat_result | None = None
         with suppress(OSError):
             prior_stat = rec_file.stat()
@@ -854,6 +1024,13 @@ def _apply_workflow_preferences(
                 and parsed.get("entry_model") != raw_model
             ):
                 parsed["entry_model"] = raw_model
+                changed = True
+            if (
+                has_effort
+                and (raw_effort is None or isinstance(raw_effort, str))
+                and parsed.get("entry_effort") != raw_effort
+            ):
+                parsed["entry_effort"] = raw_effort
                 changed = True
             if changed:
                 if eff_state != "running":
@@ -878,55 +1055,122 @@ def _apply_workflow_preferences(
                 )
 
 
-_MAX_ACKED_CMD_IDS = 512
+def _acked_req_ids_path(session_dir: Path) -> Path:
+    return session_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".ssh-acked-req-ids.json"
 
 
-def _acked_cmd_ids_path(session_dir: Path) -> Path:
-    return session_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".ssh-acked-cmd-ids.json"
-
-
-def _load_acked_cmd_ids_unlocked(path: Path) -> list[str]:
+def _load_acked_req_ids_unlocked(path: Path) -> list[str]:
     if not path.is_file():
         return []
     raw = read_json_object(path)
     if not isinstance(raw, Mapping):
         return []
-    entries = raw.get("cmd_ids")
+    entries = raw.get("req_ids")
     if not isinstance(entries, list):
         return []
     return [item for item in entries if isinstance(item, str) and item]
 
 
-def _is_acked_cmd_id(session_dir: Path, cmd_id: str, cache: set[str]) -> bool:
-    if cmd_id in cache:
+def _is_acked_req_id(session_dir: Path, req_id: str, cache: set[str]) -> bool:
+    if req_id in cache:
         return True
-    path = _acked_cmd_ids_path(session_dir)
+    path = _acked_req_ids_path(session_dir)
     if not path.is_file():
         return False
-    with suppress(OSError, TimeoutError), exclusive_file_lock(path.with_suffix(".lock")):
-        ids = _load_acked_cmd_ids_unlocked(path)
+    with (
+        suppress(OSError, TimeoutError),
+        exclusive_file_lock(
+            path.with_suffix(".lock"), timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS
+        ),
+    ):
+        ids = _load_acked_req_ids_unlocked(path)
         cache.update(ids)
-        return cmd_id in cache
+        return req_id in cache
     return False
 
 
-def _record_acked_cmd_id(session_dir: Path, cmd_id: str, cache: set[str]) -> None:
-    cache.add(cmd_id)
-    path = _acked_cmd_ids_path(session_dir)
-    with suppress(OSError, TimeoutError), exclusive_file_lock(path.with_suffix(".lock")):
-        ids = _load_acked_cmd_ids_unlocked(path)
-        if cmd_id not in ids:
-            ids.append(cmd_id)
-        if len(ids) > _MAX_ACKED_CMD_IDS:
-            ids = ids[-_MAX_ACKED_CMD_IDS:]
+def _record_acked_req_id(session_dir: Path, req_id: str, cache: set[str]) -> None:
+    cache.add(req_id)
+    path = _acked_req_ids_path(session_dir)
+    with (
+        suppress(OSError, TimeoutError),
+        exclusive_file_lock(
+            path.with_suffix(".lock"), timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS
+        ),
+    ):
+        ids = _load_acked_req_ids_unlocked(path)
+        if req_id not in ids:
+            ids.append(req_id)
+        if len(ids) > _MAX_ACKED_REQ_IDS:
+            ids = ids[-_MAX_ACKED_REQ_IDS:]
         write_private_bytes(
             path,
-            (json.dumps({"cmd_ids": ids}, separators=(",", ":")) + "\n").encode("utf-8"),
+            (json.dumps({"req_ids": ids}, separators=(",", ":")) + "\n").encode("utf-8"),
+        )
+
+
+def _apply_remote_operator_intent(
+    target_dir: Path,
+    *,
+    source: str,
+    summary: str,
+    content_bytes: bytes | None = None,
+) -> None:
+    """Append an explicit structured operator intent note, bump revision, and enqueue notice."""
+    intent_path = target_dir / "operator_intent.md"
+    lock_path = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".operator-intent.lock"
+    with exclusive_file_lock(lock_path, timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS):
+        if summary:
+            existing_text = (
+                intent_path.read_text(encoding="utf-8", errors="replace").rstrip()
+                if intent_path.is_file()
+                else ""
+            )
+            stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+            block = f"## [{stamp}] {source}\n\n### User request\n{summary}\n"
+            final_text = f"{existing_text}\n\n{block}" if existing_text else block
+            write_private_bytes(intent_path, final_text.encode("utf-8"))
+        elif content_bytes is not None:
+            write_private_bytes(intent_path, content_bytes)
+
+        rev_path = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".operator-intent-revision.json"
+        raw_rev = (read_json_object(rev_path) or {}).get("revision")
+        cur_rev = (
+            raw_rev
+            if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0
+            else 0
+        )
+        write_private_bytes(
+            rev_path, (json.dumps({"revision": cur_rev + 1}) + "\n").encode("utf-8")
+        )
+
+    queue_path = (
+        target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "coordinator_events.jsonl"
+    )
+    row = {
+        "event_id": uuid.uuid4().hex[:12],
+        "kind": "intent_notice",
+        "source": source,
+        "summary": summary or "Operator updated operator_intent.md remotely.",
+        "candidate_id": None,
+        "coalesce_key": "",
+        "relay_to_team": True,
+        "metadata": {},
+        "created_at_utc": datetime.now(UTC).isoformat(),
+    }
+    line = json.dumps(row, ensure_ascii=False) + "\n"
+    with exclusive_file_lock(
+        queue_path.with_suffix(".lock"), timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS
+    ):
+        prior = queue_path.read_text(encoding="utf-8") if queue_path.is_file() else ""
+        write_private_bytes(
+            queue_path,
+            (f"{prior.rstrip()}\n{line}" if prior.strip() else line).encode("utf-8"),
         )
 
 
 # ------------------------------------------------------------------
-# Delta scanning, SQLite data_version gating, and external transcripts
+# Managed session delta scanning & SQLite online backup
 # ------------------------------------------------------------------
 
 
@@ -934,15 +1178,14 @@ def _collect_session_delta(
     session_dir: Path,
     known_sigs: dict[str, tuple[int, ...]],
     streamed_offsets: dict[str, tuple[int, int, int, int, int]],
-    codex_cache: dict[str, tuple[Path | None, float]],
     host_resources_bytes: bytes,
     *,
     sqlite_state: dict[str, tuple[tuple[int, ...], float]],
     sqlite_conns: dict[str, tuple[tuple[int, int], sqlite3.Connection]],
     last_workflow_states: dict[str, str],
-    external_scan_cache: dict[str, Any] | None = None,
     initial: bool = False,
 ) -> tuple[dict[str, str], list[tuple[str, str]], list[str]]:
+    """Collect deltas strictly from managed files inside `session_dir` and `@inner/` sessions."""
     updates: dict[str, str] = {}
     appends: list[tuple[str, str]] = []
     seen_paths: set[str] = set()
@@ -972,7 +1215,7 @@ def _collect_session_delta(
 
     def _sync_file(rel_key: str, full: Path, parts: Sequence[str], *, scope_prefix: str) -> None:
         try:
-            st = full.stat()
+            st = win_long_path(full).stat()
         except OSError:
             return
         if not stat.S_ISREG(st.st_mode):
@@ -1019,41 +1262,14 @@ def _collect_session_delta(
         updates[rel_key] = _encode_blob(raw)
         known_sigs[rel_key] = sig
 
-    # Resolve virtual external harness entries BEFORE walking disk so any session-local copy
-    # shadowed by a fresher external rollout/transcript/history is skipped during `os.walk`
-    # instead of alternating signatures on every 0.5s tick.
-    target_sig = tuple((str(p), pref) for p, pref in scan_targets)
-    if (
-        external_scan_cache is not None
-        and not initial
-        and external_scan_cache.get("targets") == target_sig
-        and (now - float(external_scan_cache.get("at", 0.0)))
-        < EXTERNAL_HARNESS_SCAN_INTERVAL_SECONDS
-    ):
-        ext_rollouts = external_scan_cache["rollouts"]
-        ext_histories = external_scan_cache["histories"]
-        ext_agy_claude = external_scan_cache["agy_claude"]
-    else:
-        ext_rollouts, ext_histories = _collect_codex_virtual_entries(scan_targets, codex_cache)
-        ext_agy_claude = _collect_external_agy_and_claude_entries(scan_targets)
-        if external_scan_cache is not None:
-            external_scan_cache.update(
-                {
-                    "at": now,
-                    "targets": target_sig,
-                    "rollouts": ext_rollouts,
-                    "histories": ext_histories,
-                    "agy_claude": ext_agy_claude,
-                }
-            )
-    virtual_override_keys = set(ext_histories) | set(ext_rollouts) | set(ext_agy_claude)
-
     for target_root, prefix in scan_targets:
         if not target_root.is_dir():
             continue
-        for walk_root, dir_names, file_names in os.walk(target_root, followlinks=False):
+        for walk_root, dir_names, file_names in os.walk(
+            win_long_path(target_root), followlinks=False
+        ):
             root_path = Path(walk_root)
-            rel_root = root_path.relative_to(target_root)
+            rel_root = root_path.relative_to(win_long_path(target_root))
             rel_parts = rel_root.parts
             parent_name = rel_parts[-1] if rel_parts else ""
             if parent_name == "workflow_archive" or rel_parts[-2:] == (".system_generated", "logs"):
@@ -1076,27 +1292,9 @@ def _collect_session_delta(
                 if not _should_sync_path(rel_path.parts):
                     continue
                 rel_key = f"{prefix}{rel_path.as_posix()}"
-                if rel_key in virtual_override_keys:
-                    continue
-                full = root_path / fname
-                if not full.is_symlink():
+                full = target_root / rel_path
+                if not win_long_path(full).is_symlink():
                     _sync_file(rel_key, full, rel_path.parts, scope_prefix=prefix)
-
-    for rel_key, hist_bytes in ext_histories.items():
-        seen_paths.add(rel_key)
-        hsig = (len(hist_bytes), zlib.crc32(hist_bytes))
-        if known_sigs.get(rel_key) != hsig:
-            updates[rel_key] = _encode_blob(hist_bytes)
-            known_sigs[rel_key] = hsig
-
-    for virtual_map in (ext_rollouts, ext_agy_claude):
-        for rel_key, ext_path in virtual_map.items():
-            local_rel = (
-                rel_key[len(INNER_MIRROR_PREFIX) :].split("/", 1)[1]
-                if rel_key.startswith(INNER_MIRROR_PREFIX)
-                else rel_key
-            )
-            _sync_file(rel_key, ext_path, Path(local_rel).parts, scope_prefix="")
 
     for wf_root, prefix in _iter_workflow_roots(scan_targets):
         op_path = _operator_pause_state_path(wf_root)
@@ -1143,309 +1341,17 @@ def _iter_workflow_roots(scan_targets: Sequence[tuple[Path, str]]) -> list[tuple
         roots.append((target_root, prefix))
         sub_root = target_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
         if sub_root.is_dir():
-            with suppress(OSError):
-                roots.extend(
-                    (c, f"{prefix}{WorkflowConfig.SUBWORKFLOWS_DIR_NAME}/{c.name}/")
-                    for c in sorted(sub_root.iterdir())
-                    if c.is_dir() and not c.is_symlink()
-                )
-    return roots
-
-
-def _read_id_lines(path: Path) -> Iterator[str]:
-    with suppress(OSError):
-        for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if (s := ln.strip()) and "/" not in s and "\\" not in s:
-                yield s
-
-
-def _collect_codex_virtual_entries(
-    scan_targets: Sequence[tuple[Path, str]],
-    codex_cache: dict[str, tuple[Path | None, float]],
-) -> tuple[dict[str, Path], dict[str, bytes]]:
-    owned_homes, owners, idx_members, idx_subs = _read_codex_index()
-    default_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-    now = time.monotonic()
-    rollouts: dict[str, Path] = {}
-    histories: dict[str, bytes] = {}
-    seen_ckeys: set[str] = set()
-
-    for wf_root, prefix in _iter_workflow_roots(scan_targets):
-        codex_dir = wf_root / "runtime" / "harnesses" / "codex"
-        wf_keys = {str(wf_root), str(wf_root.resolve())}
-        owns_native = not is_relocated_session_directory(
-            wf_root, read_json_object(wf_root / "runtime" / "workflow.json") or {}
-        )
-        mem_threads: dict[str, list[str]] = {}
-        sub_threads: dict[str, list[str]] = {}
-        owned_idx: set[str] = set()
-        active_ids: set[str] = set()
-        all_ids: list[str] = []
-
-        if codex_dir.is_dir():
-            for pat, bucket in (("*.history-ids", mem_threads), ("*.subagent-ids", sub_threads)):
+            try:
+                children = sorted(sub_root.iterdir())
+            except OSError:
+                children = []
+            for child in children:
                 with suppress(OSError):
-                    for fp in sorted(codex_dir.glob(pat)):
-                        if (stem := fp.name.split(".", 1)[0]).startswith("member-"):
-                            b = bucket.setdefault(stem, [])
-                            for tid in _read_id_lines(fp):
-                                if tid not in b:
-                                    b.append(tid)
-                                if tid not in all_ids:
-                                    all_ids.append(tid)
-            with suppress(OSError):
-                for fp in sorted(codex_dir.glob("*.id")):
-                    for tid in _read_id_lines(fp):
-                        active_ids.add(tid)
-                        if tid not in all_ids:
-                            all_ids.append(tid)
-
-        for src_map, bucket in ((idx_members, mem_threads), (idx_subs, sub_threads)):
-            for (iwf, mname), tids in src_map.items():
-                if iwf in wf_keys and mname.startswith("member-"):
-                    b = bucket.setdefault(mname.split(".", 1)[0], [])
-                    for tid in tids:
-                        owned_idx.add(tid)
-                        if tid not in b:
-                            b.append(tid)
-
-        if not codex_dir.is_dir() and not mem_threads and not sub_threads:
-            continue
-        rel_codex = f"{prefix}runtime/harnesses/codex"
-        for suffix, bucket in ((".history-ids", mem_threads), (".subagent-ids", sub_threads)):
-            for stem, tids in sorted(bucket.items()):
-                if tids:
-                    histories[f"{rel_codex}/{stem}{suffix}"] = ("\n".join(tids) + "\n").encode()
-                    for tid in tids:
-                        if tid not in all_ids:
-                            all_ids.append(tid)
-
-        for tid in all_ids:
-            foreign = any(o not in wf_keys for o in owners.get(tid, ()))
-            owned_home = next(
-                (owned_homes[(wk, tid)] for wk in wf_keys if (wk, tid) in owned_homes), None
-            )
-            can_native = (
-                owns_native
-                and not foreign
-                and (owned_home is not None or tid in owned_idx or tid in active_ids)
-            )
-            ckey = f"{rel_codex}:{tid}"
-            seen_ckeys.add(ckey)
-            rfile: Path | None = None
-            if (cached := codex_cache.get(ckey)) is not None:
-                cpath, checked_at = cached
-                if cpath is not None and cpath.is_file():
-                    is_snap = codex_dir.is_dir() and is_inside(cpath, codex_dir)
-                    if not (
-                        is_snap
-                        and can_native
-                        and (
-                            tid in active_ids
-                            or now - checked_at >= CODEX_MISSING_ROLLOUT_RECHECK_SECONDS
+                    if child.is_dir() and not child.is_symlink():
+                        roots.append(
+                            (child, f"{prefix}{WorkflowConfig.SUBWORKFLOWS_DIR_NAME}/{child.name}/")
                         )
-                    ):
-                        rfile = cpath
-                elif now - checked_at < CODEX_MISSING_ROLLOUT_RECHECK_SECONDS:
-                    continue
-            if rfile is None:
-                homes = [
-                    h
-                    for h in dict.fromkeys(
-                        [
-                            *(
-                                [owned_home]
-                                if owned_home is not None and owns_native and not foreign
-                                else []
-                            ),
-                            *(
-                                [default_home]
-                                if owns_native
-                                and not foreign
-                                and (tid in owned_idx or tid in active_ids)
-                                else []
-                            ),
-                            *([codex_dir] if codex_dir.is_dir() else []),
-                        ]
-                    )
-                ]
-                rfile = _locate_codex_rollout(tid, homes)
-                codex_cache[ckey] = (rfile, now)
-            if rfile is not None:
-                rollouts[f"{rel_codex}/sessions/{rfile.name}"] = rfile
-    for stale_key in [k for k in codex_cache if k not in seen_ckeys]:
-        codex_cache.pop(stale_key, None)
-    return rollouts, histories
-
-
-def _collect_external_agy_and_claude_entries(
-    scan_targets: Sequence[tuple[Path, str]],
-) -> dict[str, Path]:
-    state_dir = user_state_dir()
-    agy_brains = [
-        p
-        for p in (
-            Path.home() / ".gemini" / "antigravity-cli" / "brain",
-            Path.home() / ".gemini" / "antigravity" / "brain",
-        )
-        if p.is_dir()
-    ]
-    if (ap := state_dir / "account_profiles" / "antigravity" / "profiles").is_dir():
-        with suppress(OSError):
-            for pd in sorted(ap.iterdir()):
-                for sub in (
-                    pd / "brain",
-                    pd / ".gemini" / "antigravity-cli" / "brain",
-                    pd / ".gemini" / "antigravity" / "brain",
-                ):
-                    if sub.is_dir() and sub not in agy_brains:
-                        agy_brains.append(sub)
-
-    claude_roots: list[Path] = []
-    cl_acct = state_dir / "account_profiles" / "claude"
-    active_cid = str(
-        (read_json_object(cl_acct / "active.json") or {}).get("profile_id") or ""
-    ).strip()
-    if (
-        active_cid
-        and active_cid not in ("default", "none")
-        and (p := cl_acct / "profiles" / active_cid).is_dir()
-    ):
-        claude_roots.append(p)
-    if (
-        (env_cl := os.environ.get("CLAUDE_CONFIG_DIR", "").strip())
-        and not is_foreign_os_path(env_cl)
-        and (p := safe_expanduser(env_cl)).is_dir()
-    ):
-        claude_roots.append(p)
-    if (def_cl := Path.home() / ".claude").is_dir():
-        claude_roots.append(def_cl)
-    if (cp := cl_acct / "profiles").is_dir():
-        with suppress(OSError):
-            claude_roots.extend(d for d in sorted(cp.iterdir()) if d.is_dir())
-    claude_roots = list(dict.fromkeys(claude_roots))
-
-    entries: dict[str, Path] = {}
-    for wf_root, prefix in _iter_workflow_roots(scan_targets):
-        if is_relocated_session_directory(
-            wf_root, read_json_object(wf_root / "runtime" / "workflow.json") or {}
-        ):
-            continue
-        agy_dir = wf_root / "runtime" / "harnesses" / "agy"
-        if agy_dir.is_dir() and agy_brains:
-            seen_pairs: set[tuple[str, str]] = set()
-            for pat in ("member-*.history-ids", "member-*.id"):
-                with suppress(OSError):
-                    for mf in sorted(agy_dir.glob(pat)):
-                        if not (stem := mf.name.split(".", 1)[0]).startswith("member-"):
-                            continue
-                        for cid in _read_id_lines(mf):
-                            if (stem, cid) in seen_pairs:
-                                continue
-                            seen_pairs.add((stem, cid))
-                            owned = (
-                                agy_dir
-                                / "conversations"
-                                / stem
-                                / cid
-                                / ".system_generated"
-                                / "logs"
-                                / "transcript.jsonl"
-                            )
-                            best_key = (
-                                (owned.stat().st_size, owned.stat().st_mtime_ns)
-                                if owned.is_file()
-                                else (-1, -1)
-                            )
-                            best_path: Path | None = None
-                            for br in agy_brains:
-                                ext = br / cid / ".system_generated" / "logs" / "transcript.jsonl"
-                                if not ext.is_file():
-                                    continue
-                                with suppress(OSError):
-                                    if owned.is_file() and os.path.samefile(ext, owned):
-                                        continue
-                                    st = ext.stat()
-                                    if (st.st_size, st.st_mtime_ns) > best_key:
-                                        best_key, best_path = (st.st_size, st.st_mtime_ns), ext
-                            if best_path is not None:
-                                entries[
-                                    f"{prefix}runtime/harnesses/agy/conversations/{stem}/{cid}/.system_generated/logs/transcript.jsonl"
-                                ] = best_path
-
-        cl_dir = wf_root / "runtime" / "harnesses" / "claude"
-        if cl_dir.is_dir():
-            bindings: list[tuple[str, dict[str, object]]] = []
-            with suppress(OSError):
-                for hf in sorted(cl_dir.glob("member-*.history-sessions")):
-                    if (stem := hf.name.split(".", 1)[0]).startswith("member-"):
-                        for ln in hf.read_text(encoding="utf-8", errors="replace").splitlines():
-                            with suppress(ValueError):
-                                if isinstance(p := json.loads(ln), dict):
-                                    bindings.append((stem, p))
-                for sf in sorted(cl_dir.glob("member-*.session")):
-                    if (stem := sf.name.split(".", 1)[0]).startswith("member-") and (
-                        p := read_json_object(sf)
-                    ):
-                        bindings.append((stem, p))
-            for stem, parsed in bindings:
-                cid = str(parsed.get("id") or "").strip()
-                if not cid or "/" in cid or "\\" in cid:
-                    continue
-                raw_prev = parsed.get("previous_transcript_links")
-                links = [str(parsed.get("transcript_link") or "").strip()] + [
-                    str(x).strip()
-                    for x in (raw_prev if isinstance(raw_prev, list) else ())
-                    if isinstance(x, str) and x.strip()
-                ]
-                cands = [
-                    safe_expanduser(s)
-                    for s in dict.fromkeys(links)
-                    if s and not is_foreign_os_path(s)
-                ]
-                if not (cands and cands[0].is_file()):
-                    raw_prof = str(parsed.get("native_profile") or "").strip()
-                    profs = (
-                        [safe_expanduser(raw_prof)]
-                        if raw_prof and not is_foreign_os_path(raw_prof)
-                        else []
-                    ) + claude_roots
-                    for pd in dict.fromkeys(profs):
-                        if (pr := pd / "projects").is_dir():
-                            with suppress(OSError):
-                                cands.extend(sorted(pr.glob(f"*/{cid}.jsonl")))
-                owned_cl = cl_dir / "projects" / "agents" / stem / f"{cid}.jsonl"
-                best_k = (
-                    (owned_cl.stat().st_size, owned_cl.stat().st_mtime_ns)
-                    if owned_cl.is_file()
-                    else (-1, -1)
-                )
-                best_cl: Path | None = None
-                for c in dict.fromkeys(cands):
-                    with suppress(OSError):
-                        if c.is_symlink() and not is_inside(c.resolve(), wf_root):
-                            continue
-                        if not c.is_file() or (
-                            owned_cl.is_file() and os.path.samefile(c, owned_cl)
-                        ):
-                            continue
-                        st = c.stat()
-                        if (not c.is_symlink() and st.st_nlink > 1) or (
-                            st.st_size,
-                            st.st_mtime_ns,
-                        ) <= best_k:
-                            continue
-                        best_k, best_cl = (st.st_size, st.st_mtime_ns), c
-                if best_cl is not None:
-                    entries[
-                        f"{prefix}runtime/harnesses/claude/projects/agents/{stem}/{cid}.jsonl"
-                    ] = best_cl
-    return entries
-
-
-# ------------------------------------------------------------------
-# Framing, SQLite gating/backup, process liveness, and operator intent
-# ------------------------------------------------------------------
+    return roots
 
 
 def _serialize_host_resources(session_dir: Path) -> bytes:
@@ -1548,7 +1454,7 @@ def _read_append_chunks(
     ):
         return [], None, None
     try:
-        with full.open("rb") as fh:
+        with win_long_path(full).open("rb") as fh:
             if prior is not None and prior[:2] == sig_head and file_size > prior[2]:
                 start_offset = prior[2]
                 prefix_len = min(256, start_offset)
@@ -1694,84 +1600,14 @@ def _read_syncable_bytes(full: Path, parts: Sequence[str], size: int) -> bytes |
         )
         return (json.dumps(reconciled, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     if parts[-1] == "workflow.log" and size > WORKFLOW_LOG_TAIL_BYTE_CAP:
-        with suppress(OSError), full.open("rb") as fh:
+        with suppress(OSError), win_long_path(full).open("rb") as fh:
             fh.seek(max(0, size - WORKFLOW_LOG_TAIL_BYTE_CAP))
             return fh.read()
         return None
     if size > MAX_SYNCED_FILE_BYTES:
         return None
     with suppress(OSError):
-        return full.read_bytes()
-    return None
-
-
-def _read_codex_index() -> tuple[
-    dict[tuple[str, str], Path],
-    dict[str, set[str]],
-    dict[tuple[str, str], list[str]],
-    dict[tuple[str, str], list[str]],
-]:
-    global _CODEX_INDEX_CACHE
-    idx_file = user_state_dir() / "sessions.sqlite3"
-    if not idx_file.is_file():
-        return {}, {}, {}, {}
-    sig: tuple[int, ...] | None = None
-    with suppress(OSError):
-        st = idx_file.stat()
-        wal = idx_file.with_name(f"{idx_file.name}-wal")
-        wst = wal.stat() if wal.is_file() else None
-        sig = (
-            int(st.st_mtime_ns),
-            int(st.st_size),
-            int(wst.st_mtime_ns) if wst else 0,
-            int(wst.st_size) if wst else 0,
-        )
-    if (
-        _CODEX_INDEX_CACHE is not None
-        and _CODEX_INDEX_CACHE[0] == idx_file
-        and _CODEX_INDEX_CACHE[1] == sig
-    ):
-        return _CODEX_INDEX_CACHE[2]
-    owned_homes: dict[tuple[str, str], Path] = {}
-    owners: dict[str, set[str]] = {}
-    members: dict[tuple[str, str], list[str]] = {}
-    subs: dict[tuple[str, str], list[str]] = {}
-    with (
-        suppress(sqlite3.Error, OSError),
-        closing(sqlite3.connect(read_only_sqlite_uri(idx_file), uri=True, timeout=3.0)) as conn,
-    ):
-        with closing(conn.execute("SELECT name FROM sqlite_master WHERE type='table'")) as tc:
-            tables = {str(r[0]) for r in tc.fetchall()}
-        if "codex_threads" in tables:
-            with closing(
-                conn.execute(
-                    "SELECT workflow_dir, member_name, thread_id, codex_home, is_subagent "
-                    "FROM codex_threads"
-                )
-            ) as cur:
-                for wf_dir, mname, tid, chome, is_sub in cur.fetchall():
-                    wf_s, m_s, t_s = str(wf_dir or ""), str(mname or ""), str(tid or "")
-                    if not wf_s or not t_s:
-                        continue
-                    owners.setdefault(t_s, set()).add(wf_s)
-                    if isinstance(chome, str) and chome.strip() and not is_foreign_os_path(chome):
-                        owned_homes[(wf_s, t_s)] = safe_expanduser(chome.strip())
-                    lst = (subs if is_sub else members).setdefault((wf_s, m_s), [])
-                    if t_s not in lst:
-                        lst.append(t_s)
-    result = (owned_homes, owners, members, subs)
-    _CODEX_INDEX_CACHE = (idx_file, sig, result)
-    return result
-
-
-def _locate_codex_rollout(thread_id: str, homes: Sequence[Path]) -> Path | None:
-    pattern = f"*{thread_id}.jsonl"
-    for home in homes:
-        if (sess_root := home / "sessions").is_dir():
-            with suppress(OSError):
-                for match in sorted(sess_root.rglob(pattern), reverse=True):
-                    if match.is_file():
-                        return match
+        return win_long_path(full).read_bytes()
     return None
 
 
@@ -1881,6 +1717,7 @@ def _is_process_alive(pid: object, created_at: object = None) -> bool:
 
 
 def _list_remote_sessions_table(explicit_out: str | None) -> list[list[str]]:
+    """List remote sessions under `outputs/` and `sessions.sqlite3`, skipping plain files safely (#32)."""
     bindings = _read_session_bindings()
     out_dir = (
         safe_expanduser(explicit_out).resolve()
@@ -1890,24 +1727,35 @@ def _list_remote_sessions_table(explicit_out: str | None) -> list[list[str]]:
     sessions: dict[str, tuple[str, str, str]] = {}
 
     def _add(name: str, sdir: Path) -> None:
-        if (
-            name in sessions
-            or (rec := read_json_object(sdir / "runtime" / "workflow.json")) is None
-        ):
+        if name in sessions:
             return
-        _, state = _reconcile_record(rec, session_directory=sdir)
-        sessions[name] = (
-            str(rec.get("workflow_name") or "task-default"),
-            state,
-            "live" if state == "running" else "idle",
-        )
+        with suppress(OSError):
+            if not sdir.is_dir():
+                return
+            rec = read_json_object(sdir / "runtime" / "workflow.json")
+            if rec is None:
+                return
+            _, state = _reconcile_record(rec, session_directory=sdir)
+            sessions[name] = (
+                str(rec.get("workflow_name") or "task-default"),
+                state,
+                "live" if state == "running" else "idle",
+            )
 
     if out_dir.is_dir():
-        with suppress(OSError):
-            for entry in sorted(out_dir.iterdir()):
-                _add(entry.name, entry)
+        try:
+            entries = sorted(out_dir.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            with suppress(OSError):
+                if entry.is_dir():
+                    _add(entry.name, entry)
     for name, bdir in bindings.items():
-        _add(name, bdir / name)
+        with suppress(OSError):
+            candidate = bdir / name
+            if candidate.is_dir():
+                _add(name, candidate)
     return [[name, wf, state, status] for name, (wf, state, status) in sorted(sessions.items())]
 
 
@@ -2016,6 +1864,8 @@ def _snapshot_sqlite_bytes(db_path: Path) -> bytes | None:
             closing(sqlite3.connect(read_only_sqlite_uri(db_path), uri=True, timeout=5.0)) as src,
             closing(sqlite3.connect(tmp_path, timeout=5.0)) as dst,
         ):
+            with closing(src.execute("PRAGMA busy_timeout = 5000")):
+                pass
             src.backup(dst)
         return tmp_path.read_bytes()
     except (sqlite3.Error, OSError):
@@ -2027,10 +1877,11 @@ def _snapshot_sqlite_bytes(db_path: Path) -> bytes | None:
 
 
 def _write_atomic_bytes_exclusive(dest: Path, data: bytes) -> None:
-    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = win_long_path(dest)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | int(getattr(os, "O_BINARY", 0))
     try:
-        fd = os.open(str(dest), flags, 0o600)
+        fd = os.open(str(target), flags, 0o600)
     except OSError as error:
         if isinstance(error, FileExistsError) or error.errno == errno.EEXIST:
             raise RuntimeError(f"File already exists: {dest.name}") from error
@@ -2040,208 +1891,8 @@ def _write_atomic_bytes_exclusive(dest: Path, data: bytes) -> None:
             fh.write(data)
     except BaseException:
         with suppress(OSError):
-            dest.unlink(missing_ok=True)
+            target.unlink(missing_ok=True)
         raise
-
-
-def extract_operator_intent_update(
-    previous_bytes: bytes | None, current_bytes: bytes
-) -> tuple[str, str]:
-    """Derive `(source, summary)` for the newly added section in an updated `operator_intent.md`."""
-    cur_text = current_bytes.decode("utf-8", errors="replace")
-    prev_text = previous_bytes.decode("utf-8", errors="replace") if previous_bytes else ""
-
-    def _split(text: str) -> list[tuple[str, str]]:
-        out: list[tuple[str, str]] = []
-        for chunk in _INTENT_BLOCK_RE.split(text):
-            if stripped := chunk.strip():
-                head, _, body = stripped.partition("\n")
-                if (m := _INTENT_HEADING_RE.match(head.strip())) is not None:
-                    out.append((m.group(1).strip(), body.strip()))
-        return out
-
-    prev_bodies = {" ".join(body.split()) for _, body in _split(prev_text)}
-    if new_blocks := [
-        (s, b) for s, b in _split(cur_text) if " ".join(b.split()) not in prev_bodies
-    ]:
-        src, body = new_blocks[-1]
-        if "### User request" in body:
-            after = body.split("### User request", 1)[1]
-            sub = _INTENT_SUBHEADING_RE.search(after)
-            summary = (after[: sub.start()] if sub is not None else after).strip()
-        else:
-            summary = body.strip()
-        if summary:
-            return src or "Operator intent update (TUI)", summary
-
-    prev_lines = {ln.strip() for ln in prev_text.splitlines() if ln.strip()}
-    if added := [
-        ln.strip() for ln in cur_text.splitlines() if ln.strip() and ln.strip() not in prev_lines
-    ]:
-        return "Operator intent update (TUI)", "\n".join(added[:8])
-    return "Operator intent update (TUI)", ""
-
-
-def _split_intent_raw_blocks(text: str) -> list[str]:
-    return [chunk.strip() for chunk in _INTENT_BLOCK_RE.split(text) if chunk.strip()]
-
-
-def _intent_block_signature(block: str) -> str:
-    return " ".join(block.split())
-
-
-def extract_operator_intent_appended_bytes(
-    previous_bytes: bytes | None, current_bytes: bytes
-) -> bytes | None:
-    """Return newly appended `operator_intent.md` bytes/sections relative to `previous_bytes`, if any."""
-    if not current_bytes or current_bytes == previous_bytes:
-        return None
-    if not previous_bytes:
-        return current_bytes
-    if current_bytes.startswith(previous_bytes):
-        tail = current_bytes[len(previous_bytes) :]
-        return tail if tail.strip() else None
-    prev_text = previous_bytes.decode("utf-8", errors="replace")
-    cur_text = current_bytes.decode("utf-8", errors="replace")
-    prev_sigs = {_intent_block_signature(b) for b in _split_intent_raw_blocks(prev_text)}
-    added_blocks = [
-        block
-        for block in _split_intent_raw_blocks(cur_text)
-        if _INTENT_HEADING_RE.match(block.partition("\n")[0].strip()) is not None
-        and _intent_block_signature(block) not in prev_sigs
-    ]
-    if not added_blocks:
-        return None
-    return ("\n\n".join(added_blocks) + "\n").encode("utf-8")
-
-
-def _append_missing_intent_blocks(base_bytes: bytes, addition_bytes: bytes) -> bytes:
-    """Append `addition_bytes` onto `base_bytes` without duplicating existing blocks."""
-    base_text = base_bytes.decode("utf-8", errors="replace")
-    add_text = addition_bytes.decode("utf-8", errors="replace").strip()
-    if not add_text:
-        return base_bytes
-    existing_sigs = {_intent_block_signature(b) for b in _split_intent_raw_blocks(base_text)}
-    add_blocks = _split_intent_raw_blocks(add_text)
-    if add_blocks and all(
-        _INTENT_HEADING_RE.match(b.partition("\n")[0].strip()) is not None for b in add_blocks
-    ):
-        missing = [b for b in add_blocks if _intent_block_signature(b) not in existing_sigs]
-        if not missing:
-            return base_bytes
-        merged_tail = "\n\n".join(missing)
-    else:
-        if _intent_block_signature(add_text) in _intent_block_signature(base_text):
-            return base_bytes
-        merged_tail = add_text
-    if not base_text.strip():
-        return (merged_tail + "\n").encode("utf-8")
-    return f"{base_text.rstrip()}\n\n{merged_tail}\n".encode()
-
-
-def merge_operator_intent_bytes(
-    base_bytes: bytes | None, local_bytes: bytes, remote_bytes: bytes
-) -> bytes:
-    """Merge concurrent `operator_intent.md` edits without blindly overwriting either side."""
-    if local_bytes == remote_bytes:
-        return remote_bytes
-    if base_bytes == remote_bytes:
-        return local_bytes
-    if base_bytes == local_bytes:
-        return remote_bytes
-    appended = extract_operator_intent_appended_bytes(base_bytes, local_bytes)
-    if appended:
-        return _append_missing_intent_blocks(remote_bytes, appended)
-    # Non-additive local divergence while remote also changed: preserve remote content and
-    # retain any local `## [...]` entries that remote does not yet have.
-    remote_sigs = {
-        _intent_block_signature(b)
-        for b in _split_intent_raw_blocks(remote_bytes.decode("utf-8", errors="replace"))
-    }
-    extra_local = [
-        block
-        for block in _split_intent_raw_blocks(local_bytes.decode("utf-8", errors="replace"))
-        if _INTENT_HEADING_RE.match(block.partition("\n")[0].strip()) is not None
-        and _intent_block_signature(block) not in remote_sigs
-    ]
-    if extra_local:
-        return _append_missing_intent_blocks(
-            remote_bytes, ("\n\n".join(extra_local) + "\n").encode("utf-8")
-        )
-    return remote_bytes
-
-
-def _apply_remote_operator_intent(
-    target_dir: Path,
-    incoming: bytes,
-    *,
-    source: str = "",
-    summary: str = "",
-    base_sha256: str | None = None,
-    appended_bytes: bytes | None = None,
-) -> None:
-    """Persist `operator_intent.md` safely (CAS + additive merge), bump revision, and enqueue notice."""
-    intent_path = target_dir / "operator_intent.md"
-    lock_path = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".operator-intent.lock"
-    with exclusive_file_lock(lock_path):
-        prev_bytes = intent_path.read_bytes() if intent_path.is_file() else None
-        if prev_bytes == incoming:
-            return
-        current_sha = hashlib.sha256(prev_bytes).hexdigest() if prev_bytes is not None else ""
-        if base_sha256 is not None and base_sha256 != current_sha and prev_bytes is not None:
-            # Remote `operator_intent.md` changed concurrently since the client's synced baseline:
-            # never blindly overwrite the newer remote file.
-            if appended_bytes:
-                merged = _append_missing_intent_blocks(prev_bytes, appended_bytes)
-            elif summary:
-                stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
-                heading_source = source or "Operator intent update (TUI)"
-                block = f"## [{stamp}] {heading_source}\n\n### User request\n{summary}\n".encode()
-                merged = _append_missing_intent_blocks(prev_bytes, block)
-            else:
-                raise RuntimeError(
-                    "operator_intent.md changed on remote; refusing blind overwrite of newer version."
-                )
-            if merged == prev_bytes:
-                return
-            final_bytes = merged
-        else:
-            final_bytes = incoming
-        write_private_bytes(intent_path, final_bytes)
-
-        rev_path = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".operator-intent-revision.json"
-        raw_rev = (read_json_object(rev_path) or {}).get("revision")
-        cur_rev = (
-            raw_rev
-            if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0
-            else 0
-        )
-        write_private_bytes(
-            rev_path, (json.dumps({"revision": cur_rev + 1}) + "\n").encode("utf-8")
-        )
-
-    derived_source, derived_summary = extract_operator_intent_update(prev_bytes, final_bytes)
-    queue_path = (
-        target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "coordinator_events.jsonl"
-    )
-    row = {
-        "event_id": uuid.uuid4().hex[:12],
-        "kind": "intent_notice",
-        "source": source or derived_source or "Operator intent update (TUI)",
-        "summary": summary or derived_summary or "Operator updated operator_intent.md remotely.",
-        "candidate_id": None,
-        "coalesce_key": "",
-        "relay_to_team": True,
-        "metadata": {},
-        "created_at_utc": datetime.now(UTC).isoformat(),
-    }
-    line = json.dumps(row, ensure_ascii=False) + "\n"
-    with exclusive_file_lock(queue_path.with_suffix(".lock")):
-        prior = queue_path.read_text(encoding="utf-8") if queue_path.is_file() else ""
-        write_private_bytes(
-            queue_path,
-            (f"{prior.rstrip()}\n{line}" if prior.strip() else line).encode("utf-8"),
-        )
 
 
 if __name__ == "__main__":

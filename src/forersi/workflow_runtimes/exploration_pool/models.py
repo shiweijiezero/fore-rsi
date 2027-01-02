@@ -436,6 +436,10 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Deterministic content fingerprint captured when implementation was submitted.",
     )
+    eval_start_fingerprint: SingleLineText | None = Field(
+        default=None,
+        description="Deterministic content fingerprint captured when the active experiment round was enqueued.",
+    )
     verified_workspace_fingerprint: SingleLineText | None = Field(
         default=None,
         description="Deterministic content fingerprint captured when the latest measurement settled.",
@@ -456,22 +460,42 @@ class ExplorationItem(ExplorationSubmission):
         return value.strip()
 
     def has_clean_experiment_result(self) -> bool:
-        """Return True when at least one canonical result passed all checks."""
+        """Return True when at least one non-drifted canonical result passed all checks."""
         return any(
-            rec.kind == "canonical" and (not rec.checks or all(rec.checks.values()))
+            rec.kind == "canonical"
+            and not rec.workspace_drifted
+            and (not rec.checks or all(rec.checks.values()))
             for rec in self.experiment_results
         )
 
     def drifted_during_measurement(self) -> bool:
-        """Return True when settled measurements lack a verified fingerprint after a submitted tree."""
+        """Return True when settled evaluation evidence drifted from the enqueued/submitted checkout."""
+        if self.cleanup_pending:
+            return False
+        expected_fp = self.eval_start_fingerprint or self.submitted_workspace_fingerprint
+        if any(rec.workspace_drifted for rec in self.experiment_results):
+            return True
+        if expected_fp is not None:
+            if any(
+                rec.workspace_fingerprint is not None and rec.workspace_fingerprint != expected_fp
+                for rec in self.experiment_results
+            ):
+                return True
+            if (
+                self.verified_workspace_fingerprint is not None
+                and self.verified_workspace_fingerprint != expected_fp
+            ):
+                return True
+        if (
+            self.verified_workspace_fingerprint is not None
+            and self.submitted_workspace_fingerprint is not None
+            and self.verified_workspace_fingerprint != self.submitted_workspace_fingerprint
+        ):
+            return True
         return (
             self.verified_workspace_fingerprint is None
-            and self.submitted_workspace_fingerprint is not None
-            and not self.cleanup_pending
-            and (
-                any(m.status in ("valid", "reference") for m in self.measurements)
-                or bool(self.experiment_results)
-            )
+            and expected_fp is not None
+            and any(m.status == "valid" for m in self.measurements)
         )
 
     def current_experiment_seconds(self) -> int:

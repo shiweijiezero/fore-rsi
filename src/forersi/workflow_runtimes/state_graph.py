@@ -347,6 +347,9 @@ class StepToolCalls:
     tool_errors: list[tuple[str, str]] = field(default_factory=list)
     unrecovered_tool_error: tuple[str, str] | None = None
     successful_mcp_calls_in_attempt: int = 0
+    failed_mcp_calls_in_attempt: int = 0
+    empty_attempts: int = 0
+    made_tool_progress: bool = False
     in_flight_exit_tools: set[str] = field(default_factory=set)
     exit_tool_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 

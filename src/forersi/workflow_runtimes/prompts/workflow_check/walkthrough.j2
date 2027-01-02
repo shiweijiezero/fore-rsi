@@ -74,26 +74,21 @@ Start by stating what healthy execution requires, then read the complete real Py
 - (none)
 {% endif %}
 
-## Defects to Hunt For
+## Three-Pillar Review Scope
 
-1. Concurrency races & liveness: slot collapse, wakeup starvation, lock ordering hazards, blocking event-loop I/O, unsafe cancellation.
-2. State-machine deadlocks & recovery: stuck transitions, broken resume/standby reload, stale locks, lost cross-turn handoffs.
-3. Rollback & isolation gaps: `runtime/active_workflow.json` or rollback holes, `--reference` mutation risk, blind-review leakage, uncleaned failure paths.
-4. Prompt vs code contradictions: `.j2` variables, instructions, or exit rules disagreeing with Python call-sites, MCP schemas, or `StateGraph` edges.
-5. Overfitting, noise & ceiling protection: check whether evaluation and blind review guard against held-out tuning, metric variance, and gradual bloat from `#0`, while protecting working first-generation architecture shifts and clean subtractive rebuilds instead of choking them with local-tweak bias.
-6. Research depth & scalable living knowledge: check whether roles have real room and incentives for deep study (first-principles modeling of failure cases, external papers/repos/docs, clean rebuilds, cross-branch recombination), whether `knowledge/` cards are actively merged, revised, and pruned instead of piling up stale or unread, and whether lookup scales cleanly to 10k-100k cards (progressive recursive `index.md` plus fast local search / `rg` on demand, never dumping full cards or flat giant indexes into prompts) while treating cards as falsifiable hypotheses.
-7. Progress velocity & experiment efficiency: check whether the workflow avoids long plateaus and high-rejection churn, gives `Experimenter` full autonomy to optimize experiment commands (fast screening, early stopping, batching, hot reuse rather than burning slow full evals for debugging), and supports causal root-cause diagnosis on flat/regressed results instead of blind black-box retries.
-8. Design cleanliness{% if task_file %} & task purity{% endif %}: flag redundant wrapper layers, hardcoded single-task heuristics, and negative ban walls over clear positive goals{% if task_file %}; also inspect `--task` for unverified micro-hypotheses or prior-session bias that would lock explorers into narrow local grooves{% endif %}.
+Audit the real `.py` and `.j2` files firsthand across these three pillars:
+
+1. Goal & Deliverable Integrity: verify evaluation and blind review protect against holdout leakage, metric variance, gradual bloat from `#0`, and premature rejection of clean first-generation paradigm shifts; verify roles have real room for primary research, honest root-cause diagnosis, fast evaluation loops, and scalable living `knowledge/` upkeep{% if task_file %}; also check `--task` for unverified micro-hypotheses or prior-session bias{% endif %}.
+2. Concurrency, State Machine & Rollback Safety: hunt for slot collapse, wakeup starvation, lock-ordering hazards, blocking event-loop I/O, unsafe cancellation, stuck state transitions, broken resume/reload, rollback or `--reference` isolation holes, and uncleaned failure paths.
+3. Prompt, Tool Contract & Principle Alignment: check `.j2` variables, instructions, and exit rules against Python call-sites, MCP schemas, and `StateGraph` edges; flag redundant wrapper layers, hardcoded single-task heuristics, and negative ban walls over clear positive goals.
 {% if reference_sessions %}
 
 ## Long-Run Session Forensics (`--reference`)
 
-Read the real session artifacts listed above (`explorations/exploration_map.md`, `explorations/lineage.sqlite3`, raw `transcript.jsonl` logs under `runtime/harnesses/`, the isolated holdout directory `.private_eval/<session>/` when present, `knowledge/`, and Watchdog/Checker records) firsthand before trusting summaries, and hunt for emergent long-run pathologies:
-1. Prolonged plateaus or high-rejection churn: trace why consecutive nodes failed to advance the frontier, whether Explorers backed pitches with firsthand motivation evidence (profiling, motivating experiments, or logical derivation), first-principles de-anchoring, and multi-option technical selection, and whether root causes were diagnosed or repeated blindly.
-2. Local-tweak drift, parent selection, and reuse vs architecture leaps: check whether later rounds slid into tiny incremental patches or verbatim public-baseline copies instead of breaking shared assumptions, whether seats chose the best-fit parent and reused allowed mature community libraries and clean shared infrastructure instead of scattering most seats into duplicated `#0` wheel-rebuilding, and whether anti-crowding stayed two-sided without starving the frontier.
-3. Evaluation latency, cost slope, mid-run early stopping & hidden overfitting: check whether evaluation duration or cost per net gain degraded over time, whether heavy suites used tiered hard-case fast screens, mid-run intermediate-score early stopping, and safe shared-endpoint concurrency caps (preventing overload retries), and whether dev gains transferred to held-out splits without masking metric noise.
-4. Real knowledge usage & constructive maintenance: check whether `knowledge/` cards stayed centered on verified effective mechanisms, operating premises, and open headroom (never turning local-framework setbacks into global impossibility claims contradicting unbeaten external landmarks), and whether cards were consulted, revised when disproved, and merged cleanly.
-5. Oversight sharpness, reflection activation, and long-work discipline: inspect `Watchdog` and `Checker` turns directly to spot dulling, missed interceptions, false rejections of promising first-generation architectures, failure of `Checker` to route sharp expectation misses, stalls, habitual micro-tweaks, or habit drift to `next_step="reflect"`, or failure to balance protecting genuine deep work progress (like healthy training) against stopping hours-long uncalibrated local search with zero submitted experiments.
+Read the real session artifacts above (`exploration_map.md`, `lineage.sqlite3`, filtered/raw transcripts under `runtime/harnesses/`, `.private_eval/<session>/` when present, `knowledge/`, and Watchdog/Checker history) firsthand before trusting summaries:
+1. Progress slope & root-cause depth: trace prolonged plateaus or high-rejection streaks, checking whether seats grounded pitches in primary evidence and diagnosed failures rather than repeating local patches or duplicating generic `#0` scaffolding.
+2. Evaluation efficiency & holdout integrity: check whether evaluation latency, screening/early-stopping, and dev-vs-holdout generalization stayed healthy without masking variance or leaking private items.
+3. Oversight & knowledge sharpness: inspect `Watchdog`, `Checker`, and `Knowledge` turns firsthand to catch missed anomalies, false rejections of promising first-generation branches, uncalibrated multi-hour spinning, or stale/unrepaired knowledge cards.
 {% endif %}
 
 ## Three-Pillar Gate Output

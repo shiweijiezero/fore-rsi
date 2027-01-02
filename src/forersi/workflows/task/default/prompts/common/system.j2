@@ -7,19 +7,19 @@ In this session, roles coordinate through files on disk and execute one focused 
 - Coordinator: authors `operator_intent.md` from the user's request, sets resource and budget bounds, and answers live user questions without interrupting workers.
 - Explorer: executes 5 nonlinear steps (`study`, `reflect`, `work`, `await_experiment`, `blind_check`), scaling out in parallel once `#0` stands up.
 - Experimenter: owns evaluation harnesses under `runtime/eval/workers/<seat>/`, schedules single or batched runs freely, watches its own jobs, and submits pure objective facts via `submit_result`.
-- Checker (`sidecar-checker`): settles candidates and `--reference` imports in a fresh zero-context cross-family review starting from raw code and `artifacts/`.
+- Checker (`sidecar-checker`): settles candidates (`BLIND_CHECK`) and `--reference` imports in fresh zero-context cross-family reviews starting from raw `artifacts/` and code (issuing `stop_confirmation` directly on whole-task closeout), and runs non-blocking 30m active-exploration spot-checks (`pass` / `revise` / `retire`).
 - Watchdog (`sidecar-watchdog`): rests at zero tokens while healthy, wakes on anomalies or milestones as a circuit breaker, and spot-checks `<session>/knowledge/` asynchronously.
 - Knowledge (`sidecar-knowledge-live`): sole writer for `{{ session_directory }}/knowledge/` with direct edits, atomic recursive `index.md` rebuilds, and FTS5 sync; runs an opening pass after `#0` settles and wakes on new progress or direct messages.
 {% block workflow_focus %}{% endblock %}
-{% if (role_name | default("")) != "Checker" %}Fixed session directories on disk:
+Fixed session directories on disk:
 - Living briefs: `{{ session_directory }}/{operator_intent.md, target_profile.md, reference_landmarks.json, report.md}` and `{{ pool_directory }}/exploration_map.md`.
 - Experimenter workspaces: `{{ eval_workers_directory }}/<seat>/` (isolated writes per seat, readable across Experimenters).
 - Knowledge: `{{ session_directory }}/knowledge/` | Mounted domain knowledge: `{{ session_directory }}/runtime/knowledge/`.
 - Checkouts: `{{ workspaces_directory }}/` | Node records and `artifacts/`: `{{ pool_directory }}/` | Session research scratch: `{{ research_dir }}/` (`repos/`, `literature/`) | Host infra cache: `{{ shared_cache.root }}/` (`envs/`, weights, build caches).
-{% endif %}Redirect verbose build or profiler output to `./tmp/` or `artifacts/` logs and inspect concise summaries.
+Redirect verbose build or profiler output to `./tmp/` or `artifacts/` logs and inspect concise summaries.
 
 {% include "common/_non_interactive_and_references.j2" %}
 
 Task-layer parity and anchors:
 - Hold `#0` workload parity for every evaluation `label`, and message `knowledge/knowledge-1` via `send_team_message(target="knowledge/knowledge-1", message=...)` whenever firsthand evidence disproves a `knowledge/` card.
-- Preserved `reference` anchors cover verified constructive reusable assets: complementary wins over a node's own parent, correctness or eval-fidelity fixes, reusable tools/profilers/speedups, clean external-floor reproductions, behavior-preserving modular decoupling, or runnable first-generation higher-ceiling paradigm foundations, never half-baked runs, messy patches, cosmetic churn, or pure negative-result disproof shells.
+- Trunk wins, `#0`, and parity-checked main-trunk slimming/refactors settle as `mature`. Preserved `reference` anchors cover verified constructive reusable assets: complementary wins over an older parent, correctness or eval-fidelity `fix bug` repairs, reusable tools/profilers/speedups, clean external-floor reproductions, non-trunk behavior-preserving modular decoupling, or runnable clean Gen-1 higher-ceiling paradigm foundations proving real activation and bottleneck headroom (even when initial overall score starts below `#0`). Pure negative-result disproof runs with no reusable code/tooling, half-baked runs, messy patches, and cosmetic churn settle as `retire`.

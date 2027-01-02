@@ -146,7 +146,12 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
             can_finish=can_finish,
             view_state=root_vs,
         )
-        await set_terminal_sidebar_model(session_name, seed_model)
+        has_seeded_members = bool(seed_model.get("groups")) or any(
+            isinstance(inner, dict) and bool(inner.get("groups"))
+            for inner in (seed_model.get("inner_sessions") or ())
+        )
+        if has_seeded_members:
+            await set_terminal_sidebar_model(session_name, seed_model)
     return pane["workspace_id"]
 
 

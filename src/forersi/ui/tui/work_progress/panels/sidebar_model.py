@@ -455,16 +455,54 @@ def build_sidebar_view_model(
                 "groups": inner_groups,
             }
         )
+    vs_inners_by_name = (
+        {inner.name: inner for inner in view_state.inner_sessions if inner.name}
+        if view_state is not None
+        else {}
+    )
+    root_is_running = workflow_status in ("running", "pausing", "stopping")
     for extra_name in sorted(k for k in entries_by_scope if k and k not in seen_inner):
-        extra_state = (
-            "completed" if workflow_status in ("completed", "stopped_condition") else "paused"
-        )
+        vs_inner = vs_inners_by_name.get(extra_name)
+        if vs_inner is not None:
+            extra_live = vs_inner.live
+            extra_state = (
+                "running"
+                if vs_inner.live
+                else (
+                    "completed"
+                    if vs_inner.completed
+                    else (
+                        vs_inner.workflow_state
+                        if vs_inner.workflow_state and vs_inner.workflow_state != "unknown"
+                        else ("running" if root_is_running else "paused")
+                    )
+                )
+            )
+            extra_badge = vs_inner.node_badge
+            extra_default_open = (
+                vs_inner.default_open or vs_inner.live or (viewed_inner == extra_name)
+            )
+        elif workflow_status in ("completed", "stopped_condition"):
+            extra_live = False
+            extra_state = "completed"
+            extra_badge = ""
+            extra_default_open = viewed_inner == extra_name
+        elif root_is_running:
+            extra_live = True
+            extra_state = "running"
+            extra_badge = ""
+            extra_default_open = True
+        else:
+            extra_live = False
+            extra_state = "paused"
+            extra_badge = ""
+            extra_default_open = viewed_inner == extra_name
         inner_models.append(
             {
                 "name": extra_name,
-                "node_badge": "",
-                "live": False,
-                "default_open": viewed_inner == extra_name,
+                "node_badge": extra_badge,
+                "live": extra_live,
+                "default_open": extra_default_open,
                 "groups": _scope_groups_from_panes(
                     extra_name,
                     entries_by_scope,

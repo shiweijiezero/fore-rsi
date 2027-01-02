@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.agent_runtimes.usage.store import (
     decode_member_entry,
@@ -73,22 +73,14 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     explorer_pool_agents: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     explorer_active_steps: dict[str, str] = Field(default_factory=dict)
+    unbound_slot_steps: dict[str, str] = Field(default_factory=dict)
+    slot_feedbacks: dict[str, str] = Field(default_factory=dict)
     experiment_return_steps: dict[str, str] = Field(default_factory=dict)
     pending_checks: dict[str, PendingCheckCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
-    pending_closeout_candidate_id: str | None = None
-    pending_closeout_due: bool = False
-    pending_stop_condition: str | None = None
-    pending_stop_evidence: str | None = None
     coordinator_settled_event_ids: list[str] = Field(default_factory=list)
     coordinator_decision_log: list[str] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def _sync_pending_closeout_due(self) -> TaskDefaultWorkflowCheckpoint:
-        if self.pending_closeout_candidate_id and not self.pending_closeout_due:
-            self.pending_closeout_due = True
-        return self
 
 
 def checkpoint_file_path(session_directory: Path) -> Path:

@@ -12,6 +12,8 @@ import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
+from enum import IntEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -20,9 +22,14 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import prune_covered_directories
+from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
+    prune_covered_directories,
+    write_private_text,
+)
 from forersi.workflow_runtimes.agent_scheduler import AgentQuotaExhaustedError, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_agent import (
@@ -41,12 +48,15 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_latest_task_revision
+from forersi.workflow_runtimes.handoffs.briefing import (
+    archive_unspawned_member_retirement,
+    retire_agent_onto_successor_seat,
+)
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
-from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.subworkflows import (
     resolve_enclosing_parent_session_dir,
     resolve_sidecar_target_session_dir,
@@ -59,6 +69,7 @@ from .checker import (
     CoordinatorAgent,
     PublicationCandidateSpec,
     PublicationVerdict,
+    TaskStopConfirmation,
     is_verified_zero_code_diff_candidate,
     provision_verification_workspace,
     verification_workspace_path,
@@ -75,6 +86,8 @@ if TYPE_CHECKING:
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
     "CHECKPOINT_FILENAME",
+    "STANDALONE_REPORTS_DIR_NAME",
+    "CheckerSeatPriority",
     "SidecarCheckerCheckpoint",
     "SidecarCheckerWorkflow",
 ]
@@ -83,6 +96,46 @@ _EXPLICIT_CANDIDATE_ID_RE = re.compile(r"(?<![A-Za-z0-9_/&])#([A-Za-z0-9][A-Za-z
 _PATH_TOKEN_RE = re.compile(r"(?:~|/|\.\.?/)[A-Za-z0-9._/@:-]+|[A-Za-z0-9][A-Za-z0-9._-]{2,}")
 _STANDALONE_VERIFICATION_BATCH_SIZE = 4
 _MAX_STANDALONE_PARALLEL_CHECKERS = 4
+STANDALONE_REPORTS_DIR_NAME = "checker_reports"
+
+
+class CheckerSeatPriority(IntEnum):
+    """Explicit priority tiers for `_pool_condition` (lower value = higher priority, FIFO within tier)."""
+
+    BASELINE = 0
+    FAST_OR_HIGH_VALUE = 1
+    RESUBMISSION = 2
+    STANDARD = 3
+    SPOT_CHECK = 4
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckerSeatWaiter:
+    """Queued seat request ordered by `(priority, seq)` under `_pool_condition`."""
+
+    priority: CheckerSeatPriority
+    seq: int
+    author_family: str | None
+
+
+def _coerce_checker_priority(
+    priority: CheckerSeatPriority
+    | Literal["baseline", "fast", "resubmission", "final", "spot_check"]
+    | None,
+    *,
+    is_baseline: bool,
+) -> CheckerSeatPriority:
+    if isinstance(priority, CheckerSeatPriority):
+        return priority
+    if priority == "baseline" or (priority is None and is_baseline):
+        return CheckerSeatPriority.BASELINE
+    if priority == "fast":
+        return CheckerSeatPriority.FAST_OR_HIGH_VALUE
+    if priority == "resubmission":
+        return CheckerSeatPriority.RESUBMISSION
+    if priority == "spot_check":
+        return CheckerSeatPriority.SPOT_CHECK
+    return CheckerSeatPriority.STANDARD
 
 
 class SidecarCheckerWorkflow(
@@ -125,15 +178,31 @@ class SidecarCheckerWorkflow(
         self._checker_last_dispatched_at: dict[str, float] = {}
         self._checker_dispatch_counts: dict[str, int] = {}
         self._spawning_checkers: int = 0
-        self._pending_baseline_waiters: int = 0
-        self._pending_final_waiters: int = 0
+        self._spawning_family_reservations: list[str | None] = []
+        self._seat_waiters: list[_CheckerSeatWaiter] = []
+        self._seat_waiter_seq: int = 0
         self._spot_check_checkers: set[CheckerAgent] = set()
         self._preempted_in_turn: dict[str, list[str]] = {}
         self._inflight_reviews: dict[str, tuple[str, bool, str]] = {}
 
+    def _cleanup_orphan_verify_workspaces(self) -> int:
+        """Sweep leftover `*-verify-node-*` checkouts under `workspaces_directory`."""
+        workspaces_root = self.workspaces_directory
+        if not workspaces_root.is_dir():
+            return 0
+        removed = 0
+        for entry in sorted(workspaces_root.glob("*-verify-node-*")):
+            if not entry.is_dir():
+                continue
+            with suppress(OSError, subprocess.SubprocessError):
+                remove_provisioned_workspace(entry)
+                removed += 1
+        return removed
+
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Serve resident attached parent reviews, or run standalone `--reference` blind verification."""
         self.active_workspace_id = workspace_id
+        await asyncio.to_thread(self._cleanup_orphan_verify_workspaces)
         if self.attached_parent is not None:
             self.attached_ready.set()
             await self.wait_for_first_signal(
@@ -153,6 +222,38 @@ class SidecarCheckerWorkflow(
             )
             return
         target_pool = ExplorationPool(target_dir, read_only=True)
+        inferred_author_family = self.preferred_peer_family(
+            self.lead_workgroup_name,
+            self.lead_role_cls,
+        )
+
+        while not self.shutting_down and not self.task.should_stop:
+            completed = await self._run_standalone_verification_pass(
+                workspace_id,
+                target_dir=target_dir,
+                target_pool=target_pool,
+                inferred_author_family=inferred_author_family,
+            )
+            if completed:
+                return
+
+    async def _run_standalone_verification_pass(
+        self,
+        workspace_id: str,
+        *,
+        target_dir: Path,
+        target_pool: ExplorationPool,
+        inferred_author_family: str | None,
+    ) -> bool:
+        """Execute one standalone verification pass; return `False` if `steering_revision` advanced mid-run."""
+        async with self._steering_lock:
+            run_steering_rev = self.checkpoint.steering_revision
+            settled_by_id: dict[str, PublicationVerdict] = {}
+            for cid, raw_verdict in list(self.checkpoint.pending_batch_verdicts.items()):
+                with suppress(ValidationError, TypeError, ValueError):
+                    settled_by_id[cid] = PublicationVerdict.model_validate(raw_verdict)
+        stop_confirmations: list[TaskStopConfirmation] = []
+
         pool_items = await asyncio.to_thread(target_pool.list)
         directive_texts = await self._collect_standalone_directive_texts(target_dir)
         candidates = _select_standalone_verification_candidates(pool_items, directive_texts)
@@ -161,17 +262,19 @@ class SidecarCheckerWorkflow(
                 f"Standalone `sidecar-checker` target `{target_dir}` contains zero verifiable "
                 "`ExplorationPool` candidates."
             )
-            return
+            return True
 
-        reports = WatchdogReports(self.session_directory)
-        published_count = len(await asyncio.to_thread(reports.published_names))
-        base_review_number = max(self.checkpoint.verification_number + 1, published_count + 1)
+        reports_dir = (self.session_directory / STANDALONE_REPORTS_DIR_NAME).resolve()
+        existing_nums = [
+            int(m.group(1))
+            for p in (sorted(reports_dir.glob("verification-*.md")) if reports_dir.is_dir() else ())
+            if (m := re.fullmatch(r"verification-(\d+)\.md", p.name)) is not None
+        ]
+        base_review_number = max(
+            self.checkpoint.verification_number + 1,
+            (max(existing_nums) + 1) if existing_nums else 1,
+        )
 
-        settled_by_id: dict[str, PublicationVerdict] = {}
-        async with self._steering_lock:
-            for cid, raw_verdict in list(self.checkpoint.pending_batch_verdicts.items()):
-                with suppress(ValidationError, TypeError, ValueError):
-                    settled_by_id[cid] = PublicationVerdict.model_validate(raw_verdict)
         pending_candidates = [
             item
             for item in candidates
@@ -203,7 +306,11 @@ class SidecarCheckerWorkflow(
                 batch_queue.put_nowait(entry)
 
             async def _run_batch_worker() -> None:
-                while not self.shutting_down and not self.task.should_stop:
+                while (
+                    not self.shutting_down
+                    and not self.task.should_stop
+                    and self.checkpoint.steering_revision == run_steering_rev
+                ):
                     try:
                         batch_start, batch_items = batch_queue.get_nowait()
                     except asyncio.QueueEmpty:
@@ -256,21 +363,45 @@ class SidecarCheckerWorkflow(
                                     author_claim_headline=item.description,
                                     verification_workspace=verify_ws,
                                     is_zero_code_diff=zero_diff,
+                                    author_family=inferred_author_family,
+                                    reusable_contributions=tuple(item.reusable_contributions),
                                 )
                             )
+                        batch_priority = (
+                            CheckerSeatPriority.BASELINE
+                            if any(s.is_baseline for s in specs)
+                            else (
+                                CheckerSeatPriority.FAST_OR_HIGH_VALUE
+                                if all(s.is_zero_code_diff for s in specs)
+                                else CheckerSeatPriority.STANDARD
+                            )
+                        )
                         checker, result = await self.run_resilient_checker_turn(
                             workspace_id,
                             lambda c, batch_specs=specs: c.verify_publication_batch(batch_specs),
-                            acquire_checker=lambda: self.acquire_checker_seat(
+                            acquire_checker=lambda prio=batch_priority: self.acquire_checker_seat(
                                 workspace_id=workspace_id,
                                 infer_default_author_family=True,
                                 max_parallel_cap=_MAX_STANDALONE_PARALLEL_CHECKERS,
                                 allow_quota_failover=True,
+                                priority=prio,
                             ),
                             release_checker=self.release_checker_seat,
+                            retire_faulted_checker=lambda c, reason: (
+                                self.retire_faulted_checker_seat(
+                                    c,
+                                    allow_busy=True,
+                                    reason=reason,
+                                )
+                            ),
                         )
                         async with self._steering_lock:
+                            if self.checkpoint.steering_revision != run_steering_rev:
+                                # Steering changed mid-batch; discard stale verdicts and recompute.
+                                return
                             last_checker_holder.append(checker)
+                            if result.stop_confirmation is not None:
+                                stop_confirmations.append(result.stop_confirmation)
                             for verdict in result.verdicts:
                                 settled_by_id[verdict.exploration_item_id] = verdict
                                 self.checkpoint.pending_batch_verdicts[
@@ -286,48 +417,107 @@ class SidecarCheckerWorkflow(
                                     asyncio.to_thread(remove_provisioned_workspace, verify_dir)
                                 )
 
-            await asyncio.gather(*(_run_batch_worker() for _ in range(worker_count)))
+            async with asyncio.TaskGroup() as tg:
+                for _ in range(worker_count):
+                    tg.create_task(_run_batch_worker())
 
         if self.shutting_down or self.task.should_stop:
-            return
+            return True
+        if self.checkpoint.steering_revision != run_steering_rev:
+            logger.info(
+                "Standalone Checker steering revision advanced ({} -> {}); recomputing verification pass.",
+                run_steering_rev,
+                self.checkpoint.steering_revision,
+            )
+            return False
+
         all_verdicts = [
             settled_by_id[item.exploration_id]
             for item in candidates
             if item.exploration_id and item.exploration_id in settled_by_id
         ]
         if not all_verdicts:
-            return
+            return True
         checker_name = (
-            last_checker_holder[-1].agent_name
+            last_checker_holder[-1].get_full_name()
             if last_checker_holder
-            else (self.checkpoint.checker_name or "checker-1")
+            else f"{self.checker_workgroup_name}/{self.checkpoint.checker_name or 'checker-1'}"
         )
 
-        def _publish_standalone_report() -> int:
-            review_num = reports.next_available_review_number(checker_name, base_review_number)
+        def _publish_standalone_report() -> tuple[int, Path]:
+            reports_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+            review_num = base_review_number
+            report_path = (reports_dir / f"verification-{review_num}.md").resolve()
+            while report_path.exists():
+                review_num += 1
+                report_path = (reports_dir / f"verification-{review_num}.md").resolve()
             lines = [
                 f"# Standalone Blind Checker Verification #{review_num} (`{target_dir.name}`)",
                 "",
+                f"- Target session: `{target_dir}`",
+                f"- Checker: `{checker_name}`",
+                f"- Steering revision: `{run_steering_rev}`",
+                f"- Candidates verified: `{len(all_verdicts)}`",
+                "",
             ]
+            for stop_conf in stop_confirmations:
+                lines.extend(
+                    [
+                        "## Stop Confirmation",
+                        f"- Condition: `{stop_conf.stop_condition}`",
+                        f"- Reason: {stop_conf.reason}",
+                        "",
+                    ]
+                )
             for v in all_verdicts:
-                lines.append(f"## Node #{v.exploration_item_id} ({v.outcome} -> {v.next_step})")
+                lines.append(f"## Node #{v.exploration_item_id} (`{v.outcome}` -> `{v.next_step}`)")
+                if v.inspected_files:
+                    lines.append(
+                        "- Inspected files: " + ", ".join(f"`{path}`" for path in v.inspected_files)
+                    )
+                if v.verified_reusable_contributions:
+                    lines.append(
+                        "- Verified reusable contributions: "
+                        + "; ".join(v.verified_reusable_contributions)
+                    )
+                if v.falsified_landmark_labels:
+                    lines.append(
+                        "- Falsified landmarks: "
+                        + ", ".join(f"`{lbl}`" for lbl in v.falsified_landmark_labels)
+                    )
+                if v.recalibration_targets:
+                    lines.append(
+                        "- Recalibration targets: "
+                        + ", ".join(f"#{t.strip().lstrip('#')}" for t in v.recalibration_targets)
+                    )
+                if v.watchdog_escalation:
+                    lines.append(f"- Watchdog escalation: {v.watchdog_escalation}")
                 lines.append(f"- Feedback: {v.feedback}")
-                lines.append(f"- Firsthand basis: {v.reason}\n")
-            draft = reports.start_review(checker_name, review_num)
-            draft.write_text("\n".join(lines), encoding="utf-8")
-            reports.publish(draft, draft, is_intervention=False)
-            return review_num
+                lines.append(f"- Firsthand basis: {v.reason}")
+                lines.append("")
+            write_private_text(report_path, "\n".join(lines).rstrip() + "\n")
+            return review_num, report_path
 
-        published_review_number = await asyncio.to_thread(_publish_standalone_report)
+        published_review_number, report_path = await asyncio.to_thread(_publish_standalone_report)
         async with self._steering_lock:
             self.checkpoint.verification_number = max(
                 self.checkpoint.verification_number,
                 published_review_number,
             )
+            self.checkpoint.last_standalone_report_path = str(report_path)
             self.checkpoint.pending_batch_verdicts.clear()
             snapshot = self.snapshot_checkpoint_for_save()
             if snapshot is not None:
                 await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+        if self.coordinator is not None and not self.coordinator.agent_runtime.closed:
+            with suppress(Exception):
+                await self.coordinator.send_message(
+                    f"Standalone blind verification #{published_review_number} finished "
+                    f"for `{target_dir.name}` ({len(all_verdicts)} candidate(s)). "
+                    f"Full report: `{report_path}`",
+                    mode="queue",
+                )
+        return True
 
     # ------------------------------------------------------------------
     # Read-only target pool, directory access, and prompt context queries
@@ -575,9 +765,10 @@ class SidecarCheckerWorkflow(
         self._schedule_pool_wakeup()
 
     async def close_workflow(self) -> None:
-        """Wake any blocked `_pool_condition` waiters before closing the sidecar."""
+        """Wake any blocked `_pool_condition` waiters and sweep orphan verify dirs before closing."""
         await self.notify_checker_pool_waiters()
         await super().close_workflow()
+        await asyncio.to_thread(self._cleanup_orphan_verify_workspaces)
 
     async def retire_over_quota_idle_checkers(self, *, sync_tools: bool = False) -> bool:
         """Retire over-quota idle/unspawned `CheckerAgent` seats without touching leased checkers."""
@@ -601,11 +792,12 @@ class SidecarCheckerWorkflow(
         checker: CheckerAgent,
         *,
         allow_busy: bool = False,
+        reason: str = "Faulted Checker seat retired",
     ) -> None:
-        """Archive `checker`'s usage/transcript and rotate its seat name onto a fresh successor.
+        """Archive `checker`'s usage/transcript via `retire_agent_onto_successor_seat` and rotate seat.
 
-        Acquires `_pool_condition` before discarding so a sibling review that already leased
-        `checker` after `release_checker` is never killed mid-turn.
+        Acquires `_pool_condition` before retiring so a sibling review that already leased
+        `checker` after `release_checker` is never killed mid-turn (`allow_busy=False`).
         """
         async with self._pool_condition:
             if not allow_busy and checker in self._busy_checkers:
@@ -620,19 +812,130 @@ class SidecarCheckerWorkflow(
                 self.record_member_turn_usage(checker)
             prior_name = checker.agent_name
             checker_group = checker.workgroup
-            next_name = checker_group.allocate_successor_member_name(prior_name)
-            if prior_name in checker_group.agents:
-                await checker_group.discard_member(checker, forget_saved_name=True)
+            if prior_name in checker_group.agents and not checker.state.is_terminal:
+                next_name = await retire_agent_onto_successor_seat(
+                    checker,
+                    reason=reason,
+                    planned=False,
+                )
+            else:
+                if prior_name in checker_group.agents:
+                    checker_group.consume_saved_member_name(prior_name)
+                    await checker_group.discard_member(checker, forget_saved_name=True)
+                else:
+                    await asyncio.to_thread(
+                        archive_unspawned_member_retirement,
+                        self,
+                        checker_group,
+                        prior_name,
+                        explicit_files=checker.agent_runtime.conversation_files() or None,
+                    )
+                discovered = await asyncio.to_thread(discover_saved_members, self.session_directory)
+                historical_wg_names = tuple(
+                    ag_name
+                    for wg_name, ag_name in discovered
+                    if wg_name == checker_group.workgroup_name
+                )
+                next_name = checker_group.allocate_successor_member_name(
+                    prior_name,
+                    historical_names=historical_wg_names,
+                )
             if next_name not in checker_group.saved_member_names:
                 checker_group.saved_member_names.append(next_name)
             if self.checkpoint.checker_name in (None, prior_name):
                 self.checkpoint.checker_name = next_name
+            if checker_group.saved_agent_names.get(CheckerAgent.role_name) in (None, prior_name):
+                checker_group.saved_agent_names[CheckerAgent.role_name] = next_name
             await self.record_active_checker_seats()
         finally:
             async with self._pool_condition:
                 self._busy_checkers.discard(checker)
                 self._spot_check_checkers.discard(checker)
                 self._pool_condition.notify_all()
+
+    def _has_unreserved_free_cross_family_slot(self, excluded_family: str) -> bool:
+        """Return whether a cross-family slot remains free after subtracting in-flight spawn reservations."""
+        sched = self.agent_scheduler
+        if not sched.has_free_cross_family_slot(CheckerAgent, excluded_family):
+            return False
+        if not self._spawning_family_reservations:
+            return True
+        from collections import Counter
+
+        occupied = Counter(sched.active_agents.values())
+        free_cross = 0
+        for settings, spec in tuple(sched._slots.get(CheckerAgent, {}).items()):
+            if (
+                sched.is_pair_exhausted(settings[0], settings[1])
+                or infer_model_family(settings[0], settings[1]) == excluded_family
+            ):
+                continue
+            if spec.quota == 0:
+                if sched.can_borrow_zero_quota_checker_donor(
+                    CheckerAgent,
+                    settings,
+                    occupied=occupied,
+                    excluded_family=excluded_family,
+                ):
+                    free_cross += 1
+                continue
+            slot_cap = sched.max_role_slots(CheckerAgent, spec.quota, settings=settings)
+            if slot_cap is None:
+                return True
+            free_cross += max(0, slot_cap - occupied[CheckerAgent, settings])
+        reserved_same = sum(
+            1 for res_excl in self._spawning_family_reservations if res_excl == excluded_family
+        )
+        return free_cross > reserved_same
+
+    def _should_yield_to_earlier_waiter(
+        self,
+        waiter: _CheckerSeatWaiter,
+        *,
+        available_capacity: int,
+        idle_families: Sequence[str] = (),
+    ) -> bool:
+        """Enforce explicit priority + FIFO ordering without head-of-line blocking across model families."""
+        higher_waiters: list[_CheckerSeatWaiter] = []
+        earlier_same_tier: list[_CheckerSeatWaiter] = []
+        for other in self._seat_waiters:
+            if other is waiter:
+                continue
+            if (
+                waiter.priority == CheckerSeatPriority.SPOT_CHECK
+                and other.priority < CheckerSeatPriority.SPOT_CHECK
+            ):
+                return True
+            if other.priority < waiter.priority:
+                higher_waiters.append(other)
+            elif (
+                other.priority == waiter.priority
+                and other.seq < waiter.seq
+                and (other.author_family is None or other.author_family == waiter.author_family)
+            ):
+                earlier_same_tier.append(other)
+
+        # If an idle seat matches `waiter`'s cross-family requirement while every higher-priority
+        # waiter is cross-family blocked from using that seat's family, let `waiter` proceed
+        # instead of head-of-line stalling an otherwise usable idle seat.
+        blocking_peers = (*higher_waiters, *earlier_same_tier)
+        if blocking_peers and idle_families and waiter.priority != CheckerSeatPriority.SPOT_CHECK:
+            for seat_family in idle_families:
+                if waiter.author_family is not None and seat_family == waiter.author_family:
+                    continue
+                if all(
+                    other.author_family is not None and other.author_family == seat_family
+                    for other in blocking_peers
+                ):
+                    return False
+
+        higher_count = len(higher_waiters)
+        earlier_same_tier_count = len(earlier_same_tier)
+        if higher_count > 0 and available_capacity <= higher_count:
+            return True
+        return earlier_same_tier_count > 0 and available_capacity <= (
+            higher_count + earlier_same_tier_count
+        )
 
     async def acquire_checker_seat(
         self,
@@ -643,13 +946,13 @@ class SidecarCheckerWorkflow(
         max_parallel_cap: int | None = None,
         allow_quota_failover: bool = False,
         is_baseline: bool = False,
-        priority: Literal["baseline", "final", "spot_check"] | None = None,
+        priority: CheckerSeatPriority
+        | Literal["baseline", "fast", "resubmission", "final", "spot_check"]
+        | None = None,
         is_stopping: Callable[[], bool] | None = None,
     ) -> CheckerAgent:
-        """Single-owner 3-tier (`baseline > final > spot_check`) cross-family `CheckerAgent` lease pool."""
-        effective_priority: Literal["baseline", "final", "spot_check"] = (
-            priority if priority is not None else ("baseline" if is_baseline else "final")
-        )
+        """Single-owner priority+FIFO (`#0 > 0-diff/closeout/win > resub > standard > spot_check`) Checker pool."""
+        effective_priority = _coerce_checker_priority(priority, is_baseline=is_baseline)
         group = self.workgroups.ensure(self.checker_workgroup_name)
         eff_author_family = (
             self.preferred_peer_family(self.lead_workgroup_name, self.lead_role_cls)
@@ -669,7 +972,7 @@ class SidecarCheckerWorkflow(
 
         def _record_seat_claim(member: CheckerAgent) -> CheckerAgent:
             self._busy_checkers.add(member)
-            if effective_priority == "spot_check":
+            if effective_priority == CheckerSeatPriority.SPOT_CHECK:
                 self._spot_check_checkers.add(member)
             self._checker_last_dispatched_at[member.agent_name] = time.monotonic()
             self._checker_dispatch_counts[member.agent_name] = (
@@ -677,13 +980,18 @@ class SidecarCheckerWorkflow(
             )
             return member
 
-        if effective_priority == "baseline":
-            self._pending_baseline_waiters += 1
-        elif effective_priority == "final":
-            self._pending_final_waiters += 1
+        async with self._pool_condition:
+            self._seat_waiter_seq += 1
+            waiter = _CheckerSeatWaiter(
+                priority=effective_priority,
+                seq=self._seat_waiter_seq,
+                author_family=eff_author_family,
+            )
+            self._seat_waiters.append(waiter)
         try:
             return await self._acquire_checker_seat_once(
                 group=group,
+                waiter=waiter,
                 eff_workspace=eff_workspace,
                 eff_author_family=eff_author_family,
                 max_parallel_cap=max_parallel_cap,
@@ -693,22 +1001,21 @@ class SidecarCheckerWorkflow(
                 record_seat_claim=_record_seat_claim,
             )
         finally:
-            if effective_priority == "baseline":
-                self._pending_baseline_waiters = max(0, self._pending_baseline_waiters - 1)
-            elif effective_priority == "final":
-                self._pending_final_waiters = max(0, self._pending_final_waiters - 1)
             async with self._pool_condition:
+                with suppress(ValueError):
+                    self._seat_waiters.remove(waiter)
                 self._pool_condition.notify_all()
 
     async def _acquire_checker_seat_once(
         self,
         *,
         group: Any,
+        waiter: _CheckerSeatWaiter,
         eff_workspace: str,
         eff_author_family: str | None,
         max_parallel_cap: int | None,
         allow_quota_failover: bool,
-        priority: Literal["baseline", "final", "spot_check"],
+        priority: CheckerSeatPriority,
         seat_stopping: Callable[[], bool],
         record_seat_claim: Callable[[CheckerAgent], CheckerAgent],
     ) -> CheckerAgent:
@@ -722,16 +1029,45 @@ class SidecarCheckerWorkflow(
             await group.reactivate_members(self)
             await self.retire_over_quota_idle_checkers()
             evict_same_family: CheckerAgent | None = None
+            stale_quota_seats: list[CheckerAgent] = []
             async with self._pool_condition:
                 if _seat_stopping():
                     raise asyncio.CancelledError(
                         "`sidecar-checker` is stopping while acquiring a Checker seat."
                     )
-                if priority == "spot_check" and (
-                    self._pending_baseline_waiters > 0 or self._pending_final_waiters > 0
-                ):
-                    await self._pool_condition.wait()
-                    continue
+                # Clear non-busy `QUOTA_EXHAUSTED` seats first whenever healthy alternative quota exists
+                # so exhausted seats never pin the concurrency cap and deadlock the Checker pool.
+                if self.agent_scheduler.has_healthy_role_quota(CheckerAgent):
+                    stale_quota_seats = [
+                        m
+                        for m in group.members_of_role(CheckerAgent)
+                        if m not in self._busy_checkers
+                        and not m.agent_runtime.closed
+                        and m.state == AgentState.QUOTA_EXHAUSTED
+                    ]
+                    for stale_seat in stale_quota_seats:
+                        self._busy_checkers.add(stale_seat)
+            if stale_quota_seats:
+                try:
+                    for stale_seat in stale_quota_seats:
+                        await self.retire_faulted_checker_seat(
+                            stale_seat,
+                            allow_busy=True,
+                            reason="Retiring idle QUOTA_EXHAUSTED Checker seat for healthy alternative quota",
+                        )
+                finally:
+                    async with self._pool_condition:
+                        for stale_seat in stale_quota_seats:
+                            self._busy_checkers.discard(stale_seat)
+                        self._pool_condition.notify_all()
+                continue
+
+            spawn_reservation_added = False
+            async with self._pool_condition:
+                if _seat_stopping():
+                    raise asyncio.CancelledError(
+                        "`sidecar-checker` is stopping while acquiring a Checker seat."
+                    )
 
                 raw_cap = self.agent_scheduler.max_concurrent_role(CheckerAgent)
                 live_members = [
@@ -754,7 +1090,7 @@ class SidecarCheckerWorkflow(
 
                 # Reserve capacity for incoming final BLIND_CHECK when `eff_cap >= 2`.
                 if (
-                    priority == "spot_check"
+                    priority == CheckerSeatPriority.SPOT_CHECK
                     and eff_cap_int is not None
                     and eff_cap_int >= 2
                     and len(self._spot_check_checkers) >= max(1, eff_cap_int - 1)
@@ -777,8 +1113,28 @@ class SidecarCheckerWorkflow(
                         m.agent_name,
                     ),
                 )
-                if priority == "final" and self._pending_baseline_waiters > 0 and len(idle) <= 1:
-                    # Avoid head-of-line blocking only when >1 idle seat exists; otherwise yield to `#0`.
+                remaining_spawn_slots = (
+                    (max_parallel_cap - (len(live_members) + self._spawning_checkers))
+                    if (raw_cap == "unlimited" and max_parallel_cap is not None)
+                    else (
+                        (eff_cap_int - (len(live_members) + self._spawning_checkers))
+                        if eff_cap_int is not None
+                        else 99
+                    )
+                )
+                available_capacity = len(idle) + max(0, remaining_spawn_slots)
+                idle_families = tuple(
+                    infer_model_family(
+                        canonical_harness_name(m.agent_runtime.agent_config.harness),
+                        m.agent_runtime.agent_config.model,
+                    )
+                    for m in idle
+                )
+                if self._should_yield_to_earlier_waiter(
+                    waiter,
+                    available_capacity=available_capacity,
+                    idle_families=idle_families,
+                ):
                     await self._pool_condition.wait()
                     continue
 
@@ -825,11 +1181,12 @@ class SidecarCheckerWorkflow(
                         CheckerAgent,
                         eff_author_family,
                     )
-                    if can_spawn and sched.has_free_cross_family_slot(
-                        CheckerAgent,
-                        eff_author_family,
-                    ):
+                    if can_spawn and self._has_unreserved_free_cross_family_slot(eff_author_family):
                         self._spawning_checkers += 1
+                        self._spawning_family_reservations.append(eff_author_family)
+                        spawn_reservation_added = True
+                        with suppress(ValueError):
+                            self._seat_waiters.remove(waiter)
                     else:
                         has_live_cross = any(
                             (m in self._busy_checkers or m.state.is_dispatchable_idle)
@@ -854,6 +1211,10 @@ class SidecarCheckerWorkflow(
                             continue
                         else:
                             self._spawning_checkers += 1
+                            self._spawning_family_reservations.append(eff_author_family)
+                            spawn_reservation_added = True
+                            with suppress(ValueError):
+                                self._seat_waiters.remove(waiter)
                 else:
                     if not can_spawn:
                         if idle:
@@ -862,10 +1223,18 @@ class SidecarCheckerWorkflow(
                         await self._pool_condition.wait()
                         continue
                     self._spawning_checkers += 1
+                    self._spawning_family_reservations.append(None)
+                    spawn_reservation_added = True
+                    with suppress(ValueError):
+                        self._seat_waiters.remove(waiter)
 
             if evict_same_family is not None:
                 try:
-                    await self.retire_faulted_checker_seat(evict_same_family, allow_busy=True)
+                    await self.retire_faulted_checker_seat(
+                        evict_same_family,
+                        allow_busy=True,
+                        reason="Evicting same-family idle Checker seat for cross-family slot",
+                    )
                 finally:
                     async with self._pool_condition:
                         self._busy_checkers.discard(evict_same_family)
@@ -882,7 +1251,7 @@ class SidecarCheckerWorkflow(
                 # Keep `member` marked busy under `_pool_condition` via scheduled lock-safe claim
                 # so no sibling waiter can lease it before `finally:` commits `_busy_checkers`.
                 self._busy_checkers.add(member)
-                if priority == "spot_check":
+                if priority == CheckerSeatPriority.SPOT_CHECK:
                     self._spot_check_checkers.add(member)
 
             spawned: CheckerAgent | None = None
@@ -922,6 +1291,9 @@ class SidecarCheckerWorkflow(
             finally:
                 async with self._pool_condition:
                     self._spawning_checkers = max(0, self._spawning_checkers - 1)
+                    if spawn_reservation_added:
+                        with suppress(ValueError):
+                            self._spawning_family_reservations.remove(eff_author_family)
                     if spawned is not None:
                         _record_seat_claim(spawned)
                         self.checkpoint.checker_name = spawned.agent_name

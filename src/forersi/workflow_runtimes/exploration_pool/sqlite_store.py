@@ -80,6 +80,7 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("provisioned_from_parent_id", "TEXT"),
     ("code_workspace_path", "TEXT"),
     ("submitted_workspace_fingerprint", "TEXT"),
+    ("eval_start_fingerprint", "TEXT"),
     ("verified_workspace_fingerprint", "TEXT"),
     ("experiment_spec", "TEXT"),
     ("experiment_result", "TEXT"),
@@ -138,6 +139,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "active_eval_seconds": "REAL",
     "profile_paths": "TEXT NOT NULL DEFAULT '[]'",
     "submitted_workspace_fingerprint": "TEXT",
+    "eval_start_fingerprint": "TEXT",
     "verified_workspace_fingerprint": "TEXT",
     "active_work_seconds": "REAL",
     "external_refs": "TEXT NOT NULL DEFAULT '[]'",
@@ -404,6 +406,7 @@ def row_values(
         "provisioned_from_parent_id": item.provisioned_from_parent_id,
         "code_workspace_path": stored_workspace,
         "submitted_workspace_fingerprint": item.submitted_workspace_fingerprint,
+        "eval_start_fingerprint": item.eval_start_fingerprint,
         "verified_workspace_fingerprint": item.verified_workspace_fingerprint,
         "experiment_spec": item.experiment_spec,
         "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
@@ -423,9 +426,7 @@ def row_values(
         "experiment_summary": item.experiment_summary,
         "experiment_results": json.dumps(
             [
-                record.model_copy(update={"hidden_detail_paths": []}).model_dump(mode="json")
-                if record.hidden_detail_paths
-                else record.model_dump(mode="json")
+                record.model_dump(mode="json", exclude={"hidden_detail_paths"})
                 for record in item.experiment_results
             ],
             ensure_ascii=False,
