@@ -33,7 +33,8 @@ __all__ = [
 
 MAX_STRUCTURED_RECORD_BYTES = 8192
 _RECORD_SUPPLEMENT_SEPARATOR = "\n\n---\n\n"
-_RECORD_PROSE_SCALES: tuple[float, ...] = (1.0, 0.6, 0.38, 0.25)
+_RECORD_PROSE_SCALES: tuple[float, ...] = (1.0, 0.6, 0.38, 0.25, 0.14)
+_MIN_CHECKER_CONCLUSION_BYTES = 1500
 _WORKSPACE_META_LINE_RE = re.compile(
     r"^([ \t]*- Workspace:[ \t]+)`[^\n`]+`[ \t]*$",
     flags=re.MULTILINE,
@@ -382,7 +383,10 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
     """Render `item`'s structured `record.md` sections at proportional prose budget `scale`."""
     eid_label = f"#{item.exploration_id}" if item.exploration_id is not None else "Draft"
     clean_title = item.name.replace("**", "").strip()
-    lead_desc = _clip_prose_bytes(item.description, max_bytes=max(160, round(620 * scale)))
+    has_checker_conclusion = bool((item.checker_conclusion or "").strip())
+    # Compress author prose earlier when Checker's official conclusion needs protected room.
+    author_scale = scale * (0.65 if (has_checker_conclusion and scale <= 0.38) else 1.0)
+    lead_desc = _clip_prose_bytes(item.description, max_bytes=max(120, round(620 * author_scale)))
 
     status = "blocked" if item.cleanup_pending else item.status
     if status == "mature" and item.exploration_id == BASELINE_ID:
@@ -502,23 +506,23 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
             )
         if item.probe_summary:
             prog_parts.append(
-                _clip_prose_bytes(item.probe_summary, max_bytes=max(140, round(480 * scale)))
+                _clip_prose_bytes(item.probe_summary, max_bytes=max(100, round(480 * author_scale)))
             )
         if item.experiment_spec:
             prog_parts.append(
-                f"Verification question: {_clip_prose_bytes(item.experiment_spec, max_bytes=max(120, round(460 * scale)))}"
+                f"Verification question: {_clip_prose_bytes(item.experiment_spec, max_bytes=max(100, round(460 * author_scale)))}"
             )
         if item.experiment_commands:
             cmds_txt = _clip_prose_bytes(
                 "\n".join(item.experiment_commands[:4]),
-                max_bytes=max(110, round(320 * scale)),
+                max_bytes=max(96, round(320 * author_scale)),
                 strip_bold=False,
             )
             prog_parts.append(_format_fenced_code(cmds_txt, "sh"))
         if explorer_results:
-            res_cap = 6 if scale >= 0.5 else 4
-            metric_cap = 8 if scale >= 0.6 else 5
-            res_line_budget = max(180, round(460 * scale))
+            res_cap = 6 if scale >= 0.5 else (4 if scale >= 0.25 else 3)
+            metric_cap = 8 if scale >= 0.6 else (5 if scale >= 0.25 else 4)
+            res_line_budget = max(140, round(460 * author_scale))
             r_lines: list[str] = []
             for rec in explorer_results[:res_cap]:
                 bits: list[str] = []
@@ -563,8 +567,8 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                 )
             prog_parts.append("\n".join(r_lines))
         if item.measurements:
-            meas_cap = 6 if scale >= 0.5 else 4
-            meas_line_budget = max(140, round(320 * scale))
+            meas_cap = 6 if scale >= 0.5 else (4 if scale >= 0.25 else 3)
+            meas_line_budget = max(120, round(320 * author_scale))
             m_lines: list[str] = []
             for m in item.measurements[:meas_cap]:
                 val_txt = (
@@ -589,11 +593,11 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
             prog_parts.append("\n".join(m_lines))
         if item.experiment_summary:
             prog_parts.append(
-                f"Experimenter summary: {_clip_prose_bytes(item.experiment_summary, max_bytes=max(180, round(480 * scale)))}"
+                f"Experimenter summary: {_clip_prose_bytes(item.experiment_summary, max_bytes=max(120, round(480 * author_scale)))}"
             )
         if item.analysis_summary:
             prog_parts.append(
-                f"Explorer process note: {_clip_prose_bytes(item.analysis_summary, max_bytes=max(200, round(600 * scale)))}"
+                f"Explorer process note: {_clip_prose_bytes(item.analysis_summary, max_bytes=max(110, round(600 * author_scale)))}"
             )
         norm_causal = " ".join(item.causal_notes.split())
         if norm_causal and norm_causal not in (norm_analysis, norm_stop):
@@ -603,11 +607,18 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                 or ".md" in causal_clean
                 or "target_profile" in causal_clean
             )
-            causal_budget = (
-                max(480, round(3600 * scale))
-                if has_card_or_profile_ref
-                else max(360, round(2000 * scale))
-            )
+            if has_checker_conclusion and scale <= 0.38:
+                causal_budget = (
+                    max(220, round(1200 * scale))
+                    if has_card_or_profile_ref
+                    else max(160, round(700 * scale))
+                )
+            else:
+                causal_budget = (
+                    max(360, round(3000 * author_scale))
+                    if has_card_or_profile_ref
+                    else max(240, round(1600 * author_scale))
+                )
             prog_parts.append(_clip_prose_bytes(causal_clean, max_bytes=causal_budget))
         blocks.append("\n\n".join(prog_parts))
 
@@ -622,19 +633,22 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
         official_verdict = (item.checker_conclusion or "").strip()
         if official_verdict:
             chk_parts.append(
-                _clip_prose_bytes(official_verdict, max_bytes=max(240, round(720 * scale)))
+                _clip_prose_bytes(
+                    official_verdict,
+                    max_bytes=max(_MIN_CHECKER_CONCLUSION_BYTES, round(2400 * scale)),
+                )
             )
         elif item.checker_name:
             chk_parts.append(
                 _clip_prose_bytes(
                     item.branch_stop_reason or f"Reviewed by {item.checker_name}.",
-                    max_bytes=max(180, round(480 * scale)),
+                    max_bytes=max(_MIN_CHECKER_CONCLUSION_BYTES, round(1800 * scale)),
                 )
             )
         if verified_reusable:
             contrib_txt = _clip_prose_bytes(
                 "; ".join(verified_reusable[:6]),
-                max_bytes=max(120, round(320 * scale)),
+                max_bytes=max(240, round(480 * scale)),
             )
             chk_parts.append(f"- Reusable contributions: {contrib_txt}")
         blocks.append("\n\n".join(chk_parts))

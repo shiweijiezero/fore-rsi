@@ -73,6 +73,8 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     explorer_pool_agents: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     explorer_active_steps: dict[str, str] = Field(default_factory=dict)
+    unbound_slot_steps: dict[str, str] = Field(default_factory=dict)
+    slot_feedbacks: dict[str, str] = Field(default_factory=dict)
     experiment_return_steps: dict[str, str] = Field(default_factory=dict)
     pending_checks: dict[str, PendingCheckCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)

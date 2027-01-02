@@ -261,7 +261,7 @@ class ExplorerSlot:
     preferred_profile: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None
     pending_check: PendingCheckSubmission | None = None
     consecutive_local_isolations: int = 0
-    fault_parked: bool = False
+    turn_saw_baseline: bool = True
 
     def is_waiting_externally_at(self, step: ExplorerStep | None = None) -> bool:
         """Return `True` when bound to an in-flight candidate at an external wait `step`."""
