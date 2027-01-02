@@ -32,7 +32,17 @@ from forersi.workflow_runtimes.coordinator_agent import (
     SubmissionFileInput,
     TaskSubmissionInput,
 )
-from forersi.workflow_runtimes.exploration_pool import ExplorationPool, task_state
+from forersi.workflow_runtimes.evaluation.report import (
+    contains_private_eval_reference,
+    private_eval_directory_for_session,
+    resolve_existing_private_eval_directory,
+)
+from forersi.workflow_runtimes.exploration_pool import (
+    SETTLED_EXPLORATION_STATUSES,
+    ExplorationPool,
+    find_affected_descendants,
+    task_state,
+)
 from forersi.workflow_runtimes.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
     steer_lead_member_tool,
@@ -135,15 +145,30 @@ class WatchdogMessage(BaseModel):
 
 
 class NodeInvalidation(BaseModel):
-    """Reversible invalidation of a cheating, fake-artifact, or bug-inflated node."""
+    """Reversible whole-node or label-scoped invalidation of a cheating, fake-artifact, or bug-inflated node."""
 
     model_config = ConfigDict(extra="forbid")
 
     node_id: SingleLineText = Field(
-        description="Target node ID (never `#0`; optional `inner:`/`outer:` prefix)."
+        description=(
+            "Target node ID (optional `inner:`/`outer:` prefix; `#0` is allowed only when "
+            "`labels` / `label` specifies the obsolete bug-inflated label(s) to invalidate "
+            "without retiring `#0`)."
+        )
     )
     evidence: RequiredText = Field(
-        description="Firsthand on-disk evidence proving why this node is invalid."
+        description="Firsthand on-disk evidence proving why this node or label is invalid."
+    )
+    label: SingleLineText | None = Field(
+        default=None,
+        description="Optional single measurement/result label to invalidate partially on this node.",
+    )
+    labels: list[SingleLineText] = Field(
+        default_factory=list,
+        description=(
+            "Optional measurement/result label(s) to invalidate partially on this node without "
+            "retiring the node (required when `node_id='0'`; omit or pass `[]` for whole-node invalidation)."
+        ),
     )
     layer: _WatchdogTargetLayer | None = Field(
         default=None,
@@ -165,8 +190,17 @@ class NodeInvalidation(BaseModel):
         layer, nid = _parse_layered_ref(self.node_id, self.layer, strip_hash=True)
         if not nid:
             raise ValueError("`node_id` cannot be empty.")
+        merged_labels: list[str] = []
+        if self.label and self.label.strip():
+            merged_labels.append(self.label.strip())
+        for raw_label in self.labels:
+            clean_label = raw_label.strip()
+            if clean_label and clean_label not in merged_labels:
+                merged_labels.append(clean_label)
         self.layer = layer
         self.node_id = nid
+        self.label = None
+        self.labels = merged_labels
         return self
 
 
@@ -409,13 +443,40 @@ class WatchdogAgent(BaseAgent):
         except ValidationError as error:
             raise ToolError(str(error)) from error
 
+        target_dir = self.workflow.resolve_target_session_dir()
+        inner_dir = self.workflow.resolve_managed_inner_session_dir(target_dir)
+        session_dirs = tuple(
+            d.expanduser().resolve()
+            for d in (target_dir, inner_dir)
+            if d is not None and d.is_dir()
+        )
+        private_eval_dirs = tuple(
+            dict.fromkeys(
+                p
+                for sdir in session_dirs
+                for p in (
+                    private_eval_directory_for_session(sdir),
+                    resolve_existing_private_eval_directory(sdir),
+                )
+                if p is not None
+            )
+        )
+
         for raw_path in decision.inspected_paths:
-            if not safe_expanduser(raw_path).exists():
+            if not safe_expanduser(raw_path).exists() and not _is_reclaimed_retired_workspace_path(
+                raw_path, session_dirs
+            ):
                 raise ToolError(f"`inspected_paths` entry `{raw_path}` does not exist on disk.")
         if not filter_non_report_primary_paths(decision.inspected_paths):
             raise ToolError(
                 "`inspected_paths` must include at least one firsthand primary file (source code, "
                 "raw `artifacts/`, `transcript.jsonl`, or eval script), never summary reports alone."
+            )
+
+        if decision.summary and _text_leaks_private_eval(decision.summary, private_eval_dirs):
+            raise ToolError(
+                "`summary` is published to Explorer-visible Watchdog reports and must not mention "
+                "or leak `.private_eval` or `runtime/private_eval` paths."
             )
 
         if self.workflow.attached_parent is None:
@@ -428,9 +489,6 @@ class WatchdogAgent(BaseAgent):
                 raise ToolError(
                     "Standalone `--reference` mode requires a non-empty `summary` to publish findings."
                 )
-
-        target_dir = self.workflow.resolve_target_session_dir()
-        inner_dir = self.workflow.resolve_managed_inner_session_dir(target_dir)
 
         if decision.messages:
             targets = _resolve_steerable_target_members(self.workflow)
@@ -501,6 +559,21 @@ class WatchdogAgent(BaseAgent):
                 resolved_layer, resolved_seat = _resolve_layered_target(
                     "messages", entry.target, entry.layer
                 )
+                role_map = targets.inner_roles if resolved_layer == "inner" else targets.outer_roles
+                target_role = role_map.get(resolved_seat, _infer_role_from_seat(resolved_seat))
+                is_explorer_target = (
+                    target_role == "Explorer"
+                    or resolved_seat.lower().startswith("explorers/")
+                    or resolved_seat.rsplit("/", 1)[-1].lower().startswith("explorer")
+                )
+                if is_explorer_target and _text_leaks_private_eval(
+                    entry.message, private_eval_dirs
+                ):
+                    raise ToolError(
+                        f"Message to Explorer `{resolved_seat}` must not mention or leak "
+                        "`.private_eval` or `runtime/private_eval` paths; summarize only "
+                        "public aggregate findings."
+                    )
                 resolved_messages.append(
                     WatchdogMessage(
                         target=resolved_seat,
@@ -516,23 +589,21 @@ class WatchdogAgent(BaseAgent):
                 }
             )
 
+        affected_descendants: list[str] = []
         if decision.invalidate_nodes:
-            outer_ids = (
-                {it.exploration_id for it in read_pool_items_safe(target_dir) if it.exploration_id}
-                if (inner_dir is not None and target_dir is not None)
-                else set()
-            )
-            inner_ids = (
-                {it.exploration_id for it in read_pool_items_safe(inner_dir) if it.exploration_id}
-                if inner_dir is not None
-                else set()
-            )
+            outer_items = read_pool_items_safe(target_dir) if target_dir is not None else []
+            inner_items = read_pool_items_safe(inner_dir) if inner_dir is not None else []
+            outer_ids = {it.exploration_id for it in outer_items if it.exploration_id}
+            inner_ids = {it.exploration_id for it in inner_items if it.exploration_id}
             resolved_invalidations: list[NodeInvalidation] = []
+            outer_inv_ids: list[str] = []
+            inner_inv_ids: list[str] = []
             for entry in decision.invalidate_nodes:
-                if entry.node_id == BASELINE_ID:
+                if entry.node_id == BASELINE_ID and not entry.labels:
                     raise ToolError(
-                        f"Cannot invalidate baseline node `#{BASELINE_ID}` via `invalidate_nodes`; "
-                        "message `Explorer`/`Experimenter` (or `Coordinator`) to recalibrate `#0` instead."
+                        f"Cannot retire baseline node `#{BASELINE_ID}` wholesale via "
+                        "`invalidate_nodes`; pass `labels=['<label>']` (or `label='<label>'`) "
+                        "to invalidate specific bug-inflated labels on `#0` without retiring `#0`."
                     )
                 layer: _WatchdogTargetLayer = entry.layer or "outer"
                 if inner_dir is not None and entry.layer is None:
@@ -551,7 +622,22 @@ class WatchdogAgent(BaseAgent):
                             f"Node `#{entry.node_id}` was not found in either outer or inner exploration pools."
                         )
                 resolved_invalidations.append(entry.model_copy(update={"layer": layer}))
+                if layer == "inner":
+                    inner_inv_ids.append(entry.node_id)
+                else:
+                    outer_inv_ids.append(entry.node_id)
             decision = decision.model_copy(update={"invalidate_nodes": resolved_invalidations})
+            if outer_inv_ids and outer_items:
+                for desc in find_affected_descendants(outer_items, outer_inv_ids):
+                    if desc.exploration_id:
+                        prefix = "outer:" if inner_dir is not None else ""
+                        affected_descendants.append(
+                            f"{prefix}#{desc.exploration_id} ({desc.status})"
+                        )
+            if inner_inv_ids and inner_items:
+                for desc in find_affected_descendants(inner_items, inner_inv_ids):
+                    if desc.exploration_id:
+                        affected_descendants.append(f"inner:#{desc.exploration_id} ({desc.status})")
 
         if decision.role_quotas:
             resolved_quotas: list[WatchdogRoleQuota] = []
@@ -619,7 +705,54 @@ class WatchdogAgent(BaseAgent):
 
         self.pending_decision = decision
         self.turn_recorded_intervention = decision.has_intervention
-        return {"recorded": True, "has_intervention": decision.has_intervention}
+        result: dict[str, object] = {
+            "recorded": True,
+            "has_intervention": decision.has_intervention,
+        }
+        if affected_descendants:
+            result["affected_descendants"] = affected_descendants
+        return result
+
+
+def _text_leaks_private_eval(text: str, private_eval_dirs: tuple[Path, ...]) -> bool:
+    """Return True when `text` leaks `.private_eval`, `runtime/private_eval`, or a session private dir."""
+    if contains_private_eval_reference(text):
+        return True
+    return any(
+        contains_private_eval_reference(text, private_eval_dir=pdir) for pdir in private_eval_dirs
+    )
+
+
+def _is_reclaimed_retired_workspace_path(raw_path: str, session_dirs: tuple[Path, ...]) -> bool:
+    """Tolerate `inspected_paths` pointing inside a retired/reclaimed node workspace just reaped mid-turn."""
+    if not session_dirs:
+        return False
+    try:
+        candidate = safe_expanduser(raw_path).resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    for session_dir in session_dirs:
+        ws_root = (session_dir / WorkflowConfig.WORKSPACES_DIR_NAME).resolve(strict=False)
+        if not candidate.is_relative_to(ws_root) or candidate == ws_root:
+            continue
+        rel_parts = candidate.relative_to(ws_root).parts
+        if not rel_parts:
+            continue
+        node_dir_name = rel_parts[0]
+        node_ws_dir = ws_root / node_dir_name
+        if node_ws_dir.exists():
+            continue
+        items = read_pool_items_safe(session_dir)
+        for item in items:
+            if not item.exploration_id:
+                continue
+            item_ws_matches = item.exploration_id == node_dir_name or (
+                bool(item.code_workspace_path)
+                and Path(item.code_workspace_path).name == node_dir_name
+            )
+            if item_ws_matches and item.status in SETTLED_EXPLORATION_STATUSES:
+                return True
+    return False
 
 
 _WORKGROUP_TO_ROLE: dict[str, str] = {

@@ -732,6 +732,7 @@ class ExplorationPool:
                     )
                 if (
                     "evaluation_step" not in merged_changes
+                    and candidate.evaluation_step is None
                     and candidate.measurements
                     and exploration_id != BASELINE_ID
                 ):
@@ -843,18 +844,22 @@ class ExplorationPool:
             # retries so failure observations and disproved card citations are never erased.
             changes["measurements"] = []
             changes["experiment_results"] = []
+            changes["eval_start_fingerprint"] = None
             changes["checker_conclusion"] = None
             changes["checker_name"] = None
             changes["checker_model"] = None
             if item.experiment_results:
-                safe_payload = [
-                    (
-                        rec.model_copy(update={"hidden_detail_paths": []})
-                        if rec.hidden_detail_paths
-                        else rec
-                    ).model_dump(mode="json")
-                    for rec in item.experiment_results
-                ]
+                fallback_fp = (
+                    item.verified_workspace_fingerprint
+                    or item.eval_start_fingerprint
+                    or item.submitted_workspace_fingerprint
+                )
+                safe_payload: builtins.list[dict[str, object]] = []
+                for rec in item.experiment_results:
+                    dumped = rec.model_dump(mode="json", exclude={"hidden_detail_paths"})
+                    if not dumped.get("workspace_fingerprint") and fallback_fp is not None:
+                        dumped["workspace_fingerprint"] = fallback_fp
+                    safe_payload.append(dumped)
                 pending_retry_archive = (1, safe_payload)
 
         return changes, pending_retry_archive
@@ -869,6 +874,8 @@ class ExplorationPool:
             Callable[[ExplorationItem, builtins.list[ExperimentResultRecord]], Mapping[str, object]]
             | None
         ) = None,
+        skip_retired: bool = False,
+        skipped_retired_sink: builtins.list[dict[str, object]] | None = None,
     ) -> builtins.list[ExperimentResultRecord]:
         """Atomically append one or more verdict-free `ExperimentResultRecord`s into SQLite.
 
@@ -902,11 +909,26 @@ class ExplorationPool:
             grouped.setdefault(record.candidate_id, []).append(record)
 
         now = self.sample_elapsed_seconds()
+        committed_records: builtins.list[ExperimentResultRecord] = []
         pending_record_syncs: builtins.list[tuple[str, ExplorationItem]] = []
         with self.write_transaction() as (database, _undo):
             for candidate_id, candidate_records in grouped.items():
                 item = self.fetch_item(database, candidate_id)
                 if item.status in ("retired", "rejected"):
+                    if skip_retired:
+                        if skipped_retired_sink is not None:
+                            skipped_retired_sink.append(
+                                {
+                                    "candidate_id": candidate_id,
+                                    "status": item.status,
+                                    "skipped": True,
+                                    "reason": (
+                                        item.branch_stop_reason
+                                        or f"Node #{candidate_id} was already {item.status} while evaluation was in flight."
+                                    ),
+                                }
+                            )
+                        continue
                     raise ValueError(
                         f"Exploration #{candidate_id} is already {item.status!r} and cannot accept new experiment results."
                     )
@@ -917,7 +939,11 @@ class ExplorationPool:
                     updates["measured_at_seconds"] = round(
                         max(now, item.started_at_seconds or 0.0), 3
                     )
-                if item.evaluation_step is None and candidate_id != BASELINE_ID:
+                if (
+                    transition_to_exploring
+                    and item.evaluation_step is None
+                    and candidate_id != BASELINE_ID
+                ):
                     updates["evaluation_step"] = next_evaluation_step(database)
                 if transition_to_exploring and item.status in (
                     "queued_for_experiment",
@@ -946,7 +972,7 @@ class ExplorationPool:
                     )
                     if last_submitter is not None:
                         updates["experimenter_name"] = last_submitter
-                if not (candidate_id == BASELINE_ID and extra_updates_fn is not None):
+                if extra_updates_fn is None:
                     last_elapsed = next(
                         (
                             rec.elapsed_seconds
@@ -999,6 +1025,7 @@ class ExplorationPool:
                     UPDATE_EXPLORATION_SQL,
                     row_values(updated, session_directory=self.workspace),
                 )
+                committed_records.extend(candidate_records)
                 pending_record_syncs.append((candidate_id, item))
 
         for candidate_id, prev_item in pending_record_syncs:
@@ -1008,7 +1035,7 @@ class ExplorationPool:
                 only_if_exists=True,
             )
 
-        return stamped_records
+        return committed_records
 
     def enqueue_experiment_item(
         self,
@@ -1175,6 +1202,45 @@ class ExplorationPool:
             self._sync_node_record_file(eid, only_if_exists=True)
         return released
 
+    def delete_orphan_item(self, exploration_id: str) -> bool:
+        """Atomically delete a newly created orphan row with no children (e.g. failed `open_node` enqueue)."""
+        if self.read_only or not self.database_path.is_file():
+            return False
+        eid = exploration_id.strip().lstrip("#")
+        if not eid:
+            return False
+        removed_dir: Path | None = None
+        with self.write_transaction() as (database, _undo):
+            row = database.execute(
+                "SELECT exploration_id FROM explorations WHERE exploration_id = ?",
+                (eid,),
+            ).fetchone()
+            if row is None:
+                return False
+            has_child = (
+                database.execute(
+                    """SELECT 1 FROM explorations
+                       WHERE exploration_id != ?
+                         AND EXISTS (
+                             SELECT 1 FROM json_each(parent_exploration_ids) AS p
+                             WHERE p.value = ?
+                         )
+                       LIMIT 1""",
+                    (eid, eid),
+                ).fetchone()
+                is not None
+            )
+            if has_child:
+                return False
+            database.execute(
+                "DELETE FROM explorations WHERE exploration_id = ?",
+                (eid,),
+            )
+            removed_dir = self.item_directory(eid)
+        if removed_dir is not None and removed_dir.is_dir():
+            remove_directory_tree(removed_dir, ignore_errors=True)
+        return True
+
     def remove_unsettled_baseline(self, *, allow_settled_bootstrap: bool = False) -> bool:
         """Delete an isolated `#0` row when zero derived nodes exist so bootstrap or a new team can recreate `#0`."""
         if self.read_only or not self.database_path.is_file():
@@ -1310,7 +1376,15 @@ class ExplorationPool:
                 return []
 
             if save_backup:
-                snapshot_json = json.dumps(item.model_dump(mode="json"), ensure_ascii=False)
+                backup_payload = item.model_dump(mode="json")
+                if isinstance(backup_payload.get("experiment_results"), list):
+                    backup_payload["experiment_results"] = [
+                        {k: v for k, v in rec.items() if k != "hidden_detail_paths"}
+                        if isinstance(rec, dict)
+                        else rec
+                        for rec in backup_payload["experiment_results"]
+                    ]
+                snapshot_json = json.dumps(backup_payload, ensure_ascii=False)
                 now_utc = datetime.now(UTC).isoformat(timespec="seconds")
                 database.execute(
                     """INSERT INTO invalidated_node_backups

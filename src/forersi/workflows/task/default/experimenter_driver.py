@@ -50,7 +50,7 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig, user_state_dir
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import exclusive_file_lock, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.utils.process import (
     BACKGROUND_PROCESS_FLAGS,
     is_pid_alive,
@@ -64,7 +64,10 @@ from forersi.workflow_runtimes.evaluation.report import (
     ExperimentMetricResult,
     ExperimentResultRecord,
     _is_private_eval_path,
+    append_private_eval_result_index,
+    classify_experiment_result_metric_status,
     format_explorer_result_block,
+    strip_evidence_locator,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.handoffs.briefing import (
@@ -154,6 +157,7 @@ class _CheckinTimer:
     known_unclaimed_ids: frozenset[str] = frozenset()
     watch_pids: tuple[int, ...] = ()
     watch_done_paths: tuple[tuple[Path, tuple[int, int, int] | None], ...] = ()
+    preexisting_reason: str = ""
 
 
 class ExperimenterDriver:
@@ -463,6 +467,7 @@ class ExperimenterDriver:
         )
         claimed_ids: list[str] = []
         run_directories: dict[str, str] = {}
+        drifted_candidates: dict[str, dict[str, str | None]] = {}
         for item in claimed_items:
             assert item.exploration_id is not None
             eid = item.exploration_id
@@ -471,6 +476,15 @@ class ExperimenterDriver:
             with suppress(OSError):
                 run_dir.mkdir(parents=True, exist_ok=True)
             run_directories[eid] = str(run_dir)
+            expected_fp = item.eval_start_fingerprint or item.submitted_workspace_fingerprint
+            if expected_fp and item.code_workspace_path:
+                ws_path = Path(item.code_workspace_path)
+                live_fp = compute_workspace_fingerprint(ws_path) if ws_path.is_dir() else None
+                if live_fp != expected_fp:
+                    drifted_candidates[eid] = {
+                        "expected_fingerprint": expected_fp,
+                        "actual_fingerprint": live_fp,
+                    }
         if claimed_ids:
             self.workflow.request_report_refresh()
         out: dict[str, object] = {
@@ -481,6 +495,8 @@ class ExperimenterDriver:
         }
         if run_directories:
             out["run_directories"] = run_directories
+        if drifted_candidates:
+            out["drifted_candidates"] = drifted_candidates
         return out
 
     async def wait_until_measured(self, exploration_id: str) -> None:
@@ -514,135 +530,270 @@ class ExperimenterDriver:
         experimenter_model: str | None = None,
         keep_queued: bool = False,
     ) -> dict[str, object]:
-        """Persist pure objective `ExperimentResultRecord` in SQLite and optionally wake Explorer."""
-        cid = record.candidate_id.strip().lstrip("#")
-        item = self.workflow.exploration_pool.get(cid)
-        (self.workflow.exploration_pool.item_directory(cid) / "artifacts").mkdir(
-            parents=True, exist_ok=True
+        """Persist one objective `ExperimentResultRecord` via the single atomic `record_results` path."""
+        settled, skipped = self.record_results(
+            [record],
+            experimenter_name=experimenter_name,
+            experimenter_model=experimenter_model,
+            keep_queued=keep_queued,
         )
+        if settled:
+            return settled[0]
+        if skipped:
+            raise ValueError(str(skipped[0].get("reason") or "Candidate was already retired."))
+        raise ValueError("No experiment result was recorded.")
 
-        # Stage 1: Isolate `hidden_detail_paths` strictly under `private_eval_dir()` and reject leaks.
-        private_root = self.private_eval_dir()
-        cleaned_hidden = _resolve_private_hidden_paths(record.hidden_detail_paths, private_root)
-        submitted_by = record.submitted_by.strip() or experimenter_name
-        logical_submitter = _logical_seat_name(submitted_by)
-        artifact_base_dirs = (
-            self.workflow.session_directory.resolve(),
-            self.worker_dir(submitted_by).resolve(),
-            (self.workflow.exploration_pool.item_directory(cid) / "artifacts").resolve(),
-        )
-        if leaked := [
-            p
-            for p in record.artifacts
-            if _is_private_eval_path(p, base_directories=artifact_base_dirs)
-        ]:
-            raise ValueError(
-                "Public `artifacts` must not point to or symlink into the isolated private "
-                f"holdout directory: {', '.join(leaked)}."
-            )
-        submitted_at = record.submitted_at.strip() or datetime.now(UTC).isoformat(
-            timespec="seconds"
-        )
-        normalized_record = record.model_copy(
-            update={
-                "candidate_id": cid,
-                "hidden_detail_paths": cleaned_hidden,
-                "submitted_by": submitted_by,
-                "submitted_at": submitted_at,
-            }
-        )
-        if cleaned_hidden:
-            private_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            results_path = private_root / "results.jsonl"
-            encoded = (normalized_record.model_dump_json() + "\n").encode("utf-8")
-            with exclusive_file_lock(results_path.with_suffix(".jsonl.lock")):
-                fd = os.open(results_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                with os.fdopen(fd, "ab") as fh:
-                    fh.write(encoded)
-                    fh.flush()
+    def record_results(
+        self,
+        records: Sequence[ExperimentResultRecord],
+        *,
+        experimenter_name: str,
+        experimenter_model: str | None = None,
+        keep_queued: bool = False,
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        """Pre-validate a batch, commit atomically in ONE SQLite `BEGIN IMMEDIATE` transaction, then wake Explorers."""
+        if not records:
+            return [], []
 
-        # Stage 2: Load declared landmarks once (fallback only when a legacy record omits direction/unit).
+        pool = self.workflow.exploration_pool
+        session_root = self.workflow.session_directory.resolve()
+        private_root = self.private_eval_dir().resolve()
+        pool_items_snapshot = pool.list()
         landmarks = ()
         with suppress(OSError, ValueError):
             landmarks = tuple(read_reference_landmarks(self.workflow.session_directory))
 
-        all_checks_ok = all(normalized_record.checks.values()) if normalized_record.checks else True
-        is_canonical = normalized_record.kind == "canonical"
-        public_artifacts = [p.strip() for p in normalized_record.artifacts if p.strip()]
-        evidence = public_artifacts[0] if public_artifacts else str(self.worker_dir(submitted_by))
-        summary_line = " ".join(normalized_record.summary.split()) or (
-            f"[{normalized_record.label}] "
-            + (
-                ", ".join(f"{k}={v:g}" for k, v in normalized_record.metrics.items())
-                if normalized_record.metrics
-                else ("checks passed" if all_checks_ok else "checks failed")
-            )
-        )
+        submitted_at_default = datetime.now(UTC).isoformat(timespec="seconds")
         elapsed_snapshot = round(self.workflow.task.elapsed_seconds, 3)
-        workspace_fingerprint = (
-            compute_workspace_fingerprint(Path(item.code_workspace_path))
-            if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
-            else None
-        )
-        next_run_seq_box: list[int] = []
 
-        def _merge_in_transaction(
+        # Stage 1: Full-batch pre-validation (zero SQLite or `.private_eval` writes on any error).
+        skipped_retired: list[dict[str, object]] = []
+        active_records: list[ExperimentResultRecord] = []
+        live_fp_by_cid: dict[str, str | None] = {}
+        expected_fp_by_cid: dict[str, str | None] = {}
+        drifted_by_cid: dict[str, bool] = {}
+        items_by_cid: dict[str, ExplorationItem] = {}
+
+        for raw_record in records:
+            record = ExperimentResultRecord.model_validate(raw_record)
+            cid = record.candidate_id.strip().lstrip("#")
+            if cid not in items_by_cid:
+                items_by_cid[cid] = pool.get(cid)
+            item = items_by_cid[cid]
+            if item.status in ("retired", "rejected"):
+                self.remove_from_queue(cid)
+                skipped_retired.append(
+                    {
+                        "candidate_id": cid,
+                        "status": item.status,
+                        "skipped": True,
+                        "reason": (
+                            item.branch_stop_reason
+                            or f"Node #{cid} was already {item.status} while evaluation was in flight."
+                        ),
+                    }
+                )
+                continue
+
+            item_dir = pool.item_directory(cid).resolve()
+            (item_dir / "artifacts").mkdir(parents=True, exist_ok=True)
+            submitted_by = record.submitted_by.strip() or experimenter_name
+            worker_path = self.worker_dir(submitted_by).resolve()
+            cleaned_hidden = _resolve_private_hidden_paths(
+                record.hidden_detail_paths,
+                private_root,
+                require_exists=True,
+            )
+            cleaned_artifacts = _validate_public_artifacts(
+                record.artifacts,
+                item=item,
+                item_dir=item_dir,
+                worker_dir=worker_path,
+                session_root=session_root,
+                private_root=private_root,
+            )
+
+            if cid not in live_fp_by_cid:
+                if item.code_workspace_path:
+                    ws_path = Path(item.code_workspace_path)
+                    live_fp_by_cid[cid] = (
+                        compute_workspace_fingerprint(ws_path) if ws_path.is_dir() else None
+                    )
+                else:
+                    live_fp_by_cid[cid] = None
+                expected_fp_by_cid[cid] = (
+                    item.eval_start_fingerprint or item.submitted_workspace_fingerprint
+                )
+
+            live_fp = live_fp_by_cid[cid]
+            expected_fp = expected_fp_by_cid[cid]
+            record_drifted = bool(
+                (expected_fp is not None and (live_fp is None or live_fp != expected_fp))
+                or (item.code_workspace_path and live_fp is None)
+                or (
+                    record.workspace_fingerprint is not None
+                    and (
+                        (expected_fp is not None and record.workspace_fingerprint != expected_fp)
+                        or (live_fp is not None and record.workspace_fingerprint != live_fp)
+                    )
+                )
+            )
+            if record_drifted:
+                drifted_by_cid[cid] = True
+
+            submitted_at = record.submitted_at.strip() or submitted_at_default
+            normalized_record = record.model_copy(
+                update={
+                    "candidate_id": cid,
+                    "artifacts": cleaned_artifacts,
+                    "hidden_detail_paths": cleaned_hidden,
+                    "submitted_by": submitted_by,
+                    "submitted_at": submitted_at,
+                    "workspace_fingerprint": live_fp,
+                    "workspace_drifted": record_drifted,
+                }
+            )
+            active_records.append(normalized_record)
+
+        if not active_records:
+            return [], skipped_retired
+
+        new_records_by_cid: dict[str, list[ExperimentResultRecord]] = {}
+        for rec in active_records:
+            new_records_by_cid.setdefault(rec.candidate_id, []).append(rec)
+
+        next_run_seq_by_cid: dict[str, int] = {}
+
+        # Stage 2: Single atomic SQLite `BEGIN IMMEDIATE` transaction across all candidates in batch.
+        def _merge_batch_in_transaction(
             current_item: ExplorationItem,
             all_records: list[ExperimentResultRecord],
         ) -> dict[str, Any]:
+            assert current_item.exploration_id is not None
+            cid = current_item.exploration_id
+            batch_for_cid = new_records_by_cid[cid]
             merged = {(m.condition, m.metric): m for m in current_item.measurements}
-            metric_status: Literal["valid", "reference", "failed"] = (
-                "failed" if not all_checks_ok else ("valid" if is_canonical else "reference")
-            )
-            if not all_checks_ok and is_canonical:
-                for m_key, existing_m in list(merged.items()):
-                    if m_key[0] == normalized_record.label and existing_m.status in (
-                        "valid",
-                        "reference",
+            live_fp = live_fp_by_cid.get(cid)
+            expected_fp = expected_fp_by_cid.get(cid)
+            batch_drifted = bool(drifted_by_cid.get(cid, False))
+
+            verified_fp_update: str | None = current_item.verified_workspace_fingerprint
+            has_canonical_in_batch = False
+            any_canonical_failed = False
+            any_clean_non_early = False
+            last_submitter = experimenter_name
+            last_summary_line = ""
+
+            for rec in batch_for_cid:
+                last_submitter = rec.submitted_by or last_submitter
+                is_canonical = rec.kind == "canonical"
+                if is_canonical:
+                    has_canonical_in_batch = True
+                metric_status = classify_experiment_result_metric_status(rec)
+                all_checks_ok = metric_status != "failed"
+                public_artifacts = [p.strip() for p in rec.artifacts if p.strip()]
+                base_evidence = (
+                    public_artifacts[0]
+                    if public_artifacts
+                    else str(self.worker_dir(last_submitter))
+                )
+                evidence = (
+                    f"{base_evidence} [workspace drifted during eval: "
+                    f"expected={expected_fp}, actual={live_fp}]"
+                    if rec.workspace_drifted
+                    else base_evidence
+                )
+                if not all_checks_ok and (is_canonical or rec.workspace_drifted):
+                    for m_key, existing_m in list(merged.items()):
+                        if m_key[0] == rec.label and existing_m.status in ("valid", "reference"):
+                            merged[m_key] = existing_m.model_copy(
+                                update={"status": "failed", "value": None, "evidence": evidence}
+                            )
+                for name, val in rec.metrics.items():
+                    fb_dir, fb_unit = _fallback_metric_meta(
+                        rec.label,
+                        name,
+                        current_item.target_metrics,
+                        landmarks,
+                        pool_items=pool_items_snapshot,
+                    )
+                    direction = rec.metric_directions.get(name) or fb_dir
+                    unit = rec.metric_units.get(name) or fb_unit
+                    existing_m = merged.get((rec.label, name))
+                    if (
+                        not is_canonical
+                        and not rec.workspace_drifted
+                        and existing_m is not None
+                        and existing_m.status == "valid"
                     ):
-                        merged[m_key] = existing_m.model_copy(
-                            update={"status": "failed", "value": None, "evidence": evidence}
-                        )
-            for name, val in normalized_record.metrics.items():
-                fb_dir, fb_unit = _fallback_metric_meta(
-                    normalized_record.label,
-                    name,
-                    current_item.target_metrics,
-                    landmarks,
+                        continue
+                    merged[rec.label, name] = ExperimentMetricResult(
+                        condition=rec.label,
+                        metric=name,
+                        unit=unit,
+                        direction=direction,
+                        status=metric_status,
+                        value=None if metric_status == "failed" else val,
+                        evidence=evidence,
+                    )
+
+                rec_summary = " ".join(rec.summary.split()) or (
+                    f"[{rec.label}] "
+                    + (
+                        ", ".join(f"{k}={v:g}" for k, v in rec.metrics.items())
+                        if rec.metrics
+                        else ("checks passed" if all_checks_ok else "checks failed")
+                    )
                 )
-                direction = normalized_record.metric_directions.get(name) or fb_dir
-                unit = normalized_record.metric_units.get(name) or fb_unit
-                existing_m = merged.get((normalized_record.label, name))
-                if not is_canonical and existing_m is not None and existing_m.status == "valid":
-                    continue
-                merged[normalized_record.label, name] = ExperimentMetricResult(
-                    condition=normalized_record.label,
-                    metric=name,
-                    unit=unit,
-                    direction=direction,
-                    status=metric_status,
-                    value=None if metric_status == "failed" else val,
-                    evidence=evidence,
-                )
+                if rec.workspace_drifted:
+                    rec_summary = f"[workspace drifted] {rec_summary}"
+                last_summary_line = rec_summary
+
+                if rec.workspace_drifted:
+                    any_canonical_failed = True
+                elif not all_checks_ok:
+                    if is_canonical:
+                        any_canonical_failed = True
+                elif rec.kind != "early_stopped":
+                    any_clean_non_early = True
+
+            if batch_drifted or any_canonical_failed:
+                verified_fp_update = None
+            elif any_clean_non_early and live_fp is not None:
+                verified_fp_update = live_fp
 
             updates: dict[str, Any] = {
                 "experiment_result": "\n\n".join(
                     format_explorer_result_block(r) for r in all_records
                 ),
-                "experiment_summary": summary_line[:240],
+                "experiment_summary": last_summary_line[:240],
                 "measurements": list(merged.values()),
-                "experimenter_name": submitted_by,
+                "experimenter_name": last_submitter,
                 "experimenter_model": experimenter_model,
                 "measured_at_seconds": elapsed_snapshot,
+                "verified_workspace_fingerprint": verified_fp_update,
             }
-            if keep_queued or not (cid == BASELINE_ID and not is_canonical):
-                if (
-                    normalized_record.elapsed_seconds is not None
-                    and normalized_record.elapsed_seconds >= 0
-                ):
-                    updates["experiment_duration_seconds"] = max(
-                        1, round(normalized_record.elapsed_seconds)
+
+            if keep_queued or not (cid == BASELINE_ID and not has_canonical_in_batch):
+                explicit_elapsed = next(
+                    (
+                        rec.elapsed_seconds
+                        for rec in reversed(batch_for_cid)
+                        if rec.elapsed_seconds is not None and rec.kind == "canonical"
+                    ),
+                    None,
+                )
+                if explicit_elapsed is None:
+                    explicit_elapsed = next(
+                        (
+                            rec.elapsed_seconds
+                            for rec in reversed(batch_for_cid)
+                            if rec.elapsed_seconds is not None
+                        ),
+                        None,
                     )
+                if explicit_elapsed is not None and explicit_elapsed >= 0:
+                    updates["experiment_duration_seconds"] = max(1, round(explicit_elapsed))
                 elif (
                     current_item.experiment_started_at_elapsed is not None
                     and elapsed_snapshot >= current_item.experiment_started_at_elapsed
@@ -650,21 +801,15 @@ class ExperimenterDriver:
                     updates["experiment_duration_seconds"] = max(
                         1, round(elapsed_snapshot - current_item.experiment_started_at_elapsed)
                     )
-            if not all_checks_ok:
-                if is_canonical:
-                    updates["verified_workspace_fingerprint"] = None
-            elif workspace_fingerprint is not None and normalized_record.kind != "early_stopped":
-                updates["verified_workspace_fingerprint"] = workspace_fingerprint
 
             if keep_queued:
                 next_seq = max(current_item.experiment_run_seq, 1) + 1
-                next_run_seq_box.clear()
-                next_run_seq_box.append(next_seq)
+                next_run_seq_by_cid[cid] = next_seq
                 updates["estimated_seconds"] = None
                 if current_item.status in _ACTIVE_EVAL_STATUSES:
                     updates["status"] = "experimenting"
                     updates["experiment_claimed_by"] = (
-                        current_item.experiment_claimed_by or logical_submitter
+                        current_item.experiment_claimed_by or _logical_seat_name(last_submitter)
                     )
                     updates["experiment_run_seq"] = next_seq
                     updates["experiment_started_at_elapsed"] = elapsed_snapshot
@@ -672,39 +817,61 @@ class ExperimenterDriver:
                 updates["status"] = "exploring"
             return updates
 
-        self.workflow.exploration_pool.append_experiment_results(
-            normalized_record,
+        committed_records = pool.append_experiment_results(
+            active_records,
             transition_to_exploring=not keep_queued,
-            extra_updates_fn=_merge_in_transaction,
+            extra_updates_fn=_merge_batch_in_transaction,
+            skip_retired=True,
+            skipped_retired_sink=skipped_retired,
         )
 
-        next_run_directory: str | None = None
-        if keep_queued and next_run_seq_box:
-            next_dir = self._run_dir_path(cid, next_run_seq_box[0])
-            with suppress(OSError):
-                next_dir.mkdir(parents=True, exist_ok=True)
-            next_run_directory = str(next_dir)
-        elif not keep_queued:
-            self._signal_item_event(cid)
-            self.notify_queue()
-        self.workflow.request_report_refresh()
-        self.workflow.save_checkpoint()
-        if cid == BASELINE_ID:
-            self.workflow.notify_knowledge_curation_progress()
-        self.workflow.explorers.wake_all()
+        # Stage 3: Flush `.private_eval/<session>/results_index.jsonl`, then wake Explorers ONCE.
+        append_private_eval_result_index(private_root, committed_records)
 
-        outcome: dict[str, object] = {
-            "candidate_id": cid,
-            "label": normalized_record.label,
-            "kind": normalized_record.kind,
-            "keep_queued": keep_queued,
-            "metrics_recorded": len(normalized_record.metrics),
-            "checks_recorded": len(normalized_record.checks),
-            "hidden_details_stored": len(cleaned_hidden),
-        }
-        if next_run_directory is not None:
-            outcome["next_run_directory"] = next_run_directory
-        return outcome
+        committed_cids = list(dict.fromkeys(rec.candidate_id for rec in committed_records))
+        next_run_dir_by_cid: dict[str, str] = {}
+        for cid in committed_cids:
+            if keep_queued and cid in next_run_seq_by_cid:
+                next_dir = self._run_dir_path(cid, next_run_seq_by_cid[cid])
+                with suppress(OSError):
+                    next_dir.mkdir(parents=True, exist_ok=True)
+                next_run_dir_by_cid[cid] = str(next_dir)
+            elif not keep_queued:
+                self._signal_item_event(cid)
+
+        if committed_cids:
+            if not keep_queued:
+                self.notify_queue()
+            self.workflow.request_report_refresh()
+            self.workflow.save_checkpoint()
+            if BASELINE_ID in committed_cids:
+                self.workflow.notify_knowledge_curation_progress()
+            self.workflow.explorers.wake_all()
+
+        outcomes: list[dict[str, object]] = []
+        for rec in committed_records:
+            cid = rec.candidate_id
+            outcome: dict[str, object] = {
+                "candidate_id": cid,
+                "label": rec.label,
+                "kind": rec.kind,
+                "keep_queued": keep_queued,
+                "metrics_recorded": len(rec.metrics),
+                "checks_recorded": len(rec.checks),
+                "hidden_details_stored": len(rec.hidden_detail_paths),
+                "workspace_fingerprint": rec.workspace_fingerprint,
+            }
+            if rec.workspace_drifted:
+                outcome["workspace_drifted"] = True
+                outcome["warning"] = (
+                    f"Workspace for #{cid} drifted during evaluation "
+                    f"(expected={expected_fp_by_cid.get(cid)}, actual={rec.workspace_fingerprint}); "
+                    "refused to stamp verified_workspace_fingerprint."
+                )
+            if cid in next_run_dir_by_cid:
+                outcome["next_run_directory"] = next_run_dir_by_cid[cid]
+            outcomes.append(outcome)
+        return outcomes, skipped_retired
 
     def return_experiment(
         self,
@@ -812,11 +979,19 @@ class ExperimenterDriver:
         now_mono = time.monotonic()
         already_exited_pids = [pid for pid in clean_pids if not is_pid_alive(pid)]
         done_entries = tuple((p, _path_sentinel_sig_or_none(p)) for p in clean_done_paths)
+        preexisting_done_paths = [str(p) for p, sig in done_entries if sig is not None]
         seconds = max(1.0, float(wake_after_seconds)) if wake_after_seconds > 0 else None
+        immediate_reasons: list[str] = []
+        if already_exited_pids:
+            immediate_reasons.append(
+                f"Watched PID(s) already exited: {', '.join(str(p) for p in already_exited_pids)}."
+            )
+        if preexisting_done_paths:
+            immediate_reasons.append(
+                f"Watched completion sentinel(s) already exist: {', '.join(preexisting_done_paths)}."
+            )
         wake_at = (
-            now_mono
-            if already_exited_pids
-            else (now_mono + seconds if seconds is not None else None)
+            now_mono if immediate_reasons else (now_mono + seconds if seconds is not None else None)
         )
         cleaned_note = note.strip()
         with self._state_lock:
@@ -826,6 +1001,7 @@ class ExperimenterDriver:
                 known_unclaimed_ids=frozenset(unclaimed),
                 watch_pids=clean_pids,
                 watch_done_paths=done_entries,
+                preexisting_reason=" ".join(immediate_reasons),
             )
         _persist_watched_pids(worker_root, clean_pids)
 
@@ -845,8 +1021,8 @@ class ExperimenterDriver:
             out["watch_done_paths"] = [str(p) for p in clean_done_paths]
         if already_exited_pids:
             out["already_exited_pids"] = already_exited_pids
-        if preexisting := [str(p) for p, sig in done_entries if sig is not None]:
-            out["preexisting_done_paths"] = preexisting
+        if preexisting_done_paths:
+            out["preexisting_done_paths"] = preexisting_done_paths
         return out
 
     def _apply_estimated_seconds(
@@ -1073,6 +1249,14 @@ class ExperimenterDriver:
                     has_inbox = self._has_inbox_for(agent, seat_name)
                     has_pending_briefing = agent is not None and has_pending_turn1_briefing(agent)
                     with self._state_lock:
+                        timer_snapshot = self._checkin_timers.get(logical_seat)
+                    watch_reason = (
+                        await asyncio.to_thread(_check_timer_watch_triggered, timer_snapshot)
+                        if timer_snapshot is not None
+                        else None
+                    )
+                    now = time.monotonic()
+                    with self._state_lock:
                         timer = self._checkin_timers.get(logical_seat)
                         other_probing = sum(
                             1
@@ -1082,48 +1266,49 @@ class ExperimenterDriver:
                         has_idle_peer = desired > 1 and self._has_idle_peer_worker_locked(
                             worker_index, desired
                         )
+                        effective_watch_reason = (
+                            watch_reason if timer is timer_snapshot else None
+                        ) or (timer.preexisting_reason if timer is not None else None)
+                        deadline_due = (
+                            timer is not None
+                            and timer.wake_at_monotonic is not None
+                            and now >= timer.wake_at_monotonic
+                        )
+                        timer_due = timer is not None and (
+                            deadline_due or bool(effective_watch_reason)
+                        )
+                        if timer is None:
+                            new_queue = bool(unclaimed) and len(unclaimed) > other_probing
+                            should_wake = bool(
+                                own_claimed or new_queue or has_inbox or has_pending_briefing
+                            )
+                        else:
+                            new_unclaimed = set(unclaimed) - timer.known_unclaimed_ids
+                            new_queue = (
+                                bool(new_unclaimed)
+                                and not has_idle_peer
+                                and len(new_unclaimed) > other_probing
+                            )
+                            should_wake = bool(
+                                timer_due or new_queue or has_inbox or has_pending_briefing
+                            )
 
-                    now = time.monotonic()
-                    watch_reason = (
-                        await asyncio.to_thread(_check_timer_watch_triggered, timer)
-                        if timer is not None
-                        else None
-                    )
-                    deadline_due = (
-                        timer is not None
-                        and timer.wake_at_monotonic is not None
-                        and now >= timer.wake_at_monotonic
-                    )
-                    timer_due = timer is not None and (deadline_due or watch_reason is not None)
-                    if timer is None:
-                        new_queue = bool(unclaimed) and len(unclaimed) > other_probing
-                        should_wake = bool(
-                            own_claimed or new_queue or has_inbox or has_pending_briefing
-                        )
-                    else:
-                        new_unclaimed = set(unclaimed) - timer.known_unclaimed_ids
-                        new_queue = (
-                            bool(new_unclaimed)
-                            and not has_idle_peer
-                            and len(new_unclaimed) > other_probing
-                        )
-                        should_wake = bool(
-                            timer_due or new_queue or has_inbox or has_pending_briefing
-                        )
+                        if should_wake:
+                            slot.turn_active = True
+                            slot.probing_unclaimed = bool(
+                                unclaimed and not own_claimed and (new_queue or not timer_due)
+                            )
 
                     if should_wake:
                         pending_checkin_note = ""
                         fired_timer = None
                         if timer_due and timer is not None:
                             pending_checkin_note = (
-                                f"{watch_reason} {timer.note}".strip()
-                                if watch_reason
+                                f"{effective_watch_reason} {timer.note}".strip()
+                                if effective_watch_reason
                                 else timer.note
                             )
                             fired_timer = timer
-                        with self._state_lock:
-                            slot.turn_active = True
-                            slot.probing_unclaimed = bool(new_queue and not own_claimed)
                         EXPERIMENTER_STATE_GRAPH.validate_transition(
                             state, ExperimenterStep.RUN_EXPERIMENT
                         )
@@ -1479,6 +1664,7 @@ class ExperimenterDriver:
                     "parent_anchors": "; ".join(anchor_parts),
                     "author": item.explorer_name or "",
                     "code_workspace_path": item.code_workspace_path or "",
+                    "eval_start_fingerprint": item.eval_start_fingerprint or "",
                     "item_directory": str(item_dir),
                     "artifacts_directory": str(artifacts_dir),
                     "run_directory": str(run_dir),
@@ -1993,13 +2179,31 @@ def _fallback_metric_meta(
     metric: str,
     target_metrics: Sequence[Any],
     landmarks: Sequence[Any],
+    *,
+    pool_items: Sequence[ExplorationItem] = (),
 ) -> tuple[Literal["higher", "lower"], str]:
-    """Read declared direction/unit from `target_metrics` or `reference_landmarks` when omitted on legacy records."""
+    """Resolve fallback `(direction, unit)` from `#0` and pool canonical measurements before targets/landmarks."""
     cond_low = condition.strip().lower()
     metric_low = metric.strip().lower()
     direction: Literal["higher", "lower"] | None = None
     unit = ""
-    for source in (target_metrics, landmarks):
+
+    baseline_meas: list[ExperimentMetricResult] = []
+    pool_valid_meas: list[ExperimentMetricResult] = []
+    pool_ref_meas: list[ExperimentMetricResult] = []
+    for pit in pool_items:
+        if pit.status == "rejected":
+            continue
+        if pit.exploration_id == BASELINE_ID:
+            baseline_meas.extend(m for m in pit.measurements if m.status != "failed")
+        else:
+            for m in pit.measurements:
+                if m.status == "valid":
+                    pool_valid_meas.append(m)
+                elif m.status == "reference":
+                    pool_ref_meas.append(m)
+
+    for source in (baseline_meas, pool_valid_meas, pool_ref_meas, target_metrics, landmarks):
         for exact_cond in (True, False):
             for entry in source:
                 if entry.metric.strip().lower() != metric_low:
@@ -2010,7 +2214,77 @@ def _fallback_metric_meta(
                     direction = entry.direction
                 if not unit and entry.unit.strip():
                     unit = entry.unit.strip()
+                if direction is not None and unit:
+                    return direction, unit
     return (direction or "higher"), (unit or "score")
+
+
+def _validate_public_artifacts(
+    raw_artifacts: Sequence[str],
+    *,
+    item: ExplorationItem,
+    item_dir: Path,
+    worker_dir: Path,
+    session_root: Path,
+    private_root: Path,
+) -> list[str]:
+    """Verify public `artifacts` exist on disk, stay inside session/workspace boundaries, and never leak `private_eval`."""
+    artifacts_dir = (item_dir / "artifacts").resolve()
+    harnesses_root = (
+        session_root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
+    ).resolve()
+    allowed_roots: list[Path] = [session_root]
+    if item.code_workspace_path:
+        with suppress(OSError, ValueError):
+            ws_root = Path(item.code_workspace_path).expanduser().resolve()
+            if ws_root.is_dir():
+                allowed_roots.append(ws_root)
+
+    artifact_base_dirs = (artifacts_dir, item_dir, worker_dir, session_root)
+    cleaned: list[str] = []
+    for raw in raw_artifacts:
+        text = raw.strip()
+        if not text:
+            continue
+        if _is_private_eval_path(text, base_directories=artifact_base_dirs):
+            raise ValueError(
+                "Public `artifacts` must not point to or symlink into the isolated private "
+                f"holdout directory: {text}."
+            )
+        stripped = strip_evidence_locator(text).strip()
+        if not stripped:
+            raise ValueError(f"Public `artifacts` entry {raw!r} is empty after stripping locator.")
+        cand = Path(stripped).expanduser()
+        resolved: Path | None = None
+        if cand.is_absolute():
+            with suppress(OSError, RuntimeError, ValueError):
+                r = cand.resolve()
+                if r.exists():
+                    resolved = r
+        else:
+            for base_dir in artifact_base_dirs:
+                with suppress(OSError, RuntimeError, ValueError):
+                    r = (base_dir / cand).resolve()
+                    if r.exists():
+                        resolved = r
+                        break
+        if resolved is None:
+            raise ValueError(f"Public `artifacts` entry {raw!r} does not exist on disk.")
+        if resolved.is_relative_to(private_root) or _is_private_eval_path(str(resolved)):
+            raise ValueError(
+                "Public `artifacts` must not point to or symlink into the isolated private "
+                f"holdout directory: {raw}."
+            )
+        if resolved.is_relative_to(harnesses_root):
+            raise ValueError(
+                f"Public `artifacts` entry {raw!r} cannot reference internal harness state."
+            )
+        if not any(resolved.is_relative_to(root) for root in allowed_roots):
+            raise ValueError(
+                f"Public `artifacts` entry {raw!r} lies outside the session and candidate workspace boundaries."
+            )
+        cleaned.append(text)
+    return cleaned
 
 
 def _resolve_done_paths(worker_root: Path, raw_paths: Sequence[str] | None) -> tuple[Path, ...]:
@@ -2024,7 +2298,12 @@ def _resolve_done_paths(worker_root: Path, raw_paths: Sequence[str] | None) -> t
     return tuple(dict.fromkeys(resolved))
 
 
-def _resolve_private_hidden_paths(raw_paths: Sequence[str], private_root: Path) -> list[str]:
+def _resolve_private_hidden_paths(
+    raw_paths: Sequence[str],
+    private_root: Path,
+    *,
+    require_exists: bool = False,
+) -> list[str]:
     cleaned: list[str] = []
     for raw in raw_paths:
         if not (text := raw.strip()):
@@ -2049,8 +2328,14 @@ def _resolve_private_hidden_paths(raw_paths: Sequence[str], private_root: Path) 
                 ).resolve()
             else:
                 resolved = (private_root / cand).resolve()
-        if not resolved.is_relative_to(private_root):
-            raise ValueError(f"`hidden_detail_paths` entry {raw!r} must lie in `{private_root}`.")
+        if not resolved.is_relative_to(private_root) or resolved == private_root:
+            raise ValueError(
+                f"`hidden_detail_paths` entry {raw!r} must lie inside `{private_root}`."
+            )
+        if require_exists and not resolved.exists():
+            raise ValueError(
+                f"`hidden_detail_paths` entry {raw!r} does not exist on disk at `{resolved}`."
+            )
         cleaned.append(str(resolved))
     return cleaned
 

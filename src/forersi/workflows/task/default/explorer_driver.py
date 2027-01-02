@@ -54,8 +54,7 @@ if TYPE_CHECKING:
 
 __all__ = ["ExplorerPoolDriver"]
 
-_MAX_CONSECUTIVE_SLOT_ISOLATIONS = 3
-_MAX_CONSECUTIVE_BASELINE_ISOLATIONS = 2
+_MAX_FAULT_BACKOFF_SECONDS = 60.0
 
 
 class ExplorerPoolDriver:
@@ -105,7 +104,7 @@ class ExplorerPoolDriver:
         self._capture_loop()
         wf, guard = self.workflow, _te.MemberTurnFaultGuard()
         try:
-            while not wf.should_stop_execution() and slot in self.slots and not slot.fault_parked:
+            while not wf.should_stop_execution() and slot in self.slots:
                 if await self._sleep_if_ineligible(slot, wake=self._slot_wake):
                     continue
                 if slot.state == ExplorerStep.AWAIT_EXPERIMENT:
@@ -604,7 +603,18 @@ class ExplorerPoolDriver:
         live_item: ExplorationItem | None = None
         with suppress(FileNotFoundError):
             live_item = pool.get(eid)
-        if live_item is None or live_item.status in SETTLED_EXPLORATION_STATUSES:
+        externally_settled = live_item is None or live_item.status in SETTLED_EXPLORATION_STATUSES
+        checker_verified_reusable = getattr(verdict, "reusable_contributions", None)
+        verified_reusable_list = (
+            [
+                " ".join(str(entry).split())
+                for entry in checker_verified_reusable
+                if str(entry).strip()
+            ]
+            if isinstance(checker_verified_reusable, (list, tuple))
+            else []
+        )
+        if externally_settled:
             live_status = live_item.status if live_item is not None else "retired"
             if live_item is not None:
                 if live_status == "retired":
@@ -615,9 +625,11 @@ class ExplorerPoolDriver:
             is_mature, is_reference, is_ret, settled = False, False, False, True
             raw_out = live_status
         elif is_mature:
-            mature_updates: dict[str, Any] = {**meta, "status": "mature"}
-            if pending.reusable_contributions is not None:
-                mature_updates["reusable_contributions"] = list(pending.reusable_contributions)
+            mature_updates: dict[str, Any] = {
+                **meta,
+                "status": "mature",
+                "reusable_contributions": verified_reusable_list,
+            }
             pool.update(eid, mature_updates)
             wf.checkpoint.baseline_settled = wf.checkpoint.baseline_settled or is_base
             await wf.handle_approved_candidate_closeout(
@@ -628,9 +640,11 @@ class ExplorerPoolDriver:
                 reason=verdict.reason,
             )
         elif is_reference:
-            reference_updates: dict[str, Any] = {**meta, "status": "reference"}
-            if pending.reusable_contributions is not None:
-                reference_updates["reusable_contributions"] = list(pending.reusable_contributions)
+            reference_updates: dict[str, Any] = {
+                **meta,
+                "status": "reference",
+                "reusable_contributions": verified_reusable_list,
+            }
             pool.update(eid, reference_updates)
         elif is_ret:
             await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, live_item)
@@ -642,7 +656,7 @@ class ExplorerPoolDriver:
             pool.update(eid, revise_updates)
             slot.pending_check, slot.feedback = None, feedback
 
-        if settled:
+        if not externally_settled:
             if verdict.falsified_landmark_labels:
                 from forersi.workflow_runtimes.exploration_pool.task_state import (
                     mark_landmarks_falsified_by_checker,
@@ -667,6 +681,8 @@ class ExplorerPoolDriver:
                         reason=f"Checker #{eid} ({raw_out}) flagged recalibration targets: {targets_str}",
                         urgent=True,
                     )
+
+        if settled:
             wf.notify_knowledge_curation_progress()
             slot.active_item_id, slot.pending_check, slot.experiment_return_step = None, None, None
             slot.feedback = (
@@ -900,7 +916,53 @@ class ExplorerPoolDriver:
                 claimed_logical_seats=claimed_logical_seats,
             )
 
+        saved_unbound_steps = wf.checkpoint.unbound_slot_steps or {}
+        saved_feedbacks = wf.checkpoint.slot_feedbacks or {}
+        for slot in self.slots:
+            if slot.active_item_id is None:
+                raw_unbound = saved_unbound_steps.get(str(slot.slot_index))
+                if raw_unbound in (str(ExplorerStep.STUDY), str(ExplorerStep.REFLECT)):
+                    slot.state = ExplorerStep(raw_unbound)
+                fb = saved_feedbacks.get(f"slot:{slot.slot_index}") or saved_feedbacks.get(
+                    str(slot.slot_index)
+                )
+                if fb:
+                    slot.feedback = fb
+            else:
+                fb = saved_feedbacks.get(f"node:{slot.active_item_id}")
+                if fb:
+                    slot.feedback = fb
+
         self._trim_idle_slots(wf.authorized_explorer_slots())
+
+    def snapshot_unbound_slot_steps(self) -> dict[str, str]:
+        """Serialize cognitive steps (`study`, `reflect`) for unbound Explorer slots across pause/resume."""
+        persistable = (ExplorerStep.STUDY, ExplorerStep.REFLECT)
+        out: dict[str, str] = {}
+        for slot in self.slots:
+            if slot.active_item_id is not None:
+                continue
+            step = (
+                slot.agent.step_next_state
+                if (slot.agent is not None and slot.agent.step_next_state is not None)
+                else slot.state
+            )
+            if step in persistable:
+                out[str(slot.slot_index)] = str(step)
+        return out
+
+    def snapshot_slot_feedbacks(self) -> dict[str, str]:
+        """Serialize active rework/Checker feedback for bound and unbound slots across pause/resume."""
+        out: dict[str, str] = {}
+        for slot in self.slots:
+            fb = (slot.feedback or "").strip()
+            if not fb:
+                continue
+            key = (
+                f"node:{slot.active_item_id}" if slot.active_item_id else f"slot:{slot.slot_index}"
+            )
+            out[key] = fb
+        return out
 
     def snapshot_active_steps(self) -> dict[str, str]:
         """Serialize active Explorer cognitive steps (`study`, `reflect`, `work`)."""
@@ -1041,8 +1103,6 @@ class ExplorerPoolDriver:
         if (wid := wf.active_pool_workspace_id) is None or wf.should_stop_execution():
             return
         for s in sorted(self.slots, key=lambda x: (x.active_item_id is None, x.slot_index)):
-            if s.fault_parked:
-                continue
             if (ex := self._slot_tasks.get(s.slot_index)) is None or ex.done():
                 self._slot_tasks[s.slot_index] = wf.spawn_pool_worker_task(
                     self.run_slot_loop(s, wid)
@@ -1055,15 +1115,14 @@ class ExplorerPoolDriver:
     def clear_slot_tasks(self) -> None:
         self._slot_tasks.clear()
 
-    def unpark_faulted_slots(self) -> int:
-        """Reset fault-parked Explorer slots and isolation counters after recovery or quota changes."""
-        unparked = 0
+    def reset_slot_fault_counters(self) -> int:
+        """Reset consecutive local-isolation backoff counters after recovery or quota changes."""
+        reset_count = 0
         for slot in self.slots:
-            if slot.fault_parked:
-                slot.fault_parked = False
-                unparked += 1
-            slot.consecutive_local_isolations = 0
-        return unparked
+            if slot.consecutive_local_isolations:
+                slot.consecutive_local_isolations = 0
+                reset_count += 1
+        return reset_count
 
     def wake_all(self) -> None:
         """Wake waiting `ExplorerSlot` coroutines safely across threads."""
@@ -1099,6 +1158,7 @@ class ExplorerPoolDriver:
         user_hdr = wf.render_role_prompt("common/user.j2", hdr, exploration_id=slot.active_item_id)
         active = next((i for i in items if i.exploration_id == slot.active_item_id), None)
         is_opening_baseline = not wf.has_baseline_item()
+        slot.turn_saw_baseline = not is_opening_baseline
         ctx: dict[str, Any] = {
             "feedback": slot.feedback,
             "network_reachability": net_state,
@@ -1362,70 +1422,21 @@ class ExplorerPoolDriver:
             await self._handoff_slot_seat(slot, agent, reason=reason, planned=False)
             return
 
-        # Never crash sibling Explorer slots on one Explorer's conversation-local fault:
-        # track consecutive isolations with zero successful turns, apply exponential backoff,
-        # escalate if `#0` cannot advance, and park the slot once the consecutive isolation cap hits.
+        # Never permanently park or crash sibling Explorer slots on a conversation-local fault:
+        # cleanly retire the faulted branch/seat, alert Watchdog urgently, apply short capped
+        # exponential backoff, and keep the slot alive for the next round.
         fault_guard.reset()
         slot.consecutive_local_isolations += 1
         isolations = slot.consecutive_local_isolations
         isolation_reason = (
-            f"Retired branch after {streak} consecutive conversation-local faults in "
-            f"{slot.state} (isolation {isolations}/{_MAX_CONSECUTIVE_SLOT_ISOLATIONS}): {error}"
+            f"Isolated after {streak} consecutive conversation-local faults in "
+            f"{slot.state} (isolation #{isolations}): {error}"
         )
 
         is_baseline_slot = (eid == BASELINE_ID) or (
             slot.slot_index == 0 and not wf.has_baseline_item()
         )
-        if is_baseline_slot:
-            node_tag = f"#{eid}" if eid else "pre-#0"
-            if isolations >= _MAX_CONSECUTIVE_BASELINE_ISOLATIONS:
-                if agent.agent_name in agent.workgroup.agents:
-                    await agent.workgroup.discard_member(
-                        agent,
-                        forget_saved_name=False,
-                        record_retired=True,
-                    )
-                else:
-                    await _te.isolate_local_worker_fault(agent, reason=isolation_reason)
-                if slot.agent is agent:
-                    slot.agent = None
-                wf.request_watchdog_review(
-                    f"explorer_baseline_fault_escalated(slot={slot.slot_index},node={node_tag},"
-                    f"isolations={isolations}): {error}",
-                    urgent=True,
-                )
-                wf.save_checkpoint()
-                wf.publish_agent_states()
-                raise error
-            if agent.agent_name in agent.workgroup.agents and not agent.state.is_terminal:
-                await self._handoff_slot_seat(
-                    slot,
-                    agent,
-                    reason=isolation_reason,
-                    planned=False,
-                )
-            else:
-                await _te.isolate_local_worker_fault(agent, reason=isolation_reason)
-                if slot.agent is agent:
-                    slot.agent = None
-            wf.request_watchdog_review(
-                f"explorer_local_fault_isolated(slot={slot.slot_index},node={node_tag},"
-                f"streak={streak},isolations={isolations}/{_MAX_CONSECUTIVE_BASELINE_ISOLATIONS}): "
-                f"{error}",
-                urgent=True,
-            )
-            wf.save_checkpoint()
-            wf.publish_agent_states()
-            backoff_s = min(120.0, 10.0 * (2 ** (isolations - 1)))
-            if not wf.should_stop_execution():
-                await wf.wait_for_first_signal(
-                    asyncio.sleep(backoff_s),
-                    wf.stop_requested.wait(),
-                    wf.task.wait_for_stop(),
-                )
-            return
-
-        if eid:
+        if eid and not is_baseline_slot:
             with suppress(FileNotFoundError):
                 live_item = wf.exploration_pool.get(eid)
                 if live_item.status not in SETTLED_EXPLORATION_STATUSES:
@@ -1446,34 +1457,6 @@ class ExplorerPoolDriver:
             wf.request_workspace_reclamation()
             wf.request_report_refresh()
 
-        if isolations >= _MAX_CONSECUTIVE_SLOT_ISOLATIONS:
-            slot.fault_parked = True
-            if agent.agent_name in agent.workgroup.agents:
-                await agent.workgroup.discard_member(
-                    agent,
-                    forget_saved_name=False,
-                    record_retired=True,
-                )
-            else:
-                await _te.isolate_local_worker_fault(agent, reason=isolation_reason)
-            if slot.agent is agent:
-                slot.agent = None
-            wf.request_watchdog_review(
-                f"explorer_slot_fault_parked(slot={slot.slot_index},node=#{eid or 'unbound'},"
-                f"isolations={isolations}): {error}",
-                urgent=True,
-            )
-            logger.error(
-                "Parking Explorer slot {} after {} consecutive fault isolations with zero successful turns: {}",
-                slot.slot_index,
-                isolations,
-                error,
-            )
-            wf.save_checkpoint()
-            wf.publish_agent_states()
-            self.wake_all()
-            return
-
         if agent.agent_name in agent.workgroup.agents and not agent.state.is_terminal:
             await self._handoff_slot_seat(
                 slot,
@@ -1485,15 +1468,17 @@ class ExplorerPoolDriver:
             await _te.isolate_local_worker_fault(agent, reason=isolation_reason)
             if slot.agent is agent:
                 slot.agent = None
+
+        node_tag = f"#{eid}" if eid else ("pre-#0" if is_baseline_slot else "unbound")
         wf.request_watchdog_review(
-            f"explorer_local_fault_isolated(slot={slot.slot_index},node=#{eid or 'unbound'},"
-            f"streak={streak},isolations={isolations}/{_MAX_CONSECUTIVE_SLOT_ISOLATIONS}): {error}",
+            f"explorer_local_fault_isolated(slot={slot.slot_index},node={node_tag},"
+            f"streak={streak},isolations={isolations}): {error}",
             urgent=True,
         )
         wf.save_checkpoint()
         wf.publish_agent_states()
         self.wake_all()
-        backoff_s = min(120.0, 10.0 * (2 ** (isolations - 1)))
+        backoff_s = min(_MAX_FAULT_BACKOFF_SECONDS, 5.0 * (2 ** min(isolations - 1, 4)))
         if not wf.should_stop_execution():
             await wf.wait_for_first_signal(
                 asyncio.sleep(backoff_s),

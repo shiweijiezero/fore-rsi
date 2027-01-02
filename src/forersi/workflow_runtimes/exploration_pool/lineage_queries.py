@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +48,7 @@ __all__ = [
     "UnabsorbedAdoptableNodes",
     "build_comparison_catalog",
     "collect_workspace_code_footprint",
+    "find_affected_descendants",
     "find_unabsorbed_adoptable_nodes",
     "format_synthesis_cadence_summary",
     "is_multi_parent_synthesis",
@@ -56,6 +57,31 @@ __all__ = [
     "summarize_synthesis_cadence",
     "validate_and_select_parent_anchors",
 ]
+
+
+def find_affected_descendants(
+    items: Sequence[ExplorationItem],
+    invalidated_ids: Collection[str],
+    *,
+    include_retired: bool = False,
+) -> list[ExplorationItem]:
+    """Return non-rejected transitive descendants of `invalidated_ids` for recalibration review."""
+    targets = {
+        cid.strip().lstrip("#") for cid in invalidated_ids if cid and cid.strip().lstrip("#")
+    }
+    if not targets:
+        return []
+    ancestors_by_id = compute_ancestors_map(items)
+    affected: list[ExplorationItem] = []
+    for item in items:
+        eid = (item.exploration_id or "").strip()
+        if not eid or eid in targets or item.status == "rejected":
+            continue
+        if not include_retired and item.status == "retired":
+            continue
+        if ancestors_by_id.get(eid, frozenset()) & targets:
+            affected.append(item)
+    return affected
 
 
 def resolve_top_level_root_map(items: Sequence[ExplorationItem]) -> dict[str, str]:

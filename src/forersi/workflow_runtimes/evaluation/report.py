@@ -12,6 +12,7 @@ or `"ablation_1"`), together with privileged per-candidate lookup of `hidden_det
 from __future__ import annotations
 
 import json
+import os
 import posixpath
 import re
 from collections.abc import Mapping, Sequence
@@ -32,18 +33,25 @@ from pydantic import (
 )
 
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import exclusive_file_lock
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 
 __all__ = [
     "PRIVATE_EVAL_CONTAINER_NAME",
+    "PRIVATE_EVAL_RESULTS_INDEX_FILENAME",
     "ExperimentMetricResult",
     "ExperimentResultKind",
     "ExperimentResultRecord",
     "MetricTarget",
+    "append_private_eval_result_index",
+    "classify_experiment_result_metric_status",
+    "contains_private_eval_reference",
     "format_explorer_result_block",
     "private_eval_directory_for_session",
     "read_private_eval_hidden_detail_paths",
+    "read_private_eval_result_index",
     "resolve_existing_private_eval_directory",
+    "sanitize_private_eval_text",
     "strip_evidence_locator",
 ]
 
@@ -51,6 +59,13 @@ type ExperimentResultKind = Literal["canonical", "diagnostic", "early_stopped"]
 type NonNegativeSeconds = Annotated[FiniteFloat, Field(ge=0)]
 
 PRIVATE_EVAL_CONTAINER_NAME = ".private_eval"
+PRIVATE_EVAL_RESULTS_INDEX_FILENAME = "results_index.jsonl"
+_PRIVATE_EVAL_TEXT_PATH_RE = re.compile(
+    r"(?:(?:[A-Za-z]:)?(?:[\\/][^\s`'\"()\[\],;<>]+)*[\\/])?"
+    r"(?:\.private_eval|runtime[\\/]private_eval|private_eval)"
+    r"(?:[\\/][^\s`'\"()\[\],;<>]*)?",
+    re.IGNORECASE,
+)
 
 _ORDERED_METRICS_JSON_SCHEMA: dict[str, object] = {
     "type": "array",
@@ -83,11 +98,13 @@ _ORDERED_METRICS_JSON_SCHEMA: dict[str, object] = {
 
 
 def _trim_result_record_validation_schema(schema: dict[str, JsonValue]) -> None:
-    """Keep the MCP tool schema concise: `direction`/`unit` live inside `metrics` entries."""
+    """Keep the MCP tool schema concise: derived/host-bound fields stay out of LLM input schema."""
     props = schema.get("properties")
     if isinstance(props, dict):
         props.pop("metric_directions", None)
         props.pop("metric_units", None)
+        props.pop("workspace_fingerprint", None)
+        props.pop("workspace_drifted", None)
 
 
 class ExperimentResultRecord(BaseModel):
@@ -100,8 +117,9 @@ class ExperimentResultRecord(BaseModel):
 
     Visibility invariant:
         `lineage.sqlite3` strips `hidden_detail_paths` on write so the pool stays Explorer-safe by
-        construction; `Experimenter` persists full records (including `hidden_detail_paths`) to
-        `.private_eval/<session>/results.jsonl`, which `Checker` and `Watchdog` read via
+        construction; `Experimenter` persists hidden detail paths to
+        `.private_eval/<session>/results_index.jsonl`, which `Experimenter`, `Checker`, and
+        `Watchdog` join via `(candidate_id, label, submitted_at)` or
         `read_private_eval_hidden_detail_paths(session_directory, candidate_id)`.
     """
 
@@ -189,6 +207,14 @@ class ExperimentResultRecord(BaseModel):
         default="",
         description="ISO-8601 UTC timestamp recorded when this result was persisted.",
     )
+    workspace_fingerprint: SingleLineText | None = Field(
+        default=None,
+        description="Deterministic content fingerprint observed on the evaluated workspace checkout.",
+    )
+    workspace_drifted: bool = Field(
+        default=False,
+        description="True when workspace contents drifted relative to the enqueued snapshot during evaluation.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -272,10 +298,7 @@ class ExperimentResultRecord(BaseModel):
         stripped = value.strip()
         if isinstance(info.context, Mapping) and info.context.get("from_storage"):
             return stripped
-        if stripped and (
-            PRIVATE_EVAL_CONTAINER_NAME in stripped
-            or "runtime/private_eval" in stripped.replace("\\", "/")
-        ):
+        if stripped and contains_private_eval_reference(stripped):
             raise ValueError(
                 "Summary must not mention or leak isolated private holdout paths "
                 "(`.private_eval/` or `runtime/private_eval/`); keep private paths in "
@@ -354,8 +377,67 @@ class ExperimentMetricResult(BaseModel):
 
 
 # ------------------------------------------------------------------
-# Public private-eval path resolution, formatting, and locator helpers
+# Public private-eval path resolution, status classification, and locator helpers
 # ------------------------------------------------------------------
+
+
+def classify_experiment_result_metric_status(
+    record: ExperimentResultRecord,
+) -> Literal["valid", "reference", "failed"]:
+    """Single source of truth classifying one `ExperimentResultRecord` into `valid`, `reference`, or `failed`."""
+    if record.workspace_drifted or (
+        record.checks and any(v is False for v in record.checks.values())
+    ):
+        return "failed"
+    return "valid" if record.kind == "canonical" else "reference"
+
+
+def contains_private_eval_reference(
+    text: str,
+    *,
+    private_eval_dir: Path | None = None,
+) -> bool:
+    """Return True when `text` references `.private_eval/`, `runtime/private_eval/`, or `private_eval_dir`."""
+    if not text:
+        return False
+    normalized = text.replace("\\", "/").lower()
+    if (
+        PRIVATE_EVAL_CONTAINER_NAME in normalized
+        or "runtime/private_eval" in normalized
+        or "/private_eval/" in normalized
+        or normalized.startswith("private_eval/")
+        or " private_eval/" in normalized
+        or "`private_eval/" in normalized
+    ):
+        return True
+    if private_eval_dir is not None:
+        priv_str = str(private_eval_dir.expanduser().resolve()).replace("\\", "/").lower()
+        if priv_str and priv_str in normalized:
+            return True
+    return False
+
+
+def sanitize_private_eval_text(
+    text: str,
+    *,
+    private_eval_dir: Path | None = None,
+    placeholder: str = "[private_eval redacted]",
+) -> str:
+    """Redact any `.private_eval` or `runtime/private_eval` path references from public prose."""
+    if not text:
+        return text
+    sanitized = text
+    if private_eval_dir is not None:
+        resolved_str = str(private_eval_dir.expanduser().resolve())
+        for variant in dict.fromkeys((resolved_str, resolved_str.replace("\\", "/"))):
+            if not variant:
+                continue
+            pattern = re.compile(
+                re.escape(variant) + r"(?:[\\/][^\s`'\"()\[\],;<>]*)?",
+                re.IGNORECASE,
+            )
+            sanitized = pattern.sub(placeholder, sanitized)
+    return _PRIVATE_EVAL_TEXT_PATH_RE.sub(placeholder, sanitized)
 
 
 def private_eval_directory_for_session(session_directory: Path) -> Path:
@@ -375,32 +457,56 @@ def resolve_existing_private_eval_directory(session_directory: Path) -> Path | N
     return legacy if legacy.is_dir() else None
 
 
-def read_private_eval_hidden_detail_paths(
-    session_directory: Path,
-    candidate_id: str,
-) -> tuple[str, ...]:
-    """Read `candidate_id`'s `hidden_detail_paths` from `.private_eval/<session>/results.jsonl`.
+def append_private_eval_result_index(
+    private_root: Path,
+    records: Sequence[ExperimentResultRecord],
+) -> None:
+    """Atomically append `(candidate_id, label, submitted_at) -> hidden_detail_paths` rows to `results_index.jsonl`."""
+    rows: list[str] = []
+    for rec in records:
+        if not rec.hidden_detail_paths:
+            continue
+        payload = {
+            "candidate_id": rec.candidate_id,
+            "label": rec.label,
+            "submitted_at": rec.submitted_at,
+            "kind": rec.kind,
+            "workspace_fingerprint": rec.workspace_fingerprint,
+            "submitted_by": rec.submitted_by,
+            "hidden_detail_paths": list(rec.hidden_detail_paths),
+        }
+        rows.append(json.dumps(payload, ensure_ascii=False))
+    if not rows:
+        return
+    private_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    index_path = private_root / PRIVATE_EVAL_RESULTS_INDEX_FILENAME
+    encoded = ("\n".join(rows) + "\n").encode("utf-8")
+    with exclusive_file_lock(index_path.with_suffix(".jsonl.lock")):
+        fd = os.open(index_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "ab") as fh:
+            fh.write(encoded)
+            fh.flush()
 
-    Privileged helper exclusively for `Checker` and `Watchdog`: `lineage.sqlite3` strips
-    `hidden_detail_paths` on write so the exploration pool stays Explorer-safe by construction.
-    """
-    target_cid = candidate_id.strip().lstrip("#")
-    if not target_cid:
-        return ()
+
+def read_private_eval_result_index(
+    session_directory: Path,
+    candidate_id: str | None = None,
+) -> dict[tuple[str, str, str], tuple[str, ...]]:
+    """Read `.private_eval/<session>/results_index.jsonl` keyed by `(candidate_id, label, submitted_at)`."""
+    target_cid = candidate_id.strip().lstrip("#") if candidate_id is not None else None
     private_dir = resolve_existing_private_eval_directory(session_directory)
     if private_dir is None:
-        return ()
-    results_path = private_dir / "results.jsonl"
-    if not results_path.is_file():
-        return ()
+        return {}
+    index_path = private_dir / PRIVATE_EVAL_RESULTS_INDEX_FILENAME
+    if not index_path.is_file():
+        return {}
     resolved_private = private_dir.resolve()
-    collected: list[str] = []
-    seen: set[str] = set()
     try:
-        raw_lines = results_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw_lines = index_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return ()
-    for line in reversed(raw_lines):
+        return {}
+    grouped: dict[tuple[str, str, str], list[str]] = {}
+    for line in raw_lines:
         stripped = line.strip()
         if not stripped:
             continue
@@ -410,11 +516,15 @@ def read_private_eval_hidden_detail_paths(
         if not isinstance(payload, Mapping):
             continue
         row_cid = str(payload.get("candidate_id") or "").strip().lstrip("#")
-        if row_cid != target_cid:
+        if not row_cid or (target_cid is not None and row_cid != target_cid):
             continue
+        row_label = str(payload.get("label") or "").strip()
+        row_submitted_at = str(payload.get("submitted_at") or "").strip()
         raw_paths = payload.get("hidden_detail_paths")
         if not isinstance(raw_paths, list):
             continue
+        key = (row_cid, row_label, row_submitted_at)
+        bucket = grouped.setdefault(key, [])
         for entry in raw_paths:
             if not isinstance(entry, str) or not (cleaned := entry.strip()):
                 continue
@@ -428,6 +538,42 @@ def read_private_eval_hidden_detail_paths(
             except (OSError, RuntimeError, ValueError):
                 continue
             resolved_str = str(resolved)
+            if resolved_str not in bucket:
+                bucket.append(resolved_str)
+    return {key: tuple(paths) for key, paths in grouped.items() if paths}
+
+
+def read_private_eval_hidden_detail_paths(
+    session_directory: Path,
+    candidate_id: str,
+    *,
+    label: str | None = None,
+    submitted_at: str | None = None,
+) -> tuple[str, ...]:
+    """Read `candidate_id`'s `hidden_detail_paths` from `.private_eval/<session>/results_index.jsonl`.
+
+    Privileged helper exclusively for `Experimenter`, `Checker`, and `Watchdog`: `lineage.sqlite3`
+    strips `hidden_detail_paths` on write so the exploration pool stays Explorer-safe by
+    construction. Optionally filters by `(label, submitted_at)` for exact per-run join.
+    """
+    target_cid = candidate_id.strip().lstrip("#")
+    if not target_cid:
+        return ()
+    target_label = label.strip() if label is not None else None
+    target_submitted_at = submitted_at.strip() if submitted_at is not None else None
+    indexed = read_private_eval_result_index(session_directory, candidate_id=target_cid)
+    if not indexed:
+        return ()
+    collected: list[str] = []
+    seen: set[str] = set()
+    for (row_cid, row_label, row_submitted_at), paths in reversed(list(indexed.items())):
+        if row_cid != target_cid:
+            continue
+        if target_label is not None and row_label != target_label:
+            continue
+        if target_submitted_at is not None and row_submitted_at != target_submitted_at:
+            continue
+        for resolved_str in paths:
             if resolved_str not in seen:
                 seen.add(resolved_str)
                 collected.append(resolved_str)

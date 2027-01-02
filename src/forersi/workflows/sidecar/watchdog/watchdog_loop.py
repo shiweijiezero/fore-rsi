@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import sqlite3
@@ -21,13 +22,25 @@ from pydantic import ValidationError
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, replace_path, write_private_text
+from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
+    exclusive_file_lock,
+    replace_path,
+    write_private_text,
+)
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
+from forersi.workflow_runtimes.evaluation.report import (
+    contains_private_eval_reference,
+    private_eval_directory_for_session,
+    resolve_existing_private_eval_directory,
+    sanitize_private_eval_text,
+)
 from forersi.workflow_runtimes.exploration_pool import (
     SETTLED_EXPLORATION_STATUSES,
     ExplorationPool,
+    find_affected_descendants,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_latest_task_revision,
@@ -83,8 +96,60 @@ __all__ = [
 ]
 
 _WATCHDOG_INBOX_FILENAME = "watchdog_inbox.jsonl"
+_WATCHDOG_WAKE_QUEUE_FILENAME = "watchdog_wake_queue.jsonl"
 _OPENING_POLL_SECONDS = 3.0
+_INNER_WAKE_POLL_SECONDS = 5.0
 _WATCHDOG_REFLECTION_INTERVAL = 5
+
+
+def _consume_watchdog_wake_queue(
+    session_dir: Path,
+    *,
+    prefix: str = "",
+) -> list[str]:
+    """Atomically drain `<session>/runtime/workflow/watchdog_wake_queue.jsonl` for cross-process wakes."""
+    queue_path = (
+        session_dir
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / _WATCHDOG_WAKE_QUEUE_FILENAME
+    )
+    if not queue_path.is_file():
+        return []
+    raw_lines: list[str] = []
+    try:
+        with exclusive_file_lock(queue_path.with_suffix(".jsonl.lock")):
+            if not queue_path.is_file():
+                return []
+            raw_lines = queue_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            with suppress(OSError):
+                queue_path.unlink(missing_ok=True)
+    except OSError:
+        return []
+    reasons: list[str] = []
+    for raw_line in raw_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        reason_text = ""
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                reason_text = str(parsed.get("reason") or "").strip()
+            elif isinstance(parsed, str):
+                reason_text = parsed.strip()
+        except json.JSONDecodeError:
+            reason_text = stripped
+        if not reason_text:
+            continue
+        formatted = (
+            f"{prefix}{reason_text}"
+            if (prefix and not reason_text.startswith(prefix))
+            else reason_text
+        )
+        if formatted not in reasons:
+            reasons.append(formatted)
+    return reasons
 
 
 def _classify_watchdog_action(decision: WatchdogDecision) -> WatchdogActionKind:
@@ -264,11 +329,26 @@ async def _wait_for_watchdog_patrol(
                 for urgent_reason in consume_urgent():
                     if urgent_reason not in reasons:
                         reasons.append(urgent_reason)
+
+        inner_dir_for_baseline = workflow.resolve_managed_inner_session_dir(target_dir)
+        if inner_dir_for_baseline is not None and inner_dir_for_baseline.is_dir():
+            inner_wake_reasons = await asyncio.to_thread(
+                _consume_watchdog_wake_queue,
+                inner_dir_for_baseline,
+                prefix="inner:",
+            )
+            for inner_reason in inner_wake_reasons:
+                if inner_reason not in reasons:
+                    reasons.append(inner_reason)
+        elif parent is None and target_dir.is_dir():
+            for ext_reason in await asyncio.to_thread(_consume_watchdog_wake_queue, target_dir):
+                if ext_reason not in reasons:
+                    reasons.append(ext_reason)
+
         if reasons:
             return list(dict.fromkeys(reasons))
 
         # Phase 1 (non-blocking): wake immediately on `#0` first result without starving patrol timer.
-        inner_dir_for_baseline = workflow.resolve_managed_inner_session_dir(target_dir)
         is_rsi_outer = (
             getattr(parent, "workflow_name", "") == "rsi-default"
             or inner_dir_for_baseline is not None
@@ -296,11 +376,12 @@ async def _wait_for_watchdog_patrol(
         remaining = due_at - now
         if remaining <= 0.0:
             return ["scheduled_patrol"]
-        poll_cap = (
-            _OPENING_POLL_SECONDS
-            if (expects_baseline and not ckpt.opening_reality_check_done)
-            else 15.0
-        )
+        if expects_baseline and not ckpt.opening_reality_check_done:
+            poll_cap = _OPENING_POLL_SECONDS
+        elif inner_dir_for_baseline is not None:
+            poll_cap = _INNER_WAKE_POLL_SECONDS
+        else:
+            poll_cap = 15.0
         await _sleep_until_signal(workflow, timeout=min(remaining, poll_cap))
     return []
 
@@ -697,11 +778,13 @@ async def _apply_watchdog_decision(
             f"- Sent {mode_lbl} to `{msg_entry.target}` (delivered={delivered}): {plain_text}"
         )
 
-    # 2. Reversible invalidation of cheating / fake-artifact nodes with firsthand evidence.
+    # 2. Reversible whole-node or per-(node_id, label) invalidation with descendant recalibration alerts.
     if decision.invalidate_nodes and parent is not None:
-        outer_ids: list[str] = []
+        outer_whole_ids: list[str] = []
+        outer_label_map: dict[str, list[str]] = {}
         outer_reasons: list[str] = []
-        inner_ids: list[str] = []
+        inner_whole_ids: list[str] = []
+        inner_label_map: dict[str, list[str]] = {}
         inner_reasons: list[str] = []
         outer_pool = getattr(parent, "exploration_pool", None)
         inner_pool_ro = (
@@ -711,7 +794,10 @@ async def _apply_watchdog_decision(
         )
         for entry in decision.invalidate_nodes:
             nid = entry.node_id.strip().lstrip("#")
-            if not nid or nid == BASELINE_ID:
+            if not nid:
+                continue
+            clean_labels = [lbl.strip() for lbl in entry.labels if lbl.strip()]
+            if nid == BASELINE_ID and not clean_labels:
                 continue
             target_layer = (
                 "inner" if (entry.layer == "inner" and resolved_inner_dir is not None) else "outer"
@@ -740,24 +826,59 @@ async def _apply_watchdog_decision(
                     f"- Aborted invalidating {target_layer}:#{nid} (node lookup failed: {lookup_err})"
                 )
                 continue
+            label_tag = f" labels={clean_labels}" if clean_labels else ""
             if target_layer == "inner":
-                inner_ids.append(nid)
-                inner_reasons.append(f"inner:#{nid}: {entry.evidence}")
+                if clean_labels:
+                    bucket = inner_label_map.setdefault(nid, [])
+                    for lbl in clean_labels:
+                        if lbl not in bucket:
+                            bucket.append(lbl)
+                elif nid not in inner_whole_ids:
+                    inner_whole_ids.append(nid)
+                inner_reasons.append(f"inner:#{nid}{label_tag}: {entry.evidence}")
             else:
-                outer_ids.append(nid)
-                outer_reasons.append(f"#{nid}: {entry.evidence}")
-        if outer_ids:
+                if clean_labels:
+                    bucket = outer_label_map.setdefault(nid, [])
+                    for lbl in clean_labels:
+                        if lbl not in bucket:
+                            bucket.append(lbl)
+                elif nid not in outer_whole_ids:
+                    outer_whole_ids.append(nid)
+                outer_reasons.append(f"#{nid}{label_tag}: {entry.evidence}")
+
+        if outer_whole_ids or outer_label_map:
             reason_text = "; ".join(outer_reasons)
             repair_hook = getattr(parent, "execute_watchdog_pool_repair", None)
             if callable(repair_hook):
-                await repair_hook(
-                    invalidate_node_ids=outer_ids,
-                    demote_mature_node_ids=outer_ids,
-                    role_quotas={},
-                    reason=reason_text,
-                )
+                hook_params = inspect.signature(repair_hook).parameters
+                if "invalidate_node_labels" in hook_params:
+                    await repair_hook(
+                        invalidate_node_ids=outer_whole_ids,
+                        demote_mature_node_ids=outer_whole_ids,
+                        role_quotas={},
+                        reason=reason_text,
+                        invalidate_node_labels=outer_label_map,
+                    )
+                else:
+                    if outer_whole_ids:
+                        await repair_hook(
+                            invalidate_node_ids=outer_whole_ids,
+                            demote_mature_node_ids=outer_whole_ids,
+                            role_quotas={},
+                            reason=reason_text,
+                        )
+                    if outer_label_map and outer_pool is not None:
+                        for nid, lbls in outer_label_map.items():
+                            with suppress(OSError, sqlite3.Error, ValueError):
+                                outer_pool.invalidate_measurements(
+                                    nid,
+                                    reason_text,
+                                    conditions=lbls,
+                                    retire=False,
+                                    invalidated_by=watchdog.get_full_name(),
+                                )
             elif outer_pool is not None:
-                for nid in outer_ids:
+                for nid in outer_whole_ids:
                     with suppress(OSError, sqlite3.Error, ValueError):
                         outer_pool.invalidate_measurements(
                             nid,
@@ -765,10 +886,34 @@ async def _apply_watchdog_decision(
                             retire=True,
                             invalidated_by=watchdog.get_full_name(),
                         )
+                for nid, lbls in outer_label_map.items():
+                    with suppress(OSError, sqlite3.Error, ValueError):
+                        outer_pool.invalidate_measurements(
+                            nid,
+                            reason_text,
+                            conditions=lbls,
+                            retire=False,
+                            invalidated_by=watchdog.get_full_name(),
+                        )
             report_lines.append(
                 f"- Invalidated nodes (reversible SQLite backup saved): {reason_text}"
             )
-        if inner_ids and resolved_inner_dir is not None:
+            if outer_pool is not None:
+                affected = find_affected_descendants(
+                    outer_pool.list(),
+                    [*outer_whole_ids, *outer_label_map],
+                )
+                if affected:
+                    desc_txt = ", ".join(
+                        f"`#{d.exploration_id}` ({d.status}: {d.name})"
+                        for d in affected
+                        if d.exploration_id
+                    )
+                    report_lines.append(
+                        f"- Affected descendants flagged for recalibration/review: {desc_txt}"
+                    )
+
+        if (inner_whole_ids or inner_label_map) and resolved_inner_dir is not None:
             reason_text = "; ".join(inner_reasons)
             inner_rec = WorkflowRunner.read_workflow_session(resolved_inner_dir)
             inner_running = (
@@ -782,13 +927,14 @@ async def _apply_watchdog_decision(
                     {
                         "action": "invalidate_nodes",
                         "sender": watchdog.get_full_name(),
-                        "node_ids": inner_ids,
+                        "node_ids": inner_whole_ids,
+                        "node_labels": inner_label_map,
                         "reason": reason_text,
                     },
                 )
             else:
                 inner_pool_rw = ExplorationPool(resolved_inner_dir)
-                for nid in inner_ids:
+                for nid in inner_whole_ids:
                     with suppress(OSError, sqlite3.Error, ValueError):
                         inner_pool_rw.invalidate_measurements(
                             nid,
@@ -796,9 +942,32 @@ async def _apply_watchdog_decision(
                             retire=True,
                             invalidated_by=watchdog.get_full_name(),
                         )
+                for nid, lbls in inner_label_map.items():
+                    with suppress(OSError, sqlite3.Error, ValueError):
+                        inner_pool_rw.invalidate_measurements(
+                            nid,
+                            reason_text,
+                            conditions=lbls,
+                            retire=False,
+                            invalidated_by=watchdog.get_full_name(),
+                        )
             report_lines.append(
                 f"- Invalidated inner nodes (reversible SQLite backup saved): {reason_text}"
             )
+            if inner_pool_ro is not None:
+                affected_inner = find_affected_descendants(
+                    inner_pool_ro.list(),
+                    [*inner_whole_ids, *inner_label_map],
+                )
+                if affected_inner:
+                    desc_txt = ", ".join(
+                        f"`inner:#{d.exploration_id}` ({d.status}: {d.name})"
+                        for d in affected_inner
+                        if d.exploration_id
+                    )
+                    report_lines.append(
+                        f"- Affected inner descendants flagged for recalibration/review: {desc_txt}"
+                    )
 
     # 3. Reversible restoration of any falsely invalidated node from SQLite `invalidated_node_backups`.
     if decision.restore_node_ids and parent is not None:
@@ -912,16 +1081,49 @@ async def _apply_watchdog_decision(
         reports = WatchdogReports(report_root)
         report_num = reports.next_available_review_number(watchdog.agent_name, review_number)
         draft_path = reports.start_review(watchdog.agent_name, report_num)
+
+        private_dirs = tuple(
+            dict.fromkeys(
+                p
+                for sdir in (target_dir, resolved_inner_dir)
+                if sdir is not None
+                for p in (
+                    private_eval_directory_for_session(sdir),
+                    resolve_existing_private_eval_directory(sdir),
+                )
+                if p is not None
+            )
+        )
+
+        def _redact_public_text(raw_text: str) -> str:
+            text_out = raw_text
+            for pdir in private_dirs:
+                text_out = sanitize_private_eval_text(text_out, private_eval_dir=pdir)
+            return sanitize_private_eval_text(text_out)
+
+        safe_inspected: list[str] = []
+        redacted_private_count = 0
+        for raw_p in decision.inspected_paths:
+            if contains_private_eval_reference(raw_p) or any(
+                contains_private_eval_reference(raw_p, private_eval_dir=pdir)
+                for pdir in private_dirs
+            ):
+                redacted_private_count += 1
+            else:
+                safe_inspected.append(f"`{raw_p}`")
+        if redacted_private_count > 0:
+            safe_inspected.append(
+                f"`[private_eval redacted: {redacted_private_count} restricted file(s)]`"
+            )
+
         lines = [f"# Review #{report_num}", ""]
         if cleaned_summary:
-            lines.append(cleaned_summary)
+            lines.append(_redact_public_text(cleaned_summary))
             lines.append("")
-        lines.append(
-            "Inspected primary files: " + ", ".join(f"`{p}`" for p in decision.inspected_paths)
-        )
+        lines.append("Inspected primary files: " + ", ".join(safe_inspected))
         if report_lines:
             lines.append("")
-            lines.extend(report_lines)
+            lines.extend(_redact_public_text(line) for line in report_lines)
         write_private_text(
             draft_path,
             "\n".join(lines).rstrip() + "\n",
@@ -1302,21 +1504,56 @@ async def _execute_cross_process_watchdog_action(
             if isinstance(raw_ids, list)
             else []
         )
+        raw_labels = payload.get("node_labels")
+        node_labels: dict[str, list[str]] = {}
+        if isinstance(raw_labels, dict):
+            for raw_k, raw_v in raw_labels.items():
+                cid = str(raw_k).strip().lstrip("#")
+                if not cid or not isinstance(raw_v, list):
+                    continue
+                lbls = [str(lbl).strip() for lbl in raw_v if str(lbl).strip()]
+                if lbls:
+                    node_labels[cid] = lbls
         reason = str(payload.get("reason") or "Watchdog node invalidation").strip()
         repair_hook = getattr(parent, "execute_watchdog_pool_repair", None)
-        if not node_ids or not callable(repair_hook):
+        if (not node_ids and not node_labels) or not callable(repair_hook):
             return False
         try:
-            await repair_hook(
-                invalidate_node_ids=node_ids,
-                demote_mature_node_ids=node_ids,
-                role_quotas={},
-                reason=reason,
-            )
+            hook_params = inspect.signature(repair_hook).parameters
+            if "invalidate_node_labels" in hook_params:
+                await repair_hook(
+                    invalidate_node_ids=node_ids,
+                    demote_mature_node_ids=node_ids,
+                    role_quotas={},
+                    reason=reason,
+                    invalidate_node_labels=node_labels,
+                )
+            else:
+                if node_ids:
+                    await repair_hook(
+                        invalidate_node_ids=node_ids,
+                        demote_mature_node_ids=node_ids,
+                        role_quotas={},
+                        reason=reason,
+                    )
+                pool = getattr(parent, "exploration_pool", None)
+                if node_labels and pool is not None:
+                    for cid, lbls in node_labels.items():
+                        with suppress(FileNotFoundError):
+                            pool.invalidate_measurements(
+                                cid,
+                                f"Watchdog invalidated label(s) {', '.join(lbls)}: {reason}",
+                                conditions=lbls,
+                                retire=False,
+                                invalidated_by=sender,
+                            )
             return True
         except (ValidationError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
             logger.opt(exception=True).warning(
-                "Cross-process Watchdog invalidation {} failed: {}", node_ids, exc
+                "Cross-process Watchdog invalidation {} / {} failed: {}",
+                node_ids,
+                node_labels,
+                exc,
             )
             return False
 

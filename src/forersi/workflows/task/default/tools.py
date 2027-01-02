@@ -19,7 +19,7 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import prune_covered_directories
+from forersi.utils.paths import prune_covered_directories, remove_directory_tree
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_agent import (
     BaseCoordinatorAgent,
@@ -724,6 +724,32 @@ class ExplorerAgent(BaseAgent):
                 queue_experiment=queue_experiment,
             )
 
+    def _format_baseline_already_opened_guidance(self) -> str:
+        """Build a live exploration-map summary when a cold-start peer arrives after `#0` was claimed."""
+        items = self.workflow.exploration_pool.list()
+        base = next((it for it in items if it.exploration_id == BASELINE_ID), None)
+        base_desc = ""
+        if base is not None:
+            owner = base.explorer_name or "a peer"
+            base_desc = f"`#0` (`{base.name}`, status `{base.status}`, opened by `{owner}`)"
+        else:
+            base_desc = "`#0`"
+        active_lines = [
+            f"- `#{it.exploration_id}` ({it.status}, by `{it.explorer_name or 'peer'}`): {it.name}"
+            for it in items
+            if it.exploration_id and it.status in ACTIVE_EXPLORATION_STATUSES
+        ][:6]
+        active_block = (
+            "\nActive nodes right now:\n" + "\n".join(active_lines) if active_lines else ""
+        )
+        return (
+            f"Baseline {base_desc} was already opened by a peer; do not open a duplicate baseline. "
+            f"Inspect `{self.workflow.exploration_map_path}` and active peer directions below, then "
+            "either open a genuinely distinct independent root (`parent_exploration_ids=[]`), "
+            "branch from `#0` (`parent_exploration_ids=['0']`), or continue researching with "
+            f"`complete_study`.{active_block}"
+        )
+
     async def _execute_open_node(
         self,
         *,
@@ -751,6 +777,9 @@ class ExplorerAgent(BaseAgent):
             )
 
         has_base_now = self.workflow.has_baseline_item()
+        if not slot.turn_saw_baseline and has_base_now:
+            slot.turn_saw_baseline = True
+            raise ToolError(self._format_baseline_already_opened_guidance())
         is_baseline = not has_base_now
         chosen_parent: str | None = None
         explicit_ws = (
@@ -857,12 +886,9 @@ class ExplorerAgent(BaseAgent):
         rev_num = rev.revision_number if rev is not None else 1
 
         async with self.workflow.explorers.node_allocation_lock:
-            if is_baseline and self.workflow.has_baseline_item():
-                raise ToolError(
-                    "Baseline `#0` was already opened by a peer; inspect `exploration_map.md` "
-                    "and open a derived branch with `parent_exploration_ids=['0']` (or `[]` for "
-                    "an independent root)."
-                )
+            if (is_baseline or not slot.turn_saw_baseline) and self.workflow.has_baseline_item():
+                slot.turn_saw_baseline = True
+                raise ToolError(self._format_baseline_already_opened_guidance())
             if not is_baseline and not self.workflow.has_baseline_item():
                 raise ToolError(
                     "Baseline `#0` has not been opened yet; open `#0` first with `parent_exploration_ids=[]`."
@@ -888,55 +914,75 @@ class ExplorerAgent(BaseAgent):
                 ),
                 task_revision_number=rev_num,
             )
-        if is_baseline and explicit_ws is not None:
-            target_ws = explicit_ws
-        else:
-            target_ws = (self.workflow.workspaces_directory / str(eid)).resolve()
-            target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
-        self.workflow.exploration_pool.update(eid, code_workspace_path=str(target_ws))
 
-        if is_baseline and inside_directory(target_ws, self.workflow.workspaces_directory):
-            await asyncio.to_thread(ensure_git_repo_initialized, target_ws)
-
+        created_workspace_dir = False
+        target_ws: Path | None = None
         restored_reclaimed_parent = False
-        if not is_baseline and chosen_parent is not None:
-            primary_parent_id_resolved = chosen_parent
-
-            def _maybe_restore_reclaimed_parent() -> bool:
-                if target_ws.is_dir() and any(target_ws.iterdir()):
-                    return False
-                try:
-                    parent_item = self.workflow.exploration_pool.get(primary_parent_id_resolved)
-                except FileNotFoundError:
-                    return False
-                parent_ws = parent_item.code_workspace_path
-                if parent_ws and Path(parent_ws).is_dir():
-                    return False
-                restored = provision_workspace_from_parent(
-                    self.workflow.exploration_pool,
-                    primary_parent_id_resolved,
-                    target_ws,
-                    overwrite_non_empty=False,
-                )
-                target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
-                return restored
-
-            restored_reclaimed_parent = await asyncio.to_thread(_maybe_restore_reclaimed_parent)
-
         should_queue = bool(queue_experiment and self.workflow.has_team_experimenter())
-        committed_item: ExplorationItem | None = None
-        queue_updates: dict[str, Any] = {}
-        matches_verified = False
-        if should_queue:
-            committed_item = self.workflow.exploration_pool.get(eid)
-            _, matches_verified = await self._prepare_experiment_queue_updates(
-                committed_item,
-                queue_updates,
-                spec_md=committed_item.experiment_spec,
-                evaluation_mode="full",
-            )
+        try:
+            if is_baseline and explicit_ws is not None:
+                target_ws = explicit_ws
+            else:
+                target_ws = (self.workflow.workspaces_directory / str(eid)).resolve()
+                created_workspace_dir = not target_ws.exists()
+                target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
+            self.workflow.exploration_pool.update(eid, code_workspace_path=str(target_ws))
+
+            if is_baseline and inside_directory(target_ws, self.workflow.workspaces_directory):
+                await asyncio.to_thread(ensure_git_repo_initialized, target_ws)
+
+            if not is_baseline and chosen_parent is not None:
+                primary_parent_id_resolved = chosen_parent
+                resolved_target_ws = target_ws
+
+                def _maybe_restore_reclaimed_parent() -> bool:
+                    if resolved_target_ws.is_dir() and any(resolved_target_ws.iterdir()):
+                        return False
+                    try:
+                        parent_item = self.workflow.exploration_pool.get(primary_parent_id_resolved)
+                    except FileNotFoundError:
+                        return False
+                    parent_ws = parent_item.code_workspace_path
+                    if parent_ws and Path(parent_ws).is_dir():
+                        return False
+                    restored = provision_workspace_from_parent(
+                        self.workflow.exploration_pool,
+                        primary_parent_id_resolved,
+                        resolved_target_ws,
+                        overwrite_non_empty=False,
+                    )
+                    resolved_target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    return restored
+
+                restored_reclaimed_parent = await asyncio.to_thread(_maybe_restore_reclaimed_parent)
+
+            if should_queue:
+                committed_item = self.workflow.exploration_pool.get(eid)
+                queue_updates: dict[str, Any] = {}
+                _, matches_verified = await self._prepare_experiment_queue_updates(
+                    committed_item,
+                    queue_updates,
+                    spec_md=committed_item.experiment_spec,
+                    evaluation_mode="full",
+                )
+                self._enqueue_prepared_experiment(
+                    eid,
+                    item=committed_item,
+                    updates=queue_updates,
+                    matches_verified=matches_verified,
+                    evaluation_mode="full",
+                    return_step=ExplorerStep.WORK,
+                )
+        except BaseException:
+            with suppress(OSError, ValueError):
+                self.workflow.exploration_pool.delete_orphan_item(eid)
+            if created_workspace_dir and target_ws is not None and target_ws.is_dir():
+                with suppress(OSError):
+                    remove_directory_tree(target_ws, ignore_errors=True)
+            raise
 
         slot.active_item_id = eid
+        slot.turn_saw_baseline = True
         consumed_direction = False
         if (
             slot.suggested_direction
@@ -948,15 +994,6 @@ class ExplorerAgent(BaseAgent):
         slot.feedback = None
 
         if should_queue:
-            assert committed_item is not None
-            self._enqueue_prepared_experiment(
-                eid,
-                item=committed_item,
-                updates=queue_updates,
-                matches_verified=matches_verified,
-                evaluation_mode="full",
-                return_step=ExplorerStep.WORK,
-            )
             if consumed_direction:
                 self.workflow.save_checkpoint()
             self.workflow.explorers.wake_all()
@@ -1136,6 +1173,7 @@ class ExplorerAgent(BaseAgent):
                 Path(item.code_workspace_path),
             )
             updates["submitted_workspace_fingerprint"] = current_fp
+            updates["eval_start_fingerprint"] = current_fp
             if (
                 item.verified_workspace_fingerprint
                 and current_fp == item.verified_workspace_fingerprint
@@ -1289,19 +1327,20 @@ class ExplorerAgent(BaseAgent):
                     ]
                 )
             )
-        if clean_reusable is not None:
-            updates["reusable_contributions"] = list(clean_reusable)
+        live_fp: str | None = None
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             await asyncio.to_thread(
                 ensure_pool_item_workspace_git_metadata,
                 self.workflow.exploration_pool,
                 item,
             )
-            updates["submitted_workspace_fingerprint"] = await asyncio.to_thread(
+            live_fp = await asyncio.to_thread(
                 compute_workspace_fingerprint,
                 Path(item.code_workspace_path),
             )
 
+        # Pre-check against the UNMODIFIED recorded fingerprints/drift state so
+        # `submit_for_check` never masks a recorded drift fact or wastes a blind Checker turn.
         preview_item = item.model_copy(
             update={k: v for k, v in updates.items() if k in ExplorationItem.model_fields}
         )
@@ -1314,6 +1353,17 @@ class ExplorerAgent(BaseAgent):
             )
         except ValueError as error:
             raise ToolError(str(error)) from error
+
+        has_recorded_eval = bool(
+            item.measurements
+            or item.experiment_results
+            or item.verified_workspace_fingerprint
+            or item.eval_start_fingerprint
+        )
+        if live_fp is not None and (
+            item.submitted_workspace_fingerprint is None or not has_recorded_eval
+        ):
+            updates["submitted_workspace_fingerprint"] = live_fp
 
         updates["status"] = "pending_confirmation"
         try:
@@ -1654,57 +1704,19 @@ class ExperimenterAgent(BaseAgent):
         if not batch:
             raise ToolError("Pass `result={...}` or non-empty `results=[...]` to `submit_result`.")
 
-        settled: list[dict[str, object]] = []
-        skipped_retired: list[dict[str, object]] = []
         for entry in batch:
-            cid = entry.candidate_id.strip().lstrip("#")
-            self._record_turn_candidate_id(cid)
-            try:
-                item = self.workflow.exploration_pool.get(cid)
-            except FileNotFoundError as error:
-                raise ToolError(str(error)) from error
-            if item.status in ("retired", "rejected"):
-                self.workflow.experiments.remove_from_queue(cid)
-                skipped_retired.append(
-                    {
-                        "candidate_id": cid,
-                        "status": item.status,
-                        "skipped": True,
-                        "reason": (
-                            item.branch_stop_reason
-                            or f"Node #{cid} was already {item.status} while evaluation was in flight."
-                        ),
-                    }
-                )
-                continue
-            try:
-                outcome = await asyncio.to_thread(
-                    self.workflow.experiments.record_result,
-                    entry,
-                    experimenter_name=self.agent_name,
-                    experimenter_model=self.agent_runtime.agent_config.model,
-                    keep_queued=keep_queued,
-                )
-            except DOMAIN_TOOL_ERRORS as error:
-                # Re-check whether the candidate was retired concurrently during `record_result`.
-                with suppress(FileNotFoundError):
-                    live_after = self.workflow.exploration_pool.get(cid)
-                    if live_after.status in ("retired", "rejected"):
-                        self.workflow.experiments.remove_from_queue(cid)
-                        skipped_retired.append(
-                            {
-                                "candidate_id": cid,
-                                "status": live_after.status,
-                                "skipped": True,
-                                "reason": (
-                                    live_after.branch_stop_reason
-                                    or f"Node #{cid} was concurrently {live_after.status} during batch evaluation."
-                                ),
-                            }
-                        )
-                        continue
-                raise ToolError(str(error)) from error
-            settled.append(outcome)
+            self._record_turn_candidate_id(entry.candidate_id)
+
+        try:
+            settled, skipped_retired = await asyncio.to_thread(
+                self.workflow.experiments.record_results,
+                batch,
+                experimenter_name=self.agent_name,
+                experimenter_model=self.agent_runtime.agent_config.model,
+                keep_queued=keep_queued,
+            )
+        except DOMAIN_TOOL_ERRORS as error:
+            raise ToolError(str(error)) from error
         self.made_progress_in_turn = True
         response: dict[str, object] = {
             "submitted": len(settled),
