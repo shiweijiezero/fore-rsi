@@ -440,7 +440,11 @@ class ProgressChartsView(Static):
         b: dict[ComparisonKey, MeasuredBaseline], c: dict[ComparisonKey, list[Observation]]
     ) -> bool:
         return any(
-            b.get(k) is not None or any(o.measurement.value is not None for o in obs)
+            b.get(k) is not None
+            or any(
+                o.measurement.status in ("valid", "reference") and o.measurement.value is not None
+                for o in obs
+            )
             for k, obs in c.items()
         )
 
@@ -470,7 +474,11 @@ class ProgressChartsView(Static):
         return [
             k
             for k, obs in c.items()
-            if b.get(k) is not None or any(o.measurement.value is not None for o in obs)
+            if b.get(k) is not None
+            or any(
+                o.measurement.status in ("valid", "reference") and o.measurement.value is not None
+                for o in obs
+            )
         ]
 
     def sync_selection(self) -> ComparisonKey | None:

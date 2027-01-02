@@ -127,7 +127,7 @@ _EXCLUDED_DIRS = frozenset(
         ".mypy_cache",
     }
 )
-_EXCLUDED_RUNTIME_DIRS = frozenset({"cache", "research", "registers", "skills"})
+_EXCLUDED_RUNTIME_DIRS = frozenset({"cache", "infra", "research", "registers", "skills"})
 _EXCLUDED_WORKFLOW_SUBDIRS = frozenset({"heritage", "briefings"})
 _EXCLUDED_FILES = frozenset(
     {

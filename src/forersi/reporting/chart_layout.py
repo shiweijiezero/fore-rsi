@@ -744,6 +744,7 @@ def compute_search_frontier(
     for row in sorted(valid_rows, key=_completion_order_key):
         if (
             row.exploration_id != BASELINE_ID
+            and row.measurement.status == "valid"
             and not _is_disqualified_observation(row, disqualified_ids)
             and (eligible_ids is None or row.exploration_id in eligible_ids)
             and row.measurement.value is not None

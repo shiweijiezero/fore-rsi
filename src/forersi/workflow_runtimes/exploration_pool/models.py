@@ -10,6 +10,7 @@ runtime telemetry readers.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -474,16 +475,43 @@ class ExplorationItem(ExplorationSubmission):
             for rec in self.experiment_results
         )
 
+    def latest_attempt_crashed(self) -> bool:
+        """Return True when the latest evaluation attempt ended in a host-recorded `kind='crashed'` failure."""
+        if not self.experiment_results:
+            return False
+        max_attempt = max(rec.attempt_seq for rec in self.experiment_results)
+        latest = [rec for rec in self.experiment_results if rec.attempt_seq == max_attempt]
+        return bool(latest) and latest[-1].kind == "crashed"
+
+    def diagnostic_failed_measurements(self) -> list[ExperimentMetricResult]:
+        """Return `status='failed'` measurements carrying finite diagnostic values on non-crashed, non-drifted runs."""
+        if self.latest_attempt_crashed() or self.drifted_during_measurement():
+            return []
+        if self.experiment_results:
+            max_attempt = max(rec.attempt_seq for rec in self.experiment_results)
+            if any(
+                rec.workspace_drifted
+                for rec in self.experiment_results
+                if rec.attempt_seq == max_attempt
+            ):
+                return []
+        return [
+            m
+            for m in self.measurements
+            if m.status == "failed" and m.value is not None and math.isfinite(m.value)
+        ]
+
     def drifted_during_measurement(self) -> bool:
         """Return True when settled evaluation evidence drifted from the enqueued/submitted checkout."""
         if self.cleanup_pending:
             return False
         expected_fp = self.eval_start_fingerprint or self.submitted_workspace_fingerprint
         current_records: tuple[ExperimentResultRecord, ...] = ()
-        if self.experiment_results:
-            max_attempt = max(rec.attempt_seq for rec in self.experiment_results)
+        non_crashed = [rec for rec in self.experiment_results if rec.kind != "crashed"]
+        if non_crashed:
+            max_attempt = max(rec.attempt_seq for rec in non_crashed)
             latest_by_key: dict[tuple[str, str], ExperimentResultRecord] = {}
-            for rec in self.experiment_results:
+            for rec in non_crashed:
                 if rec.attempt_seq == max_attempt:
                     latest_by_key[(rec.label, rec.kind)] = rec
             current_records = tuple(latest_by_key.values())

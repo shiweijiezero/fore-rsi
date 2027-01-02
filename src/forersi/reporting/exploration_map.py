@@ -5,10 +5,14 @@
 
 from __future__ import annotations
 
+import ast
+import json
 import re
+import stat
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import suppress
 from pathlib import Path
 
 from forersi.agent_runtimes.usage.summary import (
@@ -55,6 +59,7 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 from . import (
     BASELINE_ID,
     CatalogMetricEntry,
+    ComparisonKey,
     compact_report_cell,
     compute_ancestors_map,
     extract_unmatched_catalog_landmarks,
@@ -93,6 +98,10 @@ MAX_MAP_SETTLED_ITEMS = 16
 MAX_MAP_UNMERGED_LEAVES = 16
 MAX_MAP_SYNTHESIS_ATTEMPTS = 12
 MAX_MAP_KNOWLEDGE_ENTRIES = 12
+MAX_MAP_INFRA_ENTRIES = 10
+
+_INFRA_INDEX_SUFFIXES: frozenset[str] = frozenset({".py", ".sh", ".md"})
+_INFRA_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 
 _MAX_GOAL_CHARS = 800
 _MAX_NODE_NAME_CHARS = 64
@@ -209,6 +218,8 @@ def write_exploration_map(
         if it.exploration_id is not None
     }
     spot_check_ids = _read_active_spot_check_node_ids(directory)
+    unbound_study_lines = _read_unbound_study_seats(directory, is_zh=is_zh)
+    target_metric_order = _collect_target_metric_priority(resolved)
 
     lines = _render_header(
         goal,
@@ -230,6 +241,8 @@ def write_exploration_map(
             is_zh,
             root_map=root_map,
             unabs=unabs,
+            metrics=metrics,
+            leader_ids=all_leaders,
         )
     )
     lines.extend(
@@ -238,6 +251,7 @@ def write_exploration_map(
             MAX_MAP_CATALOG_ITEMS,
             is_zh,
             unmatched_landmarks=unmatched_landmarks,
+            target_metric_order=target_metric_order,
         )
     )
     lines.extend(
@@ -249,6 +263,7 @@ def write_exploration_map(
             is_zh=is_zh,
             root_map=root_map,
             spot_check_ids=spot_check_ids,
+            target_metric_order=target_metric_order,
         )
     )
     lines.extend(
@@ -291,6 +306,7 @@ def write_exploration_map(
             active,
             is_zh,
             spot_check_ids=spot_check_ids,
+            unbound_study_lines=unbound_study_lines,
         )
     )
     lines.extend(
@@ -333,6 +349,13 @@ def write_exploration_map(
             MAX_MAP_KNOWLEDGE_ENTRIES,
         )
     )
+    lines.extend(
+        _render_shared_infra_lines(
+            directory,
+            is_zh=is_zh,
+            limit=MAX_MAP_INFRA_ENTRIES,
+        )
+    )
 
     rendered = "\n".join(lines).rstrip() + "\n"
     if len(rendered.encode("utf-8")) > MAX_EXPLORATION_MAP_BYTES:
@@ -356,6 +379,101 @@ def _read_active_spot_check_node_ids(session_dir: Path) -> frozenset[str]:
                 if cleaned:
                     ids.add(cleaned)
     return frozenset(ids)
+
+
+def _read_unbound_study_seats(session_dir: Path, *, is_zh: bool) -> list[str]:
+    """Return concise lines for active unbound Explorer seats currently in `study` or `reflect`."""
+    ckpt_feedbacks: dict[str, str] = {}
+    ckpt_agents: list[str] = []
+    ckpt_path = session_dir / "runtime" / "workflow" / "checkpoint.json"
+    if ckpt_path.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            raw_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            if isinstance(raw_ckpt, Mapping):
+                raw_fb = raw_ckpt.get("slot_feedbacks")
+                if isinstance(raw_fb, Mapping):
+                    ckpt_feedbacks = {
+                        str(k): str(v)
+                        for k, v in raw_fb.items()
+                        if isinstance(v, str) and v.strip()
+                    }
+                raw_agents = raw_ckpt.get("explorer_pool_agents")
+                if isinstance(raw_agents, list):
+                    ckpt_agents = [str(a) for a in raw_agents if isinstance(a, str)]
+
+    lines: list[str] = []
+    for row in read_agent_state_rows(session_dir, include_subworkflows=False):
+        wg = str(row.get("workgroup") or "").strip().lower()
+        if wg != "explorers":
+            continue
+        state = str(row.get("state") or "").strip().lower()
+        if state not in ("running", "queued"):
+            continue
+        raw_ids = row.get("item_ids")
+        if isinstance(raw_ids, list) and any(str(cid or "").strip() for cid in raw_ids):
+            continue
+        step = str(row.get("step") or "").strip().lower() or "study"
+        if step not in ("study", "reflect"):
+            continue
+        member = str(row.get("member") or row.get("agent") or "").strip()
+        agent_short = str(row.get("agent") or member.rsplit("/", 1)[-1]).strip()
+        if not member:
+            continue
+        focus = ""
+        if agent_short in ckpt_agents:
+            slot_idx = ckpt_agents.index(agent_short)
+            focus = ckpt_feedbacks.get(f"slot:{slot_idx}", "")
+        focus_clean = compact_report_cell(focus, max_chars=96) if focus else ""
+        if is_zh:
+            suffix = f"：{focus_clean}" if focus_clean else ""
+            lines.append(f"- `{member}`（在途未建节点 `{step}`）{suffix}")
+        else:
+            suffix = f": {focus_clean}" if focus_clean else ""
+            lines.append(f"- `{member}` (unbound `{step}`){suffix}")
+    return lines
+
+
+def _collect_target_metric_priority(items: Sequence[ExplorationItem]) -> tuple[ComparisonKey, ...]:
+    """Return deduplicated declared `target_metrics` keys in priority order (non-rejected items first)."""
+    ordered: list[ComparisonKey] = []
+    seen: set[ComparisonKey] = set()
+    prioritized = [
+        *[it for it in items if it.exploration_id == BASELINE_ID and it.status != "rejected"],
+        *[it for it in items if it.exploration_id != BASELINE_ID and it.status != "rejected"],
+    ]
+    for it in prioritized:
+        for tm in it.target_metrics:
+            key = tm.comparison_key()
+            if key not in seen:
+                seen.add(key)
+                ordered.append(key)
+    return tuple(ordered)
+
+
+def _metric_priority_rank(
+    key: ComparisonKey,
+    target_order: Sequence[ComparisonKey],
+) -> tuple[int, int, ComparisonKey]:
+    """Rank `key` by `target_metrics` declaration order (exact -> cond+metric -> metric -> other)."""
+    if not target_order:
+        return (3, 0, key)
+    k_cond = key[0].strip().lower()
+    k_metric = key[1].strip().lower()
+    best: tuple[int, int] | None = None
+    for idx, tkey in enumerate(target_order):
+        if key == tkey:
+            cand = (0, idx)
+        elif (k_cond, k_metric) == (tkey[0].strip().lower(), tkey[1].strip().lower()):
+            cand = (1, idx)
+        elif k_metric == tkey[1].strip().lower():
+            cand = (2, idx)
+        else:
+            continue
+        if best is None or cand < best:
+            best = cand
+    if best is not None:
+        return (best[0], best[1], key)
+    return (3, len(target_order), key)
 
 
 def _select_bounded_nodes(
@@ -390,6 +508,7 @@ def _render_causal_table(
     is_zh: bool,
     root_map: Mapping[str, str] | None = None,
     spot_check_ids: AbstractSet[str] = frozenset(),
+    target_metric_order: Sequence[ComparisonKey] = (),
 ) -> list[str]:
     """Render a compact 5-second objective causal table straight from SQLite exploration rows."""
     ordered = [it for it in items if it.exploration_id is not None]
@@ -482,7 +601,17 @@ def _render_causal_table(
         )
         nm = metrics.by_node.get(eid)
         if nm and nm.headlines:
-            metric_txt = compact_report_cell("; ".join(nm.headlines[:2]), max_chars=72)
+            if target_metric_order and len(nm.oriented) == len(nm.headlines):
+                ordered_headlines = [
+                    headline
+                    for _, headline in sorted(
+                        zip(nm.oriented.keys(), nm.headlines, strict=True),
+                        key=lambda pair: _metric_priority_rank(pair[0], target_metric_order),
+                    )
+                ]
+            else:
+                ordered_headlines = list(nm.headlines)
+            metric_txt = compact_report_cell("; ".join(ordered_headlines[:2]), max_chars=72)
         elif it.status == "reference":
             metric_txt = compact_report_cell(
                 format_mature_brief_metrics(eid, item=it, metrics=metrics, is_zh=is_zh),
@@ -688,12 +817,117 @@ def _render_hot_index(
     *,
     root_map: Mapping[str, str] | None = None,
     unabs: UnabsorbedAdoptableNodes | None = None,
+    metrics: FrontierMetricSummary | None = None,
+    leader_ids: AbstractSet[str] = frozenset(),
 ) -> list[str]:
     _ = session_dir
     rows: list[str] = []
-    if lineage_line := _format_lineage_diversity_line(items, by_id, is_zh=is_zh, root_map=root_map):
+    resolved_root_map = root_map if root_map is not None else resolve_top_level_root_map(items)
+    if lineage_line := _format_lineage_diversity_line(
+        items, by_id, is_zh=is_zh, root_map=resolved_root_map
+    ):
         rows.append(lineage_line)
+
+    # 1) Unextended frontier tips (settled mature/reference leaves with zero non-rejected children).
+    parent_ids_with_children: set[str] = set()
+    for it in items:
+        if it.status == "rejected":
+            continue
+        for pid in it.parent_exploration_ids:
+            clean_pid = pid.strip().lstrip("#")
+            if clean_pid:
+                parent_ids_with_children.add(clean_pid)
+    pareto_set = metrics.pareto_ids if metrics is not None else frozenset()
+    frontier_tips = [
+        it
+        for it in reversed(items)
+        if it.exploration_id not in (None, BASELINE_ID)
+        and it.status in ("mature", "reference")
+        and not it.cleanup_pending
+        and it.exploration_id not in parent_ids_with_children
+    ]
+    if frontier_tips:
+        frontier_tips.sort(
+            key=lambda it: (
+                0 if it.exploration_id in leader_ids else 1,
+                0 if it.exploration_id in pareto_set else 1,
+                0 if it.status == "mature" else 1,
+            )
+        )
+        tip_tags = ", ".join(
+            f"`#{it.exploration_id}` ({compact_report_cell(it.name, max_chars=36)})"
+            for it in frontier_tips[:6]
+        )
+        extra_tips = len(frontier_tips) - min(6, len(frontier_tips))
+        if is_zh:
+            more = (
+                f" 等共 {len(frontier_tips)} 个"
+                if extra_tips > 0
+                else f"（共 {len(frontier_tips)} 个）"
+            )
+            rows.append(f"- 未延展前沿末梢{more}：{tip_tags}")
+        else:
+            more = f" (+{extra_tips} more)" if extra_tips > 0 else ""
+            rows.append(f"- Unextended frontier tips ({len(frontier_tips)}): {tip_tags}{more}")
+
+    # 2) Active per-parent crowding count.
+    active_by_parent: dict[str, list[str]] = {}
+    for it in items:
+        eid = it.exploration_id
+        if not eid or eid == BASELINE_ID or it.status not in ACTIVE_EXPLORATION_STATUSES:
+            continue
+        clean_parents = [
+            p.strip().lstrip("#")
+            for p in dict.fromkeys(it.parent_exploration_ids)
+            if isinstance(p, str) and p.strip().lstrip("#")
+        ]
+        for p_key in clean_parents or ["root"]:
+            active_by_parent.setdefault(p_key, []).append(eid)
+    if active_by_parent:
+        ranked_crowding = sorted(
+            active_by_parent.items(),
+            key=lambda kv: (-len(kv[1]), int(kv[0]) if kv[0].isdigit() else 10**9, kv[0]),
+        )
+        crowd_parts: list[str] = []
+        for p_key, child_ids in ranked_crowding[:6]:
+            p_lbl = "root" if p_key == "root" else f"`#{p_key}`"
+            c_txt = ", ".join(f"`#{cid}`" for cid in child_ids[:4]) + (
+                f" +{len(child_ids) - 4}" if len(child_ids) > 4 else ""
+            )
+            if is_zh:
+                crowd_parts.append(f"{p_lbl}（{len(child_ids)} 路：{c_txt}）")
+            else:
+                crowd_parts.append(f"{p_lbl} ({len(child_ids)}: {c_txt})")
+        sep = "；" if is_zh else "; "
+        rows.append(
+            f"- 在途父节点拥挤度：{sep.join(crowd_parts)}"
+            if is_zh
+            else f"- Active per-parent crowding: {sep.join(crowd_parts)}"
+        )
+
+    # 3) Trunk concentration ratio.
     resolved_unabs = unabs if unabs is not None else find_unabsorbed_adoptable_nodes(items)
+    if resolved_root_map:
+        root_counts = Counter(resolved_root_map.values())
+        total_non_base = sum(root_counts.values())
+        if total_non_base > 0:
+            lead_root = resolved_root_map.get(resolved_unabs.primary_leader_id)
+            if lead_root is None:
+                lead_root = max(
+                    root_counts.items(),
+                    key=lambda kv: (kv[1], -(int(kv[0]) if kv[0].isdigit() else 10**9)),
+                )[0]
+            lead_cnt = root_counts.get(lead_root, 0)
+            pct = round(100.0 * lead_cnt / total_non_base)
+            if is_zh:
+                rows.append(
+                    f"- 主干集中度：{lead_cnt}/{total_non_base}（{pct}%）位于顶层分支 `#{lead_root}`（共 {len(root_counts)} 条顶层分支）"
+                )
+            else:
+                rows.append(
+                    f"- Trunk concentration: {lead_cnt}/{total_non_base} ({pct}%) under top-level root `#{lead_root}` across {len(root_counts)} root(s)"
+                )
+
     if resolved_unabs.has_any:
         bits = [
             f"{lbl}: {', '.join(f'`#{it.exploration_id}` ({compact_report_cell(it.name, max_chars=_MAX_NODE_NAME_CHARS)})' for it in group[:4])}"
@@ -727,11 +961,20 @@ def _render_catalog(
     is_zh: bool,
     *,
     unmatched_landmarks: Sequence[Mapping[str, object]] = (),
+    target_metric_order: Sequence[ComparisonKey] = (),
 ) -> list[str]:
     if not entries and not unmatched_landmarks:
         return []
     op, cp, sep = ("（", "）", "，") if is_zh else (" (", ")", ", ")
-    shown = sorted(entries, key=lambda e: not e.is_canonical_series)[:limit]
+    shown = sorted(
+        entries,
+        key=lambda e: (
+            not e.is_canonical_series,
+            _metric_priority_rank(
+                (e.condition, e.metric, e.unit, e.direction), target_metric_order
+            ),
+        ),
+    )[:limit]
 
     def _val_u(val: object, unit: str) -> str:
         t, u = format_catalog_metric_value(val), unit.strip()
@@ -994,8 +1237,9 @@ def _render_active_lines(
     is_zh: bool,
     *,
     spot_check_ids: AbstractSet[str] = frozenset(),
+    unbound_study_lines: Sequence[str] = (),
 ) -> list[str]:
-    if not active:
+    if not active and not unbound_study_lines:
         return []
     lines = ["## 在途活跃分支" if is_zh else "## Live In-Flight Branches", ""]
     if len(active) > MAX_MAP_ACTIVE_ITEMS:
@@ -1023,6 +1267,7 @@ def _render_active_lines(
             if is_zh
             else f"- ({om} earlier active branches omitted; see `explorations/lineage.sqlite3`.)"
         )
+    lines.extend(unbound_study_lines)
     lines.append("")
     return lines
 
@@ -1294,8 +1539,9 @@ def _render_footprint_lines(
         workspace_fingerprint=sfp,
     )
     raw_top = fp.get("top_largest_files")
+    top_n = len(raw_top) if isinstance(raw_top, list) else 0
     top_txt = (
-        ", ".join(f"`{n}` ({c}L)" for n, c in raw_top)
+        f"Top-{top_n}: " + ", ".join(f"`{n}` ({c}L)" for n, c in raw_top)
         if isinstance(raw_top, list) and raw_top
         else ("无" if is_zh else "none")
     )
@@ -1310,9 +1556,9 @@ def _render_footprint_lines(
         else ""
     )
     fp_line = (
-        f"- 参考工作区体量（`#{lead.exploration_id}`）：{fp['source_files']} 个源码文件、共 {fp['total_lines']} 行{dt}；Top-3: {top_txt}"
+        f"- 参考工作区体量（`#{lead.exploration_id}`）：{fp['source_files']} 个源码文件、共 {fp['total_lines']} 行{dt}；{top_txt}"
         if is_zh
-        else f"- Reference workspace footprint (`#{lead.exploration_id}`): {fp['source_files']} source file(s), {fp['total_lines']} lines{dt}; Top-3: {top_txt}"
+        else f"- Reference workspace footprint (`#{lead.exploration_id}`): {fp['source_files']} source file(s), {fp['total_lines']} lines{dt}; {top_txt}"
     )
     return [
         "## 参考工作区体量" if is_zh else "## Workspace Code Footprint",
@@ -1328,7 +1574,7 @@ def _render_knowledge_lines(
     is_zh: bool,
     max_entries: int,
 ) -> list[str]:
-    """Render concise index pointers for session and mounted knowledge without duplicating card summaries."""
+    """Render concise `path` + `title` pointers for session knowledge without inlining long summaries."""
     resolved_sess = list(kb.list_session())
     resolved_pkg = list(kb.list_packages())
     if not (resolved_sess or resolved_pkg):
@@ -1345,11 +1591,25 @@ def _render_knowledge_lines(
     out = ["## 知识索引" if is_zh else "## Knowledge Index", ""]
     if resolved_sess:
         idx = _rel_posix(kb.session_index_path, session_dir)
+        total_sess = len(resolved_sess)
+        shown_sess = resolved_sess[:max_entries]
+        if total_sess > max_entries:
+            count_note = (
+                f"展示 {max_entries} / 共 {total_sess} 张"
+                if is_zh
+                else f"{max_entries} of {total_sess} cards"
+            )
+        else:
+            count_note = f"共 {total_sess} 张" if is_zh else f"{total_sess} cards"
         out.append(
-            f"- [本场知识] 共 {len(resolved_sess)} 张卡片，索引：`{idx}`（按需用 `search_knowledge` 检索）"
+            f"- [本场知识] {count_note}，索引：`{idx}`（按需用 `search_knowledge` 检索）"
             if is_zh
-            else f"- [session knowledge] {len(resolved_sess)} cards, index: `{idx}` (use `search_knowledge` to query on demand)"
+            else f"- [session knowledge] {count_note}, index: `{idx}` (use `search_knowledge` to query on demand)"
         )
+        for entry in shown_sess:
+            rel_path = _rel_posix(entry.path, session_dir)
+            title = compact_report_cell(entry.title, max_chars=80)
+            out.append(f"  - `{rel_path}`: {title}")
     if resolved_pkg:
         cats = Counter(
             f"{e.package_name}/{e.category}" if e.package_name else e.category for e in resolved_pkg
@@ -1361,6 +1621,104 @@ def _render_knowledge_lines(
             if is_zh
             else f"- [mounted knowledge] {len(resolved_pkg)} entries ({cat_s}), index: {idxs}"
         )
+    out.append("")
+    return out
+
+
+def _extract_infra_one_line_summary(path: Path) -> str:
+    """Extract a 1-line summary for one `runtime/infra/*.{py,sh,md}` artifact."""
+    try:
+        with path.open("rb") as fh:
+            raw_bytes = fh.read(65_536)
+    except OSError:
+        return ""
+    text = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff")
+    suffix = path.suffix.lower()
+    if suffix == ".py":
+        try:
+            tree = ast.parse(text)
+            doc = ast.get_docstring(tree)
+        except SyntaxError:
+            doc = None
+        if doc:
+            for line in doc.splitlines():
+                if cleaned := line.strip():
+                    return compact_report_cell(cleaned, max_chars=120)
+        return ""
+    if suffix == ".sh":
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("#") or stripped.startswith("#!"):
+                continue
+            if "spdx-" in stripped.lower():
+                continue
+            comment_body = stripped.lstrip("#").strip()
+            if comment_body:
+                return compact_report_cell(comment_body, max_chars=120)
+        return ""
+    if suffix == ".md":
+        cleaned_md = _INFRA_HTML_COMMENT_RE.sub("", text)
+        first_body = ""
+        for line in cleaned_md.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("# ") and not stripped.startswith("## "):
+                heading = stripped[2:].strip()
+                if heading:
+                    return compact_report_cell(heading, max_chars=120)
+            if not first_body:
+                first_body = stripped
+        return compact_report_cell(first_body, max_chars=120) if first_body else ""
+    return ""
+
+
+def _render_shared_infra_lines(
+    session_dir: Path,
+    *,
+    is_zh: bool,
+    limit: int = MAX_MAP_INFRA_ENTRIES,
+) -> list[str]:
+    """Auto-index `<session>/runtime/infra/*.{py,sh,md}` sorted by `mtime` descending (zero manifest)."""
+    infra_dir = session_dir / "runtime" / "infra"
+    if not infra_dir.is_dir() or infra_dir.is_symlink():
+        return []
+    entries: list[tuple[int, str, Path]] = []
+    with suppress(OSError):
+        for child in infra_dir.iterdir():
+            name = child.name
+            if name.startswith(".") or child.is_symlink():
+                continue
+            if child.suffix.lower() not in _INFRA_INDEX_SUFFIXES:
+                continue
+            with suppress(OSError):
+                st = child.stat(follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode):
+                    entries.append((st.st_mtime_ns, name, child))
+    if not entries:
+        return []
+    entries.sort(key=lambda row: (-row[0], row[1]))
+    total = len(entries)
+    shown = entries[:limit]
+    if is_zh:
+        heading = (
+            f"## 共享基础设施（runtime/infra/，最新 {len(shown)} / 共 {total} 项）"
+            if total > limit
+            else "## 共享基础设施（runtime/infra/）"
+        )
+    else:
+        heading = (
+            f"## Shared Infra (runtime/infra/) ({len(shown)} of {total})"
+            if total > limit
+            else "## Shared Infra (runtime/infra/)"
+        )
+    out = [heading, ""]
+    for _, name, child in shown:
+        summary = _extract_infra_one_line_summary(child)
+        if summary:
+            out.append(f"- `runtime/infra/{name}`: {summary}")
+        else:
+            out.append(f"- `runtime/infra/{name}`")
     out.append("")
     return out
 

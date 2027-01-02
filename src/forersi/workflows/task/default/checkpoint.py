@@ -62,6 +62,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
 
     agent_name_counters: dict[str, int] = Field(default_factory=dict)
     coordinator_name: str | None = None
+    baseline_owner_slot_index: int = 0
     baseline_settled: bool = False
     study_rounds: int = 0
     network_reachability: str = ""

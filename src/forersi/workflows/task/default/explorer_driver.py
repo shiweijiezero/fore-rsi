@@ -35,10 +35,15 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     probe_network_reachability,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.workspaces import provisioning as _prov
 from forersi.workflow_runtimes.workspaces import reclamation as _reclaim
 from forersi.workflows.sidecar.checker.checker import PublicationCandidateSpec
 
-from .checkpoint import EXPLORERS_WORKGROUP_NAME, PendingCheckCheckpoint
+from .checkpoint import (
+    EXPERIMENTERS_WORKGROUP_NAME,
+    EXPLORERS_WORKGROUP_NAME,
+    PendingCheckCheckpoint,
+)
 from .state_machine import (
     EXPLORER_STATE_GRAPH,
     ExplorerSlot,
@@ -143,15 +148,114 @@ class ExplorerPoolDriver:
                     if next_dir is not None:
                         slot.suggested_direction = next_dir
                 await self._run_llm_step_turn(slot, agent, fault_guard=guard)
+        except Exception as err:
+            if not wf.should_stop_execution():
+                self._handoff_baseline_owner_if_phase_a(
+                    slot,
+                    reason=f"terminal slot loop failure: {err}",
+                )
+            raise
         finally:
             returned_dir = slot.active_item_id is None and self._return_direction(slot)
             if returned_dir and not wf.should_stop_execution():
                 self.wake_all()
 
-    async def _sleep_if_ineligible(self, slot: ExplorerSlot, *, wake: asyncio.Event) -> bool:
-        """Park `slot` at 0 tokens when over cap or awaiting closeout."""
+    def _baseline_startup_state(self) -> tuple[bool, bool]:
+        """Derive `(baseline_runnable, baseline_settled)` strictly from SQLite `#0`."""
+        pool = self.workflow.exploration_pool
+        item: ExplorationItem | None = None
+        with suppress(FileNotFoundError):
+            item = pool.get(BASELINE_ID)
+        if item is None:
+            return False, False
+        baseline_settled = item.status in SETTLED_EXPLORATION_STATUSES
+        if baseline_settled:
+            return True, True
+        baseline_runnable = bool(
+            item.status != "exploring"
+            or item.measurements
+            or item.experiment_results
+            or item.has_clean_experiment_result()
+            or _prov.is_populated_checkout_directory(item.code_workspace_path)
+            or _reclaim.resolve_parent_checkout_source(pool, BASELINE_ID) is not None
+        )
+        return baseline_runnable, False
+
+    def _effective_baseline_owner_slot_index(self, authorized_slots: int) -> int:
+        """Return the valid Phase-A baseline owner slot index within `[0, authorized_slots)`."""
+        if authorized_slots <= 1:
+            return 0
+        raw = int(self.workflow.checkpoint.baseline_owner_slot_index)
+        if 0 <= raw < authorized_slots:
+            return raw
+        return 0
+
+    def _handoff_baseline_owner_if_phase_a(
+        self,
+        failed_slot: ExplorerSlot,
+        *,
+        reason: str,
+    ) -> bool:
+        """Transfer Phase-A `#0` ownership to the next healthy slot if the owner seat faults."""
         wf = self.workflow
-        desired, auth = self.desired_active_slots(), wf.authorized_explorer_slots()
+        baseline_runnable, _ = self._baseline_startup_state()
+        if baseline_runnable:
+            return False
+        auth = wf.authorized_explorer_slots()
+        if auth <= 1:
+            return False
+        current_owner = self._effective_baseline_owner_slot_index(auth)
+        if failed_slot.slot_index != current_owner:
+            return False
+        by_index = {s.slot_index: s for s in self.slots}
+        candidates = [(current_owner + offset) % auth for offset in range(1, auth)]
+
+        def _health_rank(idx: int) -> tuple[int, int, int]:
+            cand = by_index.get(idx)
+            if cand is None:
+                return (0, 0, candidates.index(idx))
+            is_terminal = int(
+                cand.agent is not None
+                and (cand.agent.agent_runtime.closed or cand.agent.state.is_terminal)
+            )
+            return (is_terminal, cand.consecutive_local_isolations, candidates.index(idx))
+
+        next_owner = min(candidates, key=_health_rank)
+        wf.checkpoint.baseline_owner_slot_index = next_owner
+        if failed_slot.active_item_id == BASELINE_ID:
+            target_slot = by_index.get(next_owner)
+            if target_slot is not None and target_slot.active_item_id is None:
+                target_slot.active_item_id = BASELINE_ID
+                target_slot.state = ExplorerStep.WORK
+                target_slot.feedback = (
+                    f"Took over baseline #0 from slot #{failed_slot.slot_index} ({reason})."
+                )
+                failed_slot.active_item_id = None
+                failed_slot.pending_check = None
+                failed_slot.experiment_return_step = None
+                failed_slot.state = self.default_reset_origin()
+        wf.save_checkpoint()
+        wf.publish_agent_states()
+        self.wake_all()
+        logger.warning(
+            "Handed off Phase-A baseline #0 ownership from slot #{} to slot #{}: {}",
+            current_owner,
+            next_owner,
+            reason,
+        )
+        return True
+
+    async def _sleep_if_ineligible(self, slot: ExplorerSlot, *, wake: asyncio.Event) -> bool:
+        """Park `slot` at 0 tokens when over cap, gated in Phase A, or awaiting closeout."""
+        wf = self.workflow
+        auth = wf.authorized_explorer_slots()
+        baseline_runnable, baseline_settled = self._baseline_startup_state()
+        desired = self._desired_active_slots_for(
+            authorized_max_slots=auth,
+            baseline_runnable=baseline_runnable,
+            baseline_settled=baseline_settled,
+        )
+        owner_idx = self._effective_baseline_owner_slot_index(auth)
         group = wf.workgroups.workgroups_by_name.get(EXPLORERS_WORKGROUP_NAME)
         seat = (
             slot.agent.agent_name
@@ -159,17 +263,25 @@ class ExplorerPoolDriver:
             else self.resolve_slot_seat_name(slot.slot_index, slot.saved_agent_name)
         )
         reserved = wf.saved_workgroup_member_names(EXPLORERS_WORKGROUP_NAME)
-        has_mail = bool(slot.agent and slot.agent.inbox) or bool(
-            group
-            and group.has_saved_inbox_for(
-                seat, role_prefix="explorer", extra_reserved_names=reserved
+        has_mail = baseline_runnable and (
+            bool(slot.agent and slot.agent.inbox)
+            or bool(
+                group
+                and group.has_saved_inbox_for(
+                    seat, role_prefix="explorer", extra_reserved_names=reserved
+                )
             )
         )
         idle = slot.active_item_id is None
         paused_by_zero_quota = auth <= 0 and not slot.state.is_external_wait
-        over_cap = paused_by_zero_quota or (
-            idle and slot.slot_index >= desired and not (has_mail and slot.slot_index < auth)
-        )
+        if paused_by_zero_quota:
+            over_cap = True
+        elif not baseline_runnable:
+            over_cap = idle and slot.slot_index != owner_idx
+        else:
+            over_cap = (
+                idle and slot.slot_index >= desired and not (has_mail and slot.slot_index < auth)
+            )
         if not over_cap:
             return False
 
@@ -266,11 +378,20 @@ class ExplorerPoolDriver:
         if live_item.status not in ("exploring", "queued_for_experiment", "experimenting"):
             return False
         stop_reason = f"Spot-check retirement ({sender}): {reason}"
-        await wf.notify_experimenters_of_node_retirement(
-            exploration_id,
-            reason=reason,
-            sender=sender,
-        )
+
+        # Snapshot actively claimed Experimenters before retiring SQLite/queue rows so we can
+        # cleanly preempt solo evaluators (reclaiming remote process trees) without breaking batches.
+        claimed_experimenters: list[tuple[BaseAgent, list[str]]] = []
+        exp_group = wf.workgroups.get(EXPERIMENTERS_WORKGROUP_NAME)
+        if exp_group is not None:
+            for exp_agent in tuple(exp_group.agents.values()):
+                if exp_agent.agent_runtime.closed:
+                    continue
+                claimed = wf.experiments.claimed_candidate_ids_for_seat(exp_agent.agent_name)
+                if exploration_id in claimed:
+                    other_claimed = [cid for cid in claimed if cid != exploration_id]
+                    claimed_experimenters.append((exp_agent, other_claimed))
+
         updated_retired = pool.update(
             exploration_id,
             status="retired",
@@ -288,31 +409,56 @@ class ExplorerPoolDriver:
             slot for slot in tuple(self.slots) if slot.active_item_id == exploration_id
         ]
         for slot in matched_slots:
-            slot_agent = slot.agent
+            async with self._slot_lock(slot.slot_index):
+                if slot.active_item_id == exploration_id:
+                    slot.active_item_id = None
+                    slot.pending_check = None
+                    slot.experiment_return_step = None
+                    slot.feedback = notice
+                    slot.state = self.default_reset_origin()
+                slot_agent = slot.agent
+            wf.save_checkpoint()
             mid_turn = (
                 slot_agent is not None
                 and not slot_agent.agent_runtime.closed
                 and (
-                    slot_agent.state == AgentState.RUNNING
+                    slot_agent.state in (AgentState.RUNNING, AgentState.QUEUED)
                     or slot_agent.foreground_turn_lock.locked()
                     or bool(getattr(slot_agent.agent_runtime, "turn_active", False))
                 )
             )
             if mid_turn and slot_agent is not None:
-                await slot_agent.preempt_and_steer(
-                    notice,
+                await slot_agent.abort_cancelled_turn(reason="spot_check_retired")
+
+        for exp_agent, other_claimed in claimed_experimenters:
+            if exp_agent.agent_runtime.closed:
+                continue
+            if other_claimed:
+                others_txt = ", ".join(f"#{cid}" for cid in other_claimed)
+                exp_notice = (
+                    f"Node #{exploration_id} was retired ({reason}). Drop #{exploration_id} from "
+                    f"your active batch; other claimed candidates ({others_txt}) remain valid and "
+                    "can still be submitted normally via `submit_result`."
+                )
+                await wf.deliver_agent_notice(
+                    exp_agent,
+                    exp_notice,
                     sender=sender,
+                    steer=False,
                 )
             else:
-                async with self._slot_lock(slot.slot_index):
-                    self._release_slot_if_active_item_settled(slot, default_feedback=notice)
-                if slot_agent is not None and not slot_agent.agent_runtime.closed:
-                    await wf.deliver_agent_notice(
-                        slot_agent,
-                        notice,
-                        sender=sender,
-                        steer=False,
-                    )
+                exp_notice = (
+                    f"Node #{exploration_id} was retired ({reason}). Stop evaluating "
+                    f"#{exploration_id}, cleanly reclaim any local or remote process trees it "
+                    "spawned, and move on to any remaining queued candidates."
+                )
+                await wf.deliver_agent_notice(
+                    exp_agent,
+                    exp_notice,
+                    sender=sender,
+                    preempt=True,
+                )
+
         self.wake_all()
         wf.notify_knowledge_curation_progress()
         wf.request_workspace_reclamation()
@@ -462,7 +608,11 @@ class ExplorerPoolDriver:
             agent.step_next_state = None
             EXPLORER_STATE_GRAPH.validate_transition(slot.state, nxt, trigger=str(slot.state))
             slot.state = nxt
-            if nxt in (ExplorerStep.AWAIT_EXPERIMENT, ExplorerStep.BLIND_CHECK):
+            if (
+                nxt in (ExplorerStep.AWAIT_EXPERIMENT, ExplorerStep.BLIND_CHECK)
+                or initial_eid == BASELINE_ID
+                or slot.active_item_id == BASELINE_ID
+            ):
                 self.wake_all()
             wf.save_checkpoint()
             if (post_err := agent.post_submission_quota_error) is not None:
@@ -494,6 +644,9 @@ class ExplorerPoolDriver:
                 raise
             await self._isolate_slot_turn_fault(slot, agent, err, fault_guard=fault_guard)
         except RuntimeError as err:
+            if _slot_invalidated_externally():
+                fault_guard.reset()
+                return
             if _te.is_closed_runtime_turn_race(
                 err, agent, workflow_stopping=wf.should_stop_execution()
             ):
@@ -562,7 +715,7 @@ class ExplorerPoolDriver:
             EXPLORER_STATE_GRAPH.validate_transition(slot.state, nxt)
             slot.state = nxt
             wf.save_checkpoint()
-            if settled_externally:
+            if settled_externally or wid == BASELINE_ID:
                 self.wake_all()
 
     # Unique BLIND_CHECK exit gate (Checker decides STUDY | REFLECT | WORK)
@@ -1167,20 +1320,30 @@ class ExplorerPoolDriver:
             out.pop()
         return out
 
-    def desired_active_slots(self) -> int:
-        """Compute current dynamic active `Explorer` slot target (`0..authorized_max`)."""
-        wf, cp = self.workflow, self.workflow.checkpoint
-        max_s = wf.authorized_explorer_slots()
-        if max_s <= 0:
+    def _desired_active_slots_for(
+        self,
+        *,
+        authorized_max_slots: int,
+        baseline_runnable: bool,
+        baseline_settled: bool,
+    ) -> int:
+        wf = self.workflow
+        if authorized_max_slots <= 0:
             return 0
         raw_base = wf.agent_scheduler.max_concurrent_role(ExplorerAgent)
-        base_q = max_s if raw_base == "unlimited" else max(0, min(max_s, int(raw_base)))
+        base_q = (
+            authorized_max_slots
+            if raw_base == "unlimited"
+            else max(0, min(authorized_max_slots, int(raw_base)))
+        )
         if base_q <= 0:
             return 0
         elastic = wf.agent_scheduler.is_role_elastic(ExplorerAgent)
         return compute_desired_active_explorers(
-            authorized_max_slots=max_s,
-            baseline_ready=bool(cp.baseline_settled),
+            authorized_max_slots=authorized_max_slots,
+            baseline_ready=baseline_settled,
+            baseline_runnable=baseline_runnable,
+            has_reference=bool(wf.reference_sessions),
             requested_directions_count=self._pending_directions_count(),
             in_flight_bound_slots=sum(1 for s in self.slots if s.active_item_id is not None),
             base_role_quota=base_q,
@@ -1188,6 +1351,18 @@ class ExplorerPoolDriver:
             if elastic
             else 0,
             elastic_slots=elastic,
+        )
+
+    def desired_active_slots(self) -> int:
+        """Compute current dynamic active `Explorer` slot target (`0..authorized_max`)."""
+        max_s = self.workflow.authorized_explorer_slots()
+        if max_s <= 0:
+            return 0
+        baseline_runnable, baseline_settled = self._baseline_startup_state()
+        return self._desired_active_slots_for(
+            authorized_max_slots=max_s,
+            baseline_runnable=baseline_runnable,
+            baseline_settled=baseline_settled,
         )
 
     def resolve_slot_seat_name(self, slot_index: int, explicit_name: str | None = None) -> str:
@@ -1198,17 +1373,39 @@ class ExplorerPoolDriver:
     def active_slot_agent_names(self) -> list[str]:
         """Return logical `Explorer` seat names across live workers and sleeping/waiting slots."""
         wf = self.workflow
-        desired = self.desired_active_slots() if wf.task.current_task is not None else 0
+        auth = wf.authorized_explorer_slots() if wf.task.current_task is not None else 0
+        baseline_runnable, baseline_settled = (
+            self._baseline_startup_state() if auth > 0 else (False, False)
+        )
+        desired = (
+            self._desired_active_slots_for(
+                authorized_max_slots=auth,
+                baseline_runnable=baseline_runnable,
+                baseline_settled=baseline_settled,
+            )
+            if auth > 0
+            else 0
+        )
+        owner_idx = self._effective_baseline_owner_slot_index(auth)
         raw: list[str] = []
         if self.slots:
             for s in tuple(self.slots):
+                admitted = (
+                    (s.slot_index == owner_idx if auth > 0 else False)
+                    if not baseline_runnable
+                    else s.slot_index < desired
+                )
                 if s.agent and not s.agent.agent_runtime.closed and not s.agent.state.is_terminal:
                     raw.append(s.agent.agent_name)
-                elif s.saved_agent_name or s.active_item_id is not None or s.slot_index < desired:
+                elif s.saved_agent_name or s.active_item_id is not None or admitted:
                     raw.append(self.resolve_slot_seat_name(s.slot_index, s.saved_agent_name))
         else:
             saved = list(wf.checkpoint.explorer_pool_agents)
-            for i in range(max(len(saved), desired)):
+            if not baseline_runnable and auth > 0:
+                indices = sorted({*range(len(saved)), owner_idx})
+            else:
+                indices = list(range(max(len(saved), desired)))
+            for i in indices:
                 raw.append(self.resolve_slot_seat_name(i, saved[i] if i < len(saved) else None))
         return list(dict.fromkeys(n for n in raw if n))
 
@@ -1651,8 +1848,9 @@ class ExplorerPoolDriver:
             f"{slot.state} (isolation #{isolations}): {error}"
         )
 
+        owner_idx = self._effective_baseline_owner_slot_index(wf.authorized_explorer_slots())
         is_baseline_slot = (eid == BASELINE_ID) or (
-            slot.slot_index == 0 and not wf.has_baseline_item()
+            slot.slot_index == owner_idx and not wf.has_baseline_item()
         )
         if eid and not is_baseline_slot:
             retired_fault_item: ExplorationItem | None = None
@@ -1681,6 +1879,8 @@ class ExplorerPoolDriver:
             )
             wf.request_workspace_reclamation()
             wf.request_report_refresh()
+
+        self._handoff_baseline_owner_if_phase_a(slot, reason=isolation_reason)
 
         if agent.agent_name in agent.workgroup.agents and not agent.state.is_terminal:
             await self._handoff_slot_seat(

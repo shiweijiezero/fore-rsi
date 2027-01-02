@@ -86,6 +86,7 @@ from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
 )
 from forersi.ui.tui.work_progress.i18n import (
     ACTIVE_STATUSES,
+    COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
     COLOR_LAVENDER,
@@ -1596,6 +1597,21 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     )
                 )
         if any(m.status == "failed" for m in item.measurements):
+            if diag_ms := item.diagnostic_failed_measurements():
+                lead = select_card_measurements(diag_ms, self.app.baselines, max_rows=1)[0]
+                fmt_val = format_card_metric(lead.value, lead.unit, sig_figs=3)
+                lbl = (
+                    f"核验未通过 ({fmt_val})"
+                    if self.app.language == "zh"
+                    else f"Check failed ({fmt_val})"
+                )
+                return left, lbl, COLOR_AMBER
+            return left, self.app.tr("Failed"), COLOR_ROSE
+        if (
+            item.latest_attempt_crashed()
+            and st not in ACTIVE_STATUSES
+            and st != "queued_for_experiment"
+        ):
             return left, self.app.tr("Failed"), COLOR_ROSE
         if len(ps := item.parent_exploration_ids) >= 2:
             return left, " ".join(f"#{p}" for p in ps[:2]) if len(ps) <= 2 else f"#{ps[0]} …", "dim"
@@ -1643,6 +1659,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 )
                 for m in item.measurements
             ),
+            tuple((r.kind, r.workspace_drifted, r.attempt_seq) for r in item.experiment_results),
             st,
             bw,
             lang,
@@ -1810,6 +1827,11 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             return tuple(r for _, r in sorted(entries[:MAX_CARD_METRIC_ROWS], key=lambda p: p[0]))
 
         if fail_n:
+            if diag_ms := item.diagnostic_failed_measurements():
+                lead = select_card_measurements(diag_ms, bases, max_rows=1)[0]
+                fmt_val = format_card_metric(lead.value, lead.unit)
+                lbl = f"核验未通过 ({fmt_val})" if lang == "zh" else f"Check failed ({fmt_val})"
+                return (Text(lbl, style=COLOR_AMBER),)
             if st in ("pending_confirmation", "approved", "exploring"):
                 return (Text(self.app.tr("Revising for retry"), style=COLOR_BLUE),)
             return (
@@ -1820,6 +1842,12 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     style=COLOR_ROSE,
                 ),
             )
+        if (
+            item.latest_attempt_crashed()
+            and st not in ACTIVE_STATUSES
+            and st != "queued_for_experiment"
+        ):
+            return (Text("评测失败" if lang == "zh" else "Failed", style=COLOR_ROSE),)
         return (
             (Text(self.app.tr("Stopped"), style="dim"),)
             if (item.branch_stop_reason and not self.app.node_visual(item).inactive_label)

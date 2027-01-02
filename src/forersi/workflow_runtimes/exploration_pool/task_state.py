@@ -39,8 +39,8 @@ TASK_STOP_LOCK_FILENAME = ".stop.json.lock"
 TASK_ELAPSED_FILENAME = "elapsed.json"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
-DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
-DEFAULT_KNOWLEDGE_CURATION_INTERVAL = 5
+DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 2
+DEFAULT_KNOWLEDGE_CURATION_INTERVAL = 2
 CADENCE_CONSTRAINT_FIELDS: tuple[str, ...] = (
     "max_inflight_syntheses",
     "min_non_merge_nodes_between_syntheses",
@@ -816,7 +816,7 @@ def resolve_default_knowledge_curation_interval(
     payload: Mapping[str, object] | None = None,
     explorer_slots: int | None = None,
 ) -> int:
-    """Return the default number of newly settled positive outcomes between live knowledge wakes (`5`)."""
+    """Return the default number of newly settled positive outcomes between live knowledge wakes (`2`)."""
     _ = session_directory, payload, explorer_slots
     return DEFAULT_KNOWLEDGE_CURATION_INTERVAL
 

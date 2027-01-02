@@ -662,7 +662,7 @@ def summarize_synthesis_cadence(
     items_by_id = {eid: item for item in items if (eid := (item.exploration_id or "").strip())}
     active_merges: list[tuple[str, tuple[str, ...], str]] = []
     mature_merges: list[tuple[str, tuple[str, ...]]] = []
-    counted_session_nodes: list[tuple[tuple[float, int, str], str, bool]] = []
+    counted_session_nodes: list[tuple[tuple[int, float, int, int, str], str, bool, str]] = []
 
     for idx, item in enumerate(items):
         eid = (item.exploration_id or "").strip()
@@ -682,22 +682,21 @@ def summarize_synthesis_cadence(
             or is_unprobed_draft_retirement(item)
         ):
             continue
-        order_ts = (
-            float(item.completed_at_seconds)
-            if item.completed_at_seconds is not None
-            else (
-                float(item.started_at_seconds)
-                if item.started_at_seconds is not None
-                else float("inf")
-            )
+        numeric_id = int(eid) if eid.isdigit() else 10**9
+        order_key = (
+            (0, float(item.started_at_seconds), numeric_id, idx, eid)
+            if item.started_at_seconds is not None
+            else (1, float(numeric_id), numeric_id, idx, eid)
         )
-        counted_session_nodes.append(((order_ts, idx, eid), eid, is_merge))
+        counted_session_nodes.append((order_key, eid, is_merge, item.status))
 
     counted_session_nodes.sort(key=lambda entry: entry[0])
     last_merge_id: str | None = None
     non_merge_since_last = 0
-    for _, eid, is_merge in counted_session_nodes:
+    for _, eid, is_merge, status in counted_session_nodes:
         if is_merge:
+            if status == "retired":
+                continue
             last_merge_id = eid
             non_merge_since_last = 0
         else:
@@ -957,8 +956,26 @@ class UnabsorbedAdoptableNodes:
 
 
 def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
-    """Resolve the leading measured `mature` trunk ID without importing `forersi.reporting`."""
+    """Resolve the leading measured `mature` trunk ID (or strict-win `reference` fallback) without importing `forersi.reporting`."""
     item_list = list(items)
+    base_idx, m_groups = group_measurements(item_list)
+    comp_groups = comparable_groups(item_list, m_groups)
+    baselines = {k: comparison_baseline(obs, base_idx) for k, obs in comp_groups.items()}
+
+    def _strictly_outperforms_baseline(cand: ExplorationItem) -> bool:
+        for m in cand.measurements:
+            if m.status != "valid" or m.value is None:
+                continue
+            mk = (m.condition, m.metric, m.unit, m.direction)
+            base = baselines.get(mk)
+            if base is None:
+                continue
+            cand_oriented = float(m.value) if m.direction == "higher" else -float(m.value)
+            base_oriented = float(base.value) if m.direction == "higher" else -float(base.value)
+            if cand_oriented > base_oriented + 1e-12:
+                return True
+        return False
+
     scored_mature = [
         (idx, it)
         for idx, it in enumerate(item_list)
@@ -967,7 +984,9 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
         and not it.cleanup_pending
         and any(m.status == "valid" and m.value is not None for m in it.measurements)
     ]
-    if not scored_mature:
+    ranked_candidates = scored_mature
+    using_reference_fallback = False
+    if not ranked_candidates:
         any_mature = [
             (idx, it)
             for idx, it in enumerate(item_list)
@@ -975,33 +994,42 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
             and it.exploration_id not in (None, BASELINE_ID)
             and not it.cleanup_pending
         ]
-        if not any_mature:
+        if any_mature:
+            newest = max(any_mature, key=lambda pair: _item_settlement_order_key(pair[0], pair[1]))
+            return newest[1].exploration_id or BASELINE_ID
+        scored_reference = [
+            (idx, it)
+            for idx, it in enumerate(item_list)
+            if it.status == "reference"
+            and it.exploration_id not in (None, BASELINE_ID)
+            and not it.cleanup_pending
+            and _strictly_outperforms_baseline(it)
+        ]
+        if not scored_reference:
             return BASELINE_ID
-        newest = max(any_mature, key=lambda pair: _item_settlement_order_key(pair[0], pair[1]))
-        return newest[1].exploration_id or BASELINE_ID
+        ranked_candidates = scored_reference
+        using_reference_fallback = True
 
-    base_idx, m_groups = group_measurements(item_list)
-    comp_groups = comparable_groups(item_list, m_groups)
-    baselines = {k: comparison_baseline(obs, base_idx) for k, obs in comp_groups.items()}
+    eligible_ids = {cand.exploration_id for _, cand in ranked_candidates if cand.exploration_id}
     best_wins: dict[str, int] = {}
     for (_, _, _, direction), obs_rows in comp_groups.items():
-        mature_valid = [
+        group_valid = [
             obs
             for obs in obs_rows
-            if obs.adopted
+            if (obs.exploration_id in eligible_ids if using_reference_fallback else obs.adopted)
             and obs.measurement.status == "valid"
             and obs.measurement.value is not None
         ]
-        if not mature_valid:
+        if not group_valid:
             continue
         best_val = (
-            max(float(o.measurement.value) for o in mature_valid if o.measurement.value is not None)
+            max(float(o.measurement.value) for o in group_valid if o.measurement.value is not None)
             if direction == "higher"
             else min(
-                float(o.measurement.value) for o in mature_valid if o.measurement.value is not None
+                float(o.measurement.value) for o in group_valid if o.measurement.value is not None
             )
         )
-        for obs in mature_valid:
+        for obs in group_valid:
             if (
                 obs.measurement.value is not None
                 and abs(float(obs.measurement.value) - best_val) <= 1e-12
@@ -1030,7 +1058,7 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
             _item_settlement_order_key(idx, cand),
         )
 
-    best_pair = max(scored_mature, key=rank_key)
+    best_pair = max(ranked_candidates, key=rank_key)
     return best_pair[1].exploration_id or BASELINE_ID
 
 

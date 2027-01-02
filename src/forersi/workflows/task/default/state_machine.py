@@ -283,16 +283,23 @@ def compute_desired_active_explorers(
     base_role_quota: int | None = None,
     passive_waiting_slots: int = 0,
     elastic_slots: bool = False,
+    baseline_runnable: bool | None = None,
+    has_reference: bool = False,
 ) -> int:
     """Compute the live desired active `Explorer` slot count (`0..authorized_max_slots`).
 
-    Scaling rules:
+    2-phase `#0` startup ramp plus steady-state scaling:
       1. Return `0` immediately when `authorized_max_slots <= 0` or `base_role_quota <= 0` so
          dynamically setting `Explorer` quota to `0` pauses exploration cleanly.
       2. Never exceed `authorized_max_slots` (or `base_role_quota` when `elastic_slots=False`).
-      3. Steady state: honor `base_role_quota`, expanding onto passive waiting headroom strictly
-         when `elastic_slots=True`.
+      3. Phase A (`not baseline_runnable`): admit strictly 1 slot (the `baseline_owner_slot_index`
+         seat) so peers stay asleep at `$0` until `#0` has runnable code/measurements/queue.
+      4. Phase B (`baseline_runnable and not baseline_ready`): admit
+         `max(in_flight_bound_slots, min(base_cap, 3 + (1 if has_reference else 0)))` slots.
+      5. Phase C (`baseline_ready`): release full `base_cap` concurrency, expanding onto passive
+         waiting headroom strictly when `elastic_slots=True`.
     """
+    _ = requested_directions_count
     raw_cap = int(authorized_max_slots)
     if raw_cap <= 0:
         return 0
@@ -305,19 +312,24 @@ def compute_desired_active_explorers(
     if cap == 1:
         return 1
     base_cap = min(cap, max(1, quota_floor)) if quota_floor > 0 else cap
-    default_parallel = min(base_cap, max(2, quota_floor))
-    if not baseline_ready:
-        return min(cap, max(default_parallel, int(in_flight_bound_slots)))
-    passive_waiting = (
-        max(0, min(int(in_flight_bound_slots), int(passive_waiting_slots))) if elastic_slots else 0
+    bound = max(0, int(in_flight_bound_slots))
+    runnable = (
+        bool(baseline_ready)
+        if baseline_runnable is None
+        else bool(baseline_runnable or baseline_ready)
     )
-    active_coding_target = min(base_cap, max(default_parallel, int(requested_directions_count)))
+    if not runnable:
+        return min(cap, max(1, bound))
+    if not baseline_ready:
+        phase_b_target = min(base_cap, 3 + (1 if has_reference else 0))
+        return min(cap, max(bound, phase_b_target))
+    passive_waiting = max(0, min(bound, int(passive_waiting_slots))) if elastic_slots else 0
     return min(
         cap,
         max(
             1,
-            active_coding_target + passive_waiting,
-            int(in_flight_bound_slots),
+            base_cap + passive_waiting,
+            bound,
         ),
     )
 
@@ -393,14 +405,23 @@ def collect_peer_slot_activities(
                 )
             )
         elif peer.state == ExplorerStep.STUDY and (
-            peer.agent or peer.saved_agent_name or peer.suggested_direction
+            (
+                peer.agent is not None
+                and not peer.agent.state.is_terminal
+                and str(peer.agent.state) != "sleeping"
+            )
+            or (peer.agent is None and bool(peer.suggested_direction or focus_snippet))
         ):
             hint_text = focus_snippet or (
                 " ".join(peer.suggested_direction.split()) if peer.suggested_direction else ""
             )
             hint = f": {hint_text}" if hint_text else ""
             activities.append(f"`explorers/{label}` in `study`{hint}")
-        elif peer.state == ExplorerStep.REFLECT and (peer.agent or peer.saved_agent_name):
+        elif peer.state == ExplorerStep.REFLECT and (
+            peer.agent is not None
+            and not peer.agent.state.is_terminal
+            and str(peer.agent.state) != "sleeping"
+        ):
             hint = f": {focus_snippet}" if focus_snippet else ""
             activities.append(f"`explorers/{label}` in `reflect`{hint}")
     for it in items:

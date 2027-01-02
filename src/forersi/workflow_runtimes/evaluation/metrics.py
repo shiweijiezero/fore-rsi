@@ -417,11 +417,25 @@ def format_landmark_number(value: float, *, signed: bool = False) -> str:
 # ------------------------------------------------------------------
 
 
+def _is_active_landmark(landmark: ReferenceLandmark) -> bool:
+    """Return True when `landmark` is unfalsified and reproducible if it is a floor anchor."""
+    return not landmark.falsified_by_checker and (
+        landmark.kind not in ("oss_floor", "official_reference")
+        or landmark.reproducible_in_env is not False
+    )
+
+
 def _match_landmarks_for_key(
     key: ComparisonKey,
     landmarks: Sequence[ReferenceLandmark],
 ) -> tuple[ReferenceLandmark, ...]:
-    """Match external landmarks to `(condition, metric, unit, direction)` structurally."""
+    """Match external landmarks to `(condition, metric, unit, direction)` structurally.
+
+    Merges exact-condition landmarks with compatible wildcard (`*` / `default` / `""`) landmarks
+    without letting a wildcard overwrite or hijack an exact-condition match (same normalized
+    `label` or `kind`), and refuses reverse-wildcard binding where a wildcard query condition
+    would falsely attach to an arbitrary specific-condition landmark.
+    """
     condition, metric, unit, direction = key
     condition_clean = condition.strip().lower()
     metric_clean = metric.strip().lower()
@@ -442,26 +456,36 @@ def _match_landmarks_for_key(
         if landmark.condition.strip().lower() == condition_clean
         and landmark.metric.strip().lower() == metric_clean
     )
-    if exact:
-        return exact
-
     wildcard = tuple(
         landmark
         for landmark in compatible
         if landmark.metric.strip().lower() == metric_clean
-        and (
-            landmark.condition.strip().lower() in _WILDCARD_LANDMARK_CONDITIONS
-            or condition_clean in _WILDCARD_LANDMARK_CONDITIONS
-        )
+        and landmark.condition.strip().lower() in _WILDCARD_LANDMARK_CONDITIONS
+        and landmark.condition.strip().lower() != condition_clean
     )
+    if exact:
+        if not wildcard:
+            return exact
+        exact_labels = {lm.label.strip().lower() for lm in exact}
+        exact_kinds = {lm.kind for lm in exact}
+        extra_wildcards = tuple(
+            lm
+            for lm in wildcard
+            if lm.label.strip().lower() not in exact_labels and lm.kind not in exact_kinds
+        )
+        return (*exact, *extra_wildcards)
     if wildcard:
         return wildcard
 
-    measurement_joined = {
-        f"{condition_clean}_{metric_clean}",
-        f"{condition_clean}/{metric_clean}",
-        f"{condition_clean}.{metric_clean}",
-    }
+    measurement_joined = (
+        {
+            f"{condition_clean}_{metric_clean}",
+            f"{condition_clean}/{metric_clean}",
+            f"{condition_clean}.{metric_clean}",
+        }
+        if condition_clean and condition_clean not in _WILDCARD_LANDMARK_CONDITIONS
+        else set()
+    )
     composite: list[ReferenceLandmark] = []
     for landmark in compatible:
         lc = landmark.condition.strip().lower()
@@ -473,8 +497,11 @@ def _match_landmarks_for_key(
             if lc and lc not in _WILDCARD_LANDMARK_CONDITIONS
             else set()
         )
-        scoped_tail = lc == condition_clean and any(
-            metric_clean == f"{condition_clean}{sep}{lm}" for sep in ("/", "_", ".")
+        scoped_tail = (
+            bool(condition_clean)
+            and condition_clean not in _WILDCARD_LANDMARK_CONDITIONS
+            and lc == condition_clean
+            and any(metric_clean == f"{condition_clean}{sep}{lm}" for sep in ("/", "_", "."))
         )
         if metric_clean in landmark_joined or lm in measurement_joined or scoped_tail:
             composite.append(landmark)
@@ -486,15 +513,8 @@ def match_active_landmarks_for_key(
     landmarks: Sequence[ReferenceLandmark],
 ) -> tuple[ReferenceLandmark, ...]:
     """Return unfalsified landmarks matching `key`, requiring floor reproducibility in env."""
-    return tuple(
-        landmark
-        for landmark in _match_landmarks_for_key(key, landmarks)
-        if not landmark.falsified_by_checker
-        and (
-            landmark.kind not in ("oss_floor", "official_reference")
-            or landmark.reproducible_in_env is not False
-        )
-    )
+    active = [landmark for landmark in landmarks if _is_active_landmark(landmark)]
+    return _match_landmarks_for_key(key, active)
 
 
 def find_unmatched_active_landmarks(
@@ -511,12 +531,7 @@ def find_unmatched_active_landmarks(
     return tuple(
         landmark
         for landmark in landmarks
-        if id(landmark) not in matched_ids
-        and not landmark.falsified_by_checker
-        and (
-            landmark.kind not in ("oss_floor", "official_reference")
-            or landmark.reproducible_in_env is not False
-        )
+        if id(landmark) not in matched_ids and _is_active_landmark(landmark)
     )
 
 

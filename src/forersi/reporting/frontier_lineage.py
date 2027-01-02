@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from collections import Counter
 from collections.abc import Sequence
@@ -13,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from forersi.workflow_runtimes.evaluation.metrics import format_landmark_number
+from forersi.workflow_runtimes.evaluation.report import classify_experiment_result_metric_status
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
@@ -671,8 +673,14 @@ def format_mature_brief_metrics(
                     break
         if not ref_parts:
             for rec in item.experiment_results:
+                if classify_experiment_result_metric_status(rec) not in ("valid", "reference"):
+                    continue
                 for mk, mv in rec.metrics.items():
-                    if isinstance(mv, int | float) and not isinstance(mv, bool):
+                    if (
+                        isinstance(mv, int | float)
+                        and not isinstance(mv, bool)
+                        and math.isfinite(mv)
+                    ):
                         prefix = f"{rec.label}:" if rec.label else ""
                         ref_parts.append(f"{prefix}{mk}={format_landmark_number(mv)} (reference)")
                         if len(ref_parts) >= 3:

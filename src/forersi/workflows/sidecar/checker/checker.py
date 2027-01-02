@@ -31,7 +31,6 @@ from forersi.agent_runtimes.usage.transcript_heritage import materialize_transcr
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, exclusive_file_lock, write_private_text
-from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.coordinator_agent import (
@@ -41,6 +40,7 @@ from forersi.workflow_runtimes.coordinator_agent import (
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.evaluation.report import (
+    classify_experiment_result_metric_status,
     contains_private_eval_reference,
     read_private_eval_hidden_detail_paths,
     resolve_existing_private_eval_directory,
@@ -231,15 +231,18 @@ class SpotCheckVerdict(BaseModel):
 
     action: SpotCheckAction = Field(
         description=(
-            "One of 3 actions aligned with blind check: `'pass'` (healthy progress, silent pass), "
-            "`'revise'` (deliver direct factual guidance to the node's Explorer; set `urgent=false` "
-            "for non-preemptive inbox delivery or `urgent=true` for immediate mid-turn steer), "
+            "One of 3 actions: `'pass'` (healthy hypothesis-driven progress; let Explorer continue), "
+            "`'revise'` (deliver direct factual guidance to the node's Explorer; `urgent=false` "
+            "sends a non-preemptive mid-turn advisory and `urgent=true` preempts immediately), "
             "or `'retire'` (retire a genuinely poor, dead-loop spinning, or cheating non-`#0` branch)."
         ),
     )
     urgent: bool = Field(
         default=False,
-        description="When `action='revise'`, `true` sends an urgent mid-turn steer; `false` queues non-preemptively.",
+        description=(
+            "When `action='revise'`, `true` preempts immediately; `false` sends a non-preemptive "
+            "mid-turn advisory steer."
+        ),
     )
     inspected_paths: list[RequiredText] = Field(
         default_factory=list,
@@ -265,6 +268,7 @@ class _PublicationReviewRequest:
     specs: dict[str, PublicationCandidateSpec]
     conclusion_validator: ConclusionValidator | None
     verdict: PublicationCheck | None = None
+    cancelled: bool = False
 
 
 @dataclass(slots=True)
@@ -272,7 +276,9 @@ class _SpotCheckRequest:
     """Request-scoped target node ID and verdict sink for one `spot_check_node` call."""
 
     exploration_id: str
+    checkout_path: Path | None = None
     verdict: SpotCheckVerdict | None = None
+    cancelled: bool = False
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -373,40 +379,42 @@ class CheckerAgent(BaseAgent):
         self._review_lock = asyncio.Lock()
         self._active_publication_request: _PublicationReviewRequest | None = None
         self._active_spot_check_request: _SpotCheckRequest | None = None
-        self._active_tool_mode: Literal["publication", "spot_check"] = "publication"
         pub_tool = register_agent_tool(self.submit_publication_check)
         spot_tool = register_agent_tool(self.submit_spot_check)
-        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=[pub_tool])
-        self.core_tools = (*self.core_tools, spot_tool)
-        self._publication_tool_observed = self.core_observed_tools[0]
-        self._spot_check_tool_observed = self.observe_tool_submission(spot_tool)
+        super().__init__(
+            agent_name,
+            workgroup,
+            agent_config,
+            workflow=workflow,
+            tools=[pub_tool, spot_tool],
+        )
         self.refresh_system_prompt()
 
-    def _set_active_submission_tool(self, mode: Literal["publication", "spot_check"]) -> None:
-        """Mount exclusively `submit_publication_check` or `submit_spot_check` for the active turn mode."""
-        if self._active_tool_mode == mode:
-            return
-        old_name = (
-            "submit_publication_check"
-            if self._active_tool_mode == "publication"
-            else "submit_spot_check"
+    def _cancel_active_requests(self) -> None:
+        """Invalidate and detach any active review or spot-check request before aborting a turn."""
+        pub_req = self._active_publication_request
+        if pub_req is not None:
+            pub_req.cancelled = True
+            self._active_publication_request = None
+        spot_req = self._active_spot_check_request
+        if spot_req is not None:
+            spot_req.cancelled = True
+            self._active_spot_check_request = None
+
+    async def _abort_timed_out_turn(
+        self,
+        *,
+        timeout_seconds: float,
+        step_label: str = "unscoped",
+        reason: str | None = None,
+    ) -> None:
+        """Cancel active request state before killing a timed-out subprocess so late tool calls cannot commit."""
+        self._cancel_active_requests()
+        await super()._abort_timed_out_turn(
+            timeout_seconds=timeout_seconds,
+            step_label=step_label,
+            reason=reason,
         )
-        new_observed = (
-            self._publication_tool_observed
-            if mode == "publication"
-            else self._spot_check_tool_observed
-        )
-        server = self.agent_runtime.tool_mcp
-        with suppress(ToolError, KeyError, ValueError):
-            server.remove_tool(old_name)
-        server.add_tool(new_observed, structured_output=True)
-        self.core_observed_tools = (new_observed,)
-        self._active_tool_mode = mode
-        self._refresh_runtime_tool_tuple()
-        if not self.agent_runtime.dormant and not self.agent_runtime.is_entry_pane:
-            self.pending_tool_refresh = True
-            self.agent_runtime.config_restart_pending = True
-        self.agent_runtime.refresh_agent_config()
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Expose candidate exploration ID(s) under blind review or spot-check in the active turn."""
@@ -461,8 +469,14 @@ class CheckerAgent(BaseAgent):
         timeout_seconds: float,
         soft_wrapup_sent: bool,
     ) -> Path | None:
-        """Persist a structured JSON diagnostic when a blind Checker turn hits hard timeout."""
+        """Mark active requests cancelled and persist a structured JSON diagnostic on hard timeout."""
         now_utc = datetime.now(UTC)
+        pub_req = self._active_publication_request
+        spot_req = self._active_spot_check_request
+        if pub_req is not None:
+            pub_req.cancelled = True
+        if spot_req is not None:
+            spot_req.cancelled = True
         calls = self.active_step_calls
         submitted_tools = sorted(calls.successful_tools) if calls is not None else []
         transcript_paths: list[Path] = []
@@ -481,13 +495,9 @@ class CheckerAgent(BaseAgent):
         target_summary: dict[str, object] = {
             "target_session_directory": str(self.workflow.resolve_target_session_dir()),
             "candidate_ids": (
-                list(self._active_publication_request.specs)
-                if self._active_publication_request is not None
-                else (
-                    [self._active_spot_check_request.exploration_id]
-                    if self._active_spot_check_request is not None
-                    else []
-                )
+                list(pub_req.specs)
+                if pub_req is not None
+                else ([spot_req.exploration_id] if spot_req is not None else [])
             ),
         }
         payload: dict[str, object] = {
@@ -533,8 +543,9 @@ class CheckerAgent(BaseAgent):
         timeout_seconds: float,
         diagnostic_path: Path | None,
     ) -> None:
-        """Persist and signal Watchdog once a Checker timeout diagnostic is recorded."""
+        """Cancel active request refs on the event loop and signal Watchdog on timeout."""
         _ = timeout_seconds
+        self._cancel_active_requests()
         if diagnostic_path is None:
             return
         notify_watchdog_review(
@@ -691,55 +702,6 @@ class CheckerAgent(BaseAgent):
             exploration_id=primary_eid,
         )
 
-    def _apply_blind_system_prompt(
-        self,
-        *,
-        mode: Literal["publication", "spot_check"],
-        exploration_id: str | None = None,
-    ) -> None:
-        """Render and apply the target blind-review system prompt before resetting the conversation."""
-        desired_skill_dirs = self.mounted_skill_directories()
-        if self.agent_runtime.skill_directories != desired_skill_dirs:
-            self.agent_runtime.skill_directories = desired_skill_dirs
-        if mode == "spot_check":
-            rendered = self.workflow.render_role_prompt(
-                "checker/spot_check_system.j2",
-                {"role_name": self.role_name},
-                exploration_id=exploration_id,
-            )
-        else:
-            template_dir = self.system_template_dir or self.role_name.lower()
-            base_ctx: dict[str, Any] = {"role_name": self.role_name}
-            role_ctx: dict[str, Any] = {
-                **base_ctx,
-                "mounted_skills": (),
-                "mounted_knowledge": (),
-                "mounted_knowledge_slices": (),
-                **self.extra_system_prompt_context(),
-            }
-            rendered = merge_prompts(
-                [
-                    self.workflow.render_role_prompt(
-                        "common/system.j2",
-                        base_ctx,
-                        exploration_id=exploration_id,
-                    ),
-                    self.workflow.render_role_prompt(
-                        f"{template_dir}/system.j2",
-                        role_ctx,
-                        exploration_id=exploration_id,
-                    ),
-                ]
-            )
-        if self.system_prompt != rendered or self.agent_runtime.system_prompt_text != rendered:
-            self.system_prompt = rendered
-            self.agent_runtime.system_prompt_text = rendered
-            self.agent_runtime.refresh_agent_config()
-
-    def refresh_spot_check_system_prompt(self, *, exploration_id: str | None = None) -> None:
-        """Render the lightweight (~1.5 KB) spot-check system prompt without final-review rules."""
-        self._apply_blind_system_prompt(mode="spot_check", exploration_id=exploration_id)
-
     async def _abort_cancelled_spot_check_turn(self) -> None:
         """Abort an active CLI turn on spot-check cancellation and reset Checker state to idle."""
         await self.abort_cancelled_turn(reason="spot_check_cancelled")
@@ -815,6 +777,7 @@ class CheckerAgent(BaseAgent):
                 "exploration_map_path": (
                     target_dir / "explorations" / "exploration_map.md"
                 ).resolve(),
+                "exploration_record_path": item_dir / item.exploration_record_path,
                 "transcript_views": transcript_views,
                 "prior_spot_checks_path": (
                     str(prior_spot_file.resolve()) if prior_spot_file.is_file() else ""
@@ -834,15 +797,16 @@ class CheckerAgent(BaseAgent):
         """Run a fresh zero-context non-blocking mid-flight spot-check on one active node."""
         async with self._review_lock:
             target_dir = self.workflow.resolve_target_session_dir()
-            self._set_active_submission_tool("spot_check")
-            self._apply_blind_system_prompt(mode="spot_check", exploration_id=exploration_id)
             await self._prepare_fresh_blind_conversation()
             local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
                 self,
                 target_dir,
             )
             self.sync_accessible_directories()
-            request = _SpotCheckRequest(exploration_id=exploration_id)
+            request = _SpotCheckRequest(
+                exploration_id=exploration_id,
+                checkout_path=checkout_path,
+            )
             self._active_spot_check_request = request
             prior_bound = self.temporary_bound_node_ids
             self.temporary_bound_node_ids = (exploration_id,)
@@ -885,6 +849,9 @@ class CheckerAgent(BaseAgent):
                 )
                 return request.verdict
             except asyncio.CancelledError:
+                request.cancelled = True
+                if self._active_spot_check_request is request:
+                    self._active_spot_check_request = None
                 if self.state == AgentState.RUNNING or self.agent_runtime.turn_active:
                     await asyncio.shield(self._abort_cancelled_spot_check_turn())
                 raise
@@ -904,10 +871,15 @@ class CheckerAgent(BaseAgent):
         watchdog_escalation: str | None = None,
     ) -> dict[str, object]:
         """Validate and persist a 3-choice (`pass` | `revise` | `retire`) mid-flight spot-check verdict."""
-        self.require_tool_submission("submit_spot_check")
+        if self._active_publication_request is not None:
+            raise ToolError(
+                "This Checker turn is a final `BLIND_CHECK`, not a mid-flight spot-check; "
+                "call `submit_publication_check` instead."
+            )
         active_req = self._active_spot_check_request
-        if active_req is None:
+        if active_req is None or active_req.cancelled:
             raise ToolError("No active spot-check is bound on this Checker.")
+        self.require_tool_submission("submit_spot_check")
         cleaned_escalation = (watchdog_escalation or "").strip() or None
         try:
             verdict = SpotCheckVerdict(
@@ -921,9 +893,8 @@ class CheckerAgent(BaseAgent):
         except ValidationError as error:
             raise ToolError(str(error)) from error
 
-        private_eval_dir = resolve_existing_private_eval_directory(
-            self.workflow.resolve_target_session_dir()
-        )
+        target_dir = self.workflow.resolve_target_session_dir()
+        private_eval_dir = resolve_existing_private_eval_directory(target_dir)
         for field_name, text_val in (("message", verdict.message), ("reason", verdict.reason)):
             if contains_private_eval_reference(text_val, private_eval_dir=private_eval_dir):
                 raise ToolError(
@@ -937,6 +908,65 @@ class CheckerAgent(BaseAgent):
         if verdict.action == "revise" and not verdict.message:
             raise ToolError("`action='revise'` requires a non-empty plain-language `message`.")
 
+        if verdict.action == "retire":
+            conv_files = self.agent_runtime.conversation_files()
+            if conv_files:
+                total_calls, non_mcp_reads = await asyncio.to_thread(
+                    _count_active_conversation_tool_calls,
+                    conv_files,
+                )
+                if total_calls > 0 and non_mcp_reads < 2:
+                    raise ToolError(
+                        "Retiring an active branch via `submit_spot_check(action='retire')` "
+                        "requires at least 2 firsthand inspection reads before deciding "
+                        f"(observed {non_mcp_reads} non-submission tool call(s) in this turn)."
+                    )
+            cleaned_inspected = [
+                stripped
+                for raw_p in verdict.inspected_paths
+                if raw_p and (stripped := _strip_inspected_line_anchor(raw_p))
+            ]
+            if not cleaned_inspected:
+                raise ToolError(
+                    "`action='retire'` requires non-empty `inspected_paths` citing actual "
+                    "workspace, artifact, or transcript files inspected firsthand."
+                )
+            pool = self.workflow.effective_target_pool() or ExplorationPool(
+                target_dir, read_only=True
+            )
+            item_dir = pool.item_directory(active_req.exploration_id)
+            item_ws: Path | None = None
+            with suppress(FileNotFoundError, KeyError):
+                live_item = pool.get(active_req.exploration_id)
+                if live_item.code_workspace_path:
+                    item_ws = Path(live_item.code_workspace_path)
+            allowed_roots = [
+                root_p
+                for root_p in (
+                    active_req.checkout_path,
+                    item_ws,
+                    item_dir,
+                    item_dir / "artifacts",
+                    target_dir,
+                    self.workflow.session_directory,
+                    private_eval_dir,
+                )
+                if root_p is not None and root_p.is_dir()
+            ]
+            unverified_paths = await asyncio.to_thread(
+                _find_unverified_spot_check_paths,
+                cleaned_inspected,
+                allowed_roots,
+            )
+            if unverified_paths:
+                raise ToolError(
+                    "`action='retire'` `inspected_paths` contains path(s) not found inside "
+                    f"the session or workspace: {unverified_paths!r}."
+                )
+
+        if active_req.cancelled or self._active_spot_check_request is not active_req:
+            raise ToolError("Spot-check was cancelled or timed out before verdict commit.")
+
         spot_dir = self.workflow.workflow_runtime_directory / SPOT_CHECKS_DIR_NAME
         resolved_model = (
             self.agent_runtime.model_selection()[0] or self.agent_runtime.agent_config.model or ""
@@ -949,10 +979,12 @@ class CheckerAgent(BaseAgent):
             checker_name=self.get_full_name(),
             checker_model=resolved_model,
         )
+        if active_req.cancelled or self._active_spot_check_request is not active_req:
+            raise ToolError("Spot-check was cancelled or timed out before verdict commit.")
         if verdict.watchdog_escalation:
             await asyncio.to_thread(
                 notify_watchdog_review,
-                self.workflow.resolve_target_session_dir(),
+                target_dir,
                 attached_parent=self.workflow.attached_parent,
                 reason=f"Spot-check #{active_req.exploration_id} escalation: {verdict.watchdog_escalation}",
                 urgent=True,
@@ -975,9 +1007,6 @@ class CheckerAgent(BaseAgent):
         """Run a fresh zero-context blind check on one or more candidate submissions."""
         async with self._review_lock:
             target_dir = self.workflow.resolve_target_session_dir()
-            primary_eid = specs[0].exploration_id if len(specs) == 1 else None
-            self._set_active_submission_tool("publication")
-            self._apply_blind_system_prompt(mode="publication", exploration_id=primary_eid)
             await self._prepare_fresh_blind_conversation()
             local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
                 self,
@@ -1050,6 +1079,15 @@ class CheckerAgent(BaseAgent):
                     checker=self,
                 )
                 return request.verdict
+            except asyncio.CancelledError:
+                request.cancelled = True
+                if self._active_publication_request is request:
+                    self._active_publication_request = None
+                if self.state == AgentState.RUNNING or self.agent_runtime.turn_active:
+                    await asyncio.shield(
+                        self.abort_cancelled_turn(reason="publication_review_cancelled")
+                    )
+                raise
             finally:
                 self.workflow.unregister_inflight_reviews([s.exploration_id for s in specs])
                 self.temporary_bound_node_ids = prior_bound
@@ -1062,10 +1100,15 @@ class CheckerAgent(BaseAgent):
         stop_confirmation: TaskStopConfirmation | None = None,
     ) -> dict[str, object]:
         """Validate, persist `feedback` to disk, and record blind verification verdicts."""
-        self.require_tool_submission("submit_publication_check")
+        if self._active_spot_check_request is not None:
+            raise ToolError(
+                "This Checker turn is a mid-flight spot-check, not a final `BLIND_CHECK`; "
+                "call `submit_spot_check` instead."
+            )
         active_req = self._active_publication_request
-        if active_req is None:
+        if active_req is None or active_req.cancelled:
             raise ToolError("No active verification batch is bound on this Checker.")
+        self.require_tool_submission("submit_publication_check")
         try:
             check = PublicationCheck(verdicts=verdicts, stop_confirmation=stop_confirmation)
         except ValidationError as error:
@@ -1235,6 +1278,10 @@ class CheckerAgent(BaseAgent):
         checker_harness = canonical_harness_name(self.agent_runtime.agent_config.harness)
         checker_family = infer_model_family(checker_harness, resolved_model)
         async with self.workflow._verdict_commit_lock:
+            if active_req.cancelled or self._active_publication_request is not active_req:
+                raise ToolError(
+                    "Verification batch was cancelled or timed out before verdict commit."
+                )
             for verdict in normalized_verdicts:
                 spec_for_verdict = active_req.specs.get(verdict.exploration_item_id)
                 author_family = (
@@ -1334,6 +1381,43 @@ def _find_missing_inspected_paths(
         if not any((root / candidate).exists() for root in search_roots):
             missing.append(raw)
     return missing
+
+
+def _find_unverified_spot_check_paths(
+    raw_paths: Sequence[str],
+    allowed_roots: Sequence[Path],
+) -> list[str]:
+    """Return cited `inspected_paths` that do not exist inside any allowed session or workspace root."""
+    resolved_roots = tuple(root.expanduser().resolve() for root in allowed_roots)
+    invalid: list[str] = []
+    for raw in raw_paths:
+        cleaned = _strip_inspected_line_anchor(raw)
+        if not cleaned:
+            continue
+        candidate = Path(cleaned).expanduser()
+        if candidate.is_absolute():
+            try:
+                resolved_cand = candidate.resolve()
+            except OSError:
+                invalid.append(raw)
+                continue
+            if not resolved_cand.exists() or not any(
+                resolved_cand.is_relative_to(root) for root in resolved_roots
+            ):
+                invalid.append(raw)
+            continue
+        matched = False
+        for root in resolved_roots:
+            try:
+                resolved_cand = (root / candidate).resolve()
+            except OSError:
+                continue
+            if resolved_cand.exists() and resolved_cand.is_relative_to(root):
+                matched = True
+                break
+        if not matched:
+            invalid.append(raw)
+    return invalid
 
 
 def append_watchdog_wake_event(
@@ -1871,11 +1955,13 @@ def _write_candidate_author_claim_file(
     if item.target_metrics:
         achieved_by_key: dict[tuple[str, str], float] = {}
         for m in item.measurements:
-            if m.value is not None:
+            if m.status in ("valid", "reference") and m.value is not None:
                 achieved_by_key[m.condition.strip().lower(), m.metric.strip().lower()] = float(
                     m.value
                 )
         for rec in item.experiment_results:
+            if classify_experiment_result_metric_status(rec) not in ("valid", "reference"):
+                continue
             lbl_low = rec.label.strip().lower()
             for k, v in rec.metrics.items():
                 achieved_by_key[lbl_low, k.strip().lower()] = float(v)
