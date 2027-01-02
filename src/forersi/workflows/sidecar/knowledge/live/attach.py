@@ -358,7 +358,16 @@ class AttachedKnowledgeLiveSidecar:
             )
             milestone_due = allow_proactive_scouting and wake_eval.milestone_due
             closeout_due = (
-                not allow_proactive_scouting and explicit_flush and wake_eval.positive_delta > 0
+                not allow_proactive_scouting
+                and explicit_flush
+                and (
+                    wake_eval.settled_delta > 0
+                    or (
+                        kb_interval > 0
+                        and not sub_wf.checkpoint.opening_pioneer_done
+                        and baseline_settled
+                    )
+                )
             )
 
             if not (has_message or explicit_flush or opening_due or milestone_due or closeout_due):
@@ -371,6 +380,7 @@ class AttachedKnowledgeLiveSidecar:
                 opening_due=opening_due,
                 closeout_due=closeout_due,
                 explicit_flush=explicit_flush,
+                stall_due=wake_eval.stall_due,
             )
             env_net = os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
             if env_net in ("open", "search_only", "offline"):

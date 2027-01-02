@@ -90,6 +90,7 @@ class LiveWakeEvaluation:
     settled_delta: int
     positive_delta: int
     milestone_due: bool
+    stall_due: bool = False
 
 
 def normalize_focus_note(raw_focus: str | None) -> str:
@@ -100,18 +101,14 @@ def normalize_focus_note(raw_focus: str | None) -> str:
 
 
 def has_settled_baseline(items: Sequence[ExplorationItem]) -> bool:
-    """Return `True` once `#0` baseline produced in the active session has settled or recorded real results."""
+    """Return `True` once `#0` baseline (fresh or reused via `--reference`) has settled or recorded real results."""
     for item in items:
-        if (
-            (item.exploration_id or "").strip() == BASELINE_ID
-            and item.reused_from is None
-            and (
-                item.status in SETTLED_EXPLORATION_STATUSES
-                or item.has_clean_experiment_result()
-                or any(
-                    m.status in ("valid", "reference") and m.value is not None
-                    for m in item.measurements
-                )
+        if (item.exploration_id or "").strip() == BASELINE_ID and (
+            item.status in SETTLED_EXPLORATION_STATUSES
+            or item.has_clean_experiment_result()
+            or any(
+                m.status in ("valid", "reference") and m.value is not None
+                for m in item.measurements
             )
         ):
             return True
@@ -187,11 +184,12 @@ def evaluate_live_wake(
 ) -> LiveWakeEvaluation:
     """Evaluate pure event-driven wake readiness (zero wall-clock timers).
 
-    Wakes strictly on two semantic triggers:
+    Wakes strictly on semantic triggers:
       1. Direct message / focus notice (handled by caller), or
-      2. Empirical milestone: `#0` first real measurement (opening turn once), then every
-         `kb_interval` (default `5`; `0` disables count-based wakes) new positive (`mature` or
-         `reference`) settled outcomes.
+      2. Empirical milestone: `#0` first real measurement (opening turn once, including reused
+         `--reference` baselines), then every `kb_interval` (default `5`; `0` disables count-based
+         wakes) new positive (`mature`/`reference`) settlements OR `kb_interval` new non-positive
+         (`retired`) settlements during a losing/stall streak.
     """
     settled_items = _active_session_settled_items(items)
     settled_count = len(settled_items)
@@ -200,19 +198,28 @@ def evaluate_live_wake(
     )
     settled_delta = max(0, settled_count - max(0, last_seen_settled_count))
     positive_delta = max(0, positive_settled_count - max(0, last_positive_settled_count))
+    retired_delta = max(0, settled_delta - positive_delta)
 
     effective_interval = (
         DEFAULT_KNOWLEDGE_CURATION_INTERVAL if kb_interval is None else max(0, int(kb_interval))
     )
-    milestone_due = (
+    positive_due = (
         effective_interval > 0 and opening_pioneer_done and positive_delta >= effective_interval
     )
+    stall_due = (
+        effective_interval > 0
+        and opening_pioneer_done
+        and not positive_due
+        and retired_delta >= effective_interval
+    )
+    milestone_due = positive_due or stall_due
     return LiveWakeEvaluation(
         settled_count=settled_count,
         positive_settled_count=positive_settled_count,
         settled_delta=settled_delta,
         positive_delta=positive_delta,
         milestone_due=milestone_due,
+        stall_due=stall_due,
     )
 
 
@@ -222,6 +229,7 @@ def resolve_live_wake_reason(
     opening_due: bool,
     closeout_due: bool = False,
     explicit_flush: bool = False,
+    stall_due: bool = False,
 ) -> str:
     """Resolve the canonical wake reason label shared by attached and standalone live loops."""
     if has_message:
@@ -232,6 +240,8 @@ def resolve_live_wake_reason(
         return "closeout_flush"
     if explicit_flush:
         return "explicit_flush"
+    if stall_due:
+        return "stall_streak_after_retirements"
     return "settled_milestone"
 
 
@@ -354,12 +364,14 @@ class SidecarKnowledgeLiveWorkflow(
             milestone_due = (
                 wake_eval.milestone_due
                 if target_live
-                else (self.checkpoint.opening_pioneer_done and wake_eval.positive_delta > 0)
+                else (self.checkpoint.opening_pioneer_done and wake_eval.settled_delta > 0)
             )
             if has_message or opening_due or milestone_due:
                 wake_reason = resolve_live_wake_reason(
                     has_message=has_message,
                     opening_due=opening_due,
+                    closeout_due=not target_live and self.checkpoint.opening_pioneer_done,
+                    stall_due=wake_eval.stall_due,
                 )
                 await self.curate_live_turn(
                     workspace_id,

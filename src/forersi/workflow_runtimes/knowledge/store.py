@@ -28,6 +28,7 @@ supports $O(\\text{depth})$ incremental rebuilds via `dirty_paths`. Validation g
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -42,6 +43,7 @@ from typing import Literal
 from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
+    exclusive_file_lock,
     remove_directory_tree,
     write_private_bytes,
     write_private_text,
@@ -317,13 +319,29 @@ class KnowledgeStore:
         return entries
 
     def list_all(self) -> list[KnowledgeEntry]:
-        """Return session entries followed by mounted package entries."""
+        """Return session entries followed by mounted package entries.
+
+        Session entries shadow mounted entries sharing the same logical `(category, slug)` across
+        single-file and page-bundle layouts, while distinct mounted packages keep their own cards
+        deduplicated by `(package_name, category, slug)` and resolved `path`.
+        """
         session_entries = self.list_session()
-        seen_paths = {entry.path for entry in session_entries}
-        return [
-            *session_entries,
-            *(e for e in self.list_packages() if e.path not in seen_paths),
-        ]
+        session_logical: frozenset[tuple[str, str]] = frozenset(
+            (entry.category, entry.slug) for entry in session_entries
+        )
+        seen_packages: set[tuple[str, str, str]] = set()
+        seen_paths: set[Path] = {entry.path for entry in session_entries}
+        merged: list[KnowledgeEntry] = list(session_entries)
+        for entry in self.list_packages():
+            if (entry.category, entry.slug) in session_logical:
+                continue
+            pkg_logical = (entry.package_name, entry.category, entry.slug)
+            if pkg_logical in seen_packages or entry.path in seen_paths:
+                continue
+            seen_packages.add(pkg_logical)
+            seen_paths.add(entry.path)
+            merged.append(entry)
+        return merged
 
 
 # ------------------------------------------------------------------
@@ -561,12 +579,15 @@ def _bundle_card_path(directory: Path) -> Path | None:
 def _is_bundle_card_path(card_path: Path, resolved_root: Path) -> bool:
     """Return `True` when `card_path` is a `<topic/...>/<slug>/<slug>.md` page-bundle card."""
     parent = card_path.parent
+    idx = parent / INDEX_FILENAME
     return (
         parent != resolved_root
         and parent.parent != resolved_root
         and card_path.suffix == ".md"
         and card_path.stem == parent.name
         and card_path.name != INDEX_FILENAME
+        and not idx.exists()
+        and not idx.is_symlink()
     )
 
 
@@ -591,7 +612,10 @@ def find_enclosing_companion_card(path: Path, resolved_root: Path) -> Path | Non
             sibling_card = cur.parent / f"{cur.name}.md"
             if sibling_card.is_file() and not sibling_card.is_symlink():
                 enclosing_card = sibling_card.resolve(strict=False)
-            bundle_card = _bundle_card_path(cur)
+            cur_index = cur / INDEX_FILENAME
+            bundle_card = (
+                None if (cur_index.exists() or cur_index.is_symlink()) else _bundle_card_path(cur)
+            )
             if (
                 bundle_card is not None
                 and resolved_path != cur.resolve(strict=False)
@@ -932,6 +956,20 @@ def _prune_empty_index_dir(directory: Path) -> None:
             directory.rmdir()
 
 
+def _knowledge_index_lock_path(resolved_root: Path) -> Path:
+    """Return a deterministic cross-process lock path strictly outside `resolved_root`."""
+    digest = hashlib.sha256(str(resolved_root).encode("utf-8")).hexdigest()[:24]
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg_cache:
+        cache_base = Path(xdg_cache).expanduser()
+    elif os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        cache_base = Path(local_app) / "cache" if local_app else Path.home() / ".cache"
+    else:
+        cache_base = Path.home() / ".cache"
+    return (cache_base / "forersi" / "knowledge-locks" / f"{digest}.lock").resolve()
+
+
 def rebuild_knowledge_index(
     root: Path,
     *,
@@ -939,6 +977,10 @@ def rebuild_knowledge_index(
     dirty_paths: Iterable[Path | str] | None = None,
 ) -> Path:
     """Build compact per-directory recursive `index.md` files (full or $O(\\text{depth})$ incremental).
+
+    Serialized across processes and threads via an external `exclusive_file_lock` (strictly
+    outside `root` so knowledge Git trees and `validate_knowledge_tree()` stay spotless), with
+    every `index.md` published atomically via `write_private_text` (`replace_path`).
 
     When `dirty_paths` is supplied and `<root>/index.md` already exists, only the touched
     directories and their ancestor chain up to `root` are rebuilt, reusing untouched sibling
@@ -951,53 +993,56 @@ def rebuild_knowledge_index(
     resolved_root = expanded_root.resolve()
     resolved_root.mkdir(mode=0o755, parents=True, exist_ok=True)
     index_path = resolved_root / INDEX_FILENAME
-    root_comment, existing_top_title, _, _, _ = _read_existing_dir_index_metadata(index_path)
+    lock_path = _knowledge_index_lock_path(resolved_root)
 
-    if is_multi_package_collection_dir(resolved_root):
-        return _rebuild_multi_package_collection_index(
-            resolved_root,
-            title=title,
-            leading_comment=root_comment,
-            existing_top_title=existing_top_title,
-        )
+    with exclusive_file_lock(lock_path, dir_mode=AGENT_ACCESSIBLE_DIR_MODE):
+        root_comment, existing_top_title, _, _, _ = _read_existing_dir_index_metadata(index_path)
 
-    if dirty_paths is None or not index_path.is_file() or index_path.is_symlink():
-        _rebuild_single_dir(
-            resolved_root,
-            resolved_root=resolved_root,
-            is_root=True,
-            title_override=title,
-            leading_comment_fallback=root_comment,
-        )
-        return index_path
-
-    affected_dirs, _ = _normalize_dirty_paths(resolved_root, dirty_paths)
-    if not affected_dirs:
-        return index_path
-
-    rebuilt_summaries: dict[Path, _DirIndexSummary | None] = {}
-    for directory in sorted(affected_dirs, key=lambda p: (-len(p.parts), str(p))):
-        is_root = directory == resolved_root
-        parent_hint_title: str | None = None
-        parent_hint_overview = ""
-        if not is_root:
-            _, _, _, p_subdirs, _ = _read_existing_dir_index_metadata(
-                directory.parent / INDEX_FILENAME
+        if is_multi_package_collection_dir(resolved_root):
+            return _rebuild_multi_package_collection_index(
+                resolved_root,
+                title=title,
+                leading_comment=root_comment,
+                existing_top_title=existing_top_title,
             )
-            parent_hint_title, _, parent_hint_overview = p_subdirs.get(
-                directory.name, (None, None, "")
+
+        if dirty_paths is None or not index_path.is_file() or index_path.is_symlink():
+            _rebuild_single_dir(
+                resolved_root,
+                resolved_root=resolved_root,
+                is_root=True,
+                title_override=title,
+                leading_comment_fallback=root_comment,
             )
-        rebuilt_summaries[directory] = _rebuild_single_dir(
-            directory,
-            resolved_root=resolved_root,
-            is_root=is_root,
-            title_override=title if is_root else None,
-            leading_comment_fallback=root_comment,
-            parent_heading_hint=parent_hint_title,
-            parent_overview_hint=parent_hint_overview,
-            rebuilt_summaries=rebuilt_summaries,
-        )
-    return index_path
+            return index_path
+
+        affected_dirs, _ = _normalize_dirty_paths(resolved_root, dirty_paths)
+        if not affected_dirs:
+            return index_path
+
+        rebuilt_summaries: dict[Path, _DirIndexSummary | None] = {}
+        for directory in sorted(affected_dirs, key=lambda p: (-len(p.parts), str(p))):
+            is_root = directory == resolved_root
+            parent_hint_title: str | None = None
+            parent_hint_overview = ""
+            if not is_root:
+                _, _, _, p_subdirs, _ = _read_existing_dir_index_metadata(
+                    directory.parent / INDEX_FILENAME
+                )
+                parent_hint_title, _, parent_hint_overview = p_subdirs.get(
+                    directory.name, (None, None, "")
+                )
+            rebuilt_summaries[directory] = _rebuild_single_dir(
+                directory,
+                resolved_root=resolved_root,
+                is_root=is_root,
+                title_override=title if is_root else None,
+                leading_comment_fallback=root_comment,
+                parent_heading_hint=parent_hint_title,
+                parent_overview_hint=parent_hint_overview,
+                rebuilt_summaries=rebuilt_summaries,
+            )
+        return index_path
 
 
 def locate_public_knowledge_anchor(root: Path) -> tuple[Path, tuple[str, ...]] | None:
@@ -1897,11 +1942,16 @@ def _is_card_rel(rel_posix: str, all_paths: Mapping[str, object] | set[str]) -> 
         return False
     parts = rel_posix.split("/")
     for depth in range(2, len(parts)):
-        ancestor_card = "/".join(parts[:depth]) + ".md"
+        prefix = "/".join(parts[:depth])
+        ancestor_card = f"{prefix}.md"
         if ancestor_card in all_paths:
             return False
-        bundle_card = f"{'/'.join(parts[:depth])}/{parts[depth - 1]}.md"
-        if bundle_card in all_paths and bundle_card != rel_posix:
+        bundle_card = f"{prefix}/{parts[depth - 1]}.md"
+        if (
+            f"{prefix}/{INDEX_FILENAME}" not in all_paths
+            and bundle_card in all_paths
+            and bundle_card != rel_posix
+        ):
             return False
     return True
 
