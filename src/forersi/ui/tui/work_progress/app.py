@@ -10,7 +10,7 @@ import os
 import sqlite3
 import subprocess
 import time
-from collections.abc import Coroutine, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -88,6 +88,7 @@ from forersi.ui.tui.work_progress.session.node_timing import (
     LiveActiveClock,
     NodePhaseTimings,
     SessionPhaseTimingContext,
+    provisional_timing_signature,
     resolve_node_phase_timings,
     resolve_provisional_elapsed_seconds,
 )
@@ -156,6 +157,7 @@ from .i18n import (
 __all__ = ["WorkProgressApp"]
 
 type GraphMode = Literal["exploration", "team", "charts"]
+_UNSET = object()
 
 GRAPH_MODE_TO_TAB_ID: dict[GraphMode, str] = {
     "exploration": "exploration-graph-tab",
@@ -299,6 +301,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.query_one(ProgressDivider).disabled = not visible
         self.apply_split()
         if visible:
+            self.details.show_selection()
             self.controller.spawn(self.details.refresh_file())
         else:
             self._focus_active_upper_graph()
@@ -700,7 +703,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def reset_viewed_session_state(self) -> None:
         self.team_snapshot = AgentTeamSnapshot()
         self.node_projection = NodeStatusProjection()
-        self._node_visuals_by_id: dict[str, NodeVisualState] = {}
+        self._node_visuals_by_id: Mapping[str, NodeVisualState] = {}
+        self._last_tick_overview_sig: object = None
+        self._last_tick_cost_sig: object = None
+        self._last_tick_node_sig: object = None
         self._status_overflow_active = False
         self.phase_timing_context = SessionPhaseTimingContext()
         self._live_clock = LiveActiveClock()
@@ -818,7 +824,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.exit(None)
             return
         if self.initial_redraw_done and not self.viewer_active:
-            await self.sync_terminal_client_presence()
+            term_snap = await self.controller.fetch_terminal_snapshot()
+            await self.sync_terminal_client_presence(terminal_snapshot=term_snap)
             if not self.viewer_active:
                 self._hidden_poll_skip += 1
                 if self._hidden_poll_skip < 5:
@@ -826,7 +833,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     # whenever a terminal client is attached on another pane, while still
                     # throttling heavy Textual DOM/SQLite redraws.
                     if self.terminal_client_attached:
-                        await self._sync_lightweight_sidebar_while_hidden()
+                        await self._sync_lightweight_sidebar_while_hidden(
+                            terminal_snapshot=term_snap
+                        )
                     return
                 self._hidden_poll_skip = 0
         else:
@@ -987,8 +996,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.redraw()
             else:
                 self._pending_hidden_redraw = True
-            if snap.pool_changed and self.viewer_active and self.active_graph_mode != "charts":
-                self.charts_view.prewarm_selected_chart()
         elif self.viewer_active:
             if clock_changed:
                 self.update_cost_badge()
@@ -999,10 +1006,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             ):
                 self.details.show_selection()
 
-        await self.sync_terminal_client_presence()
+        # Fetch ONE shared `herdr.sock` `session.snapshot` per tick and fan it out to all 3 consumers.
+        term_snap = await self.controller.fetch_terminal_snapshot()
+        await self.sync_terminal_client_presence(terminal_snapshot=term_snap)
         await self._sync_offline_root_member_panes()
-        await self.sync_inner_session_sidebar_panes()
-        await self.sync_sidebar_resume_metadata()
+        await self.sync_inner_session_sidebar_panes(terminal_snapshot=term_snap)
+        await self.sync_sidebar_resume_metadata(terminal_snapshot=term_snap)
         if self.details_visible and self.viewer_active:
             await self.details.refresh_file()
 
@@ -1011,20 +1020,53 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     ) -> bool:
         tab = self.details.tab
         if tab == "cost-tab":
-            return clock_changed or ticked
+            if not (clock_changed or ticked):
+                return False
+            eff = self.read_model.effective_budget
+            eff_elapsed = (
+                float(eff.effective_elapsed_seconds)
+                if (eff is not None and eff.is_coupled)
+                else float(self.usage_summary.active_seconds or 0.0)
+            )
+            rt_bucket = round(eff_elapsed) // 60 if eff_elapsed >= 3600.0 else round(eff_elapsed)
+            cost_sig = (
+                rt_bucket,
+                self.active_nodes_timing_signature(include_minutes=True, now_epoch=now),
+            )
+            if cost_sig == self._last_tick_cost_sig:
+                return False
+            self._last_tick_cost_sig = cost_sig
+            return True
         if not ticked:
             return False
         if tab == "overview-tab":
-            return clock_changed
+            ov_sig = self.active_nodes_timing_signature(include_minutes=True, now_epoch=now)
+            if ov_sig == self._last_tick_overview_sig:
+                return False
+            self._last_tick_overview_sig = ov_sig
+            return True
         if tab not in ("proposal-tab", "experiment"):
             return False
         if isinstance(self.selected, ProvisionalNode):
-            return True
-        si = self.selected_exploration_item
-        return (
-            si is not None
-            and self.resolve_item_phase_timings(si, now_epoch=now).active_phase is not None
-        )
+            el_s, has_e = self.resolve_provisional_timing(self.selected, now_epoch=now)
+            nsig: object = (
+                "prov",
+                self.selected.workgroup,
+                self.selected.agent,
+                provisional_timing_signature(el_s, has_elapsed=has_e),
+            )
+        else:
+            si = self.selected_exploration_item
+            if si is None:
+                return False
+            timings = self.resolve_item_phase_timings(si, now_epoch=now)
+            if timings.active_phase is None:
+                return False
+            nsig = ("item", si.exploration_id, timings.display_signature())
+        if nsig == self._last_tick_node_sig:
+            return False
+        self._last_tick_node_sig = nsig
+        return True
 
     def redraw(self, selection: GraphNode | None = None, *, node_clicked: bool = False) -> None:
         self.initial_redraw_done = True
@@ -1073,7 +1115,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             and self.graph.node_regions
         ):
             self.call_after_refresh(self.graph.center_initial_viewport)
-        self.details.show_selection()
+        if self.details_visible:
+            self.details.show_selection()
 
     def _resolve_dag_selection(self, sel: GraphNode | None) -> GraphNode | None:
         vis, prov = self.items, self.provisional_nodes
@@ -1354,7 +1397,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 f"kb:session:cat:{cat}",
                 f"kb:mounted:cat:{cat}",
             ):
-                self.details.section_states[k] = True
+                self.details.set_section_expanded(k, True)
         self.details.sync_tabs_for_selection(node_clicked=True)
         self.apply_split()
         self.details.show_selection()
@@ -1557,6 +1600,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if hasattr(self, "details"):
                 self.details.file_cache.clear()
                 self.details.mailbox_channel_cache.clear()
+                self.details.mark_dirty()
                 await self.details.refresh_file()
                 self.details.show_selection()
             if hasattr(self, "charts_view"):
@@ -1567,11 +1611,22 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.redraw()
 
     async def sync_terminal_client_presence(
-        self, *, apply_theme: bool = True, force: bool = False
+        self,
+        *,
+        apply_theme: bool = True,
+        force: bool = False,
+        terminal_snapshot: Mapping[str, object] | object | None = _UNSET,
     ) -> None:
-        state = await self.controller.poll_viewer_state(
-            viewer_active=self.viewer_active, force=force
-        )
+        if terminal_snapshot is _UNSET:
+            state = await self.controller.poll_viewer_state(
+                viewer_active=self.viewer_active, force=force
+            )
+        else:
+            state = await self.controller.poll_viewer_state(
+                viewer_active=self.viewer_active,
+                force=force,
+                terminal_snapshot=terminal_snapshot,
+            )
         if state is None:
             return
         active, attached, signals = state
@@ -1583,14 +1638,20 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 return
             self.viewer_active = active
 
-    async def _sync_lightweight_sidebar_while_hidden(self) -> None:
+    async def _sync_lightweight_sidebar_while_hidden(
+        self, *, terminal_snapshot: Mapping[str, object] | object | None = _UNSET
+    ) -> None:
         """Refresh root workflow, inner sessions, and alert state and push `sidebar.model.set` without Textual DOM work."""
         if self.refresh_lock.locked():
             return
         async with self.refresh_lock:
-            await self._sync_lightweight_sidebar_while_hidden_locked()
+            await self._sync_lightweight_sidebar_while_hidden_locked(
+                terminal_snapshot=terminal_snapshot
+            )
 
-    async def _sync_lightweight_sidebar_while_hidden_locked(self) -> None:
+    async def _sync_lightweight_sidebar_while_hidden_locked(
+        self, *, terminal_snapshot: Mapping[str, object] | object | None = _UNSET
+    ) -> None:
         from forersi.config import WorkflowConfig
         from forersi.ui.tui.work_progress.session.pause_recovery import (
             diagnose_session_pause,
@@ -1833,6 +1894,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.session_directory,
             inners,
         )
+        sb_kwargs: dict[str, Any] = {}
+        if terminal_snapshot is not _UNSET:
+            sb_kwargs["terminal_snapshot"] = terminal_snapshot
         self.published_sidebar_digest = await sync_terminal_sidebar_model(
             root_dir,
             can_resume=can_resume,
@@ -1845,6 +1909,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             inner_sessions=inners,
             view_state=root_vs,
             prior_digest=self.published_sidebar_digest,
+            **sb_kwargs,
         )
 
     @property
@@ -2237,7 +2302,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return
         await self.resume_target_session(self.session_directory)
 
-    async def sync_sidebar_resume_metadata(self) -> None:
+    async def sync_sidebar_resume_metadata(
+        self, *, terminal_snapshot: Mapping[str, object] | object | None = _UNSET
+    ) -> None:
+        kwargs: dict[str, Any] = {}
+        if terminal_snapshot is not _UNSET:
+            kwargs["terminal_snapshot"] = terminal_snapshot
         self.published_sidebar_digest = await self.controller.sync_sidebar_metadata(
             viewed_session_directory=self.session_directory,
             root_inner_sessions=self.root_inner_sessions,
@@ -2254,14 +2324,25 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             language=self.language,
             view_state=self.view_state if self.is_root_view else None,
             prior_digest=self.published_sidebar_digest,
+            **kwargs,
         )
 
-    async def sync_inner_session_sidebar_panes(self) -> None:
-        await self.controller.sync_inner_panes(
-            inner_sessions=self.root_inner_sessions,
-            language=self.language,
-            on_focus_change=self.sync_inner_session_sidebar_panes,
-        )
+    async def sync_inner_session_sidebar_panes(
+        self, *, terminal_snapshot: Mapping[str, object] | object | None = _UNSET
+    ) -> None:
+        if terminal_snapshot is _UNSET:
+            await self.controller.sync_inner_panes(
+                inner_sessions=self.root_inner_sessions,
+                language=self.language,
+                on_focus_change=self.sync_inner_session_sidebar_panes,
+            )
+        else:
+            await self.controller.sync_inner_panes(
+                inner_sessions=self.root_inner_sessions,
+                language=self.language,
+                on_focus_change=self.sync_inner_session_sidebar_panes,
+                terminal_snapshot=terminal_snapshot,
+            )
 
     async def action_resume_session(self, *, wake_running_host: bool = False) -> None:
         can_wake_live = (

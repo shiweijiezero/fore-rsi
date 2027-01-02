@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import math
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -63,6 +65,8 @@ if TYPE_CHECKING:
 __all__ = ["AgentTeamGraph"]
 
 _PAD_X, _PAD_Y, _CARD_H, _PENDING_H, _ROW_GAP, _NARROW_W = 2, 0, 4, 3, 1, 86
+_SUBCOL_GAP = 2
+_MAX_BAKED_CACHE = 512
 _POOL_TITLES = {
     "explorers": "Exploration pool",
     "experimenters": "Experiment pool",
@@ -114,6 +118,29 @@ class _TeamColumnSpec:
     members: tuple[AgentMemberSnapshot, ...] = ()
     aux_groups: tuple[tuple[str, list[AgentMemberSnapshot]], ...] = ()
     context_cards: tuple[TeamContextCard, ...] = ()
+    card_width: int = 0
+    sub_cols: int = 1
+
+    @property
+    def effective_card_width(self) -> int:
+        return self.card_width if self.card_width > 0 else self.width
+
+
+def _pool_subcolumn_count(member_count: int, *, narrow: bool) -> int:
+    """Wrap large stage pools (9..50+ seats) into compact readable multi-column grids."""
+    if narrow or member_count <= 8:
+        return 1
+    if member_count <= 16:
+        return 2
+    if member_count <= 30:
+        return 3
+    if member_count <= 48:
+        return 4
+    return min(5, math.ceil(member_count / 12))
+
+
+def _text_cache_key(text: Text) -> tuple[str, tuple[tuple[int, int, str], ...]]:
+    return (text.plain, tuple((s.start, s.end, str(s.style)) for s in text.spans))
 
 
 @dataclass(slots=True)
@@ -146,6 +173,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         self._acct_peers: tuple[str, ...] = ()
         self._last_live = self._last_done = False
         self._last_bucket = -1
+        self._baked_cache: OrderedDict[tuple[object, ...], BakedCometBox] = OrderedDict()
 
     @staticmethod
     def _bucket(w: int) -> int:
@@ -254,18 +282,33 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             )
         for idx, (wg, ms) in enumerate(stages):
             is_res = wg == "experimenters" or any(m.leased_units or m.monitoring_gpu for m in ms)
-            w = (
+            base_w = (
                 auth_w
                 if (idx == 0 and wg not in ("experimenters", "checkers"))
                 else (exp_w if is_res else stg_w)
             )
-            cols.append(_TeamColumnSpec("stage", wg, w, tuple(ms)))
+            sub_cols = _pool_subcolumn_count(len(ms), narrow=narrow)
+            if sub_cols > 1:
+                sub_card_w = min(base_w, 32 if compact else 34)
+                total_w = sub_cols * sub_card_w + (sub_cols - 1) * _SUBCOL_GAP
+                cols.append(
+                    _TeamColumnSpec(
+                        "stage",
+                        wg,
+                        total_w,
+                        tuple(ms),
+                        card_width=sub_card_w,
+                        sub_cols=sub_cols,
+                    )
+                )
+            else:
+                cols.append(_TeamColumnSpec("stage", wg, base_w, tuple(ms), card_width=base_w))
         if down_ctx:
             cols.append(
                 _TeamColumnSpec("context", down_ctx[0].group_title, ctx_w, context_cards=down_ctx)
             )
 
-        if four_med and len(cols) >= 4:
+        if four_med and len(cols) >= 4 and all(c.sub_cols == 1 for c in cols):
             gaps = 2 * _PAD_X + sum(
                 ctrl_gap if cols[i - 1].kind == "control" else bus_w for i in range(1, len(cols))
             )
@@ -286,7 +329,15 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     if not shrunk:
                         break
                 cols = [
-                    _TeamColumnSpec(c.kind, c.key, w, c.members, c.aux_groups, c.context_cards)
+                    _TeamColumnSpec(
+                        c.kind,
+                        c.key,
+                        w,
+                        c.members,
+                        c.aux_groups,
+                        c.context_cards,
+                        card_width=w,
+                    )
                     for c, w in zip(cols, ws, strict=True)
                 ]
 
@@ -456,36 +507,53 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     y += card.height + _ROW_GAP
             return y, mids, acts, aux_mids, mag, mit
 
-        for m in sp.members:
+        card_w = sp.effective_card_width
+        sub_cols = max(1, sp.sub_cols)
+        grid_top = y
+        max_y = y
+        for idx, m in enumerate(sp.members):
             is_exp = bool(m.leased_units or m.monitoring_gpu or m.workgroup == "experimenters")
+            if sub_cols > 1:
+                row_idx, sub_c = divmod(idx, sub_cols)
+                cx = x + sub_c * (card_w + _SUBCOL_GAP)
+                cy = grid_top + row_idx * (_CARD_H + _ROW_GAP)
+            else:
+                cx, cy = x, y
             card, tracked = self._build_stage_member(
                 m,
-                x,
-                y,
-                sp.width,
+                cx,
+                cy,
+                card_w,
                 live=live,
                 completed=completed,
                 is_exp=is_exp,
                 reviews=reports.get(m.agent, 0),
             )
             self._place_card(card)
-            my = node_midpoint(y, card.height)
-            mids.append(my)
-            if card.working or tracked:
+            my = node_midpoint(cy, card.height)
+            if my not in mids:
+                mids.append(my)
+            if (card.working or tracked) and my not in acts:
                 acts.append(my)
             if not tracked:
                 mag[m.agent] = my
                 for pr in m.prior_agents:
                     mag.setdefault(pr, my)
             for tid in tracked:
-                mit.setdefault(tid, []).append(my)
-            y += card.height + _ROW_GAP
+                bucket = mit.setdefault(tid, [])
+                if my not in bucket:
+                    bucket.append(my)
+            if sub_cols == 1:
+                y += card.height + _ROW_GAP
+            max_y = max(max_y, cy + card.height + _ROW_GAP)
+        y = max_y
 
         if live and mids:
             for q in queues.get(sp.key, ()):
                 if (bare := str(q).lstrip("#").strip()) and bare.isdecimal() and bare not in mit:
                     mit[bare] = [mids[0]]
         if sp.key == "explorers" and live and self.snapshot.pending_explorer_slots > 0:
+            pend_w = card_w
             title = self.app.tr("Pending explorers (×{count})").format(
                 count=self.snapshot.pending_explorer_slots
             )
@@ -495,19 +563,19 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     style="dim",
                     no_wrap=True,
                 ),
-                sp.width,
+                pend_w,
             )
             for i, ln in enumerate(
                 wrap_framed_box(
                     [sub],
-                    width=sp.width,
+                    width=pend_w,
                     title=Text(title, style="dim", no_wrap=True),
                     border_style="dim",
                     glyphs="╭╮╰╯┄┆",
                     pad_body=False,
                 )
             ):
-                self.box_lines[x, y + i] = (sp.width, ln)
+                self.box_lines[x, y + i] = (pend_w, ln)
             y += _PENDING_H + _ROW_GAP
         return y, mids, acts, aux_mids, mag, mit
 
@@ -574,19 +642,19 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                         col_bot[mi],
                         col_x[oi] + cols[oi].width,
                     )
-                    u0, used_py, pi = max(1, (mx - b0) - 3), set(), 0
+                    u0, used_py, next_bypass_y, pi = max(1, (mx - b0) - 3), set(), mb + 1, 0
                     for eid, dys in col_it[di].items():
                         if eid in col_it[mi]:
                             continue
                         for sy in _src_ys(oi, eid):
                             for dy in dys:
-                                py = (
-                                    sy
-                                    if (sy > mb and sy not in used_py)
-                                    else next(
-                                        y for y in range(mb + 1, mb + 200) if y not in used_py
-                                    )
-                                )
+                                if sy > mb and sy not in used_py:
+                                    py = sy
+                                else:
+                                    while next_bypass_y in used_py:
+                                        next_bypass_y += 1
+                                    py = next_bypass_y
+                                    next_bypass_y += 1
                                 used_py.add(py)
                                 self.wires.route_edge((b0, sy), (mx - 1, py), b0 + 1 + (pi % u0))
                                 for px in range(mx, mx + mw):
@@ -630,7 +698,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             max((y + 1 for _, y in self.wires.bits), default=0),
         )
         self.canvas_width, self.canvas_height = (mr + pad_x) if mr else 0, mb
-        self.canvas_rows = [self.build_canvas_row(y) for y in range(self.canvas_height)]
         self.sync_animation_timer()
         self.flush_canvas(layout_changed=(self.canvas_width, self.canvas_height) != old_sz)
 
@@ -737,6 +804,18 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         cell.truncate(width, overflow="ellipsis", pad=True)
         return cell
 
+    def _lookup_or_bake(
+        self, cache_key: tuple[object, ...], factory: Callable[[], BakedCometBox]
+    ) -> BakedCometBox:
+        if (cached := self._baked_cache.get(cache_key)) is not None:
+            self._baked_cache.move_to_end(cache_key)
+            return cached
+        baked = factory()
+        self._baked_cache[cache_key] = baked
+        while len(self._baked_cache) > _MAX_BAKED_CACHE:
+            self._baked_cache.popitem(last=False)
+        return baked
+
     def _build_context_card(
         self, ctx: TeamContextCard, x: int, y: int, width: int
     ) -> TeamPlacedCard:
@@ -749,32 +828,50 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 else (ctx.color if ctx.color != "default" else "")
             )
         )
-        top = padded_card_line(
-            Text(ctx.title, style="dim" if ctx.muted else "bold", no_wrap=True), width
-        )
         hr = f"{ctx.header_right} ↗".strip() if ctx.click_action else ctx.header_right
-        baked = bake_comet_box(
-            width=width,
-            height=_CARD_H,
-            color=ctx.color,
-            selected=False,
-            muted=ctx.muted,
-            working=ctx.working,
-            interior_builder=lambda sp: [
-                top,
-                padded_card_line(
-                    Text(
-                        f"{sp if (sp and ctx.working) else ctx.status_glyph} {ctx.status_text}",
-                        style=st,
-                        no_wrap=True,
-                    ),
-                    width,
-                ),
-            ],
-            header_left=ctx.header_left,
-            header_right=hr,
-            header_right_style="dim",
+        ckey = (
+            "ctx",
+            width,
+            _CARD_H,
+            ctx.color,
+            ctx.muted,
+            ctx.working,
+            ctx.title,
+            ctx.status_glyph,
+            ctx.status_text,
+            st,
+            ctx.header_left,
+            hr,
         )
+
+        def _make() -> BakedCometBox:
+            top = padded_card_line(
+                Text(ctx.title, style="dim" if ctx.muted else "bold", no_wrap=True), width
+            )
+            return bake_comet_box(
+                width=width,
+                height=_CARD_H,
+                color=ctx.color,
+                selected=False,
+                muted=ctx.muted,
+                working=ctx.working,
+                interior_builder=lambda sp: [
+                    top,
+                    padded_card_line(
+                        Text(
+                            f"{sp if (sp and ctx.working) else ctx.status_glyph} {ctx.status_text}",
+                            style=st,
+                            no_wrap=True,
+                        ),
+                        width,
+                    ),
+                ],
+                header_left=ctx.header_left,
+                header_right=hr,
+                header_right_style="dim",
+            )
+
+        baked = self._lookup_or_bake(ckey, _make)
         return TeamPlacedCard(x, y, width, _CARD_H, ctx.working, baked, context_card=ctx)
 
     def _bake_member(
@@ -803,31 +900,51 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             "completed": "✓",
         }.get(eff, "○")
         hr = f"{mtag} ↗" if mtag else "↗"
-
-        def _inner(sp: str | None) -> list[Text]:
-            ls = Text(
-                f"{sp if (sp and working) else bg} {status_txt}", style=status_st, no_wrap=True
-            )
-            r2 = (
-                format_left_right_card_line(
-                    left=ls, right=Text(status_right, style="dim", no_wrap=True), width=width
-                )
-                if (status_right and ls.cell_len + cell_len(status_right) + 3 <= max(8, width - 4))
-                else padded_card_line(ls, width)
-            )
-            return [top_line, r2]
-
-        baked = bake_comet_box(
-            width=width,
-            height=_CARD_H,
-            color=color,
-            selected=False,
-            muted=muted,
-            working=working,
-            interior_builder=_inner,
-            header_right=hr,
-            header_right_style="dim",
+        ckey = (
+            "member",
+            width,
+            _CARD_H,
+            color,
+            muted,
+            working,
+            bg,
+            hr,
+            _text_cache_key(top_line),
+            status_txt,
+            status_st,
+            status_right,
         )
+
+        def _make() -> BakedCometBox:
+            def _inner(sp: str | None) -> list[Text]:
+                ls = Text(
+                    f"{sp if (sp and working) else bg} {status_txt}", style=status_st, no_wrap=True
+                )
+                r2 = (
+                    format_left_right_card_line(
+                        left=ls, right=Text(status_right, style="dim", no_wrap=True), width=width
+                    )
+                    if (
+                        status_right
+                        and ls.cell_len + cell_len(status_right) + 3 <= max(8, width - 4)
+                    )
+                    else padded_card_line(ls, width)
+                )
+                return [top_line, r2]
+
+            return bake_comet_box(
+                width=width,
+                height=_CARD_H,
+                color=color,
+                selected=False,
+                muted=muted,
+                working=working,
+                interior_builder=_inner,
+                header_right=hr,
+                header_right_style="dim",
+            )
+
+        baked = self._lookup_or_bake(ckey, _make)
         return TeamPlacedCard(x, y, width, _CARD_H, working, baked, member=m)
 
     @staticmethod

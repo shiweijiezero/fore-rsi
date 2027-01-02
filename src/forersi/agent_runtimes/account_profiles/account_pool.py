@@ -973,6 +973,7 @@ def _desired_seat_profile(
     allow_switch: bool = False,
     entries_override: Mapping[str, Mapping[str, object]] | None = None,
     concurrency_cap: int | None = None,
+    saved_profiles: Sequence[SavedAccountProfile] | None = None,
 ) -> tuple[SavedAccountProfile | None, ProfileRunwayAssessment | None, bool]:
     """Select the target profile for a seat, preserving healthy warm leases unless explicitly pinned or `allow_switch=True`."""
     clean_group, clean_agent, base_agent, base_full = normalize_member_base_seat(
@@ -995,14 +996,12 @@ def _desired_seat_profile(
     if explicit and explicit not in excluded:
         pinned = by_id.get(explicit)
         if pinned is None:
-            pinned = next(
-                (
-                    p
-                    for p in list_account_profiles(normalized, home=home, now=now)
-                    if p.profile_id == explicit
-                ),
-                None,
+            saved_source = (
+                saved_profiles
+                if saved_profiles is not None
+                else list_account_profiles(normalized, home=home, now=now)
             )
+            pinned = next((p for p in saved_source if p.profile_id == explicit), None)
         if pinned is not None:
             pinned_assessment = evaluate_profile_runway_slack(
                 normalized, pinned, model=default_model, home=home, now=now
@@ -1071,36 +1070,43 @@ def resolve_member_session_oauth_profile_id(
     default_model: str | None = None,
     home: Path | None = None,
     now: float | None = None,
+    pool: SessionOAuthPoolSnapshot | None = None,
+    saved_profiles: Sequence[SavedAccountProfile] | None = None,
 ) -> str:
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return "default"
     base_now = time.time() if now is None else now
-    pool = describe_session_oauth_pool(normalized, workflow_directory, home=home, now=base_now)
-    if not pool.enabled_profiles and not pool.assignments:
+    resolved_pool = (
+        pool
+        if pool is not None
+        else describe_session_oauth_pool(normalized, workflow_directory, home=home, now=base_now)
+    )
+    if not resolved_pool.enabled_profiles and not resolved_pool.assignments:
         return (
             SIGNED_OUT_PROFILE_ID
-            if pool.restrict_profiles
+            if resolved_pool.restrict_profiles
             else active_account_profile_id(normalized, home=home)
         )
     chosen, _, _ = _desired_seat_profile(
         normalized,
-        pool,
+        resolved_pool,
         workgroup_name=workgroup_name,
         agent_name=agent_name,
         default_model=default_model,
         session_dir=workflow_directory,
         home=home,
         now=base_now,
+        saved_profiles=saved_profiles,
     )
     if chosen is not None:
         return chosen.profile_id
     return (
-        pool.enabled_profiles[0].profile_id
-        if pool.enabled_profiles
+        resolved_pool.enabled_profiles[0].profile_id
+        if resolved_pool.enabled_profiles
         else (
             SIGNED_OUT_PROFILE_ID
-            if pool.restrict_profiles
+            if resolved_pool.restrict_profiles
             else active_account_profile_id(normalized, home=home)
         )
     )

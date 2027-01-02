@@ -9,6 +9,7 @@ import asyncio
 import json
 import sqlite3
 import time
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -80,7 +81,6 @@ from forersi.workflow_runtimes.mailbox import (
 )
 from forersi.workflow_runtimes.monitoring.activity_log import (
     ACTIVITY_LOG_FILENAME,
-    read_activity_records,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     EffectiveSessionBudgetSnapshot,
@@ -108,6 +108,8 @@ __all__ = [
 
 HOST_CACHE_TTL_SECONDS = 5.0
 _VALID_STATES = {s.value for s in WorkflowState}
+_MAX_SAVED_JSON_CACHE = 64
+_SAVED_JSON_CACHE: OrderedDict[Path, tuple[tuple[int, int], dict[str, object]]] = OrderedDict()
 
 
 def _rt(sdir: Path) -> Path:
@@ -296,7 +298,9 @@ class SessionReadModel:
         self._host_cache: tuple[float, Path, _rs.HostResourceSnapshot] | None = None
         self._res_cache: tuple[object, _rs.ResourceTelemetrySnapshot] | None = None
         self._pulse_cache: tuple[object, _rs.InnerExperimentPulse | None] | None = None
-        self._inner_act_cache: dict[Path, tuple[object, _nt.ActivityIndex]] = {}
+        self._activity_tailer = _nt.IncrementalActivityTailer()
+        self._inner_act_tailers: dict[Path, _nt.IncrementalActivityTailer] = {}
+        self._usage_json_cache: tuple[Path, tuple[int, int], int, SessionUsageSummary] | None = None
         self._root_pool_cache: (
             tuple[Path, tuple[int, int], tuple[int, int] | None, list[ExplorationItem]] | None
         ) = None
@@ -333,6 +337,9 @@ class SessionReadModel:
         self.team_snapshot = _ts.AgentTeamSnapshot()
         self._act_sig: object = None
         self._act_idx = _nt.ActivityIndex()
+        self._activity_tailer.clear()
+        self._inner_act_tailers.clear()
+        self._usage_json_cache = None
         self._timing_sig: object = None
         self._timing_ctx = _nt.SessionPhaseTimingContext()
         self._res_cache = self._pulse_cache = None
@@ -695,7 +702,9 @@ class SessionReadModel:
             )
             inner_pulse = None
 
-        usage_summary = self._poll_usage(raw_state, pool_changed, state_changed)
+        usage_summary = self._poll_usage(
+            raw_state, pool_changed, state_changed, task_stop=task_stop
+        )
         eff_budget = self._poll_effective_budget(
             session_dir,
             task_budgets=task_budgets,
@@ -937,16 +946,18 @@ class SessionReadModel:
             return self._timing_ctx
         s_el, wins = read_task_active_windows(self.session_directory) if esig else (None, ())
         if asig != self._act_sig:
-            recs = list(read_activity_records(self.session_directory))
-            for b in subs:
-                if (
-                    b.directory.is_dir()
+            activity_dirs = [
+                self.session_directory,
+                *(
+                    b.directory
+                    for b in subs
+                    if b.directory.is_dir()
                     and b.directory != self.session_directory
                     and b.name.startswith("sidecar-")
-                ):
-                    recs.extend(read_activity_records(b.directory))
-            self._act_idx = _nt.index_activity_records(
-                recs, has_ledger_file=self.activity_path.is_file()
+                ),
+            ]
+            self._act_idx = self._activity_tailer.poll_index(
+                activity_dirs, primary_has_ledger_file=self.activity_path.is_file()
             )
             self._act_sig = asig
         extra = [
@@ -1069,15 +1080,8 @@ class SessionReadModel:
         if not inner_items:
             self._pulse_cache = (sig, None)
             return None
-        asig = _sw.file_stat_signature(ap)
-        hit = self._inner_act_cache.get(tdir)
-        if hit and hit[0] == asig:
-            aidx = hit[1]
-        else:
-            aidx = _nt.index_activity_records(
-                read_activity_records(tdir), has_ledger_file=ap.is_file()
-            )
-            self._inner_act_cache[tdir] = (asig, aidx)
+        tailer = self._inner_act_tailers.setdefault(tdir, _nt.IncrementalActivityTailer())
+        aidx = tailer.poll_index((tdir,), primary_has_ledger_file=ap.is_file())
         sel, wins = read_task_active_windows(tdir)
         itctx = _nt.build_phase_timing_context(
             activity_index=aidx,
@@ -1096,25 +1100,67 @@ class SessionReadModel:
         self._pulse_cache = (sig, pulse)
         return pulse
 
+    def _read_cached_fast_usage(
+        self,
+        usage_file: Path,
+        *,
+        stat_sig: tuple[int, int] | None = None,
+        clock_running: bool = False,
+    ) -> SessionUsageSummary | None:
+        sig = stat_sig if stat_sig is not None else _sw.file_stat_signature(usage_file)
+        if sig is None:
+            self._usage_json_cache = None
+            return None
+        cached = self._usage_json_cache
+        if (
+            cached is not None
+            and cached[0] == usage_file
+            and cached[1] == sig
+            and cached[2] == self.pool_revision
+        ):
+            base = cached[3]
+            tctx = self._timing_ctx
+            if clock_running and tctx.elapsed_anchor is not None:
+                live_s = tctx.elapsed_anchor[0] + max(0.0, time.time() - tctx.elapsed_anchor[1])
+                return replace(base, active_seconds=live_s)
+            if tctx.saved_elapsed is not None and tctx.saved_elapsed != base.active_seconds:
+                return replace(base, active_seconds=tctx.saved_elapsed)
+            return base
+        fresh = read_fast_initial_session_usage(self.session_directory, items=self.items)
+        if fresh is None:
+            self._usage_json_cache = None
+            return None
+        self._usage_json_cache = (usage_file, sig, self.pool_revision, fresh)
+        return fresh
+
     def _poll_usage(
-        self, raw_st: str | None, pool_changed: bool, st_changed: bool
+        self,
+        raw_st: str | None,
+        pool_changed: bool,
+        st_changed: bool,
+        *,
+        task_stop: _tst.TaskStop | None = None,
     ) -> SessionUsageSummary:
         tick = self.usage_poll_tick
         self.usage_poll_tick += 1
-        usage = (
-            read_fast_initial_session_usage(self.session_directory, items=self.items)
+        usage_file = self.session_directory / "runtime" / "usage.json"
+        clock_running = raw_st == WorkflowState.RUNNING.value and task_stop is None
+        usage: SessionUsageSummary | None = (
+            self._read_cached_fast_usage(usage_file, clock_running=clock_running)
             if tick == 0
             else None
         )
         if usage is None and raw_st == WorkflowState.RUNNING.value:
-            usage_file = self.session_directory / "runtime" / "usage.json"
-            with suppress(OSError):
-                if (
-                    usage_file.is_file()
-                    and 0.0 <= (time.time() - usage_file.stat().st_mtime) < 30.0
-                ):
-                    usage = read_fast_initial_session_usage(
-                        self.session_directory, items=self.items
+            try:
+                st = usage_file.stat()
+            except OSError:
+                self._usage_json_cache = None
+            else:
+                if 0.0 <= (time.time() - st.st_mtime) < 30.0:
+                    usage = self._read_cached_fast_usage(
+                        usage_file,
+                        stat_sig=(st.st_mtime_ns, st.st_size),
+                        clock_running=clock_running,
                     )
                     if usage is not None:
                         self.live_usage_synced = True
@@ -1496,11 +1542,12 @@ def _enrich_oauth_pools(
                 ):
                     member["account_label"] = label_by_id[profile_id]
     else:
+        base_now = time.time()
         for harness in sorted(_ap.ISOLATED_PROFILE_HARNESSES):
             if _ap.describe_session_auth(harness, session_dir).mode == "api_key":
                 pools.pop(harness, None)
                 continue
-            pool = _ap.describe_session_oauth_pool(harness, session_dir)
+            pool = _ap.describe_session_oauth_pool(harness, session_dir, now=base_now)
             if (
                 len(pool.enabled_profiles) < 2
                 and not pool.restrict_profiles
@@ -1508,13 +1555,19 @@ def _enrich_oauth_pools(
                 and not pool.assignments
             ):
                 continue
-            saved_by_id = {p.profile_id: p for p in _ap.list_account_profiles(harness)}
+            saved_profiles = _ap.list_account_profiles(harness, now=base_now)
+            saved_by_id = {p.profile_id: p for p in saved_profiles}
             enabled_by_id = {p.profile_id: p for p in pool.enabled_profiles}
             enabled_by_fp = {
                 p.fingerprint: p.profile_id for p in pool.enabled_profiles if p.fingerprint
             }
             health = _ap.summarize_session_oauth_pool_health(
-                harness, session_dir, members=all_members
+                harness,
+                session_dir,
+                members=all_members,
+                now=base_now,
+                pool=pool,
+                saved_profiles=saved_profiles,
             )
             prior_bindings = pools.get(harness, {}).get("seat_bindings")
             seat_bindings = (
@@ -1591,7 +1644,7 @@ def _enrich_oauth_pools(
                         or (
                             profile_id in enabled_by_id
                             and is_profile_quota_healthy(
-                                harness, enabled_by_id[profile_id], model=model_name
+                                harness, enabled_by_id[profile_id], model=model_name, now=base_now
                             )
                         )
                     )
@@ -1600,7 +1653,14 @@ def _enrich_oauth_pools(
                     None
                     if keep_current
                     else _ap.resolve_member_session_oauth_profile_id(
-                        harness, session_dir, workgroup, agent, default_model=model_name
+                        harness,
+                        session_dir,
+                        workgroup,
+                        agent,
+                        default_model=model_name,
+                        now=base_now,
+                        pool=pool,
+                        saved_profiles=saved_profiles,
                     )
                 )
                 effective_pid = (
@@ -1685,32 +1745,56 @@ def _ref_creator_model(sdir: Path, reused_from: str) -> str:
     return ""
 
 
+def _read_cached_json_object(path: Path) -> dict[str, object] | None:
+    sig = _sw.file_stat_signature(path)
+    if sig is None:
+        _SAVED_JSON_CACHE.pop(path, None)
+        return None
+    cached = _SAVED_JSON_CACHE.get(path)
+    if cached is not None and cached[0] == sig:
+        _SAVED_JSON_CACHE.move_to_end(path)
+        return cached[1]
+    with suppress(OSError, ValueError):
+        raw = json.loads(path.read_text("utf-8"))
+        if isinstance(raw, dict):
+            _SAVED_JSON_CACHE[path] = (sig, raw)
+            _SAVED_JSON_CACHE.move_to_end(path)
+            while len(_SAVED_JSON_CACHE) > _MAX_SAVED_JSON_CACHE:
+                _SAVED_JSON_CACHE.popitem(last=False)
+            return raw
+    return None
+
+
 def _saved_agent_model(sdir: Path, wg: str | None, ag: str) -> str:
     wh, bare = split_member_reference(ag)
     cands, ewg = {bare, ag.strip()} - {""}, wg or wh or None
     for fname in ("agent_states.json", "usage.json"):
-        with suppress(OSError, ValueError):
-            data = json.loads((sdir / "runtime" / fname).read_text("utf-8"))
-            for e in data.get("members", ()):
-                if (
-                    not isinstance(e, dict)
-                    or e.get("agent") not in cands
-                    or (ewg and e.get("workgroup") != ewg)
-                ):
-                    continue
-                if raw := str(e.get("model") or "").strip():
-                    return clean_model_label(raw)
-                if isinstance(bm := e.get("by_model"), dict) and bm:
-                    best = max(
-                        bm.items(),
-                        key=lambda kv: (
-                            int(kv[1].get("total_tokens", 0)) if isinstance(kv[1], dict) else 0
-                        ),
-                    )[0]
-                    if best:
-                        return clean_model_label(str(best))
-                if isinstance(ms := e.get("models"), list) and ms and ms[0]:
-                    return clean_model_label(str(ms[0]))
+        data = _read_cached_json_object(sdir / "runtime" / fname)
+        if data is None:
+            continue
+        raw_members = data.get("members")
+        if not isinstance(raw_members, list):
+            continue
+        for e in raw_members:
+            if (
+                not isinstance(e, dict)
+                or e.get("agent") not in cands
+                or (ewg and e.get("workgroup") != ewg)
+            ):
+                continue
+            if raw := str(e.get("model") or "").strip():
+                return clean_model_label(raw)
+            if isinstance(bm := e.get("by_model"), dict) and bm:
+                best = max(
+                    bm.items(),
+                    key=lambda kv: (
+                        int(kv[1].get("total_tokens", 0)) if isinstance(kv[1], dict) else 0
+                    ),
+                )[0]
+                if best:
+                    return clean_model_label(str(best))
+            if isinstance(ms := e.get("models"), list) and ms and ms[0]:
+                return clean_model_label(str(ms[0]))
     return ""
 
 

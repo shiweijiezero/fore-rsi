@@ -81,7 +81,9 @@ type _Pairs = set[tuple[str, str]] | None
 
 
 class HasCanvasRows(Protocol):
-    canvas_rows: list[Text]
+    canvas_height: int
+
+    def get_canvas_row(self, y: int) -> Text: ...
 
 
 class AnimatedCanvasCard(Protocol):
@@ -97,8 +99,10 @@ class CanvasSurfaceProxy:
         self.owner = owner
 
     def render(self) -> Text:
-        rows = self.owner.canvas_rows
-        return Text("\n", no_wrap=True).join(rows) if rows else Text(no_wrap=True)
+        height = self.owner.canvas_height
+        if height <= 0:
+            return Text(no_wrap=True)
+        return Text("\n", no_wrap=True).join(self.owner.get_canvas_row(y) for y in range(height))
 
 
 @dataclass(slots=True)
@@ -395,7 +399,7 @@ class VirtualizedCardCanvas[CardT: AnimatedCanvasCard](CanvasPanScrollView):
         self.canvas_width = self.canvas_height = self.anim_tick = 0
         self.cards: list[CardT] = []
         self.active_nodes: list[CardT] = []
-        self.canvas_rows: list[Text] = []
+        self.canvas_rows: list[Text | None] = []
         self.row_strips: list[Strip | None] = []
         self.anim_timer: Timer | None = None
 
@@ -412,6 +416,16 @@ class VirtualizedCardCanvas[CardT: AnimatedCanvasCard](CanvasPanScrollView):
     @abstractmethod
     def build_canvas_row(self, y: int) -> Text: ...
 
+    def get_canvas_row(self, y: int) -> Text:
+        """Lazily rasterize and cache document row `y` on first viewport or proxy access."""
+        if len(self.canvas_rows) < self.canvas_height:
+            self.canvas_rows.extend([None] * (self.canvas_height - len(self.canvas_rows)))
+        row = self.canvas_rows[y]
+        if row is None:
+            row = self.build_canvas_row(y)
+            self.canvas_rows[y] = row
+        return row
+
     def click_doc_point(self, e: events.Click) -> _Cell:
         return e.x + int(self.scroll_offset.x), e.y + int(
             self.scroll_offset.y
@@ -419,7 +433,7 @@ class VirtualizedCardCanvas[CardT: AnimatedCanvasCard](CanvasPanScrollView):
 
     def invalidate_canvas_rows(self, y0: int, y1: int) -> None:
         for ry in range(max(0, y0), min(len(self.canvas_rows), y1)):
-            self.canvas_rows[ry] = self.build_canvas_row(ry)
+            self.canvas_rows[ry] = None
             if ry < len(self.row_strips):
                 self.row_strips[ry] = None
 
@@ -489,14 +503,17 @@ class VirtualizedCardCanvas[CardT: AnimatedCanvasCard](CanvasPanScrollView):
 
     def render_line(self, y: int) -> Strip:
         vw = self.scrollable_content_region.width
-        if vw <= 0 or not self.canvas_rows:
+        if vw <= 0 or self.canvas_height <= 0:
             return Strip.blank(max(0, vw), self.rich_style)
         sx, sy = self.scroll_offset
         dy = sy + y - self.vertical_pad_offset()
         if dy < 0 or dy >= self.canvas_height:
             return Strip.blank(vw, self.rich_style)
+        if dy >= len(self.row_strips):
+            self.row_strips.extend([None] * (self.canvas_height - len(self.row_strips)))
         if (strip := self.row_strips[dy]) is None:
-            strip = Strip(list(self.canvas_rows[dy].render(self.app.console)), self.canvas_width)
+            row = self.get_canvas_row(dy)
+            strip = Strip(list(row.render(self.app.console)), self.canvas_width)
             self.row_strips[dy] = strip
         cropped = strip.crop(sx, sx + vw)
         if cropped.cell_length < vw:
@@ -504,7 +521,8 @@ class VirtualizedCardCanvas[CardT: AnimatedCanvasCard](CanvasPanScrollView):
         return cropped.apply_style(self.rich_style)
 
     def flush_canvas(self, *, layout_changed: bool) -> None:
-        self.row_strips = [None] * len(self.canvas_rows)
+        self.canvas_rows = [None] * self.canvas_height
+        self.row_strips = [None] * self.canvas_height
         sz = Size(self.canvas_width, self.canvas_height)
         if layout_changed or self.virtual_size != sz:
             self.virtual_size = sz

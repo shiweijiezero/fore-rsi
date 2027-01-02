@@ -71,6 +71,7 @@ from forersi.ui.tui.work_progress.panels.overview_tab import (
     OVERVIEW_NOTE_CELLS,
     render_overview_view,
 )
+from forersi.ui.tui.work_progress.session.node_timing import provisional_timing_signature
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.knowledge.shared_docs import MESSAGE_HEADER_RE
@@ -257,6 +258,13 @@ class ProgressDetails(Vertical):
             Path, tuple[float, LiveWorkspaceProgress | None]
         ] = OrderedDict()
         self.last_resize_width, self.read_error = -1, ""
+        self._render_epoch = 0
+        self._last_rendered_sig: dict[DetailTabId, object] = {}
+
+    def mark_dirty(self) -> None:
+        """Invalidate cached tab render signatures so the next `show_selection` repaints."""
+        self._render_epoch += 1
+        self._last_rendered_sig.clear()
 
     @property
     def tab(self) -> DetailTabId:
@@ -287,18 +295,26 @@ class ProgressDetails(Vertical):
         for k in [k for k in self.section_states if k.startswith("node:")]:
             self.section_states.pop(k, None)
         self.read_error = ""
+        self._render_epoch += 1
 
     def is_section_expanded(self, section_key: str, *, default: bool = True) -> bool:
         return self.section_states.get(section_key, default)
 
+    def set_section_expanded(self, section_key: str, expanded: bool) -> None:
+        if self.section_states.get(section_key) is not expanded:
+            self.section_states[section_key] = expanded
+            self._render_epoch += 1
+
     def toggle_section(self, section_key: str, *, default: bool = True) -> None:
         self.section_states[section_key] = not self.section_states.get(section_key, default)
+        self._render_epoch += 1
 
     def discard_entry_companion_keys(self, entry_key: str) -> None:
         pfx = f"{entry_key}::asset::"
         self.expanded_knowledge_asset_keys = {
             k for k in self.expanded_knowledge_asset_keys if not k.startswith(pfx)
         }
+        self._render_epoch += 1
 
     def scroll_active_home(self) -> None:
         pane_id = TAB_PANES.get(self.tab, ("overview-pane", "overview-body"))[0]
@@ -395,9 +411,115 @@ class ProgressDetails(Vertical):
     def available_content_width(self) -> int:
         return max(32, (self.size.width or self.app.size.width or TABLE_MAX_WIDTH) - 5)
 
-    def show_selection(self) -> None:
-        """Synchronize `TabbedContent` visibility and render the active tab body."""
+    def _selected_identity(self) -> object:
+        sel = self.app.selected
+        if isinstance(sel, ExplorationItem):
+            return (
+                "item",
+                sel.exploration_id,
+                sel.status,
+                sel.branch_stop_reason,
+                sel.cleanup_pending,
+            )
+        if isinstance(sel, ProvisionalNode):
+            return ("prov", sel.workgroup, sel.agent, sel.step, sel.state)
+        if isinstance(sel, CheckerVerdictNode):
+            return ("chk", sel.node_key, sel.verdict, sel.report_path)
+        if isinstance(sel, KnowledgeCardNode):
+            return ("kb", sel.node_key)
+        if isinstance(sel, WatchdogAuditNode):
+            return ("wd", sel.review_number, sel.report_path)
+        if isinstance(sel, Path):
+            return ("path", sel)
+        return None
+
+    def _active_tab_render_signature(self) -> tuple[object, ...]:
+        app = self.app
+        tab = self.tab
+        base: tuple[object, ...] = (
+            tab,
+            self.available_content_width(),
+            app.language,
+            app.current_theme.dark,
+            app.show_live_progress,
+            app.last_data_signature,
+            self._render_epoch,
+        )
+        if tab == "overview-tab":
+            cv = getattr(app, "charts_view", None)
+            return (
+                *base,
+                cv.chart_kind if cv is not None else "milestones",
+                cv.y_mode if cv is not None else "raw",
+                app.active_nodes_timing_signature(include_minutes=True),
+                app.pause_alerts.active_bar_target,
+                app.pause_diagnostic,
+                app.root_inner_sessions if app.is_root_view else (),
+            )
+        if tab == "cost-tab":
+            eff = getattr(getattr(app, "read_model", None), "effective_budget", None)
+            eff_elapsed = (
+                float(eff.effective_elapsed_seconds)
+                if (eff is not None and getattr(eff, "is_coupled", False))
+                else float(app.usage_summary.active_seconds or 0.0)
+            )
+            rt_bucket = round(eff_elapsed) // 60 if eff_elapsed >= 3600.0 else round(eff_elapsed)
+            return (
+                *base,
+                rt_bucket,
+                app.active_nodes_timing_signature(include_minutes=True),
+                app.pause_diagnostic,
+            )
+        if tab == "shared-tab":
+            return (
+                *base,
+                frozenset(self.expanded_shared_keys),
+                frozenset(self.toggled_shared_keys),
+            )
+        if tab == "knowledge-tab":
+            return (
+                *base,
+                self._selected_identity(),
+                frozenset(self.expanded_knowledge_keys),
+                frozenset(self.expanded_knowledge_asset_keys),
+            )
+        if tab == "watchdog-tab":
+            rep = app.selected_watchdog_report
+            cached = self.file_cache.get(rep) if rep is not None else None
+            return (
+                *base,
+                self._selected_identity(),
+                rep,
+                cached[:2] if cached is not None else None,
+                self.read_error,
+            )
+        sel = app.selected
+        if isinstance(sel, ProvisionalNode):
+            el_s, has_e = app.resolve_provisional_timing(sel)
+            return (
+                *base,
+                self._selected_identity(),
+                provisional_timing_signature(el_s, has_elapsed=has_e),
+            )
+        it = app.selected_exploration_item
+        timing_sig = (
+            app.resolve_item_phase_timings(it).display_signature() if it is not None else None
+        )
+        rec = app.resolve_item_record_path(it) if it is not None else None
+        rec_sig = (
+            self.file_cache[rec[0]][:2] if (rec is not None and rec[0] in self.file_cache) else None
+        )
+        ws_prog = self.cached_workspace_progress(it) if it is not None else None
+        return (*base, self._selected_identity(), timing_sig, rec_sig, ws_prog)
+
+    def show_selection(self, *, force: bool = False) -> None:
+        """Synchronize `TabbedContent` visibility and render the active tab body when dirty."""
+        if not self.app.details_visible:
+            return
         self.sync_tabs_for_selection()
+        sig = self._active_tab_render_signature()
+        if not force and self._last_rendered_sig.get(self.tab) == sig:
+            return
         _, body_id = TAB_PANES[self.tab]
         body_widget = self.query_one(f"#{body_id}", SelectableBody)
         if self.tab == "overview-tab":
@@ -410,6 +532,7 @@ class ProgressDetails(Vertical):
             body_widget.set_renderable(self.render_knowledge_view())
         else:
             body_widget.set_renderable(self._render_node_tab_content())
+        self._last_rendered_sig[self.tab] = sig
 
     def _render_node_tab_content(self) -> RenderableType:
         app, sel = self.app, self.app.selected
@@ -1050,8 +1173,10 @@ class ProgressDetails(Vertical):
                         updated = (await self._cache_mailbox_channel(e)) or updated
                     else:
                         updated = (await self.cache_markdown_file(e.path, e.root))[0] or updated
-            if updated and self.tab == "shared-tab":
-                self.show_selection()
+            if updated:
+                self.mark_dirty()
+                if self.tab == "shared-tab":
+                    self.show_selection()
         elif self.tab == "knowledge-tab":
             updated = False
             for e in self.app.knowledge_entries:
@@ -1071,16 +1196,20 @@ class ProgressDetails(Vertical):
                                 a.path, a.containment_root, allow_binary=True
                             )
                         )[0] or updated
-            if updated and self.tab == "knowledge-tab":
-                self.show_selection()
+            if updated:
+                self.mark_dirty()
+                if self.tab == "knowledge-tab":
+                    self.show_selection()
         elif (rep := self.app.selected_watchdog_report) is not None and (
             self.tab == "watchdog-tab" or self.app.selected_exploration_item is None
         ):
             wdir = self.app.watchdog_reports.directory if self.app.watchdog_reports else rep.parent
             changed, err = await self.cache_markdown_file(rep, wdir)
-            if self.app.selected_watchdog_report == rep and (changed or err != self.read_error):
-                self.read_error = err
-                self.show_selection()
+            if changed or err != self.read_error:
+                self.mark_dirty()
+                if self.app.selected_watchdog_report == rep:
+                    self.read_error = err
+                    self.show_selection()
         elif (it := self.app.selected_exploration_item) is not None and self.tab == "proposal-tab":
             changed = False
             if (rec := self.app.resolve_item_record_path(it)) is not None:
@@ -1089,8 +1218,10 @@ class ProgressDetails(Vertical):
                 changed = (
                     await self.cache_workspace_progress(Path(it.code_workspace_path))
                 ) or changed
-            if changed and self.app.selected_exploration_item == it and self.tab == "proposal-tab":
-                self.show_selection()
+            if changed:
+                self.mark_dirty()
+                if self.app.selected_exploration_item == it and self.tab == "proposal-tab":
+                    self.show_selection()
 
     def cached_workspace_progress(self, item: ExplorationItem) -> LiveWorkspaceProgress | None:
         """Return cached zero-token live workspace diff summary for an active node, if any."""

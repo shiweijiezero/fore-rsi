@@ -680,13 +680,23 @@ def summarize_session_oauth_pool_health(
     live_members: Sequence[Mapping[str, object]] | None = None,
     home: Path | None = None,
     now: float | None = None,
+    pool: SessionOAuthPoolSnapshot | None = None,
+    saved_profiles: Sequence[SavedAccountProfile] | None = None,
 ) -> _SessionOAuthPoolHealth:
     """Summarize enabled, healthy, and cooling OAuth account counts by active model family."""
     normalized = normalize_budget_harness_key(harness_key)
     base_now = time.time() if now is None else now
-    saved = list_account_profiles(normalized, home=home, now=base_now)
-    pool = describe_session_oauth_pool(normalized, session_directory, home=home, now=base_now)
-    enabled = pool.enabled_profiles
+    saved = (
+        tuple(saved_profiles)
+        if saved_profiles is not None
+        else list_account_profiles(normalized, home=home, now=base_now)
+    )
+    resolved_pool = (
+        pool
+        if pool is not None
+        else describe_session_oauth_pool(normalized, session_directory, home=home, now=base_now)
+    )
+    enabled = resolved_pool.enabled_profiles
     models = (
         tuple(active_models)
         if active_models is not None
