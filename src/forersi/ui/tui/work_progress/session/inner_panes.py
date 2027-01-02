@@ -16,7 +16,7 @@ from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 
@@ -41,6 +41,50 @@ from forersi.workflow_runtimes.handoffs import roster as _roster
 __all__ = ["InnerSessionPaneRegistry"]
 
 _PANE_ERRS = (OSError, subprocess.CalledProcessError)
+_UNSET = object()
+
+
+def _outer_pane_views_from_snapshot(
+    snapshot: Mapping[str, object],
+) -> tuple[frozenset[str], dict[str, _ca.OuterPaneView]] | None:
+    """Parse `(viewed_pane_ids, panes_by_key)` from a shared `session.snapshot` payload."""
+    raw_panes = snapshot.get("panes")
+    if not isinstance(raw_panes, list):
+        return None
+    viewed_ids: set[str] = set()
+    rc = snapshot.get("attached_clients")
+    clients = (
+        int(rc)
+        if (isinstance(rc, (int, float, str)) and not isinstance(rc, bool) and rc != "")
+        else 0
+    )
+    rv = snapshot.get("viewed_pane_ids")
+    if clients > 0 and isinstance(rv, list):
+        viewed_ids = {str(x) for x in rv if x}
+    panes_by_key: dict[str, _ca.OuterPaneView] = {}
+    for entry in raw_panes:
+        if not isinstance(entry, Mapping):
+            continue
+        mk = str(entry.get("managed_key") or entry.get("key") or "").strip()
+        tid = str(entry.get("terminal_id") or "").strip()
+        if mk and tid:
+            raw_state = entry.get("dormant_buffer_state")
+            buf_state: Literal["stub", "full"] | None = (
+                raw_state if raw_state in ("stub", "full") else None
+            )
+            loaded = (
+                buf_state == "full"
+                if buf_state is not None
+                else bool(entry.get("dormant_text_loaded"))
+            )
+            panes_by_key[mk] = _ca.OuterPaneView(
+                pane_id=str(entry.get("pane_id") or "").strip(),
+                terminal_id=tid,
+                dormant=bool(entry.get("dormant")),
+                dormant_text_loaded=loaded,
+                dormant_buffer_state=buf_state,
+            )
+    return frozenset(viewed_ids), panes_by_key
 
 
 @dataclass(slots=True)
@@ -109,26 +153,40 @@ class InnerSessionPaneRegistry:
         inner_sessions: Sequence[InnerSessionSummary],
         language: UiLanguage,
         entry_archive_path: Path | None,
+        terminal_snapshot: Mapping[str, object] | object | None = _UNSET,
     ) -> None:
         async with self.sync_lock:
             ws_id = os.environ.get("HERDR_WORKSPACE_ID")
             if not inside_forersi_pane() or not ws_id:
                 self.reconciled_server_panes = True
                 return
+            if terminal_snapshot is None:
+                # Explicit `None` from a failed `session.snapshot` RPC: skip sync cleanly
+                # rather than treating the terminal server as having zero panes.
+                return
             sess = active_terminal_session_name(root_session_directory.name)
             cwd = root_session_directory.resolve()
             root_pid, active = await asyncio.to_thread(
                 _probe_root_dirs, root_session_directory, inner_sessions
             )
+            snap_map = terminal_snapshot if isinstance(terminal_snapshot, Mapping) else None
             if not self.reconciled_server_panes:
-                self.reconciled_server_panes = await self._evict_orphans(sess, active)
+                self.reconciled_server_panes = await self._evict_orphans(
+                    sess, active, terminal_snapshot=snap_map
+                )
             for stale in tuple(self.sessions):
                 if stale not in active:
                     for key, tid in self.sessions.pop(stale).pane_terminals.items():
                         with suppress(*_PANE_ERRS):
                             await _term.remove_terminal_pane(sess, key=key, terminal_id=tid)
 
-            viewed_ids, panes = await _ca.query_outer_pane_views(sess)
+            parsed_views = (
+                _outer_pane_views_from_snapshot(snap_map) if snap_map is not None else None
+            )
+            if parsed_views is not None:
+                viewed_ids, panes = parsed_views
+            else:
+                viewed_ids, panes = await _ca.query_outer_pane_views(sess)
             env = {"PYTHONPATH": str(entry_archive_path)} if entry_archive_path else None
             is_zh = language == "zh"
 
@@ -310,8 +368,20 @@ class InnerSessionPaneRegistry:
                 if all_ok:
                     mounted.session_signature = sig
 
-    async def _evict_orphans(self, sess: str, active: set[str]) -> bool:
-        raw_panes = await _term.list_terminal_panes(sess)
+    async def _evict_orphans(
+        self,
+        sess: str,
+        active: set[str],
+        *,
+        terminal_snapshot: Mapping[str, object] | None = None,
+    ) -> bool:
+        raw_panes: Sequence[Mapping[str, object]] | None = None
+        if terminal_snapshot is not None and isinstance(
+            snap_panes := terminal_snapshot.get("panes"), list
+        ):
+            raw_panes = [p for p in snap_panes if isinstance(p, Mapping)]
+        if raw_panes is None:
+            raw_panes = await _term.list_terminal_panes(sess)
         if raw_panes is None:
             return False
         for e in raw_panes:

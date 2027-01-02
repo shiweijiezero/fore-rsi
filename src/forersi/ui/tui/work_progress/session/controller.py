@@ -10,7 +10,7 @@ import os
 import sqlite3
 import subprocess
 import time
-from collections.abc import Coroutine, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -48,11 +48,14 @@ from forersi.ui.tui.work_progress.session.read_model import (
 )
 from forersi.ui.tui.work_progress.session.subworkflows import InnerSessionSummary
 from forersi.ui.tui.work_progress.session.team_snapshot import AgentTeamSnapshot
+from forersi.utils.terminal import terminal_session_snapshot
 from forersi.workflow_runtimes.exploration_pool.task_state import TaskStop
 from forersi.workflow_runtimes.monitoring.view_state import ViewStateSnapshot
 from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = ["SessionControlPlane"]
+
+_UNSET = object()
 
 
 class SessionControlPlane:
@@ -184,16 +187,31 @@ class SessionControlPlane:
             return True
         return False
 
+    async def fetch_terminal_snapshot(self) -> Mapping[str, object] | None:
+        """Fetch one shared `herdr.sock` `session.snapshot` payload for fan-out across tick consumers."""
+        if not inside_forersi_pane():
+            return None
+        term_session = active_terminal_session_name(self.root_session_directory.name)
+        return await terminal_session_snapshot(term_session)
+
     async def poll_viewer_state(
-        self, *, viewer_active: bool, force: bool = False
+        self,
+        *,
+        viewer_active: bool,
+        force: bool = False,
+        terminal_snapshot: Mapping[str, object] | object | None = _UNSET,
     ) -> tuple[bool | None, bool, ClientSignalsSnapshot | None] | None:
-        """Query terminal client visibility + capabilities every 3 ticks (or when hidden/forced)."""
-        if not force:
+        """Query terminal client visibility + capabilities (reusing a shared snapshot at zero RPC cost)."""
+        if terminal_snapshot is _UNSET and not force:
             self.presence_poll_tick += 1
             if self.presence_poll_tick < 3 and viewer_active:
                 return None
         self.presence_poll_tick = 0
-        return await query_terminal_client_state(self.root_session_directory)
+        if terminal_snapshot is _UNSET:
+            return await query_terminal_client_state(self.root_session_directory)
+        return await query_terminal_client_state(
+            self.root_session_directory, terminal_snapshot=terminal_snapshot
+        )
 
     async def sync_sidebar_metadata(
         self,
@@ -213,6 +231,7 @@ class SessionControlPlane:
         language: UiLanguage,
         view_state: ViewStateSnapshot | None = None,
         prior_digest: str | None = None,
+        terminal_snapshot: Mapping[str, object] | object | None = _UNSET,
     ) -> str | None:
         """Publish canonical sidebar model to `forersi-terminal` via `sidebar.model.set`."""
         _ = language
@@ -238,6 +257,9 @@ class SessionControlPlane:
             quota_notices=team_snapshot.quota_notices if show_live_progress else (),
             oauth_pools=team_snapshot.oauth_pools if show_live_progress else (),
         )
+        kwargs: dict[str, Any] = {}
+        if terminal_snapshot is not _UNSET:
+            kwargs["terminal_snapshot"] = terminal_snapshot
         self.published_sidebar_digest = await sync_terminal_sidebar_model(
             self.root_session_directory,
             can_resume=(
@@ -256,6 +278,7 @@ class SessionControlPlane:
             prior_digest=(
                 prior_digest if prior_digest is not None else self.published_sidebar_digest
             ),
+            **kwargs,
         )
         return self.published_sidebar_digest
 
@@ -265,6 +288,7 @@ class SessionControlPlane:
         inner_sessions: Sequence[InnerSessionSummary],
         language: UiLanguage,
         on_focus_change: Any,
+        terminal_snapshot: Mapping[str, object] | object | None = _UNSET,
     ) -> None:
         """Ensure focus subscription via `TerminalFocusHub` and synchronize subordinate inner panes."""
         if not (
@@ -278,12 +302,21 @@ class SessionControlPlane:
                 active_terminal_session_name(self.root_session_directory.name),
                 on_focus_change,
             )
-        await self.inner_panes.sync(
-            root_session_directory=self.root_session_directory,
-            inner_sessions=inner_sessions,
-            language=language,
-            entry_archive_path=self.entry_archive_path,
-        )
+        if terminal_snapshot is _UNSET:
+            await self.inner_panes.sync(
+                root_session_directory=self.root_session_directory,
+                inner_sessions=inner_sessions,
+                language=language,
+                entry_archive_path=self.entry_archive_path,
+            )
+        else:
+            await self.inner_panes.sync(
+                root_session_directory=self.root_session_directory,
+                inner_sessions=inner_sessions,
+                language=language,
+                entry_archive_path=self.entry_archive_path,
+                terminal_snapshot=terminal_snapshot,
+            )
 
     async def execute_terminate_root(
         self,

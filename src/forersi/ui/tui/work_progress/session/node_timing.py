@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import os
 import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Literal
 
 from rich.cells import cell_len
@@ -18,7 +20,7 @@ from forersi.agent_runtimes.usage.store import (
     parse_member_seat_and_generation,
     split_member_reference,
 )
-from forersi.config import UiLanguage
+from forersi.config import UiLanguage, WorkflowConfig
 from forersi.ui.tui.work_progress.i18n import COLOR_AMBER, COLOR_BLUE, COLOR_SKY, DisplayStatus
 from forersi.ui.tui.work_progress.session.subworkflows import clean_node_id as _clean_id
 from forersi.workflow_runtimes.exploration_pool import (
@@ -30,6 +32,11 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     project_wall_epoch_to_active_clock,
 )
 from forersi.workflow_runtimes.monitoring.active_work import subtract_active_work_intervals
+from forersi.workflow_runtimes.monitoring.activity_log import (
+    ACTIVITY_LOG_FILENAME,
+    ActivityRecord,
+    parse_activity_record_line,
+)
 from forersi.workflow_runtimes.types import WorkflowState
 
 type ActiveNodePhase = Literal["exploring", "queued", "experimenting", "reviewing"]
@@ -66,6 +73,7 @@ _PHASE_STYLES: dict[ActiveNodePhase, str] = {
 
 __all__ = [
     "ActiveNodePhase",
+    "IncrementalActivityTailer",
     "LiveActiveClock",
     "NodePhaseTimings",
     "SessionPhaseTimingContext",
@@ -281,119 +289,320 @@ class LiveActiveClock:
         return cand
 
 
+_PREFIX_FINGERPRINT_BYTES = 64
+
+
+@dataclass(slots=True)
+class _ActivityFileTailState:
+    dev: int
+    ino: int
+    offset: int
+    last_stat: tuple[int, int]
+    prefix: bytes = b""
+    records: list[ActivityRecord] = field(default_factory=list)
+
+
+class _ActivityIndexAccumulator:
+    """Mutable single-pass fold backing O(delta) incremental `ActivityIndex` updates."""
+
+    __slots__ = (
+        "exp_iv",
+        "exp_m",
+        "has_records",
+        "in_iv",
+        "lead_meas_iv",
+        "meas_iv",
+        "pre_iv",
+        "rev_iv",
+        "rev_m",
+        "study_direct_iv",
+        "study_iv",
+        "study_m",
+        "transferred_pre",
+        "work_iv",
+        "work_m",
+    )
+
+    def __init__(self) -> None:
+        self.has_records = False
+        self.exp_iv: dict[str, list[_Iv]] = defaultdict(list)
+        self.exp_m: dict[str, float] = defaultdict(float)
+        self.study_iv: dict[str, list[_Iv]] = defaultdict(list)
+        self.study_direct_iv: dict[str, list[_Iv]] = defaultdict(list)
+        self.study_m: dict[str, float] = defaultdict(float)
+        self.work_iv: dict[str, list[_Iv]] = defaultdict(list)
+        self.work_m: dict[str, float] = defaultdict(float)
+        self.transferred_pre: dict[
+            str, list[tuple[tuple[str, str, int], float, tuple[_Iv, ...]]]
+        ] = defaultdict(list)
+        self.meas_iv: dict[str, list[_Iv]] = defaultdict(list)
+        self.lead_meas_iv: dict[str, list[_Iv]] = defaultdict(list)
+        self.in_iv: dict[str, list[_Iv]] = defaultdict(list)
+        self.rev_iv: dict[str, list[_Iv]] = defaultdict(list)
+        self.rev_m: dict[str, float] = defaultdict(float)
+        self.pre_iv: dict[tuple[str, str, int], list[_Iv]] = defaultdict(list)
+
+    def ingest(
+        self,
+        records: Sequence[Any],
+        *,
+        prenode_settled_by_seat: Mapping[tuple[str, str, int], float] | None = None,
+    ) -> None:
+        for r in records:
+            self.has_records = True
+            if r.end_seconds <= r.start_seconds:
+                continue
+            sk = _seat_key(r.workgroup, r.agent)
+            if not r.node_ids:
+                if r.kind in _EXP_KINDS:
+                    self.pre_iv[sk] = _merge_interval(
+                        self.pre_iv[sk], r.start_seconds, r.end_seconds
+                    )
+                continue
+            n, share = len(r.node_ids), (r.end_seconds - r.start_seconds) / len(r.node_ids)
+            kind, rlow = r.kind, r.role.lower()
+            step_low = str(getattr(r, "step", "") or "").strip().lower()
+            if kind in _REV_KINDS or rlow == "checker":
+                self.pre_iv.pop(sk, None)
+                if n == 1:
+                    self.rev_iv[r.node_ids[0]] = _merge_interval(
+                        self.rev_iv[r.node_ids[0]], r.start_seconds, r.end_seconds
+                    )
+                else:
+                    for nid in r.node_ids:
+                        self.rev_m[nid] += share
+                continue
+            if kind == "measuring" or rlow in (
+                "experimenter",
+                "resourcemanager",
+                "resource_manager",
+                "resource-manager",
+            ):
+                self.pre_iv.pop(sk, None)
+                if n == 1:
+                    tgt = self.in_iv if r.step == "inline_fast_screen" else self.meas_iv
+                    tgt[r.node_ids[0]] = _merge_interval(
+                        tgt[r.node_ids[0]], r.start_seconds, r.end_seconds
+                    )
+                elif r.step != "inline_fast_screen":
+                    for nid in r.node_ids:
+                        self.lead_meas_iv[nid] = _merge_interval(
+                            self.lead_meas_iv[nid], r.start_seconds, r.end_seconds
+                        )
+                continue
+            if kind not in _EXP_KINDS:
+                self.pre_iv.pop(sk, None)
+                continue
+
+            if n == 1:
+                nid = r.node_ids[0]
+                pending_pre = self.pre_iv.pop(sk, None)
+                if pending_pre:
+                    if prenode_settled_by_seat is not None:
+                        wm = float(prenode_settled_by_seat.get(sk, 0.0))
+                        if wm > 0.0 and r.start_seconds > wm:
+                            pending_pre = [(max(s, wm), e) for s, e in pending_pre if e > wm + 1e-3]
+                    if pending_pre:
+                        self.transferred_pre[nid].append(
+                            (sk, float(r.start_seconds), tuple(pending_pre))
+                        )
+                        for ps, pe in pending_pre:
+                            self.study_iv[nid] = _merge_interval(self.study_iv[nid], ps, pe)
+                            self.exp_iv[nid] = _merge_interval(self.exp_iv[nid], ps, pe)
+                self.exp_iv[nid] = _merge_interval(self.exp_iv[nid], r.start_seconds, r.end_seconds)
+                if step_low in _STUDY_STEPS:
+                    self.study_iv[nid] = _merge_interval(
+                        self.study_iv[nid], r.start_seconds, r.end_seconds
+                    )
+                    self.study_direct_iv[nid] = _merge_interval(
+                        self.study_direct_iv[nid], r.start_seconds, r.end_seconds
+                    )
+                else:
+                    self.work_iv[nid] = _merge_interval(
+                        self.work_iv[nid], r.start_seconds, r.end_seconds
+                    )
+            else:
+                self.pre_iv.pop(sk, None)
+                for nid in r.node_ids:
+                    self.exp_m[nid] += share
+                    if step_low in _STUDY_STEPS:
+                        self.study_m[nid] += share
+                    else:
+                        self.work_m[nid] += share
+
+    def snapshot(self, *, has_ledger_file: bool = False) -> ActivityIndex:
+        return ActivityIndex(
+            self.has_records or has_ledger_file,
+            {k: tuple(v) for k, v in self.exp_iv.items()},
+            dict(self.exp_m),
+            {k: tuple(v) for k, v in self.meas_iv.items()},
+            {k: tuple(v) for k, v in self.lead_meas_iv.items()},
+            {k: tuple(v) for k, v in self.in_iv.items()},
+            {k: tuple(v) for k, v in self.rev_iv.items()},
+            dict(self.rev_m),
+            {k: tuple(v) for k, v in self.pre_iv.items() if v},
+            {k: tuple(v) for k, v in self.study_iv.items()},
+            {k: tuple(v) for k, v in self.study_direct_iv.items()},
+            dict(self.study_m),
+            {k: tuple(v) for k, v in self.work_iv.items()},
+            dict(self.work_m),
+            {k: tuple(v) for k, v in self.transferred_pre.items() if v},
+        )
+
+
+class IncrementalActivityTailer:
+    """Byte-offset incremental `activity.jsonl` tailer handling append, truncation, and rotation."""
+
+    def __init__(self) -> None:
+        self._files: dict[Path, _ActivityFileTailState] = {}
+        self._acc: _ActivityIndexAccumulator = _ActivityIndexAccumulator()
+        self._last_dirs: tuple[Path, ...] = ()
+        self._cached_index: ActivityIndex = ActivityIndex()
+
+    def clear(self) -> None:
+        self._files.clear()
+        self._acc = _ActivityIndexAccumulator()
+        self._last_dirs = ()
+        self._cached_index = ActivityIndex()
+
+    def _tail_one(self, session_dir: Path) -> tuple[bool, bool, list[ActivityRecord]]:
+        """Return `(exists, reset_occurred, newly_appended_records)` for one `activity.jsonl`."""
+        path = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / ACTIVITY_LOG_FILENAME
+        try:
+            pre_st = path.stat()
+        except OSError:
+            had = self._files.pop(path, None) is not None
+            return (False, had, [])
+
+        pre_sig = (pre_st.st_mtime_ns, pre_st.st_size)
+        prev = self._files.get(path)
+        if (
+            prev is not None
+            and prev.last_stat == pre_sig
+            and prev.dev == pre_st.st_dev
+            and prev.ino == pre_st.st_ino
+        ):
+            return (True, False, [])
+
+        try:
+            with path.open("rb") as stream:
+                st = os.fstat(stream.fileno())
+                stat_sig = (st.st_mtime_ns, st.st_size)
+                prefix = stream.read(_PREFIX_FINGERPRINT_BYTES)
+                prefix_mismatch = bool(
+                    prev is not None
+                    and prev.prefix
+                    and not prefix.startswith(prev.prefix)
+                    and not prev.prefix.startswith(prefix)
+                )
+                reset = (
+                    prev is None
+                    or st.st_size < prev.offset
+                    or prev.dev != st.st_dev
+                    or prev.ino != st.st_ino
+                    or prefix_mismatch
+                    or (st.st_size == prev.offset and prev.last_stat[0] != st.st_mtime_ns)
+                )
+                if reset:
+                    chunk = prefix + stream.read()
+                else:
+                    assert prev is not None
+                    stream.seek(prev.offset)
+                    chunk = stream.read()
+        except OSError:
+            # Never poison the cache with an empty state on transient read/open errors.
+            return (True, False, [])
+
+        added: list[ActivityRecord] = []
+        delta_offset = 0
+        if chunk:
+            last_nl = chunk.rfind(b"\n")
+            if last_nl != -1:
+                complete = chunk[: last_nl + 1]
+                delta_offset = len(complete)
+                for raw_line in complete.decode("utf-8", errors="replace").splitlines():
+                    if (rec := parse_activity_record_line(raw_line)) is not None:
+                        added.append(rec)
+
+        if reset:
+            self._files[path] = _ActivityFileTailState(
+                dev=st.st_dev,
+                ino=st.st_ino,
+                offset=delta_offset,
+                last_stat=stat_sig,
+                prefix=prefix,
+                records=added,
+            )
+            return (True, True, added)
+
+        assert prev is not None
+        prev.offset += delta_offset
+        if added:
+            prev.records.extend(added)
+        prev.dev = st.st_dev
+        prev.ino = st.st_ino
+        prev.last_stat = stat_sig
+        if len(prev.prefix) < _PREFIX_FINGERPRINT_BYTES and prefix:
+            prev.prefix = prefix
+        return (True, False, added)
+
+    def poll_index(
+        self,
+        session_directories: Sequence[Path],
+        *,
+        primary_has_ledger_file: bool,
+    ) -> ActivityIndex:
+        """Incrementally tail all `session_directories` and return an up-to-date `ActivityIndex`."""
+        dirs = tuple(session_directories)
+        dir_set = {d / WorkflowConfig.RUNTIME_DIR_NAME / ACTIVITY_LOG_FILENAME for d in dirs}
+        for stale in [p for p in self._files if p not in dir_set]:
+            self._files.pop(stale, None)
+
+        dirs_changed = dirs != self._last_dirs
+        any_reset = dirs_changed
+        appended_by_idx: list[tuple[int, list[ActivityRecord]]] = []
+        for idx, sdir in enumerate(dirs):
+            _, was_reset, added = self._tail_one(sdir)
+            if was_reset:
+                any_reset = True
+            if added:
+                appended_by_idx.append((idx, added))
+
+        # O(delta) fast path: when directories are unchanged, no file reset/truncated,
+        # and only the final file in `dirs` (or single-file mode) appended new lines.
+        can_incremental_fold = (
+            not any_reset
+            and len(appended_by_idx) <= 1
+            and (not appended_by_idx or appended_by_idx[0][0] == len(dirs) - 1)
+        )
+        if any_reset or not can_incremental_fold:
+            acc = _ActivityIndexAccumulator()
+            for sdir in dirs:
+                path = sdir / WorkflowConfig.RUNTIME_DIR_NAME / ACTIVITY_LOG_FILENAME
+                if (state := self._files.get(path)) is not None and state.records:
+                    acc.ingest(state.records)
+            self._acc = acc
+            self._last_dirs = dirs
+            self._cached_index = acc.snapshot(has_ledger_file=primary_has_ledger_file)
+            return self._cached_index
+
+        if appended_by_idx:
+            self._acc.ingest(appended_by_idx[0][1])
+            self._cached_index = self._acc.snapshot(has_ledger_file=primary_has_ledger_file)
+        elif self._cached_index.has_ledger != (self._acc.has_records or primary_has_ledger_file):
+            self._cached_index = self._acc.snapshot(has_ledger_file=primary_has_ledger_file)
+        return self._cached_index
+
+
 def index_activity_records(
     records: Sequence[Any],
     *,
     has_ledger_file: bool = False,
     prenode_settled_by_seat: Mapping[tuple[str, str, int], float] | None = None,
 ) -> ActivityIndex:
-    exp_iv: dict[str, list[_Iv]] = defaultdict(list)
-    exp_m: dict[str, float] = defaultdict(float)
-    study_iv: dict[str, list[_Iv]] = defaultdict(list)
-    study_direct_iv: dict[str, list[_Iv]] = defaultdict(list)
-    study_m: dict[str, float] = defaultdict(float)
-    work_iv: dict[str, list[_Iv]] = defaultdict(list)
-    work_m: dict[str, float] = defaultdict(float)
-    transferred_pre: dict[str, list[tuple[tuple[str, str, int], float, tuple[_Iv, ...]]]] = (
-        defaultdict(list)
-    )
-    meas_iv: dict[str, list[_Iv]] = defaultdict(list)
-    lead_meas_iv: dict[str, list[_Iv]] = defaultdict(list)
-    in_iv: dict[str, list[_Iv]] = defaultdict(list)
-    rev_iv: dict[str, list[_Iv]] = defaultdict(list)
-    rev_m: dict[str, float] = defaultdict(float)
-    pre_iv: dict[tuple[str, str, int], list[_Iv]] = defaultdict(list)
-
-    for r in records:
-        if r.end_seconds <= r.start_seconds:
-            continue
-        sk = _seat_key(r.workgroup, r.agent)
-        if not r.node_ids:
-            if r.kind in _EXP_KINDS:
-                pre_iv[sk] = _merge_interval(pre_iv[sk], r.start_seconds, r.end_seconds)
-            continue
-        n, share = len(r.node_ids), (r.end_seconds - r.start_seconds) / len(r.node_ids)
-        kind, rlow = r.kind, r.role.lower()
-        step_low = str(getattr(r, "step", "") or "").strip().lower()
-        if kind in _REV_KINDS or rlow == "checker":
-            pre_iv.pop(sk, None)
-            if n == 1:
-                rev_iv[r.node_ids[0]] = _merge_interval(
-                    rev_iv[r.node_ids[0]], r.start_seconds, r.end_seconds
-                )
-            else:
-                for nid in r.node_ids:
-                    rev_m[nid] += share
-            continue
-        if kind == "measuring" or rlow in (
-            "experimenter",
-            "resourcemanager",
-            "resource_manager",
-            "resource-manager",
-        ):
-            pre_iv.pop(sk, None)
-            if n == 1:
-                tgt = in_iv if r.step == "inline_fast_screen" else meas_iv
-                tgt[r.node_ids[0]] = _merge_interval(
-                    tgt[r.node_ids[0]], r.start_seconds, r.end_seconds
-                )
-            elif r.step != "inline_fast_screen":
-                for nid in r.node_ids:
-                    lead_meas_iv[nid] = _merge_interval(
-                        lead_meas_iv[nid], r.start_seconds, r.end_seconds
-                    )
-            continue
-        if kind not in _EXP_KINDS:
-            pre_iv.pop(sk, None)
-            continue
-
-        if n == 1:
-            nid = r.node_ids[0]
-            pending_pre = pre_iv.pop(sk, None)
-            if pending_pre:
-                if prenode_settled_by_seat is not None:
-                    wm = float(prenode_settled_by_seat.get(sk, 0.0))
-                    if wm > 0.0 and r.start_seconds > wm:
-                        pending_pre = [(max(s, wm), e) for s, e in pending_pre if e > wm + 1e-3]
-                if pending_pre:
-                    transferred_pre[nid].append((sk, float(r.start_seconds), tuple(pending_pre)))
-                    for ps, pe in pending_pre:
-                        study_iv[nid] = _merge_interval(study_iv[nid], ps, pe)
-                        exp_iv[nid] = _merge_interval(exp_iv[nid], ps, pe)
-            exp_iv[nid] = _merge_interval(exp_iv[nid], r.start_seconds, r.end_seconds)
-            if step_low in _STUDY_STEPS:
-                study_iv[nid] = _merge_interval(study_iv[nid], r.start_seconds, r.end_seconds)
-                study_direct_iv[nid] = _merge_interval(
-                    study_direct_iv[nid], r.start_seconds, r.end_seconds
-                )
-            else:
-                work_iv[nid] = _merge_interval(work_iv[nid], r.start_seconds, r.end_seconds)
-        else:
-            pre_iv.pop(sk, None)
-            for nid in r.node_ids:
-                exp_m[nid] += share
-                if step_low in _STUDY_STEPS:
-                    study_m[nid] += share
-                else:
-                    work_m[nid] += share
-
-    return ActivityIndex(
-        bool(records) or has_ledger_file,
-        {k: tuple(v) for k, v in exp_iv.items()},
-        dict(exp_m),
-        {k: tuple(v) for k, v in meas_iv.items()},
-        {k: tuple(v) for k, v in lead_meas_iv.items()},
-        {k: tuple(v) for k, v in in_iv.items()},
-        {k: tuple(v) for k, v in rev_iv.items()},
-        dict(rev_m),
-        {k: tuple(v) for k, v in pre_iv.items() if v},
-        {k: tuple(v) for k, v in study_iv.items()},
-        {k: tuple(v) for k, v in study_direct_iv.items()},
-        dict(study_m),
-        {k: tuple(v) for k, v in work_iv.items()},
-        dict(work_m),
-        {k: tuple(v) for k, v in transferred_pre.items() if v},
-    )
+    acc = _ActivityIndexAccumulator()
+    acc.ingest(records, prenode_settled_by_seat=prenode_settled_by_seat)
+    return acc.snapshot(has_ledger_file=has_ledger_file)
 
 
 def build_phase_timing_context(

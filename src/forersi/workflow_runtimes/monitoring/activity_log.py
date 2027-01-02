@@ -41,6 +41,7 @@ __all__ = [
     "ActivityRecord",
     "append_activity_record",
     "normalize_role_activity_kind",
+    "parse_activity_record_line",
     "read_activity_records",
     "summarize_checker_review_durations",
     "summarize_node_active_work_seconds",
@@ -141,6 +142,63 @@ def append_activity_record(runtime_directory: Path, record: ActivityRecord) -> N
             logger.warning("Failed to append activity record to {}: {}", target, error)
 
 
+def parse_activity_record_line(raw_line: str) -> ActivityRecord | None:
+    """Parse one JSONL line from `runtime/activity.jsonl`, returning `None` if malformed/empty."""
+    stripped = raw_line.strip()
+    if not stripped:
+        return None
+    try:
+        obj = json.loads(stripped)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    workgroup = str(obj.get("workgroup") or "").strip()
+    agent = str(obj.get("agent") or "").strip()
+    role = str(obj.get("role") or "").strip()
+    start_raw = obj.get("start_seconds")
+    end_raw = obj.get("end_seconds")
+    if (
+        not workgroup
+        or not agent
+        or not isinstance(start_raw, int | float)
+        or not isinstance(end_raw, int | float)
+    ):
+        return None
+    start_s = max(0.0, float(start_raw))
+    end_s = float(end_raw)
+    pre_raw = obj.get("pre_clock_seconds", 0.0)
+    pre_clock_s = (
+        max(0.0, float(pre_raw))
+        if isinstance(pre_raw, int | float) and math.isfinite(float(pre_raw))
+        else 0.0
+    )
+    if end_s <= start_s and pre_clock_s <= 0.0:
+        return None
+    raw_nodes = obj.get("node_ids")
+    node_ids = (
+        tuple(
+            str(nid).strip().lstrip("#")
+            for nid in raw_nodes
+            if isinstance(nid, str | int) and str(nid).strip()
+        )
+        if isinstance(raw_nodes, list)
+        else ()
+    )
+    return ActivityRecord(
+        workgroup=workgroup,
+        agent=agent,
+        role=role or agent,
+        kind=normalize_role_activity_kind(obj.get("kind")),
+        step=str(obj.get("step") or ""),
+        node_ids=node_ids,
+        start_seconds=start_s,
+        end_seconds=end_s,
+        is_intervention=bool(obj.get("is_intervention", False)),
+        pre_clock_seconds=pre_clock_s,
+    )
+
+
 def read_activity_records(session_directory: Path) -> tuple[ActivityRecord, ...]:
     """Read structured `ActivityRecord` rows from `<session_directory>/runtime/activity.jsonl`."""
     path = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / ACTIVITY_LOG_FILENAME
@@ -150,61 +208,8 @@ def read_activity_records(session_directory: Path) -> tuple[ActivityRecord, ...]
     try:
         with path.open("r", encoding="utf-8", errors="replace") as stream:
             for raw_line in stream:
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                try:
-                    obj = json.loads(stripped)
-                except ValueError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                workgroup = str(obj.get("workgroup") or "").strip()
-                agent = str(obj.get("agent") or "").strip()
-                role = str(obj.get("role") or "").strip()
-                start_raw = obj.get("start_seconds")
-                end_raw = obj.get("end_seconds")
-                if (
-                    not workgroup
-                    or not agent
-                    or not isinstance(start_raw, int | float)
-                    or not isinstance(end_raw, int | float)
-                ):
-                    continue
-                start_s = max(0.0, float(start_raw))
-                end_s = float(end_raw)
-                pre_raw = obj.get("pre_clock_seconds", 0.0)
-                pre_clock_s = (
-                    max(0.0, float(pre_raw))
-                    if isinstance(pre_raw, int | float) and math.isfinite(float(pre_raw))
-                    else 0.0
-                )
-                if end_s <= start_s and pre_clock_s <= 0.0:
-                    continue
-                raw_nodes = obj.get("node_ids")
-                node_ids = (
-                    tuple(
-                        str(nid).strip().lstrip("#")
-                        for nid in raw_nodes
-                        if isinstance(nid, str | int) and str(nid).strip()
-                    )
-                    if isinstance(raw_nodes, list)
-                    else ()
-                )
-                records.append(
-                    ActivityRecord(
-                        workgroup=workgroup,
-                        agent=agent,
-                        role=role or agent,
-                        kind=normalize_role_activity_kind(obj.get("kind")),
-                        step=str(obj.get("step") or ""),
-                        node_ids=node_ids,
-                        start_seconds=start_s,
-                        end_seconds=end_s,
-                        is_intervention=bool(obj.get("is_intervention", False)),
-                        pre_clock_seconds=pre_clock_s,
-                    )
-                )
+                if (record := parse_activity_record_line(raw_line)) is not None:
+                    records.append(record)
     except OSError:
         return ()
     return tuple(records)

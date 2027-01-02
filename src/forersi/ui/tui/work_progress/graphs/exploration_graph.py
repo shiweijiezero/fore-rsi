@@ -411,7 +411,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
 
     def _finish_canvas(self, w: int, h: int, old_sz: tuple[int, int]) -> None:
         self.canvas_width, self.canvas_height = w, h
-        self.canvas_rows = [self.build_canvas_row(y) for y in range(h)]
         self.sync_animation_timer()
         self.flush_canvas(layout_changed=(w, h) != old_sz)
 
