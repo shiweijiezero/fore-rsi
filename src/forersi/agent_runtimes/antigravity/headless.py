@@ -21,7 +21,7 @@ from forersi.agent_runtimes.ephemeral import (
     terminate_ephemeral_tree,
     wait_for_leader_exit,
 )
-from forersi.agent_runtimes.isolation import loopback_no_proxy_overrides
+from forersi.agent_runtimes.isolation import apply_loopback_no_proxy
 from forersi.utils.paths import write_private_text
 
 from .auth_gate import (
@@ -168,6 +168,9 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     await _write_headless_stream_line(process, stdin_payload)
                     if merged_steer_ids:
                         async with runtime.changed:
+                            accepted_entries = [
+                                entry for entry in runtime.steers if id(entry) in merged_steer_ids
+                            ]
                             remaining_steers = [
                                 entry
                                 for entry in runtime.steers
@@ -175,6 +178,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                             ]
                             runtime.steers.clear()
                             runtime.steers.extend(remaining_steers)
+                            runtime._emit_steer_accepted(accepted_entries)
                 except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
                     _close_headless_stdin(process)
                 outcome = await consume_agy_headless_stdout(
@@ -258,10 +262,12 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     and runtime.pending_delivery is not None
                 ):
                     if outcome.active_mode == "queue":
+                        merged_entries = list(runtime.steers)
                         steered_notes = "\n\n".join(
-                            entry["message"] for entry in runtime.steers if entry.get("message")
+                            entry["message"] for entry in merged_entries if entry.get("message")
                         )
                         runtime.clear_steers()
+                        runtime._emit_steer_accepted(merged_entries)
                         runtime.pending_delivery = None
                         runtime.queue.appendleft(
                             f"{outcome.active_prompt}\n\n{steered_notes}"
@@ -445,7 +451,7 @@ def build_agy_headless_command(
             env.pop(env_key, None)
         else:
             env[env_key] = env_value
-    env.update(loopback_no_proxy_overrides(env))
+    apply_loopback_no_proxy(env)
     if os.name == "nt" and (runner_dir := env.get(RUNNER_DIR_ENV, "").strip()):
         current_path = env.get("PATH", "")
         existing = {os.path.normcase(entry) for entry in current_path.split(os.pathsep) if entry}
@@ -456,6 +462,9 @@ def build_agy_headless_command(
 
 HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS = 15.0
 HEADLESS_STREAM_POLL_INTERVAL_SECONDS = 30.0
+HEADLESS_IDLE_STALL_TIMEOUT_SECONDS = 900.0
+HEADLESS_TOOL_STALL_TIMEOUT_SECONDS = 1_800.0
+HEADLESS_POST_EXIT_LINGER_SECONDS = 20.0
 HEADLESS_LEADER_EXIT_TIMEOUT_SECONDS = 3.0
 HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS = 2.0
 HEADLESS_PROCESS_WAIT_TIMEOUT_SECONDS = 2.0
@@ -695,16 +704,67 @@ async def consume_agy_headless_stdout(
     active_prompt = initial_prompt
     active_mode = initial_mode
     buffer = bytearray()
+    last_stdout_mono = time.monotonic()
+    post_exit_seen_mono: float | None = None
     while True:
+        poll_timeout = (
+            min(HEADLESS_STREAM_POLL_INTERVAL_SECONDS, 5.0)
+            if runtime.step_completed
+            else HEADLESS_STREAM_POLL_INTERVAL_SECONDS
+        )
         try:
             chunk = await asyncio.wait_for(
                 stdout.read(16384),
-                timeout=HEADLESS_STREAM_POLL_INTERVAL_SECONDS,
+                timeout=poll_timeout,
             )
         except TimeoutError:
             if process.returncode is not None:
                 return _HeadlessStreamOutcome(
                     result_error=result_error,
+                    exited_from_park=False,
+                    active_prompt=active_prompt,
+                    active_mode=active_mode,
+                )
+            now = time.monotonic()
+            latest_activity = max(last_stdout_mono, runtime.last_stream_activity_at or 0.0)
+            if runtime.step_completed:
+                if post_exit_seen_mono is None:
+                    post_exit_seen_mono = now
+                if (now - max(post_exit_seen_mono, latest_activity)) >= (
+                    HEADLESS_POST_EXIT_LINGER_SECONDS
+                ):
+                    async with runtime.changed:
+                        runtime.completed_step_cancelled = True
+                        runtime.changed.notify_all()
+                    _close_headless_stdin(process)
+                    return _HeadlessStreamOutcome(
+                        result_error=None,
+                        exited_from_park=False,
+                        active_prompt=active_prompt,
+                        active_mode=active_mode,
+                    )
+                continue
+            post_exit_seen_mono = None
+            silent_seconds = now - latest_activity
+            if runtime.headless_in_flight_steps or runtime.headless_awaiting_background:
+                if silent_seconds >= HEADLESS_TOOL_STALL_TIMEOUT_SECONDS:
+                    _close_headless_stdin(process)
+                    return _HeadlessStreamOutcome(
+                        result_error=(
+                            "Antigravity headless turn stalled with silent in-flight "
+                            f"tool/subagent for {silent_seconds:.0f}s."
+                        ),
+                        exited_from_park=False,
+                        active_prompt=active_prompt,
+                        active_mode=active_mode,
+                    )
+            elif silent_seconds >= HEADLESS_IDLE_STALL_TIMEOUT_SECONDS:
+                _close_headless_stdin(process)
+                return _HeadlessStreamOutcome(
+                    result_error=(
+                        "Antigravity headless turn stalled with no stream or tool "
+                        f"activity for {silent_seconds:.0f}s."
+                    ),
                     exited_from_park=False,
                     active_prompt=active_prompt,
                     active_mode=active_mode,
@@ -722,6 +782,7 @@ async def consume_agy_headless_stdout(
                 active_prompt=active_prompt,
                 active_mode=active_mode,
             )
+        last_stdout_mono = time.monotonic()
         buffer.extend(chunk)
         while (nl := buffer.find(b"\n")) != -1:
             raw_line = bytes(buffer[:nl]).decode("utf-8", errors="replace")
@@ -738,6 +799,8 @@ async def consume_agy_headless_stdout(
                     result_error=result_error,
                 )
                 if wake.continued:
+                    last_stdout_mono = time.monotonic()
+                    post_exit_seen_mono = None
                     runtime.record_stream_activity(assistant_output=False)
                     if wake.dispatched_prompt is not None:
                         active_prompt = wake.dispatched_prompt

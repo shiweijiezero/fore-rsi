@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import time
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -60,6 +62,7 @@ __all__ = [
 ATTACHED_WATCHDOG_SIDECAR_NAME = "sidecar-watchdog"
 _OUTER_WATCHDOG_INBOX_POLL_SECONDS = 1.5
 _OUTER_SUPERVISION_RECHECK_SECONDS = 3.0
+_OUTER_RESTART_GRACE_SECONDS = 60.0
 _MUTATING_EXTRA_TOOL_PREFIXES: tuple[str, ...] = (
     "submit_",
     "commit_",
@@ -172,6 +175,18 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                 )
             continue
 
+        if not _watchdog_has_healthy_quota(parent, submission):
+            with suppress(TimeoutError):
+                await asyncio.wait_for(
+                    parent.wait_for_first_signal(
+                        parent.agent_scheduler.wait_for_quota_change(seen_quota_epoch),
+                        parent.stop_requested.wait(),
+                        parent.task.wait_for_stop(),
+                    ),
+                    timeout=_OUTER_SUPERVISION_RECHECK_SECONDS,
+                )
+            continue
+
         active_prompts_fn = getattr(parent, "active_prompts_dirs", None)
         prompts_dirs = (
             tuple(Path(p).resolve() for p in active_prompts_fn())
@@ -270,15 +285,46 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                 if not is_attached_parent_stopping(parent):
                     if _is_supervised_by_outer_watchdog(parent):
                         continue
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(
-                            parent.wait_for_first_signal(
-                                parent.agent_scheduler.wait_for_quota_change(seen_quota_epoch),
-                                parent.stop_requested.wait(),
-                                parent.task.wait_for_stop(),
-                            ),
-                            timeout=_OUTER_SUPERVISION_RECHECK_SECONDS,
-                        )
+                    # Refresh `seen_quota_epoch` after exit so a quota change that caused Watchdog
+                    # to exhaust during `run_task` does not trigger an immediate 0ms respawn loop,
+                    # and ignore unrelated seats' 429 epochs until Watchdog's own quota recovers.
+                    seen_quota_epoch = parent.agent_scheduler.quota_epoch
+                    if not _watchdog_has_healthy_quota(parent, submission):
+                        while not is_attached_parent_stopping(
+                            parent
+                        ) and not _is_supervised_by_outer_watchdog(parent):
+                            latest_rev = parent.task.current_task
+                            latest_sub = (
+                                build_watchdog_sidecar_submission(parent, latest_rev)
+                                if latest_rev is not None
+                                else None
+                            )
+                            if latest_sub is None or _watchdog_has_healthy_quota(
+                                parent, latest_sub
+                            ):
+                                break
+                            seen_quota_epoch = parent.agent_scheduler.quota_epoch
+                            with suppress(TimeoutError):
+                                await asyncio.wait_for(
+                                    parent.wait_for_first_signal(
+                                        parent.agent_scheduler.wait_for_quota_change(
+                                            seen_quota_epoch
+                                        ),
+                                        parent.stop_requested.wait(),
+                                        parent.task.wait_for_stop(),
+                                    ),
+                                    timeout=_OUTER_SUPERVISION_RECHECK_SECONDS,
+                                )
+                    else:
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(
+                                parent.wait_for_first_signal(
+                                    parent.agent_scheduler.wait_for_quota_change(seen_quota_epoch),
+                                    parent.stop_requested.wait(),
+                                    parent.task.wait_for_stop(),
+                                ),
+                                timeout=_OUTER_SUPERVISION_RECHECK_SECONDS,
+                            )
         except asyncio.CancelledError:
             await stop_attached_subworkflow_task(
                 mounted[0] if mounted else None,
@@ -300,23 +346,70 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             )
 
 
+def _watchdog_has_healthy_quota(
+    parent: TaskPoolWorkflow,
+    submission: TaskSubmission,
+) -> bool:
+    """Return whether at least one Watchdog allocation in `submission` has unexhausted quota."""
+    allocs = submission.agent_team.roles.get(WatchdogAgent.role_name, ())
+    if not allocs:
+        return False
+    default_harness = canonical_harness_name(parent.default_agent_config.harness)
+    for alloc in allocs:
+        harness = (
+            canonical_harness_name(alloc.harness) if alloc.harness is not None else default_harness
+        )
+        if not parent.agent_scheduler.is_pair_exhausted(harness, alloc.model):
+            return True
+    return False
+
+
+def _outer_record_recently_active(outer_dir: Path, outer_rec: dict[str, Any] | None) -> bool:
+    """Return whether `outer_dir` was updated or paused within `_OUTER_RESTART_GRACE_SECONDS`."""
+    now_epoch = time.time()
+    if isinstance(outer_rec, dict):
+        for key in ("updated_at", "paused_at", "started_at"):
+            raw_ts = outer_rec.get(key)
+            if isinstance(raw_ts, str) and raw_ts.strip():
+                with suppress(ValueError):
+                    parsed = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=UTC)
+                    age = now_epoch - parsed.timestamp()
+                    if 0.0 <= age <= _OUTER_RESTART_GRACE_SECONDS:
+                        return True
+    record_path = outer_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    with suppress(OSError):
+        if record_path.is_file():
+            age = now_epoch - record_path.stat().st_mtime
+            if 0.0 <= age <= _OUTER_RESTART_GRACE_SECONDS:
+                return True
+    return False
+
+
 def _is_supervised_by_outer_watchdog(parent: TaskPoolWorkflow) -> bool:
-    """Return `True` only when an enclosing Layer-2 `rsi-default` session is LIVE and owns Watchdog."""
+    """Return `True` when an enclosing Layer-2 `rsi-default` session owns Watchdog (including brief restarts)."""
     outer_dir = read_parent_outer_session_dir(parent.session_directory)
     if outer_dir is None or outer_dir.resolve() == parent.session_directory.resolve():
         return False
+    has_outer_watchdog = (
+        outer_dir / "subworkflows" / ATTACHED_WATCHDOG_SIDECAR_NAME
+    ).is_dir() or is_outer_supervising_session(outer_dir, SessionUsageSummary())
+    if not has_outer_watchdog:
+        return False
     outer_rec = WorkflowRunner.read_workflow_session(outer_dir)
     if not isinstance(outer_rec, dict):
+        # Transient mid-write or startup window for a real enclosing RSI session.
+        return _outer_record_recently_active(outer_dir, None)
+    state = str(outer_rec.get("state") or "").strip().lower()
+    if state in (WorkflowState.COMPLETED.value, WorkflowState.FAILED.value):
         return False
-    if str(outer_rec.get("state") or "").strip().lower() != WorkflowState.RUNNING.value:
-        return False
-    if not WorkflowRunner.has_valid_process_identity(
+    if state == WorkflowState.RUNNING.value and WorkflowRunner.has_valid_process_identity(
         outer_rec.get("pid"), outer_rec.get("process_created_at")
     ):
-        return False
-    return (outer_dir / "subworkflows" / ATTACHED_WATCHDOG_SIDECAR_NAME).is_dir() or (
-        is_outer_supervising_session(outer_dir, SessionUsageSummary())
-    )
+        return True
+    # Hold off spawning a duplicate inner Watchdog across brief outer RSI restart/resume windows.
+    return _outer_record_recently_active(outer_dir, outer_rec)
 
 
 def build_watchdog_sidecar_submission(

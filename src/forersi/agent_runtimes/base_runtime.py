@@ -232,9 +232,11 @@ class InboxMessage(TypedDict):
 
 
 class SteerMessage(InboxMessage):
-    """Buffered mid-turn steer entry binding urgent preemption strictly to its own message."""
+    """Buffered mid-turn steer entry binding urgent preemption and mailbox claim tokens."""
 
     preempt: NotRequired[bool]
+    claim_token: NotRequired[str]
+    claim_tokens: NotRequired[list[str]]
 
 
 class PromptStartTimeout(RuntimeError):
@@ -351,7 +353,10 @@ class AgentRuntime(ABC):
         self.on_compaction_completed: Callable[[], None] | None = None
         self.on_prompt_usage_observed: Callable[[int], None] | None = None
         self.on_seal_discarded_usage: Callable[[MemberUsage | None], None] | None = None
+        self.on_steer_accepted: Callable[[Sequence[str]], None] | None = None
         self.ephemeral_subagent_count: Callable[[], int] | None = None
+        self._pending_steer_claim_token: str | None = None
+        self._frozen_delegate_subagent_flag: bool | None = None
         self.subagent_read_only: bool = False
         self.tool_mcp_host = tool_mcp_host
         self.allow_playwright_mcp: bool = False
@@ -384,6 +389,9 @@ class AgentRuntime(ABC):
         self.current_pane_wait_target = ""
         self.desired_pane_tool_calls = 0
         self.step_completed = False
+        self._completed_exit_tool_name: str | None = None
+        self._completed_exit_tool_exempted: bool = False
+        self._exempted_exit_tool_call_id: str | None = None
         self.last_stream_activity_at = 0.0
         self.step_completed_event = asyncio.Event()
         self.post_completion_tool_event = asyncio.Event()
@@ -1211,6 +1219,7 @@ class AgentRuntime(ABC):
         *,
         sender: str = "workflow",
         preempt_background_wait: bool = False,
+        claim_token: str | None = None,
     ) -> None:
         """Deliver `message` to the native conversation via `DeliveryMode` (`queue` / advisory / preempt).
 
@@ -1221,7 +1230,13 @@ class AgentRuntime(ABC):
         delivery = resolve_delivery_mode(mode, preempt_background_wait=preempt_background_wait)
         if not message.strip():
             raise ValueError(f"{self.harness_name} requires a non-empty {delivery.value} message.")
-        await self._deliver_message(message, delivery, sender=sender)
+        previous_token = self._pending_steer_claim_token
+        if delivery is DeliveryMode.STEER_ADVISORY and claim_token:
+            self._pending_steer_claim_token = claim_token
+        try:
+            await self._deliver_message(message, delivery, sender=sender)
+        finally:
+            self._pending_steer_claim_token = previous_token
 
     @abstractmethod
     async def _deliver_message(
@@ -1240,15 +1255,36 @@ class AgentRuntime(ABC):
         sender: str,
         *,
         preempt: bool = False,
+        claim_token: str | None = None,
     ) -> None:
-        """Keep the sender (and per-entry `preempt` bit) with a buffered steer until taken."""
+        """Keep the sender, `preempt` bit, and optional mailbox `claim_token` on buffered steers."""
         if mode == "steer":
             entry: SteerMessage = {"sender": sender, "message": message}
             if preempt:
                 entry["preempt"] = True
+            effective_token = (
+                claim_token if claim_token is not None else self._pending_steer_claim_token
+            )
+            if effective_token:
+                entry["claim_token"] = effective_token
             self.steers.append(entry)
         else:
             self.queue.append(message)
+
+    def _emit_steer_accepted(self, entries: Sequence[SteerMessage]) -> None:
+        """Notify `on_steer_accepted` with all mailbox claim tokens carried by delivered steers."""
+        if self.on_steer_accepted is None or not entries:
+            return
+        tokens: list[str] = []
+        for entry in entries:
+            single = entry.get("claim_token")
+            if isinstance(single, str) and single and single not in tokens:
+                tokens.append(single)
+            for extra in entry.get("claim_tokens") or ():
+                if isinstance(extra, str) and extra and extra not in tokens:
+                    tokens.append(extra)
+        if tokens:
+            self.on_steer_accepted(tokens)
 
     def next_steer_is_preempt(self) -> bool:
         """Return whether the front buffered steer requests urgent turn preemption."""
@@ -1268,9 +1304,24 @@ class AgentRuntime(ABC):
         merged = "\n\n".join(
             text for entry in self.steers if (text := str(entry.get("message") or "").strip())
         )
+        collected_tokens: list[str] = []
+        for entry in self.steers:
+            single = entry.get("claim_token")
+            if isinstance(single, str) and single and single not in collected_tokens:
+                collected_tokens.append(single)
+            for extra in entry.get("claim_tokens") or ():
+                if isinstance(extra, str) and extra and extra not in collected_tokens:
+                    collected_tokens.append(extra)
         self.steers.clear()
         if merged:
-            self.steers.append({"sender": first_sender, "message": merged, "preempt": True})
+            merged_entry: SteerMessage = {
+                "sender": first_sender,
+                "message": merged,
+                "preempt": True,
+            }
+            if collected_tokens:
+                merged_entry["claim_tokens"] = collected_tokens
+            self.steers.append(merged_entry)
             return True
         return False
 
@@ -1332,10 +1383,11 @@ class AgentRuntime(ABC):
         """Commit the current handoff without changing ownership of later messages.
 
         Only a queued prompt carries inbox notices. A steer acknowledges just
-        the instruction at the front of the buffer.
+        the instruction at the front of the buffer and reports its mailbox claim token.
         """
         if self.pending_delivery == "steer":
-            self.steers.popleft()
+            popped = self.steers.popleft()
+            self._emit_steer_accepted((popped,))
         elif self.pending_delivery == "queue":
             self.last_prompt_accepted = True
         self.pending_delivery = None
@@ -1350,8 +1402,10 @@ class AgentRuntime(ABC):
         """Transfer remaining instructions in order once the first handoff is resolved."""
         if self.pending_delivery == "steer":
             return []
-        pending = [notice["message"] for notice in self.steers]
+        drained = list(self.steers)
+        pending = [notice["message"] for notice in drained]
         self.clear_steers()
+        self._emit_steer_accepted(drained)
         return pending
 
     @abstractmethod
@@ -1366,6 +1420,9 @@ class AgentRuntime(ABC):
     def reset_step_completion(self) -> None:
         """Clear post-submission turn-completion tracking at the start of a new workflow prompt."""
         self.step_completed = False
+        self._completed_exit_tool_name = None
+        self._completed_exit_tool_exempted = False
+        self._exempted_exit_tool_call_id = None
         self.last_stream_activity_at = 0.0
         self.step_completed_event.clear()
         self.post_completion_tool_event.clear()
@@ -1413,16 +1470,48 @@ class AgentRuntime(ABC):
                 )
                 self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
 
-    def notify_step_completed(self) -> None:
+    def notify_step_completed(self, *, exit_tool_name: str | None = None) -> None:
         """Mark that all required workflow MCP submissions for the active step have been committed."""
         if not self.step_completed:
             self.step_completed = True
+            clean_exit = exit_tool_name.strip() if isinstance(exit_tool_name, str) else ""
+            self._completed_exit_tool_name = clean_exit or None
+            self._completed_exit_tool_exempted = False
+            self._exempted_exit_tool_call_id = None
             self.step_completed_event.set()
 
-    def notify_post_completion_tool_call(self) -> None:
-        """Signal that the native CLI emitted a new tool call after a single-exit step committed."""
-        if self.step_completed and not self.closed:
-            self.post_completion_tool_event.set()
+    def _matches_completed_exit_tool(self, tool_name: str | None) -> bool:
+        """Return whether `tool_name` names the just-committed exit tool (allowing MCP prefixes)."""
+        target = self._completed_exit_tool_name
+        if not target or not isinstance(tool_name, str):
+            return False
+        clean = tool_name.strip()
+        if not clean:
+            return False
+        return (
+            clean == target
+            or clean.endswith((f"__{target}", f":{target}", f"/{target}"))
+            or (clean.startswith("mcp_") and clean.endswith(f"_{target}"))
+        )
+
+    def notify_post_completion_tool_call(
+        self,
+        *,
+        tool_name: str | None = None,
+        tool_call_id: str | None = None,
+    ) -> None:
+        """Signal a stray tool call after step commit, exempting the just-committed exit tool frame."""
+        if not self.step_completed or self.closed:
+            return
+        clean_id = tool_call_id.strip() if isinstance(tool_call_id, str) else ""
+        if clean_id and clean_id == self._exempted_exit_tool_call_id:
+            return
+        if not self._completed_exit_tool_exempted and self._matches_completed_exit_tool(tool_name):
+            self._completed_exit_tool_exempted = True
+            if clean_id:
+                self._exempted_exit_tool_call_id = clean_id
+            return
+        self.post_completion_tool_event.set()
 
     def notify_compaction_completed(self) -> None:
         """Notify listeners that the native CLI completed a context compaction event."""
@@ -2250,9 +2339,11 @@ class AgentRuntime(ABC):
                 "without invoking native CLI subagents or `delegate_subagent`."
             )
         else:
-            has_delegate = any(
-                getattr(tool, "__name__", "") == "delegate_subagent" for tool in self.tools
-            )
+            if self._frozen_delegate_subagent_flag is None:
+                self._frozen_delegate_subagent_flag = any(
+                    getattr(tool, "__name__", "") == "delegate_subagent" for tool in self.tools
+                )
+            has_delegate = self._frozen_delegate_subagent_flag
             tool_channel = (
                 "through your CLI's native subagent tool (and `delegate_subagent` when you want "
                 "another model family)"
@@ -2271,13 +2362,19 @@ class AgentRuntime(ABC):
                 f"effort when a subtask warrants it.{read_only_clause} Use subagents freely "
                 f"whenever independent threads can progress in parallel or heavy exploration, "
                 f"source reading, log inspection, or verification would crowd your main context "
-                f"window. Avoid five common pitfalls: spawning a subagent for a tiny task you can "
-                f"finish directly in a couple of quick calls; letting concurrent subagents edit "
-                f"the same working tree or files; dispatching a subagent without enough context, "
-                f"task constraints, or exact workspace and knowledge coordinates so it works "
-                f"off-target; splitting tightly sequential work or jobs that share exclusive "
-                f"hardware state; and dumping huge raw logs back into the main context or "
-                f"trusting a subagent's key claim without checking primary evidence."
+                f"window. Never act as a megaphone for a subagent's report or proposed fix: treat "
+                f"every subagent finding, diagnosis, and recommendation strictly as an unverified "
+                f"raw lead. Before editing code, launching experiments, or reporting conclusions, "
+                f"verify firsthand in primary source code, raw artifacts, or direct measurements "
+                f"that the issue actually exists, then decide independently from first principles "
+                f"whether to subtract a whole block, refactor the single upstream owner, or reject "
+                f"the subagent's localized patch, magic constant, or over-engineering outright. "
+                f"Also avoid spawning a subagent for a tiny task you can finish directly in a "
+                f"couple of quick calls; letting concurrent subagents edit the same working tree "
+                f"or files; dispatching a subagent without enough context, task constraints, or "
+                f"exact workspace and knowledge coordinates so it works off-target; splitting "
+                f"tightly sequential work or jobs that share exclusive hardware state; and "
+                f"dumping huge raw logs back into the main context."
             )
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 

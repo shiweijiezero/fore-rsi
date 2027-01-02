@@ -58,6 +58,7 @@ from forersi.agent_runtimes.tools.tool_output_folding import (
     fold_oversized_text,
 )
 from forersi.agent_runtimes.usage.saved_transcript import (
+    count_member_tool_calls,
     has_substantive_saved_member_work,
     list_saved_member_transcript_files,
 )
@@ -389,6 +390,7 @@ class BaseAgent:
         self.agent_runtime.on_compaction_completed = self._on_runtime_compaction_completed
         self.agent_runtime.on_prompt_usage_observed = self._on_runtime_prompt_usage_observed
         self.agent_runtime.on_seal_discarded_usage = self._seal_discarded_usage_snapshot
+        self.agent_runtime.on_steer_accepted = self._on_runtime_steer_accepted
         self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
         if not workflow.storage_abandoned:
             init_turn_senders_ledger(
@@ -461,7 +463,10 @@ class BaseAgent:
 
     def extra_accessible_directories(self) -> tuple[Path, ...]:
         """Return additional host directories this role may read/write outside `session_directory`."""
-        return self.base_workflow.workflow_accessible_directories()
+        dirs = self.base_workflow.workflow_accessible_directories()
+        if self.role_name == "Explorer":
+            return self.base_workflow.filter_explorer_accessible_directories(dirs)
+        return dirs
 
     def mounted_skills(self) -> tuple["SnapshottedSkill", ...]:
         """Return session skills mounted onto this member (empty when `mounts_session_skills` is `False`)."""
@@ -1139,6 +1144,17 @@ class BaseAgent:
                         )
                     attempt_started = time.monotonic()
                     had_saved_conversation = self.agent_runtime.has_saved_conversation()
+                    pre_tool_calls = (
+                        await asyncio.to_thread(
+                            count_member_tool_calls,
+                            self.base_workflow.session_directory,
+                            self.workgroup.workgroup_name,
+                            self.agent_name,
+                            active_files=self.agent_runtime.conversation_files(),
+                        )
+                        if expected is not None and not self.base_workflow.storage_abandoned
+                        else 0
+                    )
                     try:
                         await self.run_single_turn_attempt(
                             loop_state,
@@ -1174,6 +1190,23 @@ class BaseAgent:
                         await self.base_workflow.record_member_turn_usage_async(
                             self,
                             node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                        )
+                    if (calls := self.step_tool_calls) is not None and calls.outcome is None:
+                        post_tool_calls = (
+                            await asyncio.to_thread(
+                                count_member_tool_calls,
+                                self.base_workflow.session_directory,
+                                self.workgroup.workgroup_name,
+                                self.agent_name,
+                                active_files=self.agent_runtime.conversation_files(),
+                            )
+                            if not self.base_workflow.storage_abandoned
+                            else pre_tool_calls
+                        )
+                        observed_new_calls = max(0, post_tool_calls - pre_tool_calls)
+                        calls.made_tool_progress = (
+                            calls.successful_mcp_calls_in_attempt > 0
+                            or observed_new_calls > calls.failed_mcp_calls_in_attempt
                         )
                     if post_turn_check is not None:
                         await post_turn_check()
@@ -1646,6 +1679,7 @@ class BaseAgent:
         sender: "BaseAgent | str | None" = None,
         expected_tool_calls: ExpectedToolCalls | None = None,
         completion_check: Callable[[], bool] | None = None,
+        claim_token: str | None = None,
     ) -> bool:
         """Prepend unread inbox messages, arm `expected_tool_calls`, and dispatch `message`.
 
@@ -1719,6 +1753,7 @@ class BaseAgent:
                 self.agent_runtime.reset_step_completion()
             if expected_tool_calls is not None:
                 attempt_number = 1
+                empty_attempts = 0
                 preserved_tools: set[str] = set()
                 if (
                     previous_step_tool_calls is not None
@@ -1726,15 +1761,18 @@ class BaseAgent:
                 ):
                     if previous_step_tool_calls.outcome == "not_submitted":
                         attempt_number = previous_step_tool_calls.attempt_number + 1
+                        empty_attempts = previous_step_tool_calls.empty_attempts
                         preserved_tools = set(previous_step_tool_calls.successful_tools)
                     elif previous_step_tool_calls.outcome == "interrupted":
                         attempt_number = previous_step_tool_calls.attempt_number
+                        empty_attempts = previous_step_tool_calls.empty_attempts
                         preserved_tools = set(previous_step_tool_calls.successful_tools)
                 self.step_tool_calls = StepToolCalls(
                     expected_tool_calls,
                     attempt_number,
                     completion_check=completion_check,
                     successful_tools=preserved_tools,
+                    empty_attempts=empty_attempts,
                 )
             elif (
                 mode == "queue"
@@ -1884,7 +1922,20 @@ class BaseAgent:
                 mode=mode,
                 sender=resolved_sender,
                 preempt_background_wait=False,
+                claim_token=claim_token if mode == "steer" else None,
             )
+            if mode == "steer" and claim_token:
+                buffered_tokens = {
+                    tok
+                    for entry in self.agent_runtime.steers
+                    for tok in (entry.get("claim_token"), *(entry.get("claim_tokens") or ()))
+                    if tok
+                }
+                if (
+                    claim_token not in buffered_tokens
+                    and claim_token not in self._active_mailbox_claim_tokens
+                ):
+                    self._active_mailbox_claim_tokens.append(claim_token)
         except BaseException:
             # Restore step tracking, compaction re-anchor flag, prompt delta, unsent inbox, and held turn permit.
             self.step_tool_calls = previous_step_tool_calls
@@ -2099,13 +2150,14 @@ class BaseAgent:
                                 async with asyncio.timeout(self.POST_EXIT_INTERRUPT_SETTLE_SECONDS):
                                     await self.agent_runtime.wait_for_settle()
                             except TimeoutError:
-                                timed_out = True
                                 logger.warning(
                                     "{} CLI process remained hung {:.0f}s after non-destructive "
-                                    "post-exit interrupt; aborting hung process tree and releasing permits.",
+                                    "post-exit interrupt on an already-submitted step; gently "
+                                    "suspending process without archiving hot conversation.",
                                     self.get_full_name(),
                                     self.POST_EXIT_INTERRUPT_SETTLE_SECONDS,
                                 )
+                                await self._suspend_lingering_completed_turn()
                         else:
                             timed_out = True
                             calls = self.active_step_calls
@@ -2191,14 +2243,7 @@ class BaseAgent:
                 if timed_out and self.agent_runtime.steers:
                     rescued_steers = list(self.agent_runtime.steers)
                     self.agent_runtime.steers.clear()
-                    for entry in rescued_steers:
-                        self.mailbox.enqueue_message(
-                            self.logical_seat_full_name,
-                            sender=str(entry.get("sender") or "workflow"),
-                            body=str(entry.get("message") or ""),
-                            recipient=self.get_full_name(),
-                            notify=False,
-                        )
+                    self._rescue_unconsumed_steers(rescued_steers)
                 try:
                     if timed_out:
                         await self._abort_timed_out_turn(
@@ -2209,6 +2254,31 @@ class BaseAgent:
                     self.collect_undelivered_messages(turn_settled=settled_cleanly)
         if self.state == AgentState.RUNNING:
             await self.set_state(self.idle_state)
+
+    async def _suspend_lingering_completed_turn(self) -> None:
+        """Gently suspend a process lingering after a committed exit tool without archiving its session."""
+        self.cancel_active_subagent_tasks(reason="post-exit linger suspension")
+        await self.cancel_active_ephemeral_subagents()
+        rt = self.agent_runtime
+        if not rt.closed:
+            async with self.preempt_lock:
+                try:
+                    with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                        await rt.suspend_to_dormant_pane()
+                finally:
+                    rt.queue.clear()
+                    rt.pending_delivery = None
+                    rt.turn_in_progress = False
+                    rt.failure = None
+                    self._release_aborted_turn_permit()
+                    with suppress(OSError, ValueError, sqlite3.Error):
+                        await self.base_workflow.record_member_turn_usage_async(
+                            self,
+                            node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                        )
+        if self.state == AgentState.RUNNING:
+            with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                await self.set_state(self.idle_state)
 
     async def _abort_timed_out_turn(
         self,
@@ -2335,6 +2405,7 @@ class BaseAgent:
                     sender_label,
                     step_text=cleaned,
                 )
+            captured_generation = self.turn_attempt_generation
             claim_token, _ = self.mailbox.claim_message_immediately(
                 self.logical_seat_full_name,
                 sender=sender_label,
@@ -2343,29 +2414,41 @@ class BaseAgent:
                 delivery=MessageDelivery.PREEMPT_STEER,
                 coalesce_key=coalesce_key,
             )
-            preempt_record = (self.turn_attempt_generation, sender_label, cleaned, claim_token)
-            self._pending_preempt_steers.append(preempt_record)
-            if preempt_background_wait:
-                await self.cancel_active_ephemeral_subagents()
             steered = False
             steer_error: BaseException | None = None
             try:
+                if preempt_background_wait:
+                    await self.cancel_active_ephemeral_subagents()
                 steered = await self.agent_runtime.preempt_and_steer(
                     notice,
                     sender=sender_label,
                     preempt_background_wait=preempt_background_wait,
                 )
+            except asyncio.CancelledError:
+                self.mailbox.nack_messages(claim_token=claim_token, notify=False)
+                raise
             except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
                 steer_error = error
+            if steered:
+                if self.turn_attempt_generation == captured_generation and (
+                    self.state == AgentState.RUNNING or self.agent_runtime.turn_active
+                ):
+                    self._pending_preempt_steers.append(
+                        (captured_generation, sender_label, cleaned, claim_token)
+                    )
+                else:
+                    self.mailbox.ack_messages(claim_token=claim_token)
+                with suppress(OSError, ValueError, sqlite3.Error):
+                    await self.base_workflow.record_member_turn_usage_async(
+                        self,
+                        node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                    )
+                return True
             with suppress(OSError, ValueError, sqlite3.Error):
                 await self.base_workflow.record_member_turn_usage_async(
                     self,
                     node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                 )
-            if steered:
-                return True
-            with suppress(ValueError):
-                self._pending_preempt_steers.remove(preempt_record)
             if steer_error is not None:
                 logger.warning(
                     "Could not preempt and steer {} immediately; queued notice for next turn: {}",
@@ -3108,33 +3191,21 @@ class BaseAgent:
         )
 
     def sync_delegate_subagent_tool(self, *, initial: bool = False) -> bool:
-        """Mount or unmount `delegate_subagent` according to cross-family session config and `max_subagents`."""
-        from mcp.server.mcpserver.exceptions import ToolError
-
+        """Mount `delegate_subagent` once at seat initialization and keep toolset frozen mid-session."""
+        if not initial:
+            return False
         core_names = {tool.__name__ for tool in self.core_tools}
         if delegate_subagent.__name__ in core_names:
             return False
-        want_mounted = self.should_mount_delegate_subagent()
-        is_mounted = self._delegate_subagent_observed is not None
-        if want_mounted == is_mounted:
+        if (
+            not self.should_mount_delegate_subagent()
+            or self._delegate_subagent_observed is not None
+        ):
             return False
-        server = self.agent_runtime.tool_mcp
-        if want_mounted:
-            observed = self.observe_tool_submission(
-                register_agent_tool(delegate_subagent, caller=self)
-            )
-            server.add_tool(observed, structured_output=True)
-            self._delegate_subagent_observed = observed
-        else:
-            with suppress(ToolError, KeyError, ValueError):
-                server.remove_tool(delegate_subagent.__name__)
-            self._delegate_subagent_observed = None
+        observed = self.observe_tool_submission(register_agent_tool(delegate_subagent, caller=self))
+        self.agent_runtime.tool_mcp.add_tool(observed, structured_output=True)
+        self._delegate_subagent_observed = observed
         self._refresh_runtime_tool_tuple()
-        if not initial:
-            if not self.agent_runtime.dormant and not self.agent_runtime.is_entry_pane:
-                self.pending_tool_refresh = True
-            self.agent_runtime.refresh_agent_config()
-            return True
         return False
 
     def sync_extra_role_tools(
@@ -4015,10 +4086,46 @@ class BaseAgent:
         for token in tokens:
             self.mailbox.nack_messages(claim_token=token, notify=False)
 
+    def _on_runtime_steer_accepted(self, claim_tokens: Sequence[str]) -> None:
+        """Promote delivered buffered steer tokens into active turn claims for ACK on clean settle."""
+        for token in claim_tokens:
+            if token and token not in self._active_mailbox_claim_tokens:
+                self._active_mailbox_claim_tokens.append(token)
+
+    def _rescue_unconsumed_steers(self, rescued: Sequence[Any]) -> None:
+        """Return unconsumed buffered steers to `mailbox.sqlite3` via NACK (or enqueue if untracked)."""
+        for entry in rescued:
+            tokens: list[str] = []
+            single_token = entry.get("claim_token") if isinstance(entry, dict) else None
+            if isinstance(single_token, str) and single_token:
+                tokens.append(single_token)
+            extra_tokens = entry.get("claim_tokens") if isinstance(entry, dict) else None
+            if isinstance(extra_tokens, (list, tuple)):
+                for tok in extra_tokens:
+                    if isinstance(tok, str) and tok and tok not in tokens:
+                        tokens.append(tok)
+            if tokens:
+                for tok in tokens:
+                    self.mailbox.nack_messages(claim_token=tok, notify=False)
+                continue
+            body = str(entry.get("message") or "").strip() if isinstance(entry, dict) else ""
+            if body:
+                self.mailbox.enqueue_message(
+                    self.logical_seat_full_name,
+                    sender=str(entry.get("sender") or "workflow"),
+                    body=body,
+                    recipient=self.get_full_name(),
+                    notify=False,
+                )
+
     def release_inflight_mailbox_claims(self) -> None:
-        """NACK all `IN_FLIGHT` inbox and preempt claims owned by this agent on close or failure."""
+        """NACK all `IN_FLIGHT` inbox, buffered steer, and preempt claims owned by this agent."""
         self._nack_active_mailbox_claims()
         self._nack_pending_preempt_steers()
+        if self.agent_runtime.steers:
+            rescued = list(self.agent_runtime.steers)
+            self.agent_runtime.clear_steers()
+            self._rescue_unconsumed_steers(rescued)
 
     def add_to_inbox(
         self,
@@ -4057,7 +4164,19 @@ class BaseAgent:
     def clear_pending_inbox(self, *, preserve_oversight: bool = False) -> None:
         """Discard unread notices (optionally preserving `WATCHDOG`/`OPERATOR` directives)."""
         self.last_dispatched_inbox.clear()
-        self.agent_runtime.clear_steers()
+        if self.agent_runtime.steers:
+            rescued = list(self.agent_runtime.steers)
+            self.agent_runtime.clear_steers()
+            if preserve_oversight:
+                self._rescue_unconsumed_steers(rescued)
+            else:
+                for entry in rescued:
+                    for tok in (
+                        entry.get("claim_token"),
+                        *(entry.get("claim_tokens") or ()),
+                    ):
+                        if isinstance(tok, str) and tok:
+                            self.mailbox.ack_messages(claim_token=tok)
         self._ack_active_mailbox_claims()
         if preserve_oversight:
             self.mailbox.clear_pending(
@@ -4096,16 +4215,7 @@ class BaseAgent:
         if self.agent_runtime.steers:
             rescued = list(self.agent_runtime.steers)
             self.agent_runtime.clear_steers()
-            for entry in rescued:
-                body = str(entry.get("message") or "").strip()
-                if body:
-                    self.mailbox.enqueue_message(
-                        self.logical_seat_full_name,
-                        sender=str(entry.get("sender") or "workflow"),
-                        body=body,
-                        recipient=self.get_full_name(),
-                        notify=False,
-                    )
+            self._rescue_unconsumed_steers(rescued)
         self.last_dispatched_inbox.clear()
 
     def take_inbox(self) -> list[InboxMessage]:
@@ -4130,10 +4240,13 @@ class BaseAgent:
         if calls.outcome is None or calls.outcome == "interrupted":
             if calls.is_step_complete():
                 calls.outcome = "submitted"
-            elif calls.attempt_number >= max_attempts:
-                calls.outcome = "exceed_limit_try"
             else:
-                calls.outcome = "not_submitted"
+                if not calls.made_tool_progress:
+                    calls.empty_attempts += 1
+                if calls.empty_attempts >= max_attempts:
+                    calls.outcome = "exceed_limit_try"
+                else:
+                    calls.outcome = "not_submitted"
         return calls.outcome
 
     def _build_interactive_compaction_reanchor_payload(self) -> str:
@@ -4194,6 +4307,7 @@ class BaseAgent:
                         and step_tool_calls.outcome is None
                     ):
                         err_pair = (tool.__name__, str(error))
+                        step_tool_calls.failed_mcp_calls_in_attempt += 1
                         step_tool_calls.tool_errors.append(err_pair)
                         step_tool_calls.unrecovered_tool_error = err_pair
                     raise
@@ -4206,6 +4320,7 @@ class BaseAgent:
                         and step_tool_calls.outcome is None
                     ):
                         err_pair = (tool.__name__, detail)
+                        step_tool_calls.failed_mcp_calls_in_attempt += 1
                         step_tool_calls.tool_errors.append(err_pair)
                         step_tool_calls.unrecovered_tool_error = err_pair
                     raise
@@ -4229,7 +4344,7 @@ class BaseAgent:
                         step_tool_calls.is_step_complete()
                         and not step_tool_calls.expected.allow_multiple
                     ):
-                        self.agent_runtime.notify_step_completed()
+                        self.agent_runtime.notify_step_completed(exit_tool_name=tool.__name__)
                     logger.info(
                         "{agent} submitted tool {tool} (step={step}, attempt={attempt})",
                         agent=self.get_full_name(),

@@ -424,8 +424,31 @@ def snapshot_session_skills(
     root = session_skills_root(session_directory)
     skills_container = root / "skills"
     skills_container.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+    with exclusive_file_lock(root / ".skills.lock", timeout_seconds=30.0):
+        return _snapshot_session_skills_locked(
+            session_directory,
+            root,
+            skills_container,
+            resolved_skills,
+            additive=additive,
+            overwrite_existing=overwrite_existing,
+        )
 
-    existing_slugs: frozenset[str] = frozenset(item.slug for item in existing)
+
+def _snapshot_session_skills_locked(
+    session_directory: Path,
+    root: Path,
+    skills_container: Path,
+    resolved_skills: Sequence[ResolvedSkill],
+    *,
+    additive: bool = False,
+    overwrite_existing: bool = True,
+) -> tuple[SnapshottedSkill, ...]:
+    """Snapshot `resolved_skills` under `root/.skills.lock` with atomic directory swaps and shard sync."""
+    existing = load_snapshotted_session_skills(session_directory) if additive else ()
+    if not resolved_skills and not existing:
+        return ()
+
     merged_by_slug: dict[str, SnapshottedSkill] = {}
     slug_by_source: dict[str, str] = {}
     existing_slugs: set[str] = set()
@@ -564,15 +587,26 @@ def snapshot_session_skills(
         if shards_dir.exists():
             remove_directory_tree(shards_dir, ignore_errors=True)
     elif affected_existing_slugs and shards_dir.is_dir():
+        # Rebuild affected skills inside in-use Claude plugin shards atomically in place instead
+        # of deleting active `--plugin-dir` roots out from under running Claude seats.
         with suppress(OSError):
             for shard_entry in list(shards_dir.iterdir()):
                 if not shard_entry.is_dir() or shard_entry.is_symlink():
                     continue
                 shard_skills_dir = shard_entry / "skills"
-                if shard_skills_dir.is_dir() and any(
-                    (shard_skills_dir / slug).exists() for slug in affected_existing_slugs
-                ):
-                    remove_directory_tree(shard_entry, ignore_errors=True)
+                if not shard_skills_dir.is_dir():
+                    continue
+                for slug in affected_existing_slugs:
+                    shard_skill_path = shard_skills_dir / slug
+                    if not shard_skill_path.exists() and not shard_skill_path.is_symlink():
+                        continue
+                    updated_item = merged_by_slug.get(slug)
+                    if updated_item is not None and updated_item.directory.is_dir():
+                        _copy_skill_directory(updated_item.directory, shard_skill_path)
+                    elif shard_skill_path.is_symlink() or shard_skill_path.is_file():
+                        shard_skill_path.unlink(missing_ok=True)
+                    else:
+                        remove_directory_tree(shard_skill_path, ignore_errors=True)
 
     final_skills = tuple(merged_by_slug.values())
     _write_claude_plugin_manifest(root, plugin_name="forersi-session-skills")
@@ -607,20 +641,8 @@ def ensure_claude_skill_plugin_dir(
         ):
             inferred_root = first_parent.parent.resolve()
 
-    if inferred_root is not None:
-        full_container = inferred_root / "skills"
-        if (
-            full_container.is_dir()
-            and (inferred_root / CLAUDE_PLUGIN_DIR_NAME / CLAUDE_PLUGIN_JSON_FILENAME).is_file()
-        ):
-            all_container_dirs = {
-                child.resolve()
-                for child in full_container.iterdir()
-                if child.is_dir() and (child / SKILL_FILENAME).is_file()
-            }
-            if all_container_dirs == set(resolved_dirs):
-                return inferred_root
-
+    # Always materialize a dedicated per-selection shard (even when all current pool skills match)
+    # so hot-mounting a new session skill later never exposes it to existing seats.
     digest_hasher = hashlib.sha256()
     for d in sorted(resolved_dirs):
         digest_hasher.update(f"dir:{d}\n".encode())
@@ -1143,14 +1165,37 @@ def _next_available_slug(base_slug: str, occupied: set[str]) -> str:
 
 
 def _copy_skill_directory(source_dir: Path, target_dir: Path) -> None:
-    """Copy a leaf skill tree physically into `target_dir`."""
-    if target_dir.exists():
-        remove_directory_tree(target_dir, ignore_errors=True)
-    target_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
-    for source_file, rel_path in _iter_skill_files(source_dir):
-        destination = target_dir / rel_path
-        destination.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
-        shutil.copy2(source_file, destination)
+    """Copy a leaf skill tree into a sibling staging directory and atomically swap into `target_dir`."""
+    target_parent = target_dir.parent
+    target_parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+    token = f"{os.getpid()}-{secrets.token_hex(4)}"
+    staging_dir = target_parent / f".staging-{target_dir.name}-{token}"
+    backup_dir = target_parent / f".backup-{target_dir.name}-{token}"
+    moved_existing = False
+    try:
+        staging_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+        for source_file, rel_path in _iter_skill_files(source_dir):
+            destination = staging_dir / rel_path
+            destination.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+            shutil.copy2(source_file, destination)
+        if target_dir.exists() or target_dir.is_symlink():
+            replace_path(target_dir, backup_dir)
+            moved_existing = True
+        try:
+            replace_path(staging_dir, target_dir)
+        except BaseException:
+            if moved_existing and backup_dir.exists() and not target_dir.exists():
+                with suppress(OSError):
+                    replace_path(backup_dir, target_dir)
+            raise
+    finally:
+        if staging_dir.exists():
+            remove_directory_tree(staging_dir, ignore_errors=True)
+        if backup_dir.exists() or backup_dir.is_symlink():
+            if backup_dir.is_symlink() or backup_dir.is_file():
+                backup_dir.unlink(missing_ok=True)
+            else:
+                remove_directory_tree(backup_dir, ignore_errors=True)
 
 
 def _write_claude_plugin_manifest(plugin_root: Path, *, plugin_name: str) -> None:

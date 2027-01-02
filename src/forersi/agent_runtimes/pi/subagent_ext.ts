@@ -273,6 +273,88 @@ function normalizeThinkingLevel(raw: string | undefined): string | undefined {
   return cleaned;
 }
 
+function isOpusModel(model: string | undefined): boolean {
+  const cleaned = model?.trim().toLowerCase();
+  if (!cleaned) return false;
+  return /(?:^|[/:_-])opus(?:$|[/:_-]|\d)/i.test(cleaned) || cleaned.includes("claude-opus");
+}
+
+function readConfiguredPiProviders(): Set<string> {
+  const providers = new Set<string>();
+  const configDir = process.env.PI_CODING_AGENT_DIR?.trim()
+    ? path.resolve(process.env.PI_CODING_AGENT_DIR.trim())
+    : path.join(os.homedir(), ".pi", "agent");
+  try {
+    const authPath = path.join(configDir, "auth.json");
+    if (fs.existsSync(authPath)) {
+      const parsed = JSON.parse(fs.readFileSync(authPath, "utf8")) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object") {
+        for (const [rawProvider, rawConfig] of Object.entries(parsed)) {
+          const provider = rawProvider.trim().toLowerCase();
+          if (!provider || !rawConfig) continue;
+          if (typeof rawConfig === "string") {
+            if (rawConfig.trim()) providers.add(provider);
+          } else if (typeof rawConfig === "object") {
+            const cfg = rawConfig as Record<string, unknown>;
+            const credType = String(cfg.type ?? "").trim().toLowerCase();
+            const hasCred =
+              (credType === "oauth" &&
+                Boolean(String(cfg.access ?? "").trim() || String(cfg.refresh ?? "").trim())) ||
+              (credType === "api_key" && Boolean(String(cfg.key ?? "").trim())) ||
+              (credType !== "oauth" &&
+                credType !== "api_key" &&
+                Object.entries(cfg).some(([k, v]) => k !== "type" && Boolean(v)));
+            if (hasCred) providers.add(provider);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable auth.json; fall back to env/models.json checks.
+  }
+  try {
+    const modelsPath = path.join(configDir, "models.json");
+    if (fs.existsSync(modelsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(modelsPath, "utf8")) as Record<string, unknown>;
+      const customProviders =
+        parsed && typeof parsed === "object" && parsed.providers && typeof parsed.providers === "object"
+          ? (parsed.providers as Record<string, unknown>)
+          : parsed;
+      if (customProviders && typeof customProviders === "object") {
+        for (const rawProvider of Object.keys(customProviders)) {
+          const provider = rawProvider.trim().toLowerCase();
+          if (provider === "google" || provider === "google-gemini-cli") {
+            providers.add(provider);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable models.json.
+  }
+  if (process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim()) {
+    providers.add("google");
+  }
+  return providers;
+}
+
+function adaptGoogleModelProvider(model: string | undefined): string | undefined {
+  const cleaned = model?.trim();
+  if (!cleaned || !cleaned.includes("/")) return cleaned;
+  const slashIdx = cleaned.indexOf("/");
+  const provider = cleaned.slice(0, slashIdx).trim().toLowerCase();
+  const slug = cleaned.slice(slashIdx + 1).trim();
+  if (!slug || (provider !== "google-gemini-cli" && provider !== "google")) {
+    return cleaned;
+  }
+  const providers = readConfiguredPiProviders();
+  const alternate = provider === "google-gemini-cli" ? "google" : "google-gemini-cli";
+  if (!providers.has(provider) && providers.has(alternate)) {
+    return `${alternate}/${slug}`;
+  }
+  return cleaned;
+}
+
 async function writePromptToTempFile(prompt: string): Promise<{ dir: string; filePath: string }> {
   const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "forersi-pi-subagent-"));
   const filePath = path.join(tmpDir, "system-prompt.md");
@@ -395,7 +477,23 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
   ): Promise<SingleResult> => {
     const label = item.label?.trim() || fallbackLabel;
     const requestedModel = item.model?.trim() || undefined;
-    const effectiveModel = requestedModel ?? defaults.model;
+    const allowOpus =
+      process.env.FORERSI_PI_ALLOW_OPUS === "1" || isOpusModel(defaults.model);
+    if (requestedModel && isOpusModel(requestedModel) && !allowOpus) {
+      return {
+        label,
+        task: item.task,
+        status: "failed",
+        exitCode: null,
+        messages: [],
+        stderr: "",
+        usage: emptyUsage(),
+        model: requestedModel,
+        errorMessage: `Model override '${requestedModel}' is not authorized: Opus models require an Opus-authorized parent seat.`,
+        step,
+      };
+    }
+    const effectiveModel = adaptGoogleModelProvider(requestedModel ?? defaults.model);
     const requestedThinking = normalizeThinkingLevel(item.thinking ?? item.effort);
     const effectiveThinking = requestedThinking ?? (!requestedModel ? defaults.thinkingLevel : undefined);
     const effectiveReadOnly = defaults.forceReadOnly || item.read_only === true;

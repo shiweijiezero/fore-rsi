@@ -673,36 +673,51 @@ class BaseWorkflow(ABC):
 
         resolved_list: list[ResolvedSkill] = []
         if self.skills:
-            try:
-                declared_resolved = resolve_skill_specs(
-                    self.skills,
-                    working_directory=self._workflow_skill_base_dir(),
-                )
-            except ValueError:
-                if not has_existing:
-                    raise
-                declared_resolved = ()
-            for item in declared_resolved:
-                if not has_existing or not _is_declared_already_snapshotted(item):
-                    resolved_list.append(item)
+            declared_wd = self._workflow_skill_base_dir()
+            for spec in self.skills:
+                try:
+                    declared_resolved = resolve_skill_specs(
+                        (spec,),
+                        working_directory=declared_wd,
+                    )
+                except ValueError as err:
+                    if not has_existing:
+                        raise
+                    logger.warning(
+                        "Workflow skill {!r} could not be resolved on resume ({}); "
+                        "reusing frozen session snapshot.",
+                        spec,
+                        err,
+                    )
+                    continue
+                for item in declared_resolved:
+                    if not has_existing or not _is_declared_already_snapshotted(item):
+                        resolved_list.append(item)
         if self.config.skills:
-            try:
-                cli_resolved = resolve_skill_specs(
-                    self.config.skills,
-                    working_directory=self.working_directory,
-                )
-            except ValueError:
-                if not has_existing:
-                    raise
-                cli_resolved = ()
-            for item in cli_resolved:
-                if not has_existing or not _is_cli_already_snapshotted(item):
-                    resolved_list.append(item)
+            for spec in self.config.skills:
+                try:
+                    cli_resolved = resolve_skill_specs(
+                        (spec,),
+                        working_directory=self.working_directory,
+                    )
+                except ValueError as err:
+                    if not has_existing:
+                        raise
+                    logger.warning(
+                        "Configured skill {!r} could not be resolved on resume ({}); "
+                        "reusing frozen session snapshot.",
+                        spec,
+                        err,
+                    )
+                    continue
+                for item in cli_resolved:
+                    if not has_existing or not _is_cli_already_snapshotted(item):
+                        resolved_list.append(item)
         if resolved_list:
             self.session_skills = snapshot_session_skills(
                 self.session_directory,
                 resolved_list,
-                additive=False,
+                additive=has_existing,
             )
         elif has_existing:
             self.session_skills = existing_snapshots
@@ -1387,25 +1402,11 @@ class BaseWorkflow(ABC):
         return parent is not None and parent.agent_scheduler.has_multiple_model_families()
 
     def sync_delegate_subagent_tools(self) -> None:
-        """Synchronize `delegate_subagent` mounting across this workflow's members and attached sidecars."""
-        seen: set[BaseAgent] = set()
-        for member in tuple(self.agent_scheduler.active_agents):
-            seen.add(member)
-            member.sync_delegate_subagent_tool()
-        for workgroup in tuple(self.workgroups.values()):
-            for member in tuple(workgroup.agents.values()):
-                if member not in seen:
-                    seen.add(member)
-                    member.sync_delegate_subagent_tool()
-        for child_workflow in tuple(self.active_subworkflows.values()):
-            child_workflow.sync_delegate_subagent_tools()
+        """No-op after seat initialization so `delegate_subagent` stays KV-cache-stable mid-session."""
+        return
 
     def on_member_model_selection_changed(self) -> None:
-        """Propagate live `/model` family changes to `delegate_subagent` tools across root and sidecars."""
-        root = self
-        while (parent := root._attached_parent()) is not None:
-            root = parent
-        root.sync_delegate_subagent_tools()
+        """Publish updated agent states after live `/model` selection changes without mutating prefixes."""
         self.publish_agent_states()
 
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
@@ -1466,6 +1467,107 @@ class BaseWorkflow(ABC):
                 )
             )
         return prune_covered_directories(candidates)
+
+    def filter_explorer_accessible_directories(
+        self,
+        directories: Sequence[Path],
+    ) -> tuple[Path, ...]:
+        """Exclude `runtime/eval/workers/`, `runtime/private_eval/`, and `subworkflows/` for `Explorer`."""
+        from forersi.workflow_runtimes.monitoring.session_snapshot import (
+            PRIVATE_EVAL_CONTAINER_NAME,
+            resolve_existing_private_eval_directory,
+        )
+
+        session_roots = tuple(
+            dict.fromkeys(
+                (
+                    self.session_directory.resolve(),
+                    *(ref.directory.resolve() for ref in self.reference_sessions),
+                )
+            )
+        )
+        excluded_roots: list[Path] = []
+        for root in session_roots:
+            excluded_roots.append((root / "subworkflows").resolve())
+            excluded_roots.append(
+                (root / WorkflowConfig.RUNTIME_DIR_NAME / "eval" / "workers").resolve()
+            )
+            excluded_roots.append(
+                (root / WorkflowConfig.RUNTIME_DIR_NAME / "private_eval").resolve()
+            )
+            if (priv_dir := resolve_existing_private_eval_directory(root)) is not None:
+                excluded_roots.append(priv_dir.resolve())
+
+        def _is_excluded(path: Path) -> bool:
+            try:
+                resolved = path.resolve()
+            except OSError:
+                return True
+            if PRIVATE_EVAL_CONTAINER_NAME in resolved.parts:
+                return True
+            return any(resolved.is_relative_to(ex) for ex in excluded_roots)
+
+        def _safe_eval_children(eval_dir: Path) -> list[Path]:
+            safe: list[Path] = []
+            if not eval_dir.is_dir() or _is_excluded(eval_dir):
+                return safe
+            with suppress(OSError):
+                for child in sorted(eval_dir.iterdir()):
+                    if child.name == "workers" or not child.is_dir() or _is_excluded(child):
+                        continue
+                    safe.append(child.resolve())
+            return safe
+
+        def _safe_runtime_children(runtime_dir: Path) -> list[Path]:
+            safe: list[Path] = []
+            if not runtime_dir.is_dir() or _is_excluded(runtime_dir):
+                return safe
+            with suppress(OSError):
+                for child in sorted(runtime_dir.iterdir()):
+                    if child.name == "private_eval" or not child.is_dir() or _is_excluded(child):
+                        continue
+                    if child.name == "eval":
+                        safe.extend(_safe_eval_children(child))
+                        continue
+                    safe.append(child.resolve())
+            return safe
+
+        def _safe_session_children(root: Path) -> list[Path]:
+            safe: list[Path] = []
+            if not root.is_dir():
+                return safe
+            with suppress(OSError):
+                for child in sorted(root.iterdir()):
+                    if child.name == "subworkflows" or not child.is_dir() or _is_excluded(child):
+                        continue
+                    if child.name == WorkflowConfig.RUNTIME_DIR_NAME:
+                        safe.extend(_safe_runtime_children(child))
+                        continue
+                    safe.append(child.resolve())
+            return safe
+
+        root_set = set(session_roots)
+        runtime_set = {(root / WorkflowConfig.RUNTIME_DIR_NAME).resolve() for root in session_roots}
+        eval_set = {
+            (root / WorkflowConfig.RUNTIME_DIR_NAME / "eval").resolve() for root in session_roots
+        }
+        expanded: list[Path] = []
+        for directory in directories:
+            try:
+                resolved = directory.expanduser().resolve()
+            except OSError:
+                continue
+            if _is_excluded(resolved):
+                continue
+            if resolved in root_set:
+                expanded.extend(_safe_session_children(resolved))
+            elif resolved in runtime_set:
+                expanded.extend(_safe_runtime_children(resolved))
+            elif resolved in eval_set:
+                expanded.extend(_safe_eval_children(resolved))
+            else:
+                expanded.append(resolved)
+        return prune_covered_directories(expanded)
 
     @classmethod
     def declared_role_activity_kinds(cls) -> dict[str, RoleActivityKind]:
@@ -2262,8 +2364,14 @@ class BaseWorkflow(ABC):
             )
             try:
                 async with asyncio.timeout(5.0):
-                    if await agent.send_message(steered_msg, mode="steer", sender=sender):
-                        self.mailbox.ack_messages(claim_token=claim_token)
+                    if await agent.send_message(
+                        steered_msg,
+                        mode="steer",
+                        sender=sender,
+                        claim_token=claim_token,
+                    ):
+                        # Defer mailbox ACK until the runtime actually delivers the steer and
+                        # the turn settles cleanly, preventing loss if buffered steers crash.
                         return True
             except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
                 logger.warning(
@@ -2271,7 +2379,17 @@ class BaseWorkflow(ABC):
                     agent.get_full_name(),
                     error,
                 )
+            can_queue = (
+                agent.state != AgentState.FAILED
+                and not agent.agent_runtime.closed
+                and agent.state != AgentState.RETIRED
+            )
+            if can_queue:
+                self.mailbox.nack_messages(claim_token=claim_token)
+                agent.on_inbox_message(sender=sender if isinstance(sender, BaseAgent) else None)
+                return True
             self.mailbox.delete_claimed_messages(claim_token)
+            return False
         can_queue = (
             agent.state != AgentState.FAILED
             and not agent.agent_runtime.closed
@@ -3607,7 +3725,8 @@ class BaseWorkflow(ABC):
         workflow_cls, workflow_spec = resolve_subworkflow_target(workflow)
         clean_node_id = node_id.strip() if node_id and node_id.strip() else None
         sub_root = subworkflows_directory(self.session_directory)
-        sub_name, should_resume = resolve_resumable_subworkflow_name(
+        sub_name, should_resume = await asyncio.to_thread(
+            resolve_resumable_subworkflow_name,
             self.session_directory,
             workflow_name=workflow_cls.workflow_name,
             requested_name=name,
@@ -3720,7 +3839,8 @@ class BaseWorkflow(ABC):
         runner.workflow.parent_usage_listener = self.refresh_from_subworkflow_usage
         runner.workflow.parent_auth_listener = self.set_harness_auth_required
         if not self.storage_abandoned:
-            upsert_subworkflow_binding(
+            await asyncio.to_thread(
+                upsert_subworkflow_binding,
                 self.session_directory,
                 SubworkflowBinding(
                     name=sub_name,

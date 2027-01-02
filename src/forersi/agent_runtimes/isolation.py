@@ -53,6 +53,7 @@ __all__ = [
     "agy_isolated_homes_root",
     "agy_isolated_workflow_homes_root",
     "agy_member_workspace_path",
+    "apply_loopback_no_proxy",
     "assign_unique_skill_slugs",
     "build_isolated_harness_env",
     "collect_leaf_skill_dirs",
@@ -161,7 +162,6 @@ _HARNESS_OWN_BASE_URL_VARS: dict[str, frozenset[str]] = {
     "pi": frozenset(BASE_URL_OVERRIDE_ENV_VARS),
 }
 _VALID_ENV_MODES: frozenset[str] = frozenset({"oauth", "default", "quota_probe", "api_key"})
-_PROXY_ENV_VARS_LOWER: frozenset[str] = frozenset({"http_proxy", "https_proxy", "all_proxy"})
 _LOOPBACK_NO_PROXY_ENTRIES: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 _PLURAL_TO_SINGULAR_KEY_ENV: dict[str, str] = {
     "GEMINI_API_KEYS": "GEMINI_API_KEY",
@@ -345,18 +345,14 @@ def _normalize_harness(harness: str) -> str:
 def loopback_no_proxy_overrides(
     base_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Return `NO_PROXY` overrides bypassing configured proxies for loopback hosts.
+    """Return unconditional `NO_PROXY` overrides ensuring loopback hosts bypass any host/CLI proxy.
 
-    Matches proxy and `no_proxy` keys case-insensitively (e.g. `Http_Proxy`/`No_Proxy` on Windows),
-    and returns a single canonical `{"NO_PROXY": value}` key on Windows (`os.name == "nt"`) to avoid
-    duplicate-cased keys in child process environment dicts.
+    Always merges `127.0.0.1,localhost,::1` even when `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` are
+    absent from `base_env`, because native CLIs may also read proxies from OS network settings or
+    settings files. Matches existing `no_proxy` keys case-insensitively and returns a single
+    canonical `{"NO_PROXY": value}` key on Windows (`os.name == "nt"`).
     """
     source_env = os.environ if base_env is None else base_env
-    if not any(
-        key.lower() in _PROXY_ENV_VARS_LOWER and (val or "").strip()
-        for key, val in source_env.items()
-    ):
-        return {}
     merged: list[str] = []
     seen_lower: set[str] = set()
     no_proxy_values: list[str] = []
@@ -380,6 +376,17 @@ def loopback_no_proxy_overrides(
     if os.name == "nt":
         return {"NO_PROXY": value}
     return {"NO_PROXY": value, "no_proxy": value}
+
+
+def apply_loopback_no_proxy(env: dict[str, str]) -> dict[str, str]:
+    """Mutate `env` in place to guarantee `127.0.0.1,localhost,::1` are in `NO_PROXY`/`no_proxy`."""
+    no_proxy_updates = loopback_no_proxy_overrides(env)
+    if os.name == "nt":
+        for key in tuple(env):
+            if key != "NO_PROXY" and key.lower() == "no_proxy":
+                env.pop(key, None)
+    env.update(no_proxy_updates)
+    return env
 
 
 def build_isolated_harness_env(
@@ -430,13 +437,7 @@ def build_isolated_harness_env(
             if key.startswith(("ANTIGRAVITY_", "FORERSI_AGY_")):
                 env.pop(key, None)
 
-    no_proxy_updates = loopback_no_proxy_overrides(env)
-    if no_proxy_updates:
-        if os.name == "nt":
-            for key in tuple(env):
-                if key != "NO_PROXY" and key.lower() == "no_proxy":
-                    env.pop(key, None)
-        env.update(no_proxy_updates)
+    apply_loopback_no_proxy(env)
 
     if clean_mode != "api_key":
         return env
