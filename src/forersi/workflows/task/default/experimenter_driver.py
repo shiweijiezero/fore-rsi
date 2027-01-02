@@ -304,9 +304,8 @@ class ExperimenterDriver:
         """Serialize saved seat names for `checkpoint.json`."""
         return self.saved_agent_names
 
-    def list_queue(self, *, observer_seat: str | None = None) -> list[dict[str, object]]:
+    def list_queue(self) -> list[dict[str, object]]:
         """Return full queue view across all queued and experimenting candidates from SQLite."""
-        _ = observer_seat
         return self._build_queue_entries(self.workflow.exploration_pool.list())
 
     # ------------------------------------------------------------------
@@ -317,10 +316,8 @@ class ExperimenterDriver:
         self,
         *,
         worker_index: int | None = None,
-        force_recheck: bool = False,
     ) -> None:
         """Wake sleeping Experimenter seat(s) safely across threads."""
-        _ = force_recheck
 
         def _do_notify() -> None:
             with self._state_lock:
@@ -376,14 +373,27 @@ class ExperimenterDriver:
             self.drain_queue_when_zero_experimenter_quota()
             return
         authorized_seats = {f"experimenter-{idx + 1}" for idx in range(cap)}
+        queue_items = self.workflow.exploration_pool.list_experiment_queue()
+        claimed_logical_seats = {
+            _logical_seat_name(item.experiment_claimed_by)
+            for item in queue_items
+            if item.experiment_claimed_by
+        }
         active_busy_seats: set[str] = set()
         with self._state_lock:
             for slot in self._slots.values():
-                if slot.running and slot.turn_active:
-                    active_busy_seats.add(_logical_seat_name(slot.seat_name))
+                if not slot.running:
+                    continue
+                logical = _logical_seat_name(slot.seat_name)
+                if (
+                    slot.turn_active
+                    or logical in self._checkin_timers
+                    or logical in claimed_logical_seats
+                ):
+                    active_busy_seats.add(logical)
         orphaned_raw_owners: set[str] = set()
         orphaned_logical: set[str] = set()
-        for item in self.workflow.exploration_pool.list_experiment_queue():
+        for item in queue_items:
             if not item.experiment_claimed_by:
                 continue
             logical = _logical_seat_name(item.experiment_claimed_by)
@@ -582,6 +592,8 @@ class ExperimenterDriver:
         drifted_by_cid: dict[str, bool] = {}
         items_by_cid: dict[str, ExplorationItem] = {}
 
+        caller_seat = _logical_seat_name(experimenter_name)
+
         for raw_record in records:
             record = ExperimentResultRecord.model_validate(raw_record)
             cid = record.candidate_id.strip().lstrip("#")
@@ -602,6 +614,20 @@ class ExperimenterDriver:
                     }
                 )
                 continue
+            if item.status == "pending_confirmation":
+                raise ValueError(
+                    f"Candidate `#{cid}` is currently under blind Checker review "
+                    "(`pending_confirmation`) and cannot accept new experiment results."
+                )
+            if (
+                item.status in _ACTIVE_EVAL_STATUSES
+                and item.experiment_claimed_by
+                and _logical_seat_name(item.experiment_claimed_by) != caller_seat
+            ):
+                raise ValueError(
+                    f"Candidate `#{cid}` is currently claimed by `{item.experiment_claimed_by}`; "
+                    "coordinate directly instead of submitting results for another seat's active run."
+                )
 
             item_dir = pool.item_directory(cid).resolve()
             (item_dir / "artifacts").mkdir(parents=True, exist_ok=True)
@@ -679,6 +705,20 @@ class ExperimenterDriver:
         ) -> dict[str, Any]:
             assert current_item.exploration_id is not None
             cid = current_item.exploration_id
+            if current_item.status == "pending_confirmation":
+                raise ValueError(
+                    f"Candidate `#{cid}` is currently under blind Checker review "
+                    "(`pending_confirmation`) and cannot accept new experiment results."
+                )
+            if (
+                current_item.status in _ACTIVE_EVAL_STATUSES
+                and current_item.experiment_claimed_by
+                and _logical_seat_name(current_item.experiment_claimed_by) != caller_seat
+            ):
+                raise ValueError(
+                    f"Candidate `#{cid}` is currently claimed by `{current_item.experiment_claimed_by}`; "
+                    "coordinate directly instead of submitting results for another seat's active run."
+                )
             batch_for_cid = new_records_by_cid[cid]
             merged = {(m.condition, m.metric): m for m in current_item.measurements}
             live_fp = live_fp_by_cid.get(cid)
@@ -851,7 +891,6 @@ class ExperimenterDriver:
             if not keep_queued:
                 self.notify_queue()
             self.workflow.request_report_refresh()
-            self.workflow.save_checkpoint()
             if BASELINE_ID in committed_cids:
                 self.workflow.notify_knowledge_curation_progress()
             self.workflow.explorers.wake_all()
@@ -1162,10 +1201,19 @@ class ExperimenterDriver:
                 seat_name = agent.agent_name if agent is not None else slot.seat_name
                 logical_seat = _logical_seat_name(seat_name)
 
-                if worker_index >= desired and state != ExperimenterStep.STUDY_ENVIRONMENT:
+                if worker_index >= desired and (
+                    desired == 0 or state != ExperimenterStep.STUDY_ENVIRONMENT
+                ):
+                    has_claimed = False
+                    if desired > 0 and state == ExperimenterStep.AWAIT_QUEUE:
+                        has_claimed = bool(
+                            await asyncio.to_thread(
+                                self.claimed_candidate_ids_for_seat, logical_seat
+                            )
+                        )
                     with self._state_lock:
                         has_active_work = bool(
-                            slot.turn_active or logical_seat in self._checkin_timers
+                            slot.turn_active or logical_seat in self._checkin_timers or has_claimed
                         )
                     should_park = desired == 0 or (
                         state == ExperimenterStep.AWAIT_QUEUE and not has_active_work
@@ -1177,7 +1225,11 @@ class ExperimenterDriver:
                         await self._release_seat_claims_and_timer(logical_seat)
                         if desired == 0:
                             await asyncio.to_thread(self.drain_queue_when_zero_experimenter_quota)
-                        state = ExperimenterStep.AWAIT_QUEUE
+                        state = (
+                            ExperimenterStep.STUDY_ENVIRONMENT
+                            if (worker_index == 0 and not self.env_ready)
+                            else ExperimenterStep.AWAIT_QUEUE
+                        )
                         if agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(
                             agent
                         ):
@@ -1514,14 +1566,6 @@ class ExperimenterDriver:
         _, seat_num, _ = parse_member_seat_and_generation(seat_name)
         return seat_num - 1 if seat_num >= 1 else None
 
-    def _claim_owner_for_candidate(self, candidate_id: str) -> str:
-        """Return logical owner seat for `candidate_id` from SQLite, or `""` when unclaimed."""
-        with suppress(FileNotFoundError):
-            item = self.workflow.exploration_pool.get(candidate_id)
-            if item.status in _ACTIVE_EVAL_STATUSES and item.experiment_claimed_by:
-                return _logical_seat_name(item.experiment_claimed_by)
-        return ""
-
     def _capture_loop(self) -> asyncio.AbstractEventLoop | None:
         with suppress(RuntimeError):
             loop = asyncio.get_running_loop()
@@ -1745,11 +1789,18 @@ class ExperimenterDriver:
             },
         )
         wdir = self.worker_dir(agent.agent_name)
+        rev = wf.task.current_task
+        experiment_resources = (
+            rev.task_submission.constraints.resources.experiment_resources
+            if rev is not None
+            else None
+        )
         base_ctx: dict[str, object] = {
             "eval_worker_dir": wdir,
             "eval_workers_root": self.eval_workers_root(),
             "private_eval_dir": self.private_eval_dir(),
             "peer_experimenters": self.peer_worker_dirs(agent.agent_name),
+            "experiment_resources": experiment_resources,
             **extra,
         }
         body = wf.render_role_prompt(template, base_ctx)

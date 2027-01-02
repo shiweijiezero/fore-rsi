@@ -453,7 +453,9 @@ def reclaim_retired_workspaces(
                     continue
                 common_dir, node_ref, snap_sha = snap
                 if (
-                    resolve_git_ref_commit(common_dir, node_ref) != snap_sha
+                    same_directory(common_dir, resolved)
+                    or inside_directory(common_dir, resolved)
+                    or resolve_git_ref_commit(common_dir, node_ref) != snap_sha
                     or common_dir in failed_bundle_commons
                 ):
                     continue
@@ -480,6 +482,8 @@ def reclaim_retired_workspaces(
                 if _atomically_remove_directory(resolved):
                     reclaimed.append(primary_id)
                     removed_ids.update(group_ids)
+                    for gid in group_ids:
+                        existing_checkout_by_id.pop(gid, None)
 
         _prune_repositories(pruned_common_dirs, shared_cache=shared_cache)
         return reclaimed

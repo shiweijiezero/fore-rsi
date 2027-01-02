@@ -396,6 +396,12 @@ class ExplorationPool:
                 self.cached_items_by_id = {}
                 self._cached_session_progress = SessionProgress()
                 return [], SessionProgress()
+            if self.read_only and token is not None and token.db_size == 0 and token.wal_size == 0:
+                self._invalidate_snapshot_cache()
+                self.cached_all_items = ()
+                self.cached_items_by_id = {}
+                self._cached_session_progress = SessionProgress()
+                return [], SessionProgress()
             if (
                 token is not None
                 and token == self.cached_token
@@ -410,23 +416,23 @@ class ExplorationPool:
                     database.execute("BEGIN")
                     try:
                         validate_exploration_schema(database)
-                        if token is not None and token == self.cached_token:
-                            items_tuple = self.cached_all_items
-                        else:
-                            items_tuple = tuple(
-                                read_items(database, session_directory=self.directory.parent)
-                            )
+                        items_tuple = tuple(
+                            read_items(database, session_directory=self.directory.parent)
+                        )
                         row = database.execute("SELECT * FROM session_progress").fetchone()
-                        slots = (
-                            None
-                            if row["explorer_quota"] is None
-                            else (row["active_explorers"], row["explorer_quota"])
-                        )
-                        progress = SessionProgress(
-                            slots,
-                            row["experiment_blocker"],
-                            frozenset(json.loads(row["blocked_experiments"])),
-                        )
+                        if row is None:
+                            progress = SessionProgress()
+                        else:
+                            slots = (
+                                None
+                                if row["explorer_quota"] is None
+                                else (row["active_explorers"], row["explorer_quota"])
+                            )
+                            progress = SessionProgress(
+                                slots,
+                                row["experiment_blocker"],
+                                frozenset(json.loads(row["blocked_experiments"])),
+                            )
                         post_token = database_commit_token(self.database_path)
                     finally:
                         if database.in_transaction:
@@ -1221,12 +1227,15 @@ class ExplorationPool:
                 database.execute(
                     """SELECT 1 FROM explorations
                        WHERE exploration_id != ?
-                         AND EXISTS (
-                             SELECT 1 FROM json_each(parent_exploration_ids) AS p
-                             WHERE p.value = ?
+                         AND (
+                             provisioned_from_parent_id = ?
+                             OR EXISTS (
+                                 SELECT 1 FROM json_each(parent_exploration_ids) AS p
+                                 WHERE p.value = ?
+                             )
                          )
                        LIMIT 1""",
-                    (eid, eid),
+                    (eid, eid, eid),
                 ).fetchone()
                 is not None
             )
@@ -1236,9 +1245,20 @@ class ExplorationPool:
                 "DELETE FROM explorations WHERE exploration_id = ?",
                 (eid,),
             )
+            with suppress(sqlite3.OperationalError):
+                database.execute(
+                    "DELETE FROM invalidated_node_backups WHERE exploration_id = ?",
+                    (eid,),
+                )
             removed_dir = self.item_directory(eid)
-        if removed_dir is not None and removed_dir.is_dir():
-            remove_directory_tree(removed_dir, ignore_errors=True)
+        if removed_dir is not None:
+            with self._record_lock_for(eid):
+                still_exists = False
+                with suppress(FileNotFoundError):
+                    self.get(eid)
+                    still_exists = True
+                if not still_exists and removed_dir.is_dir():
+                    remove_directory_tree(removed_dir, ignore_errors=True)
         return True
 
     def remove_unsettled_baseline(self, *, allow_settled_bootstrap: bool = False) -> bool:
@@ -1266,9 +1286,20 @@ class ExplorationPool:
                 "DELETE FROM explorations WHERE exploration_id = ?",
                 (BASELINE_ID,),
             )
+            with suppress(sqlite3.OperationalError):
+                database.execute(
+                    "DELETE FROM invalidated_node_backups WHERE exploration_id = ?",
+                    (BASELINE_ID,),
+                )
             removed_dir = self.item_directory(BASELINE_ID)
-        if removed_dir is not None and removed_dir.is_dir():
-            remove_directory_tree(removed_dir, ignore_errors=True)
+        if removed_dir is not None:
+            with self._record_lock_for(BASELINE_ID):
+                still_exists = False
+                with suppress(FileNotFoundError):
+                    self.get(BASELINE_ID)
+                    still_exists = True
+                if not still_exists and removed_dir.is_dir():
+                    remove_directory_tree(removed_dir, ignore_errors=True)
         return True
 
     def invalidate_measurements(
@@ -1623,7 +1654,6 @@ class ExplorationPool:
             elif current_item.code_workspace_path:
                 snapshot_payload["code_workspace_path"] = current_item.code_workspace_path
 
-            snapshot_payload["active_work_started_at_seconds"] = None
             raw_restored_work = snapshot_payload.get("active_work_seconds")
             restored_work_val = (
                 float(raw_restored_work)
@@ -1646,7 +1676,10 @@ class ExplorationPool:
             )
             if restored.parent_exploration_ids != current_item.parent_exploration_ids:
                 validate_parent_links(database, exploration_id, restored.parent_exploration_ids)
-            database.execute(UPDATE_EXPLORATION_SQL, row_values(restored))
+            database.execute(
+                UPDATE_EXPLORATION_SQL,
+                row_values(restored, session_directory=self.workspace),
+            )
             database.execute(
                 "UPDATE invalidated_node_backups SET restored = 1 WHERE exploration_id = ?",
                 (exploration_id,),
