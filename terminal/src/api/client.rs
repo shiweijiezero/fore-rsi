@@ -1,11 +1,7 @@
 use std::fmt;
-#[cfg(test)]
-use std::io::Read;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::time::Duration;
-#[cfg(test)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use interprocess::local_socket::traits::Stream as _;
 use serde::de::DeserializeOwned;
@@ -68,13 +64,23 @@ impl ApiClient {
         request: &Request,
         timeout: Duration,
     ) -> Result<serde_json::Value, ApiClientError> {
+        let deadline = Instant::now() + timeout;
         let mut stream = self.connect()?;
-        set_timeout_best_effort(&stream, TimeoutKind::Send, timeout)?;
-        set_timeout_best_effort(&stream, TimeoutKind::Recv, timeout)?;
-        write_request(&mut stream, request)?;
+        let send_timeout_supported = try_set_timeout(&stream, TimeoutKind::Send, timeout)?;
+        let recv_timeout_supported = try_set_timeout(&stream, TimeoutKind::Recv, timeout)?;
+        write_request_with_timeout(&mut stream, request, timeout, send_timeout_supported)?;
 
-        let mut reader = BufReader::new(stream);
-        read_json_line(&mut reader)
+        if recv_timeout_supported {
+            let mut reader = BufReader::new(stream);
+            read_json_line(&mut reader)
+        } else {
+            crate::ipc::set_local_stream_polling(&mut stream, true)?;
+            let mut reader = BufReader::new(DeadlineReader {
+                stream: &mut stream,
+                deadline,
+            });
+            read_json_line(&mut reader)
+        }
     }
 
     pub fn status(&self) -> Result<crate::api::RuntimeStatus, ApiClientError> {
@@ -138,19 +144,14 @@ enum TimeoutKind {
     Recv,
 }
 
-fn set_timeout_best_effort(
-    stream: &LocalStream,
-    kind: TimeoutKind,
-    timeout: Duration,
-) -> io::Result<()> {
+fn try_set_timeout(stream: &LocalStream, kind: TimeoutKind, timeout: Duration) -> io::Result<bool> {
     let result = match kind {
         TimeoutKind::Send => stream.set_send_timeout(Some(timeout)),
         TimeoutKind::Recv => stream.set_recv_timeout(Some(timeout)),
     };
     match result {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(()),
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(false),
         Err(err) => Err(err),
     }
 }
@@ -190,6 +191,33 @@ impl From<serde_json::Error> for ApiClientError {
     }
 }
 
+#[cfg(windows)]
+fn write_request_with_timeout(
+    stream: &mut LocalStream,
+    request: &Request,
+    timeout: Duration,
+    send_timeout_supported: bool,
+) -> Result<(), ApiClientError> {
+    if !send_timeout_supported {
+        let mut payload = serde_json::to_string(request)?.into_bytes();
+        payload.push(b'\n');
+        stream.set_nonblocking(true)?;
+        crate::platform::write_client_stream_with_timeout(stream, &payload, timeout)?;
+        return Ok(());
+    }
+    write_request(stream, request)
+}
+
+#[cfg(not(windows))]
+fn write_request_with_timeout(
+    stream: &mut LocalStream,
+    request: &Request,
+    _timeout: Duration,
+    _send_timeout_supported: bool,
+) -> Result<(), ApiClientError> {
+    write_request(stream, request)
+}
+
 fn write_request(stream: &mut LocalStream, request: &Request) -> Result<(), ApiClientError> {
     stream.write_all(serde_json::to_string(request)?.as_bytes())?;
     stream.write_all(b"\n")?;
@@ -197,13 +225,11 @@ fn write_request(stream: &mut LocalStream, request: &Request) -> Result<(), ApiC
     Ok(())
 }
 
-#[cfg(test)]
 struct DeadlineReader<'a> {
     stream: &'a mut LocalStream,
     deadline: Instant,
 }
 
-#[cfg(test)]
 impl Read for DeadlineReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if buffer.is_empty() {
@@ -213,7 +239,7 @@ impl Read for DeadlineReader<'_> {
             if Instant::now() >= self.deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "server status probe timed out",
+                    "api request timed out",
                 ));
             }
             // Windows named pipes have no read timeout; peek-before-read keeps
@@ -279,6 +305,35 @@ mod tests {
         let client = ApiClient::for_target(ConnectionTarget::SocketPath(path.clone()));
         let error = client
             .status_with_timeout(Duration::from_millis(100))
+            .unwrap_err();
+        assert!(
+            matches!(error, ApiClientError::Io(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))
+        );
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn request_value_with_timeout_bounds_stalled_server() {
+        #[cfg(unix)]
+        use interprocess::local_socket::traits::Listener as _;
+        let path =
+            std::env::temp_dir().join(format!("herdr-request-timeout-{}.sock", std::process::id()));
+        let listener = crate::ipc::bind_private_local_listener(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let client = ApiClient::for_target(ConnectionTarget::SocketPath(path.clone()));
+        let request = Request {
+            id: "api-client:timeout-test".into(),
+            method: Method::Ping(PingParams::default()),
+        };
+        let error = client
+            .request_value_with_timeout(&request, Duration::from_millis(100))
             .unwrap_err();
         assert!(
             matches!(error, ApiClientError::Io(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))

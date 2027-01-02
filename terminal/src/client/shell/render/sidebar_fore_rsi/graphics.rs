@@ -7,10 +7,8 @@ use super::super::*;
 use super::controls::progress_pane;
 
 pub(super) const BRAND_HEADER_ROWS: u16 = 3;
-const FORERSI_LOGO_DARK_PNG: &[u8] =
-    include_bytes!("../../../../../../docs/assets/forersi-dark.png");
-const FORERSI_LOGO_LIGHT_PNG: &[u8] =
-    include_bytes!("../../../../../../docs/assets/forersi-light.png");
+const FORERSI_LOGO_DARK_PNG: &[u8] = include_bytes!("../../../../../assets/forersi-dark.png");
+const FORERSI_LOGO_LIGHT_PNG: &[u8] = include_bytes!("../../../../../assets/forersi-light.png");
 static FORERSI_LOGO_DARK_ARC: std::sync::OnceLock<std::sync::Arc<[u8]>> =
     std::sync::OnceLock::new();
 static FORERSI_LOGO_LIGHT_ARC: std::sync::OnceLock<std::sync::Arc<[u8]>> =

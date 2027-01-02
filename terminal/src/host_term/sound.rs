@@ -9,7 +9,7 @@ use std::io::Write;
 use std::io::{Read, Result as IoResult};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(any(windows, target_os = "macos")))]
 use std::time::{Duration, Instant};
 
@@ -23,9 +23,29 @@ const AUDIO_PLAYER_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(not(any(windows, target_os = "macos")))]
 const AUDIO_PLAYER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+const MAX_CONCURRENT_SOUNDS: usize = 4;
+
+static ACTIVE_SOUND_PLAYBACKS: AtomicUsize = AtomicUsize::new(0);
 static SOUND_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static SOUND_DONE: &[u8] = include_bytes!("../../assets/sounds/done.mp3");
 static SOUND_REQUEST: &[u8] = include_bytes!("../../assets/sounds/request.mp3");
+
+struct ActiveSoundGuard;
+
+impl Drop for ActiveSoundGuard {
+    fn drop(&mut self) {
+        ACTIVE_SOUND_PLAYBACKS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_sound_slot() -> Option<ActiveSoundGuard> {
+    ACTIVE_SOUND_PLAYBACKS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < MAX_CONCURRENT_SOUNDS).then_some(count + 1)
+        })
+        .ok()
+        .map(|_| ActiveSoundGuard)
+}
 
 /// Which notification sound to play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +63,18 @@ pub fn play(sound: Sound, config: &crate::config::SoundConfig) {
         return;
     }
 
+    let Some(slot_guard) = try_acquire_sound_slot() else {
+        warn!(
+            sound = ?sound,
+            limit = MAX_CONCURRENT_SOUNDS,
+            "dropping notification sound: playback concurrency limit reached"
+        );
+        return;
+    };
+
     let custom_path = config.path_for(sound);
-    std::thread::spawn(move || {
+    if let Err(err) = crate::thread_spawn::spawn_named("herdr-sound", move || {
+        let _slot_guard = slot_guard;
         if let Some(path) = custom_path {
             match play_file(&path) {
                 Ok(()) => return,
@@ -62,7 +92,9 @@ pub fn play(sound: Sound, config: &crate::config::SoundConfig) {
         if let Err(err) = play_bytes(data) {
             warn!(sound = ?sound, err = %err, "sound playback failed");
         }
-    });
+    }) {
+        warn!(sound = ?sound, err = %err, "failed to spawn sound playback thread");
+    }
 }
 
 fn sound_playback_disabled_by_env() -> bool {
@@ -77,11 +109,39 @@ fn play_file(path: &Path) -> Result<(), String> {
     }
 }
 
+fn open_temp_sound_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
 fn play_bytes(data: &[u8]) -> Result<(), String> {
     // Write to a temp file because the supported audio players need a file path.
-    let tmp = temp_sound_path();
-    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    file.write_all(data).map_err(|e| e.to_string())?;
+    let mut created = None;
+    for _ in 0..8 {
+        let candidate = temp_sound_path();
+        match open_temp_sound_file(&candidate) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    let (tmp, mut file) =
+        created.ok_or_else(|| "failed to allocate unique temp sound file".to_string())?;
+    if let Err(err) = file.write_all(data) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
     drop(file);
 
     let result = run_player(&tmp);
@@ -106,8 +166,22 @@ fn playback_error(output: &Output) -> String {
 }
 
 fn temp_sound_path() -> PathBuf {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
     let id = SOUND_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("herdr-sound-{}-{id}.mp3", std::process::id()))
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(id);
+    hasher.write_u128(nanos);
+    let nonce = hasher.finish();
+    std::env::temp_dir().join(format!(
+        "herdr-sound-{}-{nanos}-{nonce:016x}-{id}.mp3",
+        std::process::id()
+    ))
 }
 
 #[cfg(windows)]
@@ -230,8 +304,21 @@ impl AudioPlayer {
             terminate_and_reap(&mut child)?;
             return Err(std::io::Error::other("audio player stderr was not piped"));
         };
-        let stdout_reader = read_output(stdout);
-        let stderr_reader = read_output(stderr);
+        let stdout_reader = match read_output(stdout) {
+            Ok(reader) => reader,
+            Err(err) => {
+                let _ = terminate_and_reap(&mut child);
+                return Err(err);
+            }
+        };
+        let stderr_reader = match read_output(stderr) {
+            Ok(reader) => reader,
+            Err(err) => {
+                let _ = terminate_and_reap(&mut child);
+                let _ = stdout_reader.join();
+                return Err(err);
+            }
+        };
         let deadline = Instant::now() + timeout;
 
         loop {
@@ -270,11 +357,11 @@ impl AudioPlayer {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn read_output<R>(mut reader: R) -> std::thread::JoinHandle<IoResult<Vec<u8>>>
+fn read_output<R>(mut reader: R) -> IoResult<std::thread::JoinHandle<IoResult<Vec<u8>>>>
 where
     R: Read + Send + 'static,
 {
-    std::thread::spawn(move || {
+    crate::thread_spawn::spawn_named("herdr-sound-io", move || {
         let mut output = Vec::new();
         reader.read_to_end(&mut output)?;
         Ok(output)

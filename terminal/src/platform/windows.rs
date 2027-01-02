@@ -2229,10 +2229,6 @@ fn read_process_command_line(process: HANDLE) -> Option<String> {
         return None;
     }
 
-    if !succeeded || buffer.len() < size_of::<UNICODE_STRING>() {
-        return None;
-    }
-
     // SAFETY: on success the kernel wrote a UNICODE_STRING followed by its
     // UTF-16 contents into `buffer`, and we verified `buffer.len() >= size_of::<UNICODE_STRING>()`.
     // A `Vec<u8>` only guarantees byte alignment, so read the header unaligned.
