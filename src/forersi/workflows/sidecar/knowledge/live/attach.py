@@ -3,13 +3,13 @@
 
 """Lean resident attachment mounting `SidecarKnowledgeLiveWorkflow` onto parent sessions.
 
-Pure event-driven wakeup lifecycle (zero idle polling) with 60s non-urgent coalescing debounce:
-    1. Direct substantive message from teammate / `Watchdog` / `Coordinator` / operator (suppressing
-       pure-acknowledgement `"Thanks"` chatter).
-    2. `#0` baseline first real measurement (opening pioneer turn once), prompt wake on first
-       positive gain over `#0`, and thereafter every `N` (default `2`, via
-       `TaskConstraints.knowledge_curation_interval`; `0` = message-only) new `mature`/`reference`
-       settlements or stall streak.
+Event-driven wakeup lifecycle with 30-minute auto-reset routine cadence:
+    1. Immediate bypass: `#0` baseline opening pass, direct substantive 1-to-1 messages from
+       teammates / `Watchdog` / `Coordinator` / operator (suppressing pure `"Thanks"` chatter),
+       and explicit `flush_knowledge_curation=true` calls (each resetting the 30m timer).
+    2. Routine progress batching: once 30m have elapsed since the last curation pass (when
+       `knowledge_curation_interval > 0`; `0` = message-only), any new settled node or
+       `runtime/research/manifest.jsonl` entry wakes one batched pass; zero progress stays at $0.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ from forersi.workflow_runtimes.subworkflows import (
 from ..agents import KnowledgeAgent
 from .workflow import (
     SidecarKnowledgeLiveWorkflow,
+    count_research_manifest_entries,
     evaluate_live_wake,
     has_settled_baseline,
     is_pure_acknowledgement_message,
@@ -90,7 +91,6 @@ class AttachedKnowledgeLiveSidecar:
         self._synced_revision_number = 0
         self._synced_role_allocations: tuple[AgentAllocation, ...] = ()
         self._synced_prompts_dirs: tuple[Path, ...] = ()
-        self._pending_focuses: list[str] = []
         self.closing = False
         self._closing_event = asyncio.Event()
 
@@ -166,44 +166,55 @@ class AttachedKnowledgeLiveSidecar:
         """Wake the background coroutine when `#0` records results, a node settles, or a message arrives."""
         self.wake_event.set()
 
+    def _enqueue_focus_command(self, focus: str) -> None:
+        from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_KNOWLEDGE
+
+        if (cleaned := normalize_focus_note(focus)) and not self.parent.storage_abandoned:
+            self.parent.mailbox.enqueue_command(
+                CONTROL_CHANNEL_KNOWLEDGE,
+                "focus",
+                source="sidecar-knowledge-live",
+                payload={"focus": cleaned},
+                coalesce_key=f"kb_focus:{cleaned[:120]}",
+            )
+
     def request_flush(self, *, scout_focus: str | None = None) -> None:
         """Request an immediate `knowledge-1` pass with an optional colleague/Watchdog focus note."""
-        if (cleaned := normalize_focus_note(scout_focus)) and cleaned not in self._pending_focuses:
-            self._pending_focuses.append(cleaned)
+        if scout_focus:
+            self._enqueue_focus_command(scout_focus)
         self._urgent_event.set()
         self.flush_event.set()
         self.wake_event.set()
 
     def request_scout(self, focus: str) -> None:
-        """Queue a targeted blind-spot research focus for `knowledge-1` and wake immediately."""
-        if cleaned := normalize_focus_note(focus):
-            if cleaned not in self._pending_focuses:
-                self._pending_focuses.append(cleaned)
+        """Queue a targeted blind-spot research focus for `knowledge-1` in `mailbox.sqlite3` and wake."""
+        if normalize_focus_note(focus):
+            self._enqueue_focus_command(focus)
             self.wake_event.set()
 
-    async def _should_debounce_non_urgent_wake(self) -> tuple[bool, bool]:
-        """Return `(should_run, should_debounce_60s)` for a non-urgent wake signal."""
+    async def _evaluate_attached_wake_readiness(self) -> tuple[bool, bool, float | None]:
+        """Return `(should_run, should_debounce_60s, next_due_in_seconds)` for the live loop."""
         from forersi.workflow_runtimes.mailbox import MessageDelivery
 
         sub_wf = self.subworkflow
         if sub_wf is None or sub_wf.shutting_down:
-            return True, False
+            return True, False, None
         if self.flush_event.is_set() or self._urgent_event.is_set():
-            return True, False
-        if (
-            sub_wf.checkpoint.pending_feedback
-            or "watchdog_guidance" in sub_wf.checkpoint.pending_wake_reasons
-        ):
-            return True, False
+            return True, False, None
+        if "watchdog_guidance" in sub_wf.peek_lead_wake_reasons():
+            return True, False, None
         pending_mail = sub_wf.mailbox.peek_pending(f"{sub_wf.lead_workgroup_name}/knowledge-1")
         if any(
             msg.sender.startswith(("watchdogs/", "global/", "operator"))
             or msg.delivery == MessageDelivery.PREEMPT_STEER
             for msg in pending_mail
         ):
-            return True, False
+            return True, False, None
 
         items = await asyncio.to_thread(self.parent.exploration_pool.list)
+        research_count = await asyncio.to_thread(
+            count_research_manifest_entries, self.parent.session_directory
+        )
         async with sub_wf._steering_lock:
             baseline_positive, migrated = resolve_last_positive_settled_count(
                 sub_wf.checkpoint,
@@ -228,33 +239,46 @@ class AttachedKnowledgeLiveSidecar:
             last_positive_settled_count=baseline_positive,
             opening_pioneer_done=sub_wf.checkpoint.opening_pioneer_done,
             kb_interval=kb_interval,
+            last_curation_completed_at=sub_wf.checkpoint.last_curation_completed_at_epoch,
+            research_entries_count=research_count,
+            last_seen_research_entries=sub_wf.checkpoint.last_seen_research_entries,
         )
         opening_due = (
             kb_interval > 0 and not sub_wf.checkpoint.opening_pioneer_done and baseline_settled
         )
-        if opening_due or wake_eval.first_positive_due:
-            return True, False
-        has_message = bool(self._pending_focuses) or sub_wf.has_pending_live_message()
-        if not (has_message or wake_eval.milestone_due):
-            return False, False
-        return True, True
+        has_message = sub_wf.has_pending_live_message()
+        if opening_due or has_message:
+            return True, False, None
+        if wake_eval.milestone_due:
+            return True, True, None
+        return False, False, wake_eval.next_due_in_seconds
 
     async def run(self) -> None:
-        """Pure event-driven background loop sleeping at 0 CPU with 60s non-urgent coalescing debounce."""
+        """Event-driven background loop with 30m auto-reset routine cadence and immediate event bypass."""
         self.wake_event.set()
         consecutive_errors = 0
+        pending_cadence_timeout: float | None = None
         while not self._is_stopping():
-            await self.parent.wait_for_first_signal(
+            wait_coro = self.parent.wait_for_first_signal(
                 self.wake_event.wait(),
+                self.flush_event.wait(),
+                self._urgent_event.wait(),
                 self.parent.stop_requested.wait(),
                 self.parent.task.wait_for_stop(),
                 self._closing_event.wait(),
             )
+            if pending_cadence_timeout is not None:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(wait_coro, timeout=pending_cadence_timeout)
+            else:
+                await wait_coro
+            pending_cadence_timeout = None
             if self._is_stopping():
                 return
             self.wake_event.clear()
-            should_run, should_debounce = await self._should_debounce_non_urgent_wake()
+            should_run, should_debounce, next_due = await self._evaluate_attached_wake_readiness()
             if not should_run:
+                pending_cadence_timeout = next_due
                 continue
             if should_debounce and NON_URGENT_DEBOUNCE_SECONDS > 0:
                 with suppress(TimeoutError):
@@ -275,8 +299,10 @@ class AttachedKnowledgeLiveSidecar:
             self.flush_event.clear()
             self._urgent_event.clear()
             try:
-                await self.maybe_curate(explicit_flush=explicit)
+                curated = await self.maybe_curate(explicit_flush=explicit)
                 consecutive_errors = 0
+                if not curated and not self._is_stopping() and not self.wake_event.is_set():
+                    _, _, pending_cadence_timeout = await self._evaluate_attached_wake_readiness()
             except asyncio.CancelledError:
                 current = asyncio.current_task()
                 if current is not None and current.cancelling() == 0 and self._is_stopping():
@@ -408,12 +434,6 @@ class AttachedKnowledgeLiveSidecar:
             if sub_wf is None:
                 return False
 
-            if allow_proactive_scouting and self._pending_focuses:
-                queued_now = list(self._pending_focuses)
-                self._pending_focuses.clear()
-                for focus in queued_now:
-                    await sub_wf.enqueue_focus(focus)
-
             await self.sync_with_parent(revision)
             if not sub_wf.agent_scheduler.has_healthy_role_quota(KnowledgeAgent):
                 return False
@@ -438,12 +458,18 @@ class AttachedKnowledgeLiveSidecar:
                 else DEFAULT_KNOWLEDGE_CURATION_INTERVAL
             )
             baseline_settled = has_settled_baseline(items)
+            research_count = await asyncio.to_thread(
+                count_research_manifest_entries, self.parent.session_directory
+            )
             wake_eval = evaluate_live_wake(
                 items,
                 last_seen_settled_count=sub_wf.checkpoint.last_seen_settled_count,
                 last_positive_settled_count=baseline_positive,
                 opening_pioneer_done=sub_wf.checkpoint.opening_pioneer_done,
                 kb_interval=kb_interval,
+                last_curation_completed_at=sub_wf.checkpoint.last_curation_completed_at_epoch,
+                research_entries_count=research_count,
+                last_seen_research_entries=sub_wf.checkpoint.last_seen_research_entries,
             )
             has_message = sub_wf.has_pending_live_message()
             opening_due = (
@@ -499,9 +525,10 @@ class AttachedKnowledgeLiveSidecar:
             outcome = await sub_wf.curate_live_turn(
                 sub_wf.active_workspace_id,
                 wake_reason=wake_reason,
-                focuses=tuple(sub_wf.checkpoint.pending_focuses),
+                focuses=tuple(sub_wf.list_pending_focuses()),
                 settled_count=wake_eval.settled_count,
                 positive_settled_count=wake_eval.positive_settled_count,
+                research_entries_count=wake_eval.research_entries_count,
                 network_reachability=net_state,
                 baseline_settled=baseline_settled,
             )

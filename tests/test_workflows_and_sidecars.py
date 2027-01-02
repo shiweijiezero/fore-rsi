@@ -1055,7 +1055,7 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             role_quotas={"Explorer": 2},
             reason="Rebalance Explorer quota",
         )
-        assert repaired["updated_role_quotas"] == {"Explorer": 2}
+        assert repaired.updated_role_quotas == {"Explorer": 2}
         assert wf.authorized_explorer_slots() == 2
         assert wf.explorer_quota_cap is None
         assert wf.task.current_task is not None

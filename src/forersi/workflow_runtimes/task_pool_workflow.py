@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import sqlite3
 import subprocess
 import time
@@ -42,7 +41,6 @@ from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
     exclusive_file_lock,
-    read_json_object,
     write_private_text,
 )
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
@@ -60,7 +58,6 @@ from forersi.workflow_runtimes.coordinator_loop import (
     clear_coordinator_events,
     drain_coordinator_notices,
     enqueue_coordinator_event,
-    peek_coordinator_events,
     run_resident_coordinator_loop,
 )
 from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
@@ -265,13 +262,8 @@ class TaskPoolWorkflow(BaseWorkflow):
         self._budget_check_task: asyncio.Task[None] | None = None
         self._budget_check_dirty = False
         self._budget_check_latest_usage: SessionUsageSummary | None = None
-        self._watchdog_quota_overrides: tuple[int, dict[str, int | Literal["unlimited"]]] = (0, {})
-        self._watchdog_quota_base_signatures: dict[str, list[dict[str, object]]] = {}
-        self._watchdog_quota_overrides_loaded = False
         self.watchdog_sidecar_running = False
         self.watchdog_wake = asyncio.Event()
-        self._watchdog_wake_reasons: list[str] = []
-        self._watchdog_urgent_reasons: set[str] = set()
         self._workspace_reclaim_dirty = False
         self._workspace_reclaim_task: asyncio.Task[None] | None = None
         self._applied_task_revision_number: int = (
@@ -474,184 +466,15 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Normalize declared role allocations into effective `AgentScheduler` role tables."""
         return {name: list(allocs) for name, allocs in roles.items()}
 
-    @staticmethod
-    def _role_allocation_signature(
-        allocations: Sequence[AgentAllocation],
-    ) -> list[dict[str, object]]:
-        """Serialize one role's declared allocations for revision-diff supersession checks."""
-        return [alloc.model_dump(mode="json") for alloc in allocations]
-
-    def _watchdog_quota_overrides_path(self) -> Path:
-        """Return `<session>/runtime/workflow/watchdog_quota_overrides.json`."""
-        return (
-            self.session_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-            / "watchdog_quota_overrides.json"
-        )
-
-    def _ensure_watchdog_quota_overrides_loaded(self) -> None:
-        """Hydrate persisted Watchdog quota overrides once from disk."""
-        if self._watchdog_quota_overrides_loaded:
-            return
-        self._watchdog_quota_overrides_loaded = True
-        raw = read_json_object(self._watchdog_quota_overrides_path())
-        if raw is None:
-            return
-        raw_rev = raw.get("revision_number")
-        raw_overrides = raw.get("overrides")
-        if (
-            not isinstance(raw_rev, int)
-            or isinstance(raw_rev, bool)
-            or raw_rev < 1
-            or not isinstance(raw_overrides, Mapping)
-        ):
-            return
-        parsed_overrides: dict[str, int | Literal["unlimited"]] = {}
-        for role_name, quota_val in raw_overrides.items():
-            clean_role = str(role_name).strip()
-            if not clean_role:
-                continue
-            if quota_val == "unlimited":
-                parsed_overrides[clean_role] = "unlimited"
-            elif isinstance(quota_val, int) and not isinstance(quota_val, bool) and quota_val >= 0:
-                parsed_overrides[clean_role] = quota_val
-        if not parsed_overrides:
-            return
-        raw_sigs = raw.get("base_signatures")
-        parsed_sigs: dict[str, list[dict[str, object]]] = {}
-        if isinstance(raw_sigs, Mapping):
-            for role_name, sig_rows in raw_sigs.items():
-                if isinstance(sig_rows, list) and all(isinstance(r, Mapping) for r in sig_rows):
-                    parsed_sigs[str(role_name)] = [dict(r) for r in sig_rows]
-        self._watchdog_quota_overrides = (raw_rev, parsed_overrides)
-        self._watchdog_quota_base_signatures = parsed_sigs
-
-    def _persist_watchdog_quota_overrides(self) -> None:
-        """Atomically persist or unlink `<session>/runtime/workflow/watchdog_quota_overrides.json`."""
-        if self.storage_abandoned:
-            return
-        path = self._watchdog_quota_overrides_path()
-        rev_num, overrides = self._watchdog_quota_overrides
-        if not overrides or rev_num < 1:
-            with suppress(OSError):
-                path.unlink(missing_ok=True)
-            return
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        payload = {
-            "revision_number": rev_num,
-            "overrides": dict(overrides),
-            "base_signatures": {
-                role: self._watchdog_quota_base_signatures[role]
-                for role in overrides
-                if role in self._watchdog_quota_base_signatures
-            },
-        }
-        write_private_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
-
-    def _active_watchdog_quota_overrides_for_roles(
-        self,
-        declared_roles: Mapping[str, Sequence[AgentAllocation]],
-        *,
-        revision_number: int | None = None,
-    ) -> dict[str, int | Literal["unlimited"]]:
-        """Return persisted Watchdog quota overrides not superseded by explicit role changes."""
-        self._ensure_watchdog_quota_overrides_loaded()
-        override_rev, overrides = self._watchdog_quota_overrides
-        if not overrides or override_rev < 1:
-            return {}
-        if revision_number is not None and revision_number < override_rev:
-            return {}
-        allowed_roles = {*self.agent_roles, *self.companion_role_names} - {"Coordinator"}
-        if revision_number is not None and revision_number == override_rev:
-            return {role: quota for role, quota in overrides.items() if role in allowed_roles}
-        prior_revision = next(
-            (cand for cand in self.task.task_revisions if cand.revision_number == override_rev),
-            None,
-        )
-        surviving: dict[str, int | Literal["unlimited"]] = {}
-        for role_name, target_quota in overrides.items():
-            if role_name not in allowed_roles:
-                continue
-            current_sig = self._role_allocation_signature(declared_roles.get(role_name, ()))
-            recorded_sig = self._watchdog_quota_base_signatures.get(role_name)
-            if recorded_sig is None and prior_revision is not None:
-                recorded_sig = self._role_allocation_signature(
-                    prior_revision.task_submission.agent_team.roles.get(role_name, ())
-                )
-            if recorded_sig is not None and current_sig == recorded_sig:
-                surviving[role_name] = target_quota
-        return surviving
-
-    def active_watchdog_quota_overrides(
-        self,
-        revision: TaskRevision | None = None,
-    ) -> dict[str, int | Literal["unlimited"]]:
-        """Return active Watchdog quota overrides for `revision` after revision-diff supersession."""
-        active_rev = revision or self.task.current_task
-        if active_rev is None:
-            return {}
-        return self._active_watchdog_quota_overrides_for_roles(
-            active_rev.task_submission.agent_team.roles,
-            revision_number=active_rev.revision_number,
-        )
-
-    def apply_surviving_watchdog_quota_overrides(
-        self,
-        effective_roles: Mapping[str, Sequence[AgentAllocation]],
-        *,
-        declared_roles: Mapping[str, Sequence[AgentAllocation]],
-    ) -> dict[str, list[AgentAllocation]]:
-        """Overlay non-superseded Watchdog quota overrides onto `effective_roles` for a pending revision."""
-        roles_map = {name: list(allocs) for name, allocs in effective_roles.items()}
-        surviving = self._active_watchdog_quota_overrides_for_roles(declared_roles)
-        for role_name, target_quota in surviving.items():
-            self._repair_role_quota(roles_map, role_name, target_quota)
-        return roles_map
-
-    def _reconcile_watchdog_quota_overrides_only(
-        self,
-        revision: TaskRevision,
-    ) -> dict[str, int | Literal["unlimited"]]:
-        """Retain unchanged-role Watchdog overrides across `revision` and drop explicitly edited roles."""
-        surviving = self.active_watchdog_quota_overrides(revision)
-        if not surviving:
-            self.clear_watchdog_quota_overrides()
-            return {}
-        self._watchdog_quota_overrides = (revision.revision_number, dict(surviving))
-        self._watchdog_quota_base_signatures = {
-            role_name: self._role_allocation_signature(
-                revision.task_submission.agent_team.roles.get(role_name, ())
-            )
-            for role_name in surviving
-        }
-        self._watchdog_quota_overrides_loaded = True
-        self._persist_watchdog_quota_overrides()
-        return surviving
-
-    def reconcile_watchdog_quota_overrides(
-        self,
-        revision: TaskRevision,
-    ) -> dict[str, int | Literal["unlimited"]]:
-        """Retain unchanged-role Watchdog overrides across `revision` and mark `revision` applied."""
-        self._applied_task_revision_number = max(
-            self._applied_task_revision_number,
-            revision.revision_number,
-        )
-        return self._reconcile_watchdog_quota_overrides_only(revision)
-
     def effective_revision_team_roles(
         self,
         revision: TaskRevision | None = None,
     ) -> dict[str, list[AgentAllocation]]:
-        """Return `effective_team_roles` for `revision` with surviving Watchdog quota overrides applied."""
+        """Return `effective_team_roles` for `revision` directly from the authoritative `TaskRevision`."""
         active_rev = revision or self.task.current_task
         if active_rev is None:
             return {}
-        roles_map = self.effective_team_roles(active_rev.task_submission.agent_team.roles)
-        for role_name, target_quota in self.active_watchdog_quota_overrides(active_rev).items():
-            self._repair_role_quota(roles_map, role_name, target_quota)
-        return roles_map
+        return self.effective_team_roles(active_rev.task_submission.agent_team.roles)
 
     def _repair_role_quota(
         self,
@@ -717,15 +540,13 @@ class TaskPoolWorkflow(BaseWorkflow):
         *,
         required_role_names: Collection[str] = (),
     ) -> dict[str, int | Literal["unlimited"]]:
-        """Apply Watchdog role quota overrides across multi-model allocations on the active revision."""
+        """Commit Watchdog role quota adjustments as a `quota_only` `TaskRevision` under `Task`'s lock."""
         rev = self.task.current_task
         if not role_quotas or rev is None:
             return {}
         allowed_roles = {*self.agent_roles, *self.companion_role_names} - {"Coordinator"}
         required_set = set(required_role_names)
-        merged_overrides: dict[str, int | Literal["unlimited"]] = dict(
-            self.active_watchdog_quota_overrides(rev)
-        )
+        roles_map = self.effective_team_roles(rev.task_submission.agent_team.roles)
         updated_quotas: dict[str, int | Literal["unlimited"]] = {}
         for raw_role, raw_quota in role_quotas.items():
             role_name = str(raw_role).strip()
@@ -735,35 +556,29 @@ class TaskPoolWorkflow(BaseWorkflow):
             norm_quota: int | Literal["unlimited"] = (
                 "unlimited" if raw_quota == "unlimited" else max(min_quota, int(raw_quota))
             )
-            merged_overrides[role_name] = norm_quota
+            self._repair_role_quota(roles_map, role_name, norm_quota)
             updated_quotas[role_name] = norm_quota
         if not updated_quotas:
             return {}
-        self._watchdog_quota_overrides = (rev.revision_number, merged_overrides)
-        self._watchdog_quota_base_signatures = {
-            role_name: self._role_allocation_signature(
-                rev.task_submission.agent_team.roles.get(role_name, ())
-            )
-            for role_name in merged_overrides
-        }
-        self._watchdog_quota_overrides_loaded = True
-        self._persist_watchdog_quota_overrides()
-        roles_map = self.effective_revision_team_roles(rev)
         team = rev.task_submission.agent_team
+        updated_submission = rev.task_submission.model_copy(
+            update={"agent_team": team.model_copy(update={"roles": roles_map})}
+        )
         async with self.agent_scheduler.role_quota_update(
             roles_map,
             auto_compact_tokens=team.effective_auto_compact_tokens,
             elastic_slots=self.config.elastic_slots,
         ):
-            pass
+            published = self.task.publish_task(
+                updated_submission,
+                allow_clear_stop=False,
+                revision_kind="quota_only",
+            )
+            self._applied_task_revision_number = max(
+                self._applied_task_revision_number,
+                published.revision_number,
+            )
         return updated_quotas
-
-    def clear_watchdog_quota_overrides(self) -> None:
-        """Reset RAM-cached and persisted Watchdog runtime quota overrides."""
-        self._watchdog_quota_overrides = (0, {})
-        self._watchdog_quota_base_signatures = {}
-        self._watchdog_quota_overrides_loaded = True
-        self._persist_watchdog_quota_overrides()
 
     def _effective_exhausted_harness_budgets(self) -> dict[str, str]:
         """Return exhausted per-harness caps across both local and authoritative outer RSI budgets."""
@@ -785,7 +600,10 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     async def apply_saved_task_quotas(self, revision: TaskRevision) -> None:
         """Restore `AgentScheduler` role quotas and context thresholds from `revision`."""
-        self._reconcile_watchdog_quota_overrides_only(revision)
+        self._applied_task_revision_number = max(
+            self._applied_task_revision_number,
+            revision.revision_number,
+        )
         still_exhausted = await asyncio.to_thread(self._effective_exhausted_harness_budgets)
         cleared_harnesses = await self.agent_scheduler.reconcile_harness_budget_exhaustion(
             still_exhausted
@@ -1048,7 +866,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         return []
 
     async def drain_coordinator_events_if_non_resident(self) -> int:
-        """Drain `intent_notice` rows from `coordinator_events.jsonl` on workflows without resident loop."""
+        """Drain `intent_notice` commands from `mailbox.sqlite3` on workflows without a resident loop."""
         if self.is_resident_coordinator_enabled() or self.coordinator is None or self.shutting_down:
             return 0
         if not self.active_event.is_set():
@@ -1064,27 +882,20 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.watchdog_sidecar_running = running
 
     def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
-        """Wake attached `sidecar-watchdog` on an explicit anomaly or Checker rejection signal."""
-        cleaned = reason.strip()
-        if cleaned:
-            if cleaned not in self._watchdog_wake_reasons:
-                self._watchdog_wake_reasons.append(cleaned)
-            if urgent:
-                self._watchdog_urgent_reasons.add(cleaned)
+        """Enqueue a durable Watchdog wake command in `mailbox.sqlite3` and signal `watchdog_wake`."""
+        from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_WATCHDOG
+
+        cleaned = " ".join(reason.split()).strip()
+        if cleaned and not self.storage_abandoned:
+            with suppress(OSError, sqlite3.Error):
+                self.mailbox.enqueue_command(
+                    CONTROL_CHANNEL_WATCHDOG,
+                    "wake",
+                    source=self.workflow_name,
+                    payload={"reason": cleaned, "urgent": bool(urgent)},
+                    coalesce_key=f"wd_wake:{cleaned[:120]}",
+                )
         self.watchdog_wake.set()
-
-    def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
-        """Drain pending explicit anomaly wake reasons for attached `sidecar-watchdog`."""
-        self.watchdog_wake.clear()
-        reasons = tuple(self._watchdog_wake_reasons)
-        self._watchdog_wake_reasons.clear()
-        return reasons
-
-    def consume_watchdog_urgent_reasons(self) -> frozenset[str]:
-        """Drain explicit wake reasons marked `urgent=True` since the last Watchdog poll."""
-        urgent_set = frozenset(self._watchdog_urgent_reasons)
-        self._watchdog_urgent_reasons.clear()
-        return urgent_set
 
     def notify_knowledge_curation_progress(self) -> None:
         """Wake attached `AttachedKnowledgeLiveSidecar` when settled candidates or intervals change."""
@@ -1589,6 +1400,13 @@ class TaskPoolWorkflow(BaseWorkflow):
         if self._workspace_reclaim_task is not None and not self._workspace_reclaim_task.done():
             await drain_tasks_uncancelled((self._workspace_reclaim_task,), cancel=False)
         self._workspace_reclaim_task = None
+        if (
+            self.owns_exploration_pool
+            and not self.exploration_pool.read_only
+            and not self.storage_abandoned
+        ):
+            with suppress(OSError, sqlite3.Error):
+                await asyncio.to_thread(self.exploration_pool.flush_active_work_seconds)
         await super().close_workflow()
 
     def live_protected_workspace_ids(self) -> set[str]:
@@ -1779,19 +1597,13 @@ class TaskPoolWorkflow(BaseWorkflow):
                         return
             if not self.shutting_down:
                 if self.is_resident_coordinator_enabled():
-                    from forersi.workflow_runtimes.coordinator_loop import (
-                        coordinator_events_path,
-                    )
                     from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_COORDINATOR
 
                     has_coord_cmds = await asyncio.to_thread(
                         self.mailbox.peek_commands,
                         CONTROL_CHANNEL_COORDINATOR,
                     )
-                    if has_coord_cmds or (
-                        coordinator_events_path(self.session_directory).is_file()
-                        and await asyncio.to_thread(peek_coordinator_events, self.session_directory)
-                    ):
+                    if has_coord_cmds:
                         self.coordinator_wake_event.set()
                 else:
                     await self.drain_coordinator_events_if_non_resident()
@@ -2004,7 +1816,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     ),
                     active_seconds=self.task.elapsed_seconds,
                 )
-            except (OSError, ValueError, sqlite3.Error) as error:
+            except (OSError, ValueError, sqlite3.Error, RuntimeError) as error:
                 logger.debug(
                     "Async coupled budget check skipped for {}: {}",
                     self.session_directory,
@@ -2014,11 +1826,14 @@ class TaskPoolWorkflow(BaseWorkflow):
             if self.shutting_down or self._silent_operator_pause:
                 return
             self._check_coupled_session_budget_limit(own_usage=latest_usage, effective=eff)
-            should_pause = await asyncio.to_thread(
-                self._should_trigger_operator_pause_after_cost,
-                own_usage=latest_usage,
-                combined_cost_usd=eff.combined_usage.total.cost_usd,
-            )
+            try:
+                should_pause = await asyncio.to_thread(
+                    self._should_trigger_operator_pause_after_cost,
+                    own_usage=latest_usage,
+                    combined_cost_usd=eff.combined_usage.total.cost_usd,
+                )
+            except (OSError, ValueError, RuntimeError):
+                return
             if should_pause:
                 self.trigger_silent_operator_pause()
                 return
@@ -2513,11 +2328,21 @@ class TaskPoolWorkflow(BaseWorkflow):
                 with suppress(FileNotFoundError):
                     item = self.exploration_pool.get(eid)
                     if item.status in ("mature", "reference"):
-                        self.exploration_pool.update(
-                            eid,
-                            status="retired",
-                            branch_stop_reason=f"Demoted by Watchdog: {reason}",
+                        from forersi.workflow_runtimes.exploration_pool.models import (
+                            StaleNodeStateError,
                         )
+
+                        try:
+                            self.exploration_pool.transition_status(
+                                eid,
+                                expected_status=item.status,
+                                expected_row_version=item.row_version,
+                                next_status="retired",
+                                updates={"branch_stop_reason": f"Demoted by Watchdog: {reason}"},
+                                allow_oversight_override=True,
+                            )
+                        except StaleNodeStateError:
+                            continue
                         demoted.append(eid)
                         if (
                             ckpt is not None
@@ -2581,7 +2406,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Return True when `first` and `second` share identical non-scheduling task requirements."""
         if first is None or second is None:
             return False
-        if first is second:
+        if first is second or second.revision_kind == "quota_only":
             return True
         return first.task_submission.model_dump(
             exclude=SCHEDULING_TASK_FIELDS

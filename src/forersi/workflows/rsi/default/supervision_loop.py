@@ -172,11 +172,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     (crashed live `vN/` auto-rolls back via `[prev, v0, builtin]` first)
     """
     bootstrap_mode = await _bootstrap_inner_zero_token(workflow)
-    no_pending_interrupts = not (
-        workflow.checkpoint.pending_wake_reasons
-        or workflow.checkpoint.pending_feedback
-        or workflow.has_pending_lead_wakeup()
-    )
+    no_pending_interrupts = not workflow.has_pending_lead_wakeup()
     if bootstrap_mode == "sleep":
         workflow.save_checkpoint()
         state = RsiStep.SLEEP_MONITOR_INNER
@@ -198,9 +194,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     last_pre_paused_alert: tuple[str, ...] | None = None
     if state == RsiStep.SUPERVISE:
         wake_reasons = _drain_wake_reasons(workflow, ("initial_supervision_entry",))
-        feedback, workflow.checkpoint.pending_feedback = workflow.checkpoint.pending_feedback, None
-        if feedback is not None:
-            workflow.save_checkpoint()
 
     while not (
         workflow.shutting_down or workflow.stop_requested.is_set() or workflow.task.should_stop
@@ -211,11 +204,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             if workflow.has_pending_lead_wakeup():
                 workflow.operator_interrupt.clear()
                 wake_reasons = _drain_wake_reasons(workflow, ("operator_steering",))
-                pending_fb, workflow.checkpoint.pending_feedback = (
-                    workflow.checkpoint.pending_feedback,
-                    None,
-                )
-                feedback = _merge_feedback(feedback, pending_fb)
             else:
                 (
                     wake_reasons,
@@ -231,11 +219,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     or workflow.task.should_stop
                 ):
                     return False
-                pending_fb, workflow.checkpoint.pending_feedback = (
-                    workflow.checkpoint.pending_feedback,
-                    None,
-                )
-                feedback = _merge_feedback(feedback, rollback_note, pending_fb)
+                feedback = _merge_feedback(feedback, rollback_note)
             state = _enter_stage(workflow, state, RsiStep.SUPERVISE)
             continue
 
@@ -539,12 +523,22 @@ async def _apply_decision(
                     rb_note,
                     ["candidate_rollback_failed"],
                 )
-            workflow.exploration_pool.update(
-                cid,
-                status="retired",
-                branch_stop_reason=decision.analysis_summary or "Retired by Supervisor",
-                analysis_summary=decision.analysis_summary,
-            )
+            from forersi.workflow_runtimes.exploration_pool import StaleNodeStateError
+
+            with suppress(FileNotFoundError, StaleNodeStateError):
+                retire_item = workflow.exploration_pool.get(cid)
+                if retire_item.status in ACTIVE_EXPLORATION_STATUSES:
+                    workflow.exploration_pool.transition_status(
+                        cid,
+                        expected_status=retire_item.status,
+                        expected_row_version=retire_item.row_version,
+                        next_status="retired",
+                        updates={
+                            "branch_stop_reason": decision.analysis_summary
+                            or "Retired by Supervisor",
+                            "analysis_summary": decision.analysis_summary,
+                        },
+                    )
         supervisor.active_candidate_id = None
         await workflow.rotate_lead_if_needed(supervisor)
         return (
@@ -558,6 +552,11 @@ async def _apply_decision(
             ["retired_candidate_rolled_back"] if rb_note else [],
         )
 
+    from forersi.workflow_runtimes.exploration_pool import (
+        ExplorationItemStatus,
+        StaleNodeStateError,
+    )
+
     cid = (
         decision.candidate_id
         or supervisor.active_candidate_id
@@ -566,14 +565,19 @@ async def _apply_decision(
     ).strip().lstrip("#") or None
     if cid is not None and decision.candidate_id != cid:
         decision = decision.model_copy(update={"candidate_id": cid})
-    prior_status: str | None = None
+    prior_status: ExplorationItemStatus | None = None
     if cid:
-        with suppress(FileNotFoundError):
+        with suppress(FileNotFoundError, StaleNodeStateError):
             if (
                 cand := workflow.exploration_pool.get(cid)
             ).status in ACTIVE_EXPLORATION_STATUSES and cand.status != "pending_confirmation":
                 prior_status = cand.status
-                workflow.exploration_pool.update(cid, status="pending_confirmation")
+                workflow.exploration_pool.transition_status(
+                    cid,
+                    expected_status=cand.status,
+                    expected_row_version=cand.row_version,
+                    next_status="pending_confirmation",
+                )
 
     workflow.checkpoint.blind_check_candidate_id = cid or BASELINE_ID
     _enter_stage(workflow, state, RsiStep.BLIND_CHECK)
@@ -583,9 +587,15 @@ async def _apply_decision(
         checker, verdict = await _run_blind_checker(workflow, workspace_id, decision)
     except BaseException:
         if cid and prior_status is not None:
-            with suppress(FileNotFoundError):
-                if workflow.exploration_pool.get(cid).status == "pending_confirmation":
-                    workflow.exploration_pool.update(cid, status=prior_status)
+            with suppress(FileNotFoundError, StaleNodeStateError):
+                live_err = workflow.exploration_pool.get(cid)
+                if live_err.status == "pending_confirmation":
+                    workflow.exploration_pool.transition_status(
+                        cid,
+                        expected_status="pending_confirmation",
+                        expected_row_version=live_err.row_version,
+                        next_status=prior_status,
+                    )
         raise
     finally:
         workflow.checkpoint.blind_check_candidate_id = None
@@ -598,18 +608,23 @@ async def _apply_decision(
             workflow.checkpoint.observing_candidate_id = None
             workflow.checkpoint.first_lap_hypothesis = None
         if cid and cid != BASELINE_ID:
-            with suppress(FileNotFoundError):
+            with suppress(FileNotFoundError, StaleNodeStateError):
                 item = workflow.exploration_pool.get(cid)
                 if item.status == "pending_confirmation":
-                    workflow.exploration_pool.update(
+                    workflow.exploration_pool.transition_status(
                         cid,
-                        status="mature",
-                        analysis_summary=decision.analysis_summary or item.analysis_summary,
-                        checker_conclusion=verdict.reason,
-                        experiment_summary=decision.experiment_summary or item.experiment_summary,
-                        measurements=decision.measurements or item.measurements,
-                        checker_name=checker.get_full_name(),
-                        checker_model=checker.agent_runtime.agent_config.model,
+                        expected_status="pending_confirmation",
+                        expected_row_version=item.row_version,
+                        next_status="mature",
+                        updates={
+                            "analysis_summary": decision.analysis_summary or item.analysis_summary,
+                            "checker_conclusion": verdict.reason,
+                            "experiment_summary": decision.experiment_summary
+                            or item.experiment_summary,
+                            "measurements": decision.measurements or item.measurements,
+                            "checker_name": checker.get_full_name(),
+                            "checker_model": checker.agent_runtime.agent_config.model,
+                        },
                     )
         supervisor.active_candidate_id = None
         if (
@@ -640,23 +655,42 @@ async def _apply_decision(
     if cid and cid != BASELINE_ID and verdict.rejection_kind == "premise_or_bloat":
         rb_ok, rb_note = await _rollback_observing_candidate_if_active(workflow, cid)
         if rb_ok:
-            workflow.exploration_pool.update(
-                cid,
-                status="retired",
-                checker_conclusion=verdict.reason,
-                branch_stop_reason=f"Blind Checker rejected (premise/bloat): {verdict.reason}",
-                checker_name=checker.get_full_name(),
-                checker_model=checker.agent_runtime.agent_config.model,
-            )
+            with suppress(FileNotFoundError, StaleNodeStateError):
+                rej_item = workflow.exploration_pool.get(cid)
+                if rej_item.status in ACTIVE_EXPLORATION_STATUSES:
+                    workflow.exploration_pool.transition_status(
+                        cid,
+                        expected_status=rej_item.status,
+                        expected_row_version=rej_item.row_version,
+                        next_status="retired",
+                        updates={
+                            "checker_conclusion": verdict.reason,
+                            "branch_stop_reason": f"Blind Checker rejected (premise/bloat): {verdict.reason}",
+                            "checker_name": checker.get_full_name(),
+                            "checker_model": checker.agent_runtime.agent_config.model,
+                        },
+                    )
             supervisor.active_candidate_id = None
         elif prior_status is not None:
-            with suppress(FileNotFoundError):
-                if workflow.exploration_pool.get(cid).status == "pending_confirmation":
-                    workflow.exploration_pool.update(cid, status=prior_status)
+            with suppress(FileNotFoundError, StaleNodeStateError):
+                live_rb = workflow.exploration_pool.get(cid)
+                if live_rb.status == "pending_confirmation":
+                    workflow.exploration_pool.transition_status(
+                        cid,
+                        expected_status="pending_confirmation",
+                        expected_row_version=live_rb.row_version,
+                        next_status=prior_status,
+                    )
     elif cid and prior_status is not None:
-        with suppress(FileNotFoundError):
-            if workflow.exploration_pool.get(cid).status == "pending_confirmation":
-                workflow.exploration_pool.update(cid, status=prior_status)
+        with suppress(FileNotFoundError, StaleNodeStateError):
+            live_back = workflow.exploration_pool.get(cid)
+            if live_back.status == "pending_confirmation":
+                workflow.exploration_pool.transition_status(
+                    cid,
+                    expected_status="pending_confirmation",
+                    expected_row_version=live_back.row_version,
+                    next_status=prior_status,
+                )
     reject_msg = f"Blind Checker rejected #{cid or '0'}: {verdict.reason}"
     if rb_note:
         reject_msg = f"{reject_msg}\n{rb_note}"
@@ -1072,8 +1106,7 @@ def _resolve_active_inner_dir(workflow: RsiDefaultWorkflow) -> Path | None:
 
 
 def _drain_wake_reasons(workflow: RsiDefaultWorkflow, base: Sequence[str]) -> list[str]:
-    queued = [r.strip() for r in workflow.checkpoint.pending_wake_reasons if r and r.strip()]
-    workflow.checkpoint.pending_wake_reasons.clear()
+    queued = workflow.drain_lead_wake_reasons()
     return list(dict.fromkeys([*base, *queued]))
 
 
@@ -1262,7 +1295,7 @@ async def _adopt_existing_inner_zero_token(
 
         has_midrun_history = (await asyncio.to_thread(_inner_exploration_count, inner_dir)) >= 1
         if has_midrun_history:
-            ckpt.pending_wake_reasons.append("attached_existing_inner_session")
+            workflow.enqueue_lead_wake_reason("attached_existing_inner_session")
         workflow.save_checkpoint()
         workflow.publish_agent_states()
         await sync_workflow_sidebar_panes(workflow)

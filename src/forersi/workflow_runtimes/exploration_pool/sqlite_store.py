@@ -38,8 +38,6 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     exploration_item_directory,
 )
 from forersi.workflow_runtimes.exploration_pool.record_markdown import (
-    MAX_STRUCTURED_RECORD_BYTES,
-    clip_record_lines_bytes,
     parse_exploration_record,
     record_markdown,
 )
@@ -50,6 +48,7 @@ __all__ = [
     "CREATE_INVALIDATED_NODE_BACKUPS_TABLE_SQL",
     "INSERT_EXPLORATION_SQL",
     "SQLITE_BUSY_TIMEOUT_SECONDS",
+    "UPDATE_EXPLORATION_CAS_SQL",
     "UPDATE_EXPLORATION_SQL",
     "DatabaseCommitToken",
     "allocate_item_workspace",
@@ -77,6 +76,8 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("description", "TEXT NOT NULL"),
     ("expected_outcome", "TEXT NOT NULL DEFAULT ''"),
     ("status", "TEXT NOT NULL"),
+    ("row_version", "INTEGER NOT NULL DEFAULT 1"),
+    ("submission_token", "TEXT"),
     ("parent_exploration_ids", "TEXT NOT NULL"),
     ("provisioned_from_parent_id", "TEXT"),
     ("code_workspace_path", "TEXT"),
@@ -159,6 +160,8 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "experiment_run_seq": "INTEGER NOT NULL DEFAULT 0",
     "experiment_started_at_elapsed": "REAL",
     "study_started_at_seconds": "REAL",
+    "row_version": "INTEGER NOT NULL DEFAULT 1",
+    "submission_token": "TEXT",
 }
 
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
@@ -207,6 +210,14 @@ UPDATE_EXPLORATION_SQL = (
     "UPDATE explorations SET "
     + ", ".join(f"{name}=:{name}" for name in EXPLORATION_COLUMN_NAMES if name != "exploration_id")
     + " WHERE exploration_id=:exploration_id"
+)
+
+UPDATE_EXPLORATION_CAS_SQL = (
+    "UPDATE explorations SET "
+    + ", ".join(f"{name}=:{name}" for name in EXPLORATION_COLUMN_NAMES if name != "exploration_id")
+    + " WHERE exploration_id=:exploration_id"
+    + " AND status=:expected_status"
+    + " AND row_version=:expected_row_version"
 )
 
 JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
@@ -397,6 +408,8 @@ def row_values(
         "description": item.description,
         "expected_outcome": item.expected_outcome,
         "status": item.status,
+        "row_version": item.row_version,
+        "submission_token": item.submission_token,
         "branch_stop_reason": item.branch_stop_reason,
         "cleanup_pending": item.cleanup_pending,
         "reused_from": item.reused_from,
@@ -494,6 +507,18 @@ def item_from_row(
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
     if fields.get("status") in ("selecting", "queued_for_experiment", "experimenting"):
         fields["status"] = "exploring"
+    raw_version = fields.get("row_version")
+    if raw_version is None:
+        fields["row_version"] = 1
+    else:
+        try:
+            fields["row_version"] = max(1, int(raw_version))
+        except (TypeError, ValueError):
+            fields["row_version"] = 1
+    raw_sub_token = fields.get("submission_token")
+    if raw_sub_token is not None:
+        clean_tok = str(raw_sub_token).strip()
+        fields["submission_token"] = clean_tok or None
     raw_topo = str(fields.get("topology_key") or "").strip()
     fields["topology_key"] = raw_topo or "default"
     raw_exp_dur = fields.get("expected_duration_seconds")
@@ -608,27 +633,12 @@ def _normalize_supplemental_entry(item: ExplorationItem, raw_entry: str | None) 
 
 
 def _compose_structured_record_text(item: ExplorationItem, supplement: str) -> str:
-    """Combine `record_markdown(item)` and optional `supplement` within `MAX_STRUCTURED_RECORD_BYTES`."""
+    """Combine `record_markdown(item)` and optional `supplement` without artificial byte truncation."""
     clean_supplement = supplement.replace("**", "").strip()
     base = record_markdown(item).rstrip("\n")
     if not clean_supplement:
         return f"{base}\n"
-    combined = f"{base}\n\n---\n\n{clean_supplement}\n"
-    if len(combined.encode("utf-8")) <= MAX_STRUCTURED_RECORD_BYTES:
-        return combined
-    clipped_supplement = clip_record_lines_bytes(
-        f"{clean_supplement}\n",
-        max_bytes=760,
-    ).rstrip("\n")
-    supp_overhead = len(f"\n\n---\n\n{clipped_supplement}\n".encode())
-    shrunk_base = record_markdown(
-        item,
-        max_bytes=max(1200, MAX_STRUCTURED_RECORD_BYTES - supp_overhead),
-    ).rstrip("\n")
-    return clip_record_lines_bytes(
-        f"{shrunk_base}\n\n---\n\n{clipped_supplement}\n",
-        max_bytes=MAX_STRUCTURED_RECORD_BYTES,
-    )
+    return f"{base}\n\n---\n\n{clean_supplement}\n"
 
 
 def initial_record_markdown(item: ExplorationItem, *, extra_entry: str = "") -> str:

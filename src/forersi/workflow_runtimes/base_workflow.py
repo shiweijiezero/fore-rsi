@@ -73,6 +73,7 @@ from forersi.workflow_runtimes._run_settlement import (
     execute_workflow_run,
     run_teardown_sequence,
 )
+from forersi.workflow_runtimes._supervision import OneForOneSupervisor
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.handoffs.briefing import (
     HandoffSection,
@@ -373,7 +374,9 @@ class BaseWorkflow(ABC):
         from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
         from forersi.workflow_runtimes.workgroup import Workgroups
 
-        self.subflow_tasks = asyncio.TaskGroup()
+        self.subflow_tasks: OneForOneSupervisor = OneForOneSupervisor(
+            name=f"{getattr(self, 'workflow_name', 'workflow')}:subflows"
+        )
         self.tool_mcp_host: ToolMcpHost = ToolMcpHost()
         self_ref = weakref.ref(self)
         fallback_cwd = self.agent_working_directory

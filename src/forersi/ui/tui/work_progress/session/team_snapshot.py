@@ -32,7 +32,11 @@ from forersi.ui.tui.work_progress.graphs.dag_layout import STATUS_GLYPHS, Provis
 from forersi.ui.tui.work_progress.session import node_timing as _nt
 from forersi.ui.tui.work_progress.session.subworkflows import clean_node_id as _clean_id
 from forersi.ui.tui.work_progress.session.subworkflows import parse_strict_int as _strict_int
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem, SessionProgress
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    SessionProgress,
+    format_node_status_badge,
+)
 from forersi.workflow_runtimes.handoffs.roster import reconcile_checkpoint_seat_rosters
 
 if TYPE_CHECKING:
@@ -1705,7 +1709,16 @@ def _item_visual(
             STATUS_GLYPHS.get(st, "◦"),
         )
 
-    ph_lbl = tr(_SUBPHASE_KEYS[sp]) if sp else tr(_i18n.STATUS_STYLES[st][0])
+    if sp:
+        ph_lbl = tr(_SUBPHASE_KEYS[sp])
+    elif st == "retired":
+        ph_lbl = format_node_status_badge(
+            st,
+            item.branch_stop_reason,
+            is_zh=(lang == "zh"),
+        )
+    else:
+        ph_lbl = tr(_i18n.STATUS_STYLES[st][0])
     lbl = (
         tr("{phase} ({state})").format(phase=ph_lbl, state=inact)
         if (inact and sp not in ("awaiting_quota", "awaiting_auth"))

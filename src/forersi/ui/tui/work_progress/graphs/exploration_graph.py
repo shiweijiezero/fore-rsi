@@ -1850,7 +1850,11 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             return (Text("评测失败" if lang == "zh" else "Failed", style=COLOR_ROSE),)
         return (
             (Text(self.app.tr("Stopped"), style="dim"),)
-            if (item.branch_stop_reason and not self.app.node_visual(item).inactive_label)
+            if (
+                item.branch_stop_reason
+                and item.status != "retired"
+                and not self.app.node_visual(item).inactive_label
+            )
             else ()
         )
 

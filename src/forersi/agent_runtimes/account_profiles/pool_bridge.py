@@ -74,11 +74,13 @@ from .profile_store import (
 from .quota_ledger import (
     HARNESS_QUOTA_FAMILY_SLUGS,
     AccountQuota,
+    all_profiles_model_incompatible,
     classify_harness_model_quota_family,
     currency_pool_matches_model,
     earliest_profile_quota_reset,
     format_compact_eta_seconds,
     has_depleted_model_bucket,
+    is_profile_model_incompatible,
     is_profile_quota_healthy,
     peek_cached_account_quota,
     quota_pool_matches_model,
@@ -151,6 +153,8 @@ class _OAuthPoolFamilyHealth(BaseModel):
     enabled_count: int = 0
     healthy_count: int = 0
     cooling_count: int = 0
+    incompatible_count: int = 0
+    all_profiles_model_incompatible: bool = False
     earliest_reset_eta: str | None = None
 
 
@@ -731,13 +735,40 @@ def summarize_session_oauth_pool_health(
             if (reset and reset[1] > base_now)
             else None
         )
+        incompatible_count = sum(
+            1
+            for profile in enabled
+            if family_models
+            and all(
+                is_profile_model_incompatible(
+                    normalized, profile.profile_id, family_model, home=home, now=base_now
+                )
+                for family_model in family_models
+                if family_model
+            )
+            and any(bool(family_model) for family_model in family_models)
+        )
+        all_incompatible = bool(
+            enabled
+            and family_models
+            and all(
+                all_profiles_model_incompatible(
+                    normalized, enabled, model=family_model, home=home, now=base_now
+                )[0]
+                for family_model in family_models
+                if family_model
+            )
+            and any(bool(family_model) for family_model in family_models)
+        )
         family_health.append(
             _OAuthPoolFamilyHealth(
                 family=family,
                 enabled_count=len(enabled),
                 healthy_count=healthy_count,
-                cooling_count=len(enabled) - healthy_count,
-                earliest_reset_eta=eta,
+                cooling_count=max(0, len(enabled) - healthy_count - incompatible_count),
+                incompatible_count=incompatible_count,
+                all_profiles_model_incompatible=all_incompatible,
+                earliest_reset_eta=None if all_incompatible else eta,
             )
         )
 

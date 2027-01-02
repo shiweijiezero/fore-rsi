@@ -66,7 +66,7 @@ from forersi.workflow_runtimes.monitoring.session_snapshot import (
     collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
-from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.types import WatchdogPoolRepairResult, WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
@@ -841,7 +841,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         role_quotas: Mapping[str, int | Literal["unlimited"]],
         reason: str,
         invalidate_node_labels: Mapping[str, Sequence[str]] | None = None,
-    ) -> dict[str, object]:
+    ) -> WatchdogPoolRepairResult:
         from .supervision_loop import _rollback_observing_candidate_if_active
 
         rollback_notes: list[str] = []
@@ -875,36 +875,18 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             role_quotas=role_quotas,
             reason=reason,
             active_id_attr="observing_candidate_id",
+            invalidate_node_labels=invalidate_node_labels,
         )
-        partially_invalidated: dict[str, list[str]] = {}
-        for raw_id, raw_labels in (invalidate_node_labels or {}).items():
-            eid = raw_id.strip().lstrip("#")
-            clean_labels = [str(lbl).strip() for lbl in raw_labels if str(lbl).strip()]
-            if not eid or not clean_labels:
-                continue
-            with suppress(FileNotFoundError):
-                affected_conds = self.exploration_pool.invalidate_measurements(
-                    eid,
-                    f"Watchdog invalidated label(s) {', '.join(clean_labels)}: {reason}",
-                    conditions=clean_labels,
-                    retire=False,
-                    invalidated_by="watchdogs/watchdog",
-                )
-                if affected_conds:
-                    partially_invalidated[eid] = affected_conds
-        if partially_invalidated:
-            result["partially_invalidated"] = partially_invalidated
-            await self.save_checkpoint_async()
-            self.operator_interrupt.set()
         if rollback_notes:
+            from dataclasses import replace
+
             wake_tag = (
                 "watchdog_invalidation_rollback_failed"
                 if failed_rollback_ids
                 else "watchdog_invalidated_rolled_back"
             )
-            if wake_tag not in self.checkpoint.pending_wake_reasons:
-                self.checkpoint.pending_wake_reasons.append(wake_tag)
+            self.enqueue_lead_wake_reason(wake_tag)
             await self.save_checkpoint_async()
             self.operator_interrupt.set()
-            result["rollback_notes"] = rollback_notes
+            result = replace(result, rollback_notes=tuple(rollback_notes))
         return result

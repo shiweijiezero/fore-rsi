@@ -641,9 +641,15 @@ class Workgroup:
                     self.saved_member_names.append(next_name)
             for role_key, next_name in successor_by_role.items():
                 self.saved_agent_names.setdefault(role_key, next_name)
-        for result in results:
-            if isinstance(result, BaseException):
+        for agent, result in zip(failed, results, strict=True):
+            if isinstance(result, asyncio.CancelledError):
                 raise result
+            if isinstance(result, Exception):
+                logger.warning(
+                    "Ignoring close error while discarding failed peer {}: {}",
+                    agent.get_full_name(),
+                    result,
+                )
         return failed
 
 

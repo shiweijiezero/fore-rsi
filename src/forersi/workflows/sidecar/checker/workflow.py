@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
@@ -30,6 +29,7 @@ from forersi.utils.paths import (
     prune_covered_directories,
     write_private_text,
 )
+from forersi.workflow_runtimes._supervision import OneForOneSupervisor, RestartPolicy
 from forersi.workflow_runtimes.agent_scheduler import AgentQuotaExhaustedError, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_agent import (
@@ -250,9 +250,6 @@ class SidecarCheckerWorkflow(
         async with self._steering_lock:
             run_steering_rev = self.checkpoint.steering_revision
             settled_by_id: dict[str, PublicationVerdict] = {}
-            for cid, raw_verdict in list(self.checkpoint.pending_batch_verdicts.items()):
-                with suppress(ValidationError, TypeError, ValueError):
-                    settled_by_id[cid] = PublicationVerdict.model_validate(raw_verdict)
         stop_confirmations: list[TaskStopConfirmation] = []
 
         pool_items = await asyncio.to_thread(target_pool.list)
@@ -405,9 +402,6 @@ class SidecarCheckerWorkflow(
                                 stop_confirmations.append(result.stop_confirmation)
                             for verdict in result.verdicts:
                                 settled_by_id[verdict.exploration_item_id] = verdict
-                                self.checkpoint.pending_batch_verdicts[
-                                    verdict.exploration_item_id
-                                ] = verdict.model_dump(mode="json")
                             snapshot = self.snapshot_checkpoint_for_save()
                             if snapshot is not None:
                                 await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
@@ -418,9 +412,17 @@ class SidecarCheckerWorkflow(
                                     asyncio.to_thread(remove_provisioned_workspace, verify_dir)
                                 )
 
-            async with asyncio.TaskGroup() as tg:
-                for _ in range(worker_count):
-                    tg.create_task(_run_batch_worker())
+            batch_stop = asyncio.Event()
+            async with OneForOneSupervisor(
+                name="sidecar-checker:standalone-batch",
+                stop_event=batch_stop,
+            ) as batch_sup:
+                for worker_idx in range(worker_count):
+                    batch_sup.spawn(
+                        f"checker-batch-{worker_idx + 1}",
+                        _run_batch_worker,
+                        policy=RestartPolicy.TRANSIENT,
+                    )
 
         if self.shutting_down or self.task.should_stop:
             return True
@@ -506,7 +508,6 @@ class SidecarCheckerWorkflow(
                 published_review_number,
             )
             self.checkpoint.last_standalone_report_path = str(report_path)
-            self.checkpoint.pending_batch_verdicts.clear()
             snapshot = self.snapshot_checkpoint_for_save()
             if snapshot is not None:
                 await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
@@ -1472,14 +1473,17 @@ class SidecarCheckerWorkflow(
                                 cleaned_msg
                             )
                 if cleaned_msg and cleaned_msg not in self.checkpoint.operator_directives:
-                    existing = (self.checkpoint.pending_feedback or "").strip()
-                    existing_blocks = {blk.strip() for blk in existing.split("\n\n") if blk.strip()}
-                    if cleaned_msg not in existing_blocks:
-                        self.checkpoint.pending_feedback = (
-                            f"{existing}\n\n{cleaned_msg}" if existing else cleaned_msg
-                        )
-            if wake_reason not in self.checkpoint.pending_wake_reasons:
-                self.checkpoint.pending_wake_reasons.append(wake_reason)
+                    sender_label = (
+                        effective_sender.get_full_name()
+                        if isinstance(effective_sender, BaseAgent)
+                        else str(effective_sender or "workflow")
+                    )
+                    self.mailbox.enqueue_message(
+                        f"{self.checker_workgroup_name}/checker-1",
+                        sender=sender_label,
+                        body=cleaned_msg,
+                        coalesce_key=f"checker_steer:{wake_reason}",
+                    )
             snapshot = self.snapshot_checkpoint_for_save()
             if snapshot is not None:
                 await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
@@ -1501,7 +1505,6 @@ class SidecarCheckerWorkflow(
         )
         async with self._steering_lock:
             self.checkpoint.steering_revision += 1
-            self.checkpoint.pending_batch_verdicts.clear()
             if merged_directive and merged_directive not in self.checkpoint.operator_directives:
                 self.checkpoint.operator_directives.append(merged_directive)
             await asyncio.to_thread(
@@ -1531,45 +1534,27 @@ class SidecarCheckerWorkflow(
         checker: CheckerAgent,
         target_dir: Path,
     ) -> tuple[Path | None, str | None]:
-        """Stage `checker.inbox` into `checkpoint.pending_feedback` on the event loop under `_steering_lock`."""
+        """Claim durable steering messages from `mailbox.sqlite3` without checkpoint string splitting."""
         async with self._steering_lock:
             self._preempted_in_turn.pop(checker.agent_name, None)
             durable_directives = [
                 d.strip() for d in self.checkpoint.operator_directives if d and d.strip()
             ]
             feedback_parts: list[str] = []
-            if self.checkpoint.pending_feedback:
-                cleaned_pending = self.checkpoint.pending_feedback.strip()
-                if cleaned_pending and cleaned_pending not in durable_directives:
-                    feedback_parts.append(cleaned_pending)
-            drained_inbox = False
-            # Atomically claim ONLY this `checker`'s mailbox entries (two-phase IN_FLIGHT -> ACKED
-            # after checkpoint flush, NACK on failure) so concurrent arrivals are never wiped.
-            claim_token, claimed_msgs = checker.mailbox.claim_pending(
-                checker.logical_seat_full_name,
-                max_messages=checker.MAX_INBOX_MESSAGES,
+            seat_targets = list(
+                dict.fromkeys(
+                    (checker.logical_seat_full_name, f"{self.checker_workgroup_name}/checker-1")
+                )
             )
-            try:
-                for msg_row in claimed_msgs:
-                    msg = msg_row.body.strip()
-                    if msg and msg not in feedback_parts and msg not in durable_directives:
-                        feedback_parts.append(msg)
-                    drained_inbox = True
-                transient_feedback = "\n\n".join(feedback_parts) if feedback_parts else None
-                needs_save = drained_inbox
-                if self.checkpoint.pending_feedback != transient_feedback:
-                    self.checkpoint.pending_feedback = transient_feedback
-                    needs_save = True
-                if needs_save:
-                    snapshot = self.snapshot_checkpoint_for_save()
-                    if snapshot is not None:
-                        await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
-                if claimed_msgs:
-                    checker.mailbox.ack_messages(claim_token=claim_token)
-            except BaseException:
-                if claimed_msgs:
-                    checker.mailbox.nack_messages(claim_token=claim_token, notify=False)
-                raise
+            for seat_key in seat_targets:
+                with checker.mailbox.lease_messages(
+                    seat_key,
+                    max_messages=checker.MAX_INBOX_MESSAGES,
+                ) as leased_msgs:
+                    for msg_row in leased_msgs:
+                        msg = msg_row.body.strip()
+                        if msg and msg not in feedback_parts and msg not in durable_directives:
+                            feedback_parts.append(msg)
             combined_parts = [*durable_directives, *feedback_parts]
             merged_feedback = "\n\n".join(combined_parts) if combined_parts else None
 
@@ -1586,36 +1571,14 @@ class SidecarCheckerWorkflow(
         *,
         checker: CheckerAgent | None = None,
     ) -> None:
-        """Clear `consumed_feedback` and completed mid-turn preempted blocks under `_steering_lock`."""
-        async with self._steering_lock:
-            consumed_blocks = {
-                part.strip() for part in (consumed_feedback or "").split("\n\n") if part.strip()
-            }
-            if checker is not None:
-                for mid_msg in self._preempted_in_turn.pop(checker.agent_name, ()):
-                    for part in mid_msg.split("\n\n"):
-                        if part.strip():
-                            consumed_blocks.add(part.strip())
-            if not consumed_blocks:
-                return
-            current = (self.checkpoint.pending_feedback or "").strip()
-            if not current:
-                return
-            remaining_blocks = [
-                part.strip()
-                for part in current.split("\n\n")
-                if part.strip() and part.strip() not in consumed_blocks
-            ]
-            next_feedback = "\n\n".join(remaining_blocks) or None
-            if next_feedback == self.checkpoint.pending_feedback:
-                return
-            self.checkpoint.pending_feedback = next_feedback
-            snapshot = self.snapshot_checkpoint_for_save()
-            if snapshot is not None:
-                await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
+        """Clear per-seat mid-turn preemption buffer after a Checker turn settles."""
+        _ = consumed_feedback
+        if checker is not None:
+            async with self._steering_lock:
+                self._preempted_in_turn.pop(checker.agent_name, None)
 
     async def _collect_standalone_directive_texts(self, target_dir: Path) -> tuple[str, ...]:
-        """Gather standalone `--task`, local `operator_intent.md`, and `pending_feedback` texts."""
+        """Gather standalone `--task`, local `operator_intent.md`, durable directives, and pending mailbox notes."""
         texts: list[str] = []
         revision = self.task.current_task
         if revision is not None:
@@ -1627,8 +1590,9 @@ class SidecarCheckerWorkflow(
         async with self._steering_lock:
             if self.checkpoint.operator_directives:
                 texts.extend(self.checkpoint.operator_directives)
-            if self.checkpoint.pending_feedback:
-                texts.append(self.checkpoint.pending_feedback)
+            for msg_row in self.mailbox.peek_pending(f"{self.checker_workgroup_name}/checker-1"):
+                if msg_row.body.strip():
+                    texts.append(msg_row.body.strip())
         if self.session_directory.resolve() != target_dir.resolve():
             local_intent = operator_intent_file_path(self.session_directory)
             intent_text = await asyncio.to_thread(_read_optional_utf8, local_intent)

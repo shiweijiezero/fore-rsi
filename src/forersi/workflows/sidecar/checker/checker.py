@@ -30,7 +30,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 from forersi.agent_runtimes.usage.transcript_heritage import materialize_transcript_text_view
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, exclusive_file_lock, write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 from forersi.workflow_runtimes.agent_scheduler import infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.coordinator_agent import (
@@ -93,7 +93,6 @@ __all__ = [
     "SPOT_CHECK_TURN_TIMEOUT_SECONDS",
     "TIMEOUT_DIAGNOSTICS_DIR_NAME",
     "UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS",
-    "WATCHDOG_WAKE_QUEUE_FILENAME",
     "CheckerAgent",
     "CheckerNextStep",
     "CheckerOutcome",
@@ -124,7 +123,6 @@ CHECKER_SOFT_WRAPUP_RATIO = 0.75
 TIMEOUT_DIAGNOSTICS_DIR_NAME = "timeout_diagnostics"
 REVIEW_HISTORY_DIR_NAME = "review_history"
 SPOT_CHECKS_DIR_NAME = "spot_checks"
-WATCHDOG_WAKE_QUEUE_FILENAME = "watchdog_wake_queue.jsonl"
 _MAX_TIMEOUT_FILE_CLUES = 64
 _DERIVED_SUMMARY_BASENAMES: frozenset[str] = frozenset(
     {"record.md", "exploration_map.md", "report.md"}
@@ -1423,35 +1421,27 @@ def append_watchdog_wake_event(
     urgent: bool = False,
     source: str = "sidecar-checker",
 ) -> Path | None:
-    """Atomically persist one wake signal into `<target>/runtime/workflow/watchdog_wake_queue.jsonl`."""
-    cleaned = reason.strip()
+    """Atomically enqueue one Watchdog wake signal into `<target>/runtime/mailbox.sqlite3`."""
+    from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_WATCHDOG, SessionMailbox
+
+    cleaned = " ".join(reason.split()).strip()
     if not cleaned:
         return None
-    queue_path = (
-        target_session_directory.expanduser().resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / WATCHDOG_WAKE_QUEUE_FILENAME
-    )
-    row = {
-        "timestamp_utc": datetime.now(UTC).isoformat(),
-        "source": source.strip() or "sidecar-checker",
-        "urgent": bool(urgent),
-        "reason": cleaned,
-    }
-    encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+    mb = SessionMailbox(target_session_directory)
     try:
-        queue_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with exclusive_file_lock(queue_path.with_suffix(".jsonl.lock")):
-            fd = os.open(queue_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            try:
-                os.write(fd, encoded)
-            finally:
-                os.close(fd)
-        return queue_path
+        mb.enqueue_command(
+            CONTROL_CHANNEL_WATCHDOG,
+            "wake",
+            source=source.strip() or "sidecar-checker",
+            payload={"reason": cleaned, "urgent": bool(urgent)},
+            coalesce_key=f"wd_wake:{cleaned[:120]}",
+        )
+        return mb.db_path
     except OSError as error:
-        logger.warning("Failed to append Watchdog wake event to {}: {}", queue_path, error)
+        logger.warning("Failed to enqueue Watchdog wake event in {}: {}", mb.db_path, error)
         return None
+    finally:
+        mb.close()
 
 
 def notify_watchdog_review(
@@ -1462,7 +1452,7 @@ def notify_watchdog_review(
     urgent: bool = False,
     source: str = "sidecar-checker",
 ) -> Path | None:
-    """Trigger in-process parent Watchdog wakeup when attached, or persist to `watchdog_wake_queue.jsonl`."""
+    """Trigger in-process parent Watchdog wakeup when attached, or enqueue into `mailbox.sqlite3`."""
     cleaned = reason.strip()
     if not cleaned:
         return None

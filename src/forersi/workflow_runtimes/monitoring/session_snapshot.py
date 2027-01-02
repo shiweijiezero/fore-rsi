@@ -69,6 +69,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import resolve_session_brief_path
 from forersi.workflow_runtimes.loader import read_active_workflow_state
+from forersi.workflow_runtimes.monitoring.activity_log import (
+    read_activity_records,
+    summarize_node_active_work_seconds,
+)
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 
 if TYPE_CHECKING:
@@ -369,6 +373,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
     )
     nodes: list[NodeSnapshot] = []
     baseline_settled = False
+    live_active_work = summarize_node_active_work_seconds(read_activity_records(resolved))
     for it in items:
         eid = (it.exploration_id or "").strip()
         if not eid:
@@ -400,7 +405,11 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         ):
             baseline_settled = True
         raw_dur = it.node_duration_seconds(current_elapsed_seconds=usage.active_seconds)
-        active_work_s = float(raw_dur) if raw_dur is not None else None
+        activity_dur = live_active_work.get(eid)
+        if activity_dur is not None and activity_dur > 0.0:
+            active_work_s: float | None = max(float(raw_dur or 0.0), float(activity_dur))
+        else:
+            active_work_s = float(raw_dur) if raw_dur is not None else None
         last_spot = ""
         spot_file = spot_checks_dir / f"node-{eid}.jsonl"
         if spot_file.is_file():

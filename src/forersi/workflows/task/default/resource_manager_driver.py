@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.utils.prompt_renderer import merge_prompts
+from forersi.workflow_runtimes._supervision import RestartPolicy
 from forersi.workflow_runtimes.agent_scheduler import AllocationProfileTuple, ModelSettings
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.handoffs.briefing import (
@@ -245,7 +246,11 @@ class ResourceManagerDriver:
             slot = self._slot(idx)
             if slot.task is None or slot.task.done():
                 slot.task = self.workflow.spawn_pool_worker_task(
-                    self.run_resource_manager_worker(idx, workspace_id)
+                    lambda slot_index=idx, ws_id=workspace_id: self.run_resource_manager_worker(
+                        slot_index, ws_id
+                    ),
+                    name=f"resource_manager:{idx}",
+                    policy=RestartPolicy.PERMANENT,
                 )
         return scaled_up
 

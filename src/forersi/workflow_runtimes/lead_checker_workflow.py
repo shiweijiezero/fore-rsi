@@ -48,6 +48,7 @@ from forersi.workflow_runtimes._run_settlement import (
     drain_tasks_uncancelled,
     run_teardown_sequence,
 )
+from forersi.workflow_runtimes._supervision import RestartPolicy
 from forersi.workflow_runtimes.agent_scheduler import (
     AgentAllocation,
     AllocationProfileTuple,
@@ -100,7 +101,7 @@ from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_mem
 from forersi.workflow_runtimes.monitoring.session_snapshot import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
-from forersi.workflow_runtimes.types import BASELINE_ID, WorkflowState
+from forersi.workflow_runtimes.types import BASELINE_ID, WatchdogPoolRepairResult, WorkflowState
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 from forersi.workflow_runtimes.workspaces.reclamation import reclaim_retired_workspaces
 
@@ -131,8 +132,6 @@ class LeadCheckerCheckpoint(BaseModel):
     coordinator_name: str | None = None
     checker_name: str | None = None
     workgroup_members: dict[str, list[str]] | None = None
-    pending_feedback: str | None = None
-    pending_wake_reasons: list[str] = Field(default_factory=list)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
     steering_revision: int = 0
@@ -270,18 +269,22 @@ class LeadCheckerPoolWorkflow[
         *,
         source_summary: str = "",
     ) -> None:
-        """Feed resident `Coordinator` follow-up directions into `checkpoint.pending_feedback`."""
+        """Queue resident `Coordinator` follow-up directions into `mailbox.sqlite3` and wake lead."""
         cleaned = [d.strip() for d in directions if d and d.strip()]
         if not cleaned:
             return
         bullet_block = cleaned[0] if len(cleaned) == 1 else "\n".join(f"- {d}" for d in cleaned)
         lead_in = f"{source_summary.strip().rstrip('.')}:" if source_summary.strip() else ""
         combined = f"{lead_in}\n{bullet_block}" if lead_in else bullet_block
-        existing = (self.checkpoint.pending_feedback or "").strip()
-        self.checkpoint.pending_feedback = (
-            f"{existing}\n\n{combined}".strip() if existing else combined
+        seat = self._lead_logical_seat()
+        self.mailbox.enqueue_message(
+            seat,
+            sender="global/coordinator",
+            body=combined,
+            recipient=seat,
+            coalesce_key="coordinator_followup_direction",
         )
-        self.checkpoint.pending_wake_reasons.append("coordinator_followup_direction")
+        self.enqueue_lead_wake_reason("coordinator_followup_direction")
         self.operator_interrupt.set()
 
     async def await_coordinator_closeout_verdict(
@@ -336,8 +339,6 @@ class LeadCheckerPoolWorkflow[
             saved_checkpoint.model_copy(
                 update={
                     **cls.extra_paused_checkpoint_reset(),
-                    "pending_feedback": None,
-                    "pending_wake_reasons": [],
                     "pending_agent_inboxes": {},
                     "pending_cycle_state": {},
                 }
@@ -604,9 +605,17 @@ class LeadCheckerPoolWorkflow[
                 self.active_event.set()
                 self.request_workspace_reclamation()
 
-        self.subflow_tasks.create_task(self.watch_session_maintenance())
+        self.subflow_tasks.spawn(
+            "watch_session_maintenance",
+            self.watch_session_maintenance,
+            policy=RestartPolicy.PERMANENT,
+        )
         if self.has_owned_exploration_pool():
-            self.subflow_tasks.create_task(self.publish_task_reports())
+            self.subflow_tasks.spawn(
+                "publish_task_reports",
+                self.publish_task_reports,
+                policy=RestartPolicy.PERMANENT,
+            )
         needs_reparse = bool(self.subworkflow_reparse_task)
         if coordinator is not None and self.is_resident_coordinator_enabled():
             receive_task_worker = (
@@ -718,6 +727,7 @@ class LeadCheckerPoolWorkflow[
                 and self.task.recorded_stop is not None
                 and self.task.recorded_stop.is_budget_limit
             ):
+                self.subflow_tasks.disable_restarts()
                 operator_stop = asyncio.create_task(self.stop_requested.wait())
                 try:
                     done, _ = await asyncio.wait(
@@ -1574,14 +1584,6 @@ class LeadCheckerPoolWorkflow[
         if self.task.current_task is not None:
             current_rev = self.task.current_task
             effective = self.effective_revision_team_roles(current_rev)
-            override_roles = self.active_watchdog_quota_overrides(current_rev)
-            raw_role = current_rev.task_submission.agent_team.roles.get(role_cls.role_name)
-            if (
-                role_cls.role_name not in override_roles
-                and raw_role
-                and not any(alloc.quota != 0 for alloc in raw_role)
-            ):
-                return 0
             active_allocs = [
                 alloc for alloc in effective.get(role_cls.role_name, ()) if alloc.quota != 0
             ]
@@ -2062,9 +2064,62 @@ class LeadCheckerPoolWorkflow[
         saved_name = getattr(self.checkpoint, self.lead_checkpoint_field, None) or default_short
         return f"{self.lead_workgroup_name}/{saved_name}"
 
+    def enqueue_lead_wake_reason(self, wake_reason: str) -> None:
+        """Persist one coalesced lead wakeup reason in `mailbox.sqlite3`."""
+        from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_SESSION
+
+        cleaned = wake_reason.strip()
+        if not cleaned or self.storage_abandoned:
+            return
+        self.mailbox.enqueue_command(
+            CONTROL_CHANNEL_SESSION,
+            "lead_wake",
+            source=self.workflow_name,
+            payload={"reason": cleaned},
+            coalesce_key=f"lead_wake:{self.workflow_name}:{cleaned}",
+        )
+
+    def peek_lead_wake_reasons(self) -> list[str]:
+        """Return currently pending lead wakeup reasons from `mailbox.sqlite3`."""
+        from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_SESSION
+
+        if self.storage_abandoned:
+            return []
+        cmds = self.mailbox.peek_commands(CONTROL_CHANNEL_SESSION, kinds=("lead_wake",))
+        prefix = f"lead_wake:{self.workflow_name}:"
+        out: list[str] = []
+        for cmd in cmds:
+            if cmd.coalesce_key and not cmd.coalesce_key.startswith(prefix):
+                continue
+            reason = str(cmd.payload.get("reason") or "").strip()
+            if reason and reason not in out:
+                out.append(reason)
+        return out
+
+    def drain_lead_wake_reasons(self) -> list[str]:
+        """Atomically claim and acknowledge pending lead wakeup reasons from `mailbox.sqlite3`."""
+        from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_SESSION
+
+        if self.storage_abandoned:
+            return []
+        cmds = self.mailbox.peek_commands(CONTROL_CHANNEL_SESSION, kinds=("lead_wake",))
+        prefix = f"lead_wake:{self.workflow_name}:"
+        matched_ids: list[int] = []
+        out: list[str] = []
+        for cmd in cmds:
+            if cmd.coalesce_key and not cmd.coalesce_key.startswith(prefix):
+                continue
+            matched_ids.append(cmd.command_id)
+            reason = str(cmd.payload.get("reason") or "").strip()
+            if reason and reason not in out:
+                out.append(reason)
+        if matched_ids:
+            self.mailbox.ack_commands(command_ids=matched_ids)
+        return out
+
     def has_pending_lead_wakeup(self, lead_member: BaseAgent | None = None) -> bool:
-        """Return whether persisted wake reasons, steering feedback, or unread mailbox mail await a turn."""
-        if self.checkpoint.pending_wake_reasons or self.checkpoint.pending_feedback:
+        """Return whether durable wake reasons or unread mailbox mail await a lead turn."""
+        if self.peek_lead_wake_reasons():
             return True
         if lead_member is not None and lead_member.has_pending_inbox():
             return True
@@ -2099,9 +2154,7 @@ class LeadCheckerPoolWorkflow[
         )
         if not has_queued_mail and leads and all(m.state == AgentState.RUNNING for m in leads):
             return
-        if "team_message_received" not in self.checkpoint.pending_wake_reasons:
-            self.checkpoint.pending_wake_reasons.append("team_message_received")
-            self.save_checkpoint()
+        self.enqueue_lead_wake_reason("team_message_received")
         self.notify_operator_interrupt()
 
     async def wake_lead_member(
@@ -2155,9 +2208,7 @@ class LeadCheckerPoolWorkflow[
                         else MessageDelivery.NEXT_STEP
                     ),
                 )
-        if wake_reason not in self.checkpoint.pending_wake_reasons:
-            self.checkpoint.pending_wake_reasons.append(wake_reason)
-        self.save_checkpoint()
+        self.enqueue_lead_wake_reason(wake_reason)
         self.notify_operator_interrupt()
 
     async def relay_operator_intent_update(
@@ -2170,9 +2221,7 @@ class LeadCheckerPoolWorkflow[
         _ = sender
         if not notice.strip() or self.shutting_down:
             return []
-        if "operator_intent_updated" not in self.checkpoint.pending_wake_reasons:
-            self.checkpoint.pending_wake_reasons.append("operator_intent_updated")
-        self.save_checkpoint()
+        self.enqueue_lead_wake_reason("operator_intent_updated")
         self.notify_operator_interrupt()
         return []
 
@@ -2297,9 +2346,7 @@ class LeadCheckerPoolWorkflow[
                     delivered.append(resolved_saved)
                     queued_for_next_turn = True
         if queued_for_next_turn:
-            if "watchdog_queued_steer" not in self.checkpoint.pending_wake_reasons:
-                self.checkpoint.pending_wake_reasons.append("watchdog_queued_steer")
-            self.save_checkpoint()
+            self.enqueue_lead_wake_reason("watchdog_queued_steer")
             self.notify_operator_interrupt()
         return delivered
 
@@ -2392,7 +2439,7 @@ class LeadCheckerPoolWorkflow[
         active_id_attr: str,
         on_demoted: Callable[[], Awaitable[object]] | None = None,
         invalidate_node_labels: Mapping[str, Sequence[str]] | None = None,
-    ) -> dict[str, object]:
+    ) -> WatchdogPoolRepairResult:
         """Shared Watchdog pool invalidation, `mature` demotion, and role-quota repair for Lead+Checker workflows."""
         invalidated, demoted = await asyncio.to_thread(
             self._apply_watchdog_pool_mutations,
@@ -2401,11 +2448,11 @@ class LeadCheckerPoolWorkflow[
             reason=reason,
             active_id_attr=active_id_attr,
         )
-        partially_invalidated: dict[str, list[str]] = {}
+        partially_invalidated: dict[str, tuple[str, ...]] = {}
         if invalidate_node_labels:
 
-            def _apply_label_invalidations() -> dict[str, list[str]]:
-                out: dict[str, list[str]] = {}
+            def _apply_label_invalidations() -> dict[str, tuple[str, ...]]:
+                out: dict[str, tuple[str, ...]] = {}
                 for raw_id, raw_labels in invalidate_node_labels.items():
                     eid = raw_id.strip().lstrip("#")
                     clean_labels = [str(lbl).strip() for lbl in raw_labels if str(lbl).strip()]
@@ -2420,7 +2467,7 @@ class LeadCheckerPoolWorkflow[
                             invalidated_by="watchdogs/watchdog",
                         )
                         if affected:
-                            out[eid] = affected
+                            out[eid] = tuple(affected)
                 return out
 
             partially_invalidated = await asyncio.to_thread(_apply_label_invalidations)
@@ -2440,14 +2487,12 @@ class LeadCheckerPoolWorkflow[
             if updated_quotas:
                 self.watchdog_wake.set()
             self.operator_interrupt.set()
-        result: dict[str, object] = {
-            "invalidated_node_ids": invalidated,
-            "demoted_mature_node_ids": demoted,
-            "updated_role_quotas": updated_quotas,
-        }
-        if partially_invalidated:
-            result["partially_invalidated_node_labels"] = partially_invalidated
-        return result
+        return WatchdogPoolRepairResult(
+            invalidated_node_ids=tuple(invalidated),
+            demoted_mature_node_ids=tuple(demoted),
+            partially_invalidated_node_labels=partially_invalidated,
+            updated_role_quotas=dict(updated_quotas),
+        )
 
     async def notify_task_revision_updated(
         self,
@@ -2474,8 +2519,7 @@ class LeadCheckerPoolWorkflow[
         if previous is not None and self.same_task_requirements(previous, revision):
             self.save_checkpoint()
             return
-        if "task_revision_updated" not in self.checkpoint.pending_wake_reasons:
-            self.checkpoint.pending_wake_reasons.append("task_revision_updated")
+        self.enqueue_lead_wake_reason("task_revision_updated")
         self.save_checkpoint()
         self.notify_operator_interrupt()
 
@@ -2642,14 +2686,25 @@ class LeadCheckerPoolWorkflow[
         self.checkpoint = cast(
             "CheckpointT", load_pool_checkpoint(self.session_directory, self.checkpoint_cls)
         )
-        self._ensure_watchdog_quota_overrides_loaded()
         if not self.exploration_pool.read_only:
+            from forersi.workflow_runtimes.exploration_pool.models import (
+                ExplorationItemStatus,
+                StaleNodeStateError,
+            )
+
             for item in self.exploration_pool.list():
                 if item.exploration_id and item.status == "pending_confirmation":
-                    self.exploration_pool.update(
-                        item.exploration_id,
-                        status=self.recover_interrupted_confirmation_status(item),
+                    recovered = cast(
+                        "ExplorationItemStatus",
+                        self.recover_interrupted_confirmation_status(item),
                     )
+                    with suppress(StaleNodeStateError, FileNotFoundError):
+                        self.exploration_pool.transition_status(
+                            item.exploration_id,
+                            expected_status="pending_confirmation",
+                            expected_row_version=item.row_version,
+                            next_status=recovered,
+                        )
         self._restore_common_checkpoint_fields(
             self.checkpoint,
             coordinator_role_name=self.coordinator_role_cls.role_name,

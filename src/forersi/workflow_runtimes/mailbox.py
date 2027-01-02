@@ -31,12 +31,13 @@ from loguru import logger
 
 from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, exclusive_file_lock
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE
 
 __all__ = [
     "CONTROL_CHANNEL_COORDINATOR",
     "CONTROL_CHANNEL_KNOWLEDGE",
     "CONTROL_CHANNEL_SESSION",
+    "CONTROL_CHANNEL_WATCHDOG",
     "CONTROL_CHANNEL_WATCHDOG_INNER",
     "MAILBOX_DB_FILENAME",
     "ControlCommand",
@@ -59,12 +60,14 @@ __all__ = [
 MAILBOX_DB_FILENAME = "mailbox.sqlite3"
 
 CONTROL_CHANNEL_COORDINATOR = "coordinator"
+CONTROL_CHANNEL_WATCHDOG = "watchdog"
 CONTROL_CHANNEL_WATCHDOG_INNER = "watchdog_inner"
 CONTROL_CHANNEL_KNOWLEDGE = "knowledge"
 CONTROL_CHANNEL_SESSION = "session_control"
 
 _SQLITE_BUSY_TIMEOUT_MS = 5000
 _DEFAULT_MAX_CLAIM = 16
+_DEFAULT_MAX_DELIVERY_ATTEMPTS = 5
 _CROSS_PROCESS_POLL_SECONDS = 0.5
 
 
@@ -85,11 +88,12 @@ class MessageDelivery(StrEnum):
 
 
 class MessageStatus(StrEnum):
-    """Two-phase transactional delivery status (`PENDING -> IN_FLIGHT -> ACKED`, `NACK -> PENDING`)."""
+    """Two-phase transactional delivery status (`PENDING -> IN_FLIGHT -> ACKED`, `NACK -> PENDING/DEAD_LETTER`)."""
 
     PENDING = "pending"
     IN_FLIGHT = "in_flight"
     ACKED = "acked"
+    DEAD_LETTER = "dead_letter"
 
 
 class ControlCommandStatus(StrEnum):
@@ -98,6 +102,7 @@ class ControlCommandStatus(StrEnum):
     PENDING = "pending"
     CLAIMED = "claimed"
     ACKED = "acked"
+    DEAD_LETTER = "dead_letter"
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +123,7 @@ class MailboxMessage:
     created_at: float
     updated_at: float
     acked_at: float | None
+    attempt_count: int = 0
 
     def to_inbox_entry(self) -> dict[str, Any]:
         """Convert into the structured dict shape consumed by prompt builders and agents."""
@@ -147,6 +153,7 @@ class ControlCommand:
     claim_token: str | None
     created_at: float
     acked_at: float | None
+    attempt_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,11 +352,6 @@ def get_seat_wake_bus(session_directory: Path) -> SeatWakeBus:
 
 
 _SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS mailbox_meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     logical_seat TEXT NOT NULL,
@@ -362,6 +364,7 @@ CREATE TABLE IF NOT EXISTS messages (
     coalesce_key TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
     claim_token TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     acked_at REAL
@@ -385,6 +388,7 @@ CREATE TABLE IF NOT EXISTS control_commands (
     coalesce_key TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
     claim_token TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     acked_at REAL
 );
@@ -416,6 +420,7 @@ def _row_to_message(row: sqlite3.Row) -> MailboxMessage:
         status = MessageStatus(raw_status)
     except ValueError:
         status = MessageStatus.PENDING
+    raw_attempts = row["attempt_count"] if "attempt_count" in row.keys() else 0  # noqa: SIM118
     return MailboxMessage(
         message_id=int(row["id"]),
         logical_seat=str(row["logical_seat"]),
@@ -431,6 +436,7 @@ def _row_to_message(row: sqlite3.Row) -> MailboxMessage:
         created_at=float(row["created_at"]),
         updated_at=float(row["updated_at"]),
         acked_at=float(row["acked_at"]) if row["acked_at"] is not None else None,
+        attempt_count=max(0, int(raw_attempts or 0)),
     )
 
 
@@ -447,6 +453,7 @@ def _row_to_command(row: sqlite3.Row) -> ControlCommand:
             parsed = json.loads(raw_payload)
             if isinstance(parsed, dict):
                 payload = parsed
+    raw_attempts = row["attempt_count"] if "attempt_count" in row.keys() else 0  # noqa: SIM118
     return ControlCommand(
         command_id=int(row["id"]),
         channel=str(row["channel"]),
@@ -458,6 +465,7 @@ def _row_to_command(row: sqlite3.Row) -> ControlCommand:
         claim_token=str(row["claim_token"]) if row["claim_token"] is not None else None,
         created_at=float(row["created_at"]),
         acked_at=float(row["acked_at"]) if row["acked_at"] is not None else None,
+        attempt_count=max(0, int(raw_attempts or 0)),
     )
 
 
@@ -552,6 +560,15 @@ class SessionMailbox:
             conn.execute("PRAGMA temp_store = MEMORY;")
             if not self._schema_initialized or not db_existed:
                 conn.executescript(_SCHEMA_SQL)
+                for table in ("messages", "control_commands"):
+                    cols = {
+                        str(r["name"])
+                        for r in conn.execute(f"PRAGMA table_info({table});").fetchall()
+                    }
+                    if "attempt_count" not in cols:
+                        conn.execute(
+                            f"ALTER TABLE {table} ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0;"
+                        )
                 with suppress(OSError):
                     os.chmod(self.db_path, 0o600)
                 self._schema_initialized = True
@@ -811,9 +828,15 @@ class SessionMailbox:
         *,
         max_messages: int = _DEFAULT_MAX_CLAIM,
         min_priority: MessagePriority | None = None,
+        max_bytes: int | None = None,
         claim_token: str | None = None,
     ) -> tuple[str, list[MailboxMessage]]:
-        """Atomically transition up to `max_messages` `PENDING` rows for `logical_seat` to `IN_FLIGHT`."""
+        """Atomically transition up to `max_messages` `PENDING` rows for `logical_seat` to `IN_FLIGHT`.
+
+        When `max_bytes` is set, ALWAYS claims at least the 1st complete message regardless of size
+        (preventing >`max_bytes` head-of-line deadlock) and leaves overflow messages `#2..#N`
+        untouched in `PENDING` for the next turn (zero mid-body slicing, zero swallowed messages).
+        """
         if self.read_only:
             raise RuntimeError("Cannot claim messages on a read-only SessionMailbox.")
         clean_seat = canonicalize_logical_seat(logical_seat)
@@ -842,7 +865,21 @@ class SessionMailbox:
                 if not rows:
                     conn.execute("COMMIT;")
                     return (token, [])
-                ids = [int(r["id"]) for r in rows]
+                selected_rows: list[sqlite3.Row] = []
+                if max_bytes is not None and max_bytes > 0:
+                    used_bytes = 0
+                    for idx, row in enumerate(rows):
+                        sender_s = str(row["sender"] or "")
+                        body_s = str(row["body"] or "")
+                        entry_bytes = len(f"{sender_s}: {body_s}\n\n".encode())
+                        if idx == 0 or used_bytes + entry_bytes <= max_bytes:
+                            selected_rows.append(row)
+                            used_bytes += entry_bytes
+                        else:
+                            break
+                else:
+                    selected_rows = list(rows)
+                ids = [int(r["id"]) for r in selected_rows]
                 placeholders = ",".join("?" for _ in ids)
                 conn.execute(
                     f"""
@@ -866,6 +903,51 @@ class SessionMailbox:
                     conn.execute("ROLLBACK;")
                 raise
         return (token, [_row_to_message(r) for r in claimed_rows])
+
+    @contextmanager
+    def lease_messages(
+        self,
+        logical_seat: str,
+        *,
+        max_messages: int = _DEFAULT_MAX_CLAIM,
+        min_priority: MessagePriority | None = None,
+        max_bytes: int | None = None,
+        max_attempts: int = _DEFAULT_MAX_DELIVERY_ATTEMPTS,
+    ) -> Generator[list[MailboxMessage]]:
+        """Two-short-transaction message lease (`<1ms` CLAIM -> yield with ZERO DB lock -> ACK/NACK).
+
+        On normal exit: ACKs the leased batch.
+        On `asyncio.CancelledError`: NACKs back to `PENDING` without incrementing `attempt_count`.
+        On `Exception`: NACKs and increments `attempt_count`, quarantining poison messages into
+        `dead_letter` once `attempt_count >= max_attempts`.
+        """
+        token, claimed = self.claim_pending(
+            logical_seat,
+            max_messages=max_messages,
+            min_priority=min_priority,
+            max_bytes=max_bytes,
+        )
+        if not claimed:
+            yield []
+            return
+        try:
+            yield claimed
+        except asyncio.CancelledError:
+            self.nack_messages(claim_token=token, notify=False, record_failure=False)
+            raise
+        except Exception:
+            self.nack_messages(
+                claim_token=token,
+                notify=False,
+                record_failure=True,
+                max_attempts=max_attempts,
+            )
+            raise
+        except BaseException:
+            self.nack_messages(claim_token=token, notify=False, record_failure=False)
+            raise
+        else:
+            self.ack_messages(claim_token=token)
 
     def ack_messages(
         self,
@@ -927,8 +1009,10 @@ class SessionMailbox:
         claim_token: str | None = None,
         message_ids: Sequence[int] | None = None,
         notify: bool = True,
+        record_failure: bool = False,
+        max_attempts: int = _DEFAULT_MAX_DELIVERY_ATTEMPTS,
     ) -> int:
-        """Return `IN_FLIGHT` messages back to `PENDING` on crash/429/preempt failure.
+        """Return `IN_FLIGHT` messages back to `PENDING` (or `DEAD_LETTER` after `max_attempts` crashes).
 
         If a newer `PENDING` row already exists for the same `(logical_seat, coalesce_key)`,
         marks the superseded `IN_FLIGHT` row `ACKED` instead of resurrecting stale content.
@@ -940,6 +1024,7 @@ class SessionMailbox:
             return 0
         now = time.time()
         requeue_seats: list[str] = []
+        dead_lettered: list[tuple[int, str, int]] = []
         with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
@@ -948,7 +1033,7 @@ class SessionMailbox:
                     ph = ",".join("?" for _ in ids)
                     target_rows = conn.execute(
                         f"""
-                        SELECT id, logical_seat, coalesce_key, updated_at FROM messages
+                        SELECT id, logical_seat, coalesce_key, updated_at, attempt_count FROM messages
                         WHERE status = 'in_flight' AND (claim_token = ? OR id IN ({ph}))
                         ORDER BY id ASC
                         """,
@@ -957,7 +1042,7 @@ class SessionMailbox:
                 elif claim_token:
                     target_rows = conn.execute(
                         """
-                        SELECT id, logical_seat, coalesce_key, updated_at FROM messages
+                        SELECT id, logical_seat, coalesce_key, updated_at, attempt_count FROM messages
                         WHERE status = 'in_flight' AND claim_token = ?
                         ORDER BY id ASC
                         """,
@@ -967,7 +1052,7 @@ class SessionMailbox:
                     ph = ",".join("?" for _ in ids)
                     target_rows = conn.execute(
                         f"""
-                        SELECT id, logical_seat, coalesce_key, updated_at FROM messages
+                        SELECT id, logical_seat, coalesce_key, updated_at, attempt_count FROM messages
                         WHERE status = 'in_flight' AND id IN ({ph})
                         ORDER BY id ASC
                         """,
@@ -985,6 +1070,7 @@ class SessionMailbox:
                             latest_in_batch[key] = cand
 
                 ack_ids: list[int] = []
+                dead_ids: list[int] = []
                 requeue_ids: list[int] = []
                 requeue_keyed: list[tuple[int, str, str, float]] = []
                 seen_seats: set[str] = set()
@@ -993,6 +1079,7 @@ class SessionMailbox:
                     seat = str(r["logical_seat"])
                     ckey = str(r["coalesce_key"] or "").strip()
                     row_updated = float(r["updated_at"])
+                    next_attempts = int(r["attempt_count"] or 0) + (1 if record_failure else 0)
                     superseded = False
                     if ckey:
                         if latest_in_batch[(seat, ckey)] > (row_updated, row_id):
@@ -1010,6 +1097,9 @@ class SessionMailbox:
                             superseded = newer is not None
                     if superseded:
                         ack_ids.append(row_id)
+                    elif record_failure and next_attempts >= max_attempts:
+                        dead_ids.append(row_id)
+                        dead_lettered.append((row_id, seat, next_attempts))
                     else:
                         requeue_ids.append(row_id)
                         if ckey:
@@ -1028,6 +1118,17 @@ class SessionMailbox:
                         """,
                         [now, *ack_ids],
                     )
+                if dead_ids:
+                    ph = ",".join("?" for _ in dead_ids)
+                    conn.execute(
+                        f"""
+                        UPDATE messages
+                        SET status = 'dead_letter', claim_token = NULL,
+                            attempt_count = attempt_count + 1, updated_at = ?
+                        WHERE id IN ({ph})
+                        """,
+                        [now, *dead_ids],
+                    )
                 for row_id, seat, ckey, row_updated in requeue_keyed:
                     conn.execute(
                         """
@@ -1041,10 +1142,11 @@ class SessionMailbox:
                     )
                 if requeue_ids:
                     ph = ",".join("?" for _ in requeue_ids)
+                    attempt_clause = ", attempt_count = attempt_count + 1" if record_failure else ""
                     conn.execute(
                         f"""
                         UPDATE messages
-                        SET status = 'pending', claim_token = NULL
+                        SET status = 'pending', claim_token = NULL{attempt_clause}
                         WHERE id IN ({ph})
                         """,
                         requeue_ids,
@@ -1055,6 +1157,13 @@ class SessionMailbox:
                 with suppress(sqlite3.Error):
                     conn.execute("ROLLBACK;")
                 raise
+        for row_id, seat, attempts in dead_lettered:
+            logger.error(
+                "Quarantined poison mailbox message id={} for {!r} into dead_letter after {} crashes.",
+                row_id,
+                seat,
+                attempts,
+            )
         if notify and count > 0:
             for seat in requeue_seats:
                 self.wake_bus.notify_seat(seat)
@@ -1423,6 +1532,45 @@ class SessionMailbox:
                 raise
         return (token, [_row_to_command(r) for r in claimed])
 
+    @contextmanager
+    def lease_control_commands(
+        self,
+        channel: str,
+        *,
+        kinds: Sequence[str] | None = None,
+        limit: int = 64,
+        max_attempts: int = _DEFAULT_MAX_DELIVERY_ATTEMPTS,
+    ) -> Generator[list[ControlCommand]]:
+        """Two-short-transaction control-command lease (`<1ms` CLAIM -> yield with ZERO DB lock -> ACK/NACK).
+
+        On normal exit: ACKs the leased batch.
+        On `asyncio.CancelledError`: NACKs back to `PENDING` without incrementing `attempt_count`.
+        On `Exception`: NACKs and increments `attempt_count`, quarantining poison commands into
+        `dead_letter` once `attempt_count >= max_attempts`.
+        """
+        token, claimed = self.claim_commands(channel, kinds=kinds, limit=limit)
+        if not claimed:
+            yield []
+            return
+        try:
+            yield claimed
+        except asyncio.CancelledError:
+            self.nack_commands(claim_token=token, notify=False, record_failure=False)
+            raise
+        except Exception:
+            self.nack_commands(
+                claim_token=token,
+                notify=False,
+                record_failure=True,
+                max_attempts=max_attempts,
+            )
+            raise
+        except BaseException:
+            self.nack_commands(claim_token=token, notify=False, record_failure=False)
+            raise
+        else:
+            self.ack_commands(claim_token=token)
+
     def ack_commands(
         self,
         *,
@@ -1483,69 +1631,99 @@ class SessionMailbox:
         claim_token: str | None = None,
         command_ids: Sequence[int] | None = None,
         notify: bool = True,
+        record_failure: bool = False,
+        max_attempts: int = _DEFAULT_MAX_DELIVERY_ATTEMPTS,
     ) -> int:
-        """Return `CLAIMED` commands back to `PENDING` on interrupted processing."""
+        """Return `CLAIMED` commands back to `PENDING` (or `DEAD_LETTER` after `max_attempts` crashes)."""
         if self.read_only:
             return 0
         ids = [int(cid) for cid in (command_ids or ()) if int(cid) > 0]
         if not claim_token and not ids:
             return 0
         channels: list[str] = []
+        dead_lettered: list[tuple[int, str, str, int]] = []
         with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 if claim_token and ids:
                     ph = ",".join("?" for _ in ids)
-                    ch_rows = conn.execute(
+                    target_rows = conn.execute(
                         f"""
-                        SELECT DISTINCT channel FROM control_commands
+                        SELECT id, channel, kind, attempt_count FROM control_commands
                         WHERE status = 'claimed' AND (claim_token = ? OR id IN ({ph}))
                         """,
                         [claim_token, *ids],
                     ).fetchall()
-                    cur = conn.execute(
-                        f"""
-                        UPDATE control_commands
-                        SET status = 'pending', claim_token = NULL
-                        WHERE status = 'claimed' AND (claim_token = ? OR id IN ({ph}))
-                        """,
-                        [claim_token, *ids],
-                    )
                 elif claim_token:
-                    ch_rows = conn.execute(
-                        "SELECT DISTINCT channel FROM control_commands WHERE status = 'claimed' AND claim_token = ?",
-                        (claim_token,),
-                    ).fetchall()
-                    cur = conn.execute(
+                    target_rows = conn.execute(
                         """
-                        UPDATE control_commands
-                        SET status = 'pending', claim_token = NULL
+                        SELECT id, channel, kind, attempt_count FROM control_commands
                         WHERE status = 'claimed' AND claim_token = ?
                         """,
                         (claim_token,),
-                    )
+                    ).fetchall()
                 else:
                     ph = ",".join("?" for _ in ids)
-                    ch_rows = conn.execute(
-                        f"SELECT DISTINCT channel FROM control_commands WHERE status = 'claimed' AND id IN ({ph})",
-                        ids,
-                    ).fetchall()
-                    cur = conn.execute(
+                    target_rows = conn.execute(
                         f"""
-                        UPDATE control_commands
-                        SET status = 'pending', claim_token = NULL
+                        SELECT id, channel, kind, attempt_count FROM control_commands
                         WHERE status = 'claimed' AND id IN ({ph})
                         """,
                         ids,
+                    ).fetchall()
+                requeue_ids: list[int] = []
+                dead_ids: list[int] = []
+                seen_channels: set[str] = set()
+                for r in target_rows:
+                    cid = int(r["id"])
+                    ch = str(r["channel"])
+                    kind = str(r["kind"])
+                    next_attempts = int(r["attempt_count"] or 0) + (1 if record_failure else 0)
+                    if record_failure and next_attempts >= max_attempts:
+                        dead_ids.append(cid)
+                        dead_lettered.append((cid, ch, kind, next_attempts))
+                    else:
+                        requeue_ids.append(cid)
+                        if ch not in seen_channels:
+                            seen_channels.add(ch)
+                            channels.append(ch)
+                if dead_ids:
+                    ph = ",".join("?" for _ in dead_ids)
+                    conn.execute(
+                        f"""
+                        UPDATE control_commands
+                        SET status = 'dead_letter', claim_token = NULL,
+                            attempt_count = attempt_count + 1
+                        WHERE id IN ({ph})
+                        """,
+                        dead_ids,
                     )
-                channels = [str(r["channel"]) for r in ch_rows]
-                count = int(cur.rowcount or 0)
+                if requeue_ids:
+                    ph = ",".join("?" for _ in requeue_ids)
+                    attempt_clause = ", attempt_count = attempt_count + 1" if record_failure else ""
+                    conn.execute(
+                        f"""
+                        UPDATE control_commands
+                        SET status = 'pending', claim_token = NULL{attempt_clause}
+                        WHERE id IN ({ph})
+                        """,
+                        requeue_ids,
+                    )
+                count = len(requeue_ids)
                 conn.execute("COMMIT;")
             except BaseException:
                 with suppress(sqlite3.Error):
                     conn.execute("ROLLBACK;")
                 raise
+        for cid, ch, kind, attempts in dead_lettered:
+            logger.error(
+                "Quarantined poison control command id={} ({}/{}) into dead_letter after {} crashes.",
+                cid,
+                ch,
+                kind,
+                attempts,
+            )
         if notify and count > 0:
             for ch in channels:
                 self.wake_bus.notify_channel(ch)
@@ -1717,140 +1895,6 @@ class SessionMailbox:
                 params,
             ).fetchall()
         return [_row_to_message(r) for r in rows]
-
-    # ------------------------------------------------------------------
-    # Legacy One-Shot Import (Backward Compatibility for Saved Sessions)
-    # ------------------------------------------------------------------
-
-    def _meta_get_locked(self, conn: sqlite3.Connection, key: str) -> str | None:
-        row = conn.execute("SELECT value FROM mailbox_meta WHERE key = ?", (key,)).fetchone()
-        return str(row["value"]) if row is not None else None
-
-    def _meta_set_locked(self, conn: sqlite3.Connection, key: str, value: str) -> None:
-        conn.execute(
-            "INSERT INTO mailbox_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
-
-    def import_legacy_control_files_once(self) -> int:
-        """One-shot locked import of legacy JSONL/JSON/.request files from pre-mailbox sessions."""
-        if self.read_only:
-            return 0
-        wf_dir = (
-            self.session_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        )
-        if not wf_dir.is_dir():
-            return 0
-        with self._use_conn(create=True) as conn:
-            assert conn is not None
-            if self._meta_get_locked(conn, "legacy_control_imported") == "1":
-                return 0
-        imported = 0
-        lock_path = wf_dir / "legacy_mailbox_import.lock"
-        with exclusive_file_lock(lock_path):
-            with self._use_conn(create=True) as conn:
-                assert conn is not None
-                if self._meta_get_locked(conn, "legacy_control_imported") == "1":
-                    return 0
-            # 1. Legacy `coordinator_events.jsonl`
-            coord_file = wf_dir / "coordinator_events.jsonl"
-            if coord_file.is_file():
-                with suppress(OSError, UnicodeError):
-                    for line in coord_file.read_text(
-                        encoding="utf-8", errors="replace"
-                    ).splitlines():
-                        if not line.strip():
-                            continue
-                        with suppress(json.JSONDecodeError, TypeError):
-                            row = json.loads(line)
-                            if isinstance(row, dict) and str(row.get("summary") or "").strip():
-                                self.enqueue_command(
-                                    CONTROL_CHANNEL_COORDINATOR,
-                                    str(row.get("kind") or "intent_notice"),
-                                    source=str(row.get("source") or "legacy"),
-                                    payload=row,
-                                    coalesce_key=str(row.get("coalesce_key") or "").strip() or None,
-                                    notify=False,
-                                )
-                                imported += 1
-                with suppress(OSError):
-                    coord_file.unlink(missing_ok=True)
-            # 2. Legacy `watchdog_inbox.jsonl` (legacy rows use `"action"`, fallback to `"kind"`)
-            wd_file = wf_dir / "watchdog_inbox.jsonl"
-            if wd_file.is_file():
-                with suppress(OSError, UnicodeError):
-                    for line in wd_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                        if not line.strip():
-                            continue
-                        with suppress(json.JSONDecodeError, TypeError):
-                            row = json.loads(line)
-                            if isinstance(row, dict):
-                                wd_kind = (
-                                    str(row.get("action") or row.get("kind") or "").strip()
-                                    or "message"
-                                )
-                                self.enqueue_command(
-                                    CONTROL_CHANNEL_WATCHDOG_INNER,
-                                    wd_kind,
-                                    source=str(row.get("sender") or "watchdogs/watchdog"),
-                                    payload=row,
-                                    notify=False,
-                                )
-                                imported += 1
-                with suppress(OSError):
-                    wd_file.unlink(missing_ok=True)
-            # 3. Legacy `knowledge_curation_requests.json`
-            kb_file = wf_dir / "knowledge_curation_requests.json"
-            if kb_file.is_file():
-                with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                    raw = json.loads(kb_file.read_text(encoding="utf-8"))
-                    if isinstance(raw, dict):
-                        self.enqueue_command(
-                            CONTROL_CHANNEL_KNOWLEDGE,
-                            "curation_request",
-                            source="legacy",
-                            payload=raw,
-                            coalesce_key="knowledge_curation_request",
-                            notify=False,
-                        )
-                        imported += 1
-                with suppress(OSError):
-                    kb_file.unlink(missing_ok=True)
-            # 4. Legacy `coordinator_rotate.request`
-            rot_file = wf_dir / "coordinator_rotate.request"
-            if rot_file.is_file():
-                with suppress(OSError, UnicodeError):
-                    reason = rot_file.read_text(encoding="utf-8", errors="replace").strip()
-                    self.enqueue_command(
-                        CONTROL_CHANNEL_SESSION,
-                        "coordinator_rotate",
-                        source="operator",
-                        payload={"reason": reason},
-                        coalesce_key="coordinator_rotate",
-                        notify=False,
-                    )
-                    imported += 1
-                with suppress(OSError):
-                    rot_file.unlink(missing_ok=True)
-            with self._use_conn(create=True) as conn:
-                assert conn is not None
-                conn.execute("BEGIN IMMEDIATE;")
-                try:
-                    self._meta_set_locked(conn, "legacy_control_imported", "1")
-                    conn.execute("COMMIT;")
-                except BaseException:
-                    with suppress(sqlite3.Error):
-                        conn.execute("ROLLBACK;")
-                    raise
-        if imported > 0:
-            logger.debug(
-                "Imported {} legacy control queue item(s) into {}",
-                imported,
-                self.db_path,
-            )
-        return imported
 
 
 def open_readonly_mailbox(session_directory: Path) -> SessionMailbox | None:

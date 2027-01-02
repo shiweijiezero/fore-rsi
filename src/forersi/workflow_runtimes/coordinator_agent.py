@@ -1597,12 +1597,8 @@ async def commit_coordinator_task_submission(
 
     try:
         team = task_submission.agent_team
-        scheduler_roles = workflow.apply_surviving_watchdog_quota_overrides(
-            effective_roles,
-            declared_roles=team.roles,
-        )
         async with workflow.agent_scheduler.role_quota_update(
-            scheduler_roles,
+            effective_roles,
             auto_compact_tokens=team.effective_auto_compact_tokens,
             elastic_slots=workflow.config.elastic_slots,
         ):
@@ -1636,7 +1632,10 @@ async def commit_coordinator_task_submission(
                     notify_dir()
                 if "knowledge_curation_interval" in fields_to_clear_override:
                     workflow.notify_knowledge_curation_progress()
-            workflow.reconcile_watchdog_quota_overrides(revision)
+            workflow._applied_task_revision_number = max(
+                workflow._applied_task_revision_number,
+                revision.revision_number,
+            )
             if clear_cli_budgets_after_publish:
                 workflow.cli_cost_budget = None
                 workflow.cli_time_budget = None

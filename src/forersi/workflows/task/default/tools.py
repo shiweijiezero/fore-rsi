@@ -43,6 +43,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationNameInput,
     ExplorationSubmission,
+    StaleNodeStateError,
     is_multi_parent_synthesis,
     normalize_external_ref_entry,
     record_markdown,
@@ -500,8 +501,8 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             s.active_item_id is None and s.suggested_direction == cleaned
             for s in workflow.explorers.slots
         )
-        if not already_claimed and cleaned not in workflow.checkpoint.requested_directions:
-            workflow.checkpoint.requested_directions.append(cleaned)
+        if not already_claimed:
+            workflow.enqueue_requested_direction(cleaned)
         await asyncio.to_thread(
             record_operator_intent,
             workflow.session_directory,
@@ -514,7 +515,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         )
         return {
             "queued_direction": cleaned,
-            "pending_count": len(workflow.checkpoint.requested_directions),
+            "pending_count": len(workflow.list_requested_directions()),
             "relayed_to": relayed,
         }
 
@@ -990,11 +991,8 @@ class ExplorerAgent(BaseAgent):
         slot.active_item_id = eid
         slot.turn_saw_baseline = True
         self.temporary_bound_node_ids = (eid,)
-        if (
-            slot.suggested_direction
-            and slot.suggested_direction in self.workflow.checkpoint.requested_directions
-        ):
-            self.workflow.checkpoint.requested_directions.remove(slot.suggested_direction)
+        if slot.suggested_direction:
+            self.workflow.consume_requested_direction(slot.suggested_direction)
         slot.suggested_direction = None
         slot.feedback = None
         self.workflow.save_checkpoint()
@@ -1479,9 +1477,28 @@ class ExplorerAgent(BaseAgent):
                 "can be submitted for check."
             )
 
-        updates["status"] = "pending_confirmation"
+        token = uuid4().hex[:16]
+        updates["submission_token"] = token
         try:
-            self.workflow.exploration_pool.update(eid, updates)
+            self.workflow.exploration_pool.transition_status(
+                eid,
+                expected_status="exploring",
+                expected_row_version=latest_item.row_version,
+                next_status="pending_confirmation",
+                updates=updates,
+            )
+        except StaleNodeStateError as error:
+            live_after: ExplorationItem | None = None
+            with suppress(FileNotFoundError):
+                live_after = self.workflow.exploration_pool.get(eid)
+            if live_after is None or live_after.status in SETTLED_EXPLORATION_STATUSES:
+                slot.active_item_id = None
+                slot.pending_check = None
+                slot.state = ExplorerStep.EXPLORE
+                self.step_next_state = ExplorerStep.EXPLORE
+            raise ToolError(
+                f"Exploration `#{eid}` changed state concurrently ({error}); re-read live status."
+            ) from error
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
 
@@ -1495,7 +1512,7 @@ class ExplorerAgent(BaseAgent):
             exploration_id=eid,
             summary=cleaned_summary,
             reusable_contributions=clean_reusable,
-            submission_token=uuid4().hex[:16],
+            submission_token=token,
         )
         slot.feedback = None
         self.step_next_state = ExplorerStep.BLIND_CHECK

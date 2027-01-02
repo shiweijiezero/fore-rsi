@@ -1211,9 +1211,27 @@ async def _probe_all_entries(
                 )
         return await _execute_one_token_probe(idx, entry, base_url, model, proxy_url)
 
-    verdicts = tuple(
-        await asyncio.gather(*(probe_one(i, e) for i, e in enumerate(entries, start=1)))
+    raw_results = await asyncio.gather(
+        *(probe_one(i, e) for i, e in enumerate(entries, start=1)),
+        return_exceptions=True,
     )
+    verdict_list: list[_ApiKeyProbeVerdict] = []
+    for idx, (entry, outcome) in enumerate(zip(entries, raw_results, strict=True), start=1):
+        if isinstance(outcome, asyncio.CancelledError):
+            raise outcome
+        if isinstance(outcome, Exception):
+            verdict_list.append(
+                _ApiKeyProbeVerdict(
+                    idx,
+                    entry,
+                    "unreachable",
+                    None,
+                    f"probe error: {outcome}",
+                )
+            )
+            continue
+        verdict_list.append(cast(_ApiKeyProbeVerdict, outcome))
+    verdicts = tuple(verdict_list)
     _write_probe_cache(verdicts, normalized, session_directory, default_model)
     return verdicts
 
