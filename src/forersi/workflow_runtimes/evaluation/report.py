@@ -65,7 +65,7 @@ _PRIVATE_EVAL_BOUNDARY_RE = re.compile(
     re.IGNORECASE,
 )
 _PRIVATE_EVAL_TEXT_PATH_RE = re.compile(
-    r"(?:(?:[A-Za-z]:)?(?:[\\/][^\s`'\"()\[\],;<>]+)*[\\/]|(?<![A-Za-z0-9_]))"
+    r"(?:(?<![^\s`'\"()\[\],;<>=])(?:[A-Za-z]:)?(?:[\\/]+[^\s`'\"()\[\],;<>\\/]+)*[\\/]+|(?<![A-Za-z0-9_]))"
     r"(?:\.private_eval|runtime[\\/]private_eval|private_eval)"
     r"(?:[\\/][^\s`'\"()\[\],;<>]*|(?![A-Za-z0-9_]))",
     re.IGNORECASE,

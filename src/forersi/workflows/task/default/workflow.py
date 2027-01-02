@@ -1737,6 +1737,19 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         invalidate_node_labels: Mapping[str, Sequence[str]] | None = None,
     ) -> dict[str, object]:
         """Apply verified whole-node or label-scoped invalidation, `mature` demotion, or quota repair."""
+        affected_ids = tuple(
+            dict.fromkeys(
+                cleaned
+                for raw_id in (*invalidate_node_ids, *demote_mature_node_ids)
+                if (cleaned := raw_id.strip().lstrip("#")) and cleaned != BASELINE_ID
+            )
+        )
+        for eid in affected_ids:
+            await self.notify_experimenters_of_node_retirement(
+                eid,
+                reason=reason,
+                sender="watchdogs/watchdog",
+            )
         invalidated, demoted = self._apply_watchdog_pool_mutations(
             invalidate_node_ids=invalidate_node_ids,
             demote_mature_node_ids=demote_mature_node_ids,
@@ -1758,17 +1771,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 )
                 if affected_conds:
                     partially_invalidated[eid] = affected_conds
-        affected_ids = {
-            raw_id.strip().lstrip("#")
-            for raw_id in (*invalidate_node_ids, *demote_mature_node_ids)
-            if raw_id.strip().lstrip("#") and raw_id.strip().lstrip("#") != BASELINE_ID
-        }
         for eid in affected_ids:
-            await self.notify_experimenters_of_node_retirement(
-                eid,
-                reason=reason,
-                sender="watchdogs/watchdog",
-            )
             self.experiments.remove_from_queue(eid)
         if invalidated:
             await self.explorers.handle_invalidated_nodes(
