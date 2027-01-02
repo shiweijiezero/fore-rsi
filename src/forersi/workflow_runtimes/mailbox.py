@@ -218,15 +218,15 @@ def classify_message_priority(
     ):
         return MessagePriority.OPERATOR
     if (
-        short.startswith("watchdog")
-        or raw.startswith("watchdogs/")
-        or short in ("system", "runtime")
+        short.startswith(("watchdog", "auditor", "sidecar-watchdog"))
+        or raw.startswith(("watchdogs/", "auditors/"))
+        or short in ("", "system", "runtime", "workflow", "host")
         or "watchdog" in key
     ):
         return MessagePriority.WATCHDOG
-    if short.startswith(("coordinator", "supervisor", "checker", "maintainer")) or raw.startswith(
-        ("global/coordinator", "supervisors/", "checkers/", "maintainers/")
-    ):
+    if short.startswith(
+        ("coordinator", "supervisor", "checker", "maintainer", "sidecar-checker", "blind-checker")
+    ) or raw.startswith(("global/coordinator", "supervisors/", "checkers/", "maintainers/")):
         return MessagePriority.OVERSIGHT
     return MessagePriority.PEER
 
@@ -794,7 +794,6 @@ class SessionMailbox:
         token = claim_token or uuid.uuid4().hex
         if not clean_seat or max_messages <= 0:
             return (token, [])
-        now = time.time()
         with self._lock:
             conn = self._connect_locked()
             assert conn is not None
@@ -823,10 +822,10 @@ class SessionMailbox:
                 conn.execute(
                     f"""
                     UPDATE messages
-                    SET status = 'in_flight', claim_token = ?, updated_at = ?
+                    SET status = 'in_flight', claim_token = ?
                     WHERE id IN ({placeholders})
                     """,
-                    [token, now, *ids],
+                    [token, *ids],
                 )
                 claimed_rows = conn.execute(
                     f"""
@@ -905,14 +904,18 @@ class SessionMailbox:
         message_ids: Sequence[int] | None = None,
         notify: bool = True,
     ) -> int:
-        """Return `IN_FLIGHT` messages back to `PENDING` on crash/429/preempt failure."""
+        """Return `IN_FLIGHT` messages back to `PENDING` on crash/429/preempt failure.
+
+        If a newer `PENDING` row already exists for the same `(logical_seat, coalesce_key)`,
+        marks the superseded `IN_FLIGHT` row `ACKED` instead of resurrecting stale content.
+        """
         if self.read_only:
             return 0
         ids = [int(mid) for mid in (message_ids or ()) if int(mid) > 0]
         if not claim_token and not ids:
             return 0
         now = time.time()
-        seats: list[str] = []
+        requeue_seats: list[str] = []
         with self._lock:
             conn = self._connect_locked()
             assert conn is not None
@@ -920,65 +923,153 @@ class SessionMailbox:
             try:
                 if claim_token and ids:
                     ph = ",".join("?" for _ in ids)
-                    seat_rows = conn.execute(
+                    target_rows = conn.execute(
                         f"""
-                        SELECT DISTINCT logical_seat FROM messages
+                        SELECT id, logical_seat, coalesce_key, updated_at FROM messages
                         WHERE status = 'in_flight' AND (claim_token = ? OR id IN ({ph}))
+                        ORDER BY id ASC
                         """,
                         [claim_token, *ids],
                     ).fetchall()
-                    cur = conn.execute(
-                        f"""
-                        UPDATE messages
-                        SET status = 'pending', claim_token = NULL, updated_at = ?
-                        WHERE status = 'in_flight' AND (claim_token = ? OR id IN ({ph}))
-                        """,
-                        [now, claim_token, *ids],
-                    )
                 elif claim_token:
-                    seat_rows = conn.execute(
+                    target_rows = conn.execute(
                         """
-                        SELECT DISTINCT logical_seat FROM messages
+                        SELECT id, logical_seat, coalesce_key, updated_at FROM messages
                         WHERE status = 'in_flight' AND claim_token = ?
+                        ORDER BY id ASC
                         """,
                         (claim_token,),
                     ).fetchall()
-                    cur = conn.execute(
-                        """
-                        UPDATE messages
-                        SET status = 'pending', claim_token = NULL, updated_at = ?
-                        WHERE status = 'in_flight' AND claim_token = ?
-                        """,
-                        (now, claim_token),
-                    )
                 else:
                     ph = ",".join("?" for _ in ids)
-                    seat_rows = conn.execute(
+                    target_rows = conn.execute(
                         f"""
-                        SELECT DISTINCT logical_seat FROM messages
+                        SELECT id, logical_seat, coalesce_key, updated_at FROM messages
                         WHERE status = 'in_flight' AND id IN ({ph})
+                        ORDER BY id ASC
                         """,
                         ids,
                     ).fetchall()
-                    cur = conn.execute(
+
+                latest_in_batch: dict[tuple[str, str], tuple[float, int]] = {}
+                for r in target_rows:
+                    ckey = str(r["coalesce_key"] or "").strip()
+                    if ckey:
+                        key = (str(r["logical_seat"]), ckey)
+                        cand = (float(r["updated_at"]), int(r["id"]))
+                        prev = latest_in_batch.get(key)
+                        if prev is None or cand > prev:
+                            latest_in_batch[key] = cand
+
+                ack_ids: list[int] = []
+                requeue_ids: list[int] = []
+                requeue_keyed: list[tuple[int, str, str, float]] = []
+                seen_seats: set[str] = set()
+                for r in target_rows:
+                    row_id = int(r["id"])
+                    seat = str(r["logical_seat"])
+                    ckey = str(r["coalesce_key"] or "").strip()
+                    row_updated = float(r["updated_at"])
+                    superseded = False
+                    if ckey:
+                        if latest_in_batch[(seat, ckey)] > (row_updated, row_id):
+                            superseded = True
+                        else:
+                            newer = conn.execute(
+                                """
+                                SELECT 1 FROM messages
+                                WHERE logical_seat = ? AND coalesce_key = ?
+                                  AND status = 'pending' AND (id > ? OR updated_at > ?)
+                                LIMIT 1
+                                """,
+                                (seat, ckey, row_id, row_updated),
+                            ).fetchone()
+                            superseded = newer is not None
+                    if superseded:
+                        ack_ids.append(row_id)
+                    else:
+                        requeue_ids.append(row_id)
+                        if ckey:
+                            requeue_keyed.append((row_id, seat, ckey, row_updated))
+                        if seat not in seen_seats:
+                            seen_seats.add(seat)
+                            requeue_seats.append(seat)
+
+                if ack_ids:
+                    ph = ",".join("?" for _ in ack_ids)
+                    conn.execute(
                         f"""
                         UPDATE messages
-                        SET status = 'pending', claim_token = NULL, updated_at = ?
-                        WHERE status = 'in_flight' AND id IN ({ph})
+                        SET status = 'acked', acked_at = ?
+                        WHERE id IN ({ph})
                         """,
-                        [now, *ids],
+                        [now, *ack_ids],
                     )
-                seats = [str(r["logical_seat"]) for r in seat_rows]
-                count = int(cur.rowcount or 0)
+                for row_id, seat, ckey, row_updated in requeue_keyed:
+                    conn.execute(
+                        """
+                        UPDATE messages
+                        SET status = 'acked', acked_at = ?
+                        WHERE logical_seat = ? AND coalesce_key = ?
+                          AND status = 'pending'
+                          AND id < ? AND updated_at <= ?
+                        """,
+                        (now, seat, ckey, row_id, row_updated),
+                    )
+                if requeue_ids:
+                    ph = ",".join("?" for _ in requeue_ids)
+                    conn.execute(
+                        f"""
+                        UPDATE messages
+                        SET status = 'pending', claim_token = NULL
+                        WHERE id IN ({ph})
+                        """,
+                        requeue_ids,
+                    )
+                count = len(requeue_ids)
                 conn.execute("COMMIT;")
             except BaseException:
                 with suppress(sqlite3.Error):
                     conn.execute("ROLLBACK;")
                 raise
         if notify and count > 0:
-            for seat in seats:
+            for seat in requeue_seats:
                 self.wake_bus.notify_seat(seat)
         return count
+
+    def ack_pending_by_coalesce_key(
+        self,
+        logical_seat: str,
+        coalesce_key: str,
+    ) -> int:
+        """Mark `PENDING` messages matching `(logical_seat, coalesce_key)` as `ACKED`."""
+        if self.read_only:
+            return 0
+        clean_seat = canonicalize_logical_seat(logical_seat)
+        clean_key = (coalesce_key or "").strip()
+        if not clean_seat or not clean_key:
+            return 0
+        now = time.time()
+        with self._lock:
+            conn = self._connect_locked()
+            assert conn is not None
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE messages
+                    SET status = 'acked', acked_at = ?, updated_at = ?
+                    WHERE logical_seat = ? AND coalesce_key = ? AND status = 'pending'
+                    """,
+                    (now, now, clean_seat, clean_key),
+                )
+                count = int(cur.rowcount or 0)
+                conn.execute("COMMIT;")
+                return count
+            except BaseException:
+                with suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK;")
+                raise
 
     def delete_claimed_messages(self, claim_token: str) -> int:
         """Remove tentative `IN_FLIGHT` rows for `claim_token` when caller handles fallback elsewhere."""
