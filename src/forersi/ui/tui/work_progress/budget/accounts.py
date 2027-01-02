@@ -28,30 +28,23 @@ from textual.widgets import Button, Static
 
 from forersi.agent_runtimes import get_agent_runtime_class
 from forersi.agent_runtimes.account_profiles import (
-    ISOLATED_PROFILE_HARNESSES,
     AccountPoolSnapshot,
     DesktopAgyAccountStatus,
     SavedAccountProfile,
     SeatAccountBinding,
     active_account_profile_stamp,
     apply_account_pool_action,
-    clear_session_auth_override,
-    configure_session_oauth_mode,
     configured_pi_providers,
-    delete_account_profile,
     describe_session_auth,
     describe_session_oauth_pool,
     format_seat_model_family,
     harness_model_matches_quota_key,
-    has_explicit_env_credentials,
-    import_desktop_agy_account,
     infer_paused_session_harnesses,
     inspect_desktop_agy_account,
     inspect_paused_session_quota_state,
     list_account_profiles,
     load_account_pool_snapshot,
     parse_member_seat_and_generation,
-    profile_exhausted_models,
     summarize_matched_model_bucket_quota,
 )
 from forersi.agent_runtimes.authentication import run_isolated_or_default_sign_in
@@ -331,6 +324,23 @@ class DesktopAgySyncRow(Container):
             if not self.desktop_status.is_active_in_cli or self._api_key_mode:
                 yield DesktopAgyActionButton(activate=True, already_saved=saved, is_zh=self.is_zh)
 
+    async def apply_desktop_status(
+        self,
+        desktop_status: DesktopAgyAccountStatus | None,
+        *,
+        api_key_mode: bool,
+        in_session_pool: bool,
+    ) -> None:
+        if (
+            desktop_status != self.desktop_status
+            or api_key_mode != self._api_key_mode
+            or in_session_pool != self._in_pool
+        ):
+            self.desktop_status = desktop_status
+            self._api_key_mode = api_key_mode
+            self._in_pool = in_session_pool
+            await self.recompose()
+
     async def reload_desktop_status(self) -> DesktopAgyAccountStatus:
         def _probe() -> tuple[DesktopAgyAccountStatus, bool, bool]:
             own = _owning_dir(self.session_directory) or self.session_directory
@@ -347,9 +357,7 @@ class DesktopAgySyncRow(Container):
             return st, api, in_p
 
         nst, napi, npool = await asyncio.to_thread(_probe)
-        if nst != self.desktop_status or napi != self._api_key_mode or npool != self._in_pool:
-            self.desktop_status, self._api_key_mode, self._in_pool = nst, napi, npool
-            await self.recompose()
+        await self.apply_desktop_status(nst, api_key_mode=napi, in_session_pool=npool)
         return nst
 
 
@@ -829,9 +837,7 @@ def bracket_button_label(raw_label: str) -> Text:
 def primary_login_action_label(harness_key: str, *, signed_in: bool, is_zh: bool) -> Text:
     if not signed_in:
         return bracket_button_label(_bi(is_zh, "登录", "Sign in"))
-    if harness_key in ISOLATED_PROFILE_HARNESSES:
-        return bracket_button_label(_bi(is_zh, "+ 账号", "+ Account"))
-    return bracket_button_label(_bi(is_zh, "换号", "Switch"))
+    return bracket_button_label(_bi(is_zh, "+ 账号", "+ Account"))
 
 
 def logout_action_label(*, is_zh: bool) -> Text:
@@ -919,11 +925,7 @@ def render_harness_account_summary(
 
 def switch_session_to_local_oauth(harness_key: str, session_directory: Path) -> None:
     own = _owning_dir(session_directory) or session_directory
-    (
-        configure_session_oauth_mode
-        if has_explicit_env_credentials(harness_key)
-        else clear_session_auth_override
-    )(harness_key, own)
+    apply_account_pool_action(own, {"action": "use_oauth_mode", "harness": harness_key})
 
 
 async def _pool_act(
@@ -955,42 +957,43 @@ async def execute_desktop_agy_import(
     is_zh: bool,
     add_to_pool: bool = True,
 ) -> tuple[SavedAccountProfile | None, str]:
-    imp = await asyncio.to_thread(import_desktop_agy_account, activate=activate)
-    if imp is None:
+    ok, _, cnt, err = await _pool_act(
+        session_directory,
+        {
+            "action": "import_desktop_agy",
+            "harness": "antigravity",
+            "activate": activate,
+            "add_to_pool": add_to_pool,
+        },
+    )
+    if not ok:
         return (
             None,
-            _bi(
+            err
+            or _bi(
                 is_zh,
                 "未检测到有效的桌面 Antigravity 登录凭据。",
                 "No valid Desktop Antigravity OAuth sign-in found.",
             ),
         )
-    cnt = 0
-    if activate:
-        _, _, cnt, _ = await _pool_act(
-            session_directory,
-            {"action": "activate_profile", "harness": "antigravity", "profile_id": imp.profile_id},
-        )
-    elif add_to_pool:
-        _, _, cnt, _ = await _pool_act(
-            session_directory,
-            {
-                "action": "set_profile_enabled",
-                "harness": "antigravity",
-                "profile_id": imp.profile_id,
-                "enabled": True,
-            },
-        )
+    saved = await asyncio.to_thread(list_account_profiles, "antigravity")
+    desk = await asyncio.to_thread(inspect_desktop_agy_account)
+    imp = (
+        next((p for p in saved if p.profile_id == desk.matched_profile_id), None)
+        if desk.matched_profile_id
+        else None
+    ) or next((p for p in saved if p.is_active), None)
+    lbl = imp.label if imp is not None else (desk.identity or "Desktop")
     if activate:
         return imp, _bi(
             is_zh,
-            f"已切换 agy 主号至桌面账号 ({imp.label})",
-            f"Switched agy primary to Desktop ({imp.label})",
+            f"已切换 agy 主号至桌面账号 ({lbl})",
+            f"Switched agy primary to Desktop ({lbl})",
         )
     return imp, _bi(
         is_zh,
-        f"已将桌面账号 ({imp.label}) 加入 agy 并发池（共 {cnt} 号）",
-        f"Added Desktop ({imp.label}) to agy pool ({cnt} active)",
+        f"已将桌面账号 ({lbl}) 加入 agy 并发池（共 {cnt} 号）",
+        f"Added Desktop ({lbl}) to agy pool ({cnt} active)",
     )
 
 
@@ -1016,6 +1019,7 @@ async def execute_seat_account_assignment(
     payload = {
         "action": "set_seat_assignment",
         "harness": seat.harness,
+        "seat_session_dir": str(seat.session_directory),
         "seat_session_name": seat.session_scope_label,
         "workgroup": seat.workgroup,
         "active_agent": seat.active_agent,
@@ -1150,9 +1154,17 @@ async def execute_saved_profile_pool_toggle(
 
 
 async def execute_saved_profile_delete(
-    profile: SavedAccountProfile, *, is_zh: bool
+    profile: SavedAccountProfile, *, is_zh: bool, session_directory: Path | None = None
 ) -> tuple[bool, str]:
-    if not await asyncio.to_thread(delete_account_profile, profile.harness, profile.profile_id):
+    ok, _, _, _ = await _pool_act(
+        session_directory or Path.cwd(),
+        {
+            "action": "delete_profile",
+            "harness": profile.harness,
+            "profile_id": profile.profile_id,
+        },
+    )
+    if not ok:
         return False, ""
     return True, _bi(
         is_zh, f"已移除备选账号 {profile.label}", f"Removed saved account {profile.label}"
@@ -1335,16 +1347,13 @@ def probe_harness_account_status(
     notice = quota_notice
     if notice and not has_keys and not rem:
         _, pgen, _ = active_account_profile_stamp(norm)
-        if norm in ISOLATED_PROFILE_HARNESSES:
-            ap = next((p for p in view.profiles if p.profile_id == view.active_profile_id), None)
-            rot = pgen > 0 or any(
-                p.exhausted_models for p in view.profiles if p.profile_id != view.active_profile_id
-            )
-            exh = ap.exhausted_models if ap else ()
-        else:
-            ap, rot, exh = None, pgen > 0, profile_exhausted_models(norm, "default")
+        ap = next((p for p in view.profiles if p.profile_id == view.active_profile_id), None)
+        rot = pgen > 0 or any(
+            p.exhausted_models for p in view.profiles if p.profile_id != view.active_profile_id
+        )
+        exh = ap.exhausted_models if ap else ()
         if (
-            (ap or norm not in ISOLATED_PROFILE_HARNESSES)
+            ap
             and rot
             and not any(
                 any(harness_model_matches_quota_key(norm, m, k) for k, _ in exh)
@@ -1369,11 +1378,7 @@ def probe_harness_account_status(
                 "✓ API key" if api_only else "✓ Signed in",
             )
         )
-        pc = (
-            len(view.enabled_profile_ids)
-            if norm in ISOLATED_PROFILE_HARNESSES
-            else (recorded_pool_count if rem else 0)
-        )
+        pc = len(view.enabled_profile_ids)
         disp = view.identity
         if pc == 1 and view.profiles:
             only = next(

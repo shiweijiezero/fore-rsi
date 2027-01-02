@@ -24,6 +24,7 @@ from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes.account_profiles import (
+    API_KEY_FORBIDDEN_RE,
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     CredentialMode,
@@ -40,6 +41,7 @@ from forersi.agent_runtimes.account_profiles import (
     is_burst_rate_limit_fault,
     is_non_oauth_auth_mode,
     is_non_oauth_session_auth,
+    list_account_profiles,
     list_session_enabled_profiles,
     parse_burst_retry_delay_seconds,
     probe_session_api_key_pool,
@@ -47,14 +49,12 @@ from forersi.agent_runtimes.account_profiles import (
     record_profile_quota_exhausted,
     resolve_member_session_oauth_profile_id,
     resolve_quota_exhaustion_key,
+    sanitize_cross_org_thinking_signatures,
     select_ephemeral_session_api_key,
     select_ephemeral_session_oauth_profile,
     select_member_session_api_key,
     session_key_launch_overrides,
     session_member_credential_tag,
-)
-from forersi.agent_runtimes.account_profiles.thinking_scrubber import (
-    sanitize_cross_org_thinking_signatures,
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -1593,7 +1593,7 @@ class AgentRuntime(ABC):
             default_model=self.agent_config.model,
         )
 
-    def resolve_member_oauth_profile_id(self, *, allow_preempt: bool = True) -> str:
+    def resolve_member_oauth_profile_id(self) -> str:
         """Resolve this member seat's sticky isolated OAuth `profile_id` in `<0.05ms` read-only."""
         auth_mode = self.session_auth_mode()
         if auth_mode == CredentialMode.API_KEY:
@@ -1606,12 +1606,11 @@ class AgentRuntime(ABC):
             self.workgroup_name,
             self.agent_name,
             default_model=self.agent_config.model,
-            allow_preempt=allow_preempt,
         )
 
     def current_credential_stamp(self) -> tuple[str, int, int, str]:
         """Return `(profile_id, generation, mtime_ns, session_cred_tag)` in `<0.1ms`."""
-        member_profile_id = self.resolve_member_oauth_profile_id(allow_preempt=False)
+        member_profile_id = self.resolve_member_oauth_profile_id()
         profile_id, generation, stamp_ns = active_account_profile_stamp(
             self.harness_name,
             profile_id=member_profile_id,
@@ -1624,6 +1623,46 @@ class AgentRuntime(ABC):
             default_model=self.agent_config.model,
         )
         return (profile_id, generation, stamp_ns, cred_tag)
+
+    def _scrub_thinking_for_credential_change(
+        self,
+        prior_stamp: tuple[str, int, int, str] | None,
+        current_stamp: tuple[str, int, int, str],
+    ) -> None:
+        """Scrub cross-org thinking signatures strictly after stopping the old process and before resume."""
+        if prior_stamp is None:
+            return
+        normalized = normalize_budget_harness_key(self.harness_name)
+        if normalized not in ("claude", "pi"):
+            return
+        old_pid, _, _, old_tag = prior_stamp
+        new_pid, _, _, new_tag = current_stamp
+        if old_tag != new_tag and (
+            old_tag.startswith("api_key:") or new_tag.startswith("api_key:")
+        ):
+            sanitize_cross_org_thinking_signatures(
+                normalized,
+                self.workflow_directory,
+                self.workgroup_name,
+                self.agent_name,
+                force=True,
+            )
+            return
+        if (
+            old_pid != new_pid
+            and old_pid != SIGNED_OUT_PROFILE_ID
+            and new_pid != SIGNED_OUT_PROFILE_ID
+        ):
+            by_id = {p.profile_id: p for p in list_account_profiles(normalized)}
+            sanitize_cross_org_thinking_signatures(
+                normalized,
+                self.workflow_directory,
+                self.workgroup_name,
+                self.agent_name,
+                old_profile=by_id.get(old_pid),
+                new_profile=by_id.get(new_pid),
+                force=(old_pid not in by_id or new_pid not in by_id),
+            )
 
     @staticmethod
     def _credential_stamp_requires_reload(
@@ -1867,6 +1906,8 @@ class AgentRuntime(ABC):
             prior_stamp = self.launched_profile_stamp
             was_dormant = self.dormant
             target_dormant = (not self.is_entry_pane) or was_dormant
+            prior_stamp = self.launched_profile_stamp
+            current_stamp = self.current_credential_stamp()
             if self.pane_id is not None:
                 self.current_pane_state = initial_state
                 await self.tool_mcp_host.publish(
@@ -1875,6 +1916,9 @@ class AgentRuntime(ABC):
                 )
                 async with self.preempt_lock, self.message_lock:
                     await self.suspend_to_dormant_pane()
+                await asyncio.to_thread(
+                    self._scrub_thinking_for_credential_change, prior_stamp, current_stamp
+                )
                 if target_dormant:
                     await self._scrub_cross_org_thinking_if_credential_changed(
                         prior_stamp=prior_stamp
@@ -1889,6 +1933,9 @@ class AgentRuntime(ABC):
                 return True
             async with self.preempt_lock, self.message_lock:
                 await self.release_runtime(fast=True)
+            await asyncio.to_thread(
+                self._scrub_thinking_for_credential_change, prior_stamp, current_stamp
+            )
             await self.open_runtime(
                 self.workspace_id,
                 initial_state=initial_state,
@@ -3268,12 +3315,16 @@ class AgentRuntime(ABC):
                             pending_next_profile = current_profile
                             continue
                     is_quota_fault, is_auth_fault = classify_profile_quota_or_auth_fault(detail)
-                    if is_quota_fault or is_auth_fault:
-                        session_snap = describe_session_auth(
-                            harness_key, inferred_session, default_model=model
-                        )
+                    session_snap = describe_session_auth(
+                        harness_key, inferred_session, default_model=model
+                    )
+                    is_api_key_forbidden = bool(
+                        session_snap.mode == CredentialMode.API_KEY
+                        and API_KEY_FORBIDDEN_RE.search(detail)
+                    )
+                    if is_quota_fault or is_auth_fault or is_api_key_forbidden:
                         if (
-                            session_snap.mode == "api_key"
+                            session_snap.mode == CredentialMode.API_KEY
                             and (
                                 (session_snap.source == "file" and inferred_session is not None)
                                 or session_snap.source == "env"
@@ -3427,8 +3478,13 @@ def resolve_ephemeral_subagent_auth(
     model: str | None,
     profile_id: str | None,
     session_dir: Path | None = None,
+    slot_root: Path | None = None,
 ) -> tuple[SessionApiKeyEntry | None, Path | None, str | None, dict[str, str | None]]:
-    """Resolve `(key_entry, session_dir, effective_profile_id, key_overrides)` for ephemeral turns."""
+    """Resolve `(key_entry, session_dir, effective_profile_id, key_overrides)` for ephemeral turns.
+
+    Strictly returns `SIGNED_OUT_PROFILE_ID` when `auth_mode == 'api_key'` so host OAuth directories
+    and ledgers are never mounted or touched during API-key ephemeral runs.
+    """
     _ = extra_directories
     shard_seed = f"{cwd}:{prompt[:256]}"
     scope_paths: tuple[Path | None, ...] = (
@@ -3448,7 +3504,7 @@ def resolve_ephemeral_subagent_auth(
         )
     effective_profile = (
         SIGNED_OUT_PROFILE_ID
-        if key_entry is not None
+        if auth_mode == CredentialMode.API_KEY or key_entry is not None
         else (
             "default"
             if is_non_oauth_auth_mode(auth_mode, harness_key)
@@ -3470,6 +3526,7 @@ def resolve_ephemeral_subagent_auth(
         resolved_session_dir,
         entry=key_entry,
         auth_mode=auth_mode,
+        slot_root=slot_root,
     )
     return key_entry, resolved_session_dir, effective_profile, key_overrides
 

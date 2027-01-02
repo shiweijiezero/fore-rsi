@@ -11,6 +11,7 @@ from typing import Any
 
 from forersi.agent_runtimes.account_profiles import (
     CLAUDE_SECRET_ENV_KEYS,
+    CLAUDE_SECRET_SETTINGS,
     default_harness_config_dir,
 )
 from forersi.agent_runtimes.lifecycle.context_window import (
@@ -454,8 +455,35 @@ _CLAUDE_ISOLATED_SETTINGS_STRIP_KEYS = frozenset(
         "additionalDirectories",
         "outputStyle",
         "strictKnownMarketplaces",
+        *CLAUDE_SECRET_SETTINGS,
     }
 )
+_CLAUDE_SECRET_ENV_EXACT = frozenset(
+    {
+        *CLAUDE_SECRET_ENV_KEYS,
+        "ANTHROPIC_API_KEYS",
+        "AWS_SESSION_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_SECRET_ACCESS_KEY",
+    }
+)
+_CLAUDE_SECRET_ENV_SUFFIXES: tuple[str, ...] = (
+    "_API_KEY",
+    "_API_KEYS",
+    "_TOKEN",
+    "_SECRET",
+    "_SECRET_KEY",
+    "_PRIVATE_KEY",
+)
+
+
+def _is_claude_secret_env_key(env_key: str) -> bool:
+    upper = env_key.strip().upper()
+    return (
+        upper in _CLAUDE_SECRET_ENV_EXACT
+        or upper.endswith(_CLAUDE_SECRET_ENV_SUFFIXES)
+        or "_SECRET_" in upper
+    )
 
 
 def build_claude_isolated_settings_payload(
@@ -464,16 +492,15 @@ def build_claude_isolated_settings_payload(
     *,
     writable: bool | None = None,
 ) -> dict[str, object]:
-    """Merge user runtime settings from `profile/settings.json` with `claudeMdExcludes` for `--setting-sources ""`.
+    """Merge non-secret runtime settings from `profile/settings.json` with `claudeMdExcludes` for `--setting-sources ""`.
 
-    Preserves user API/proxy/auth/model settings (`env`, `apiKeyHelper`, `awsAuthRefresh`,
-    `model`, `modelSettings`, `permissions`, etc.) while stripping host customization and
-    auto-enabled MCP keys (`hooks`, `enabledPlugins`, `extraKnownMarketplaces`, `statusLine`,
-    `enableAllProjectMcpServers`, `enabledMcpjsonServers`, `outputStyle`,
-    `strictKnownMarketplaces`) so `--setting-sources ""` blocks host `~/.claude/skills` and repo
-    `.claude/skills` without breaking user credentials. When `writable=False`, drops host
-    `permissions.allow` and `permissions.defaultMode` so personal allowlists cannot weaken
-    read-only isolation while keeping any explicit `deny`/`ask` guards intact.
+    Preserves non-secret user gateway/proxy/model/preference settings (including
+    `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `model`, `modelSettings`, `permissions`, etc.) while
+    stripping credential keys (`apiKeyHelper`, `awsAuthRefresh`, `gcpAuthRefresh`,
+    `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, OAuth tokens, and secret env vars) plus host
+    customization/auto-MCP keys so `<member>.settings.json` never persists plaintext secrets. When
+    `writable=False`, drops host `permissions.allow` and `permissions.defaultMode` while keeping
+    explicit `deny`/`ask` guards intact.
     """
     payload: dict[str, object] = {}
     settings_path = profile.expanduser() / "settings.json"
@@ -484,7 +511,21 @@ def build_claude_isolated_settings_payload(
             raw = None
         if isinstance(raw, dict):
             for key, value in raw.items():
-                if isinstance(key, str) and key not in _CLAUDE_ISOLATED_SETTINGS_STRIP_KEYS:
+                if (
+                    not isinstance(key, str)
+                    or key in _CLAUDE_ISOLATED_SETTINGS_STRIP_KEYS
+                    or _is_claude_secret_env_key(key)
+                ):
+                    continue
+                if key == "env" and isinstance(value, Mapping):
+                    cleaned_env = {
+                        str(env_k): env_v
+                        for env_k, env_v in value.items()
+                        if isinstance(env_k, str) and not _is_claude_secret_env_key(env_k)
+                    }
+                    if cleaned_env:
+                        payload["env"] = cleaned_env
+                else:
                     payload[key] = value
 
     if writable is False and isinstance(raw_perms := payload.get("permissions"), dict):

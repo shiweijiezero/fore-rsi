@@ -1295,25 +1295,35 @@ class CodexAgentRuntime(AgentRuntime):
             if item != resolved_cwd:
                 add_dir_args.extend(["--add-dir", str(item)])
         sandbox_mode = "read-only" if read_only else "workspace-write"
-        key_entry, resolved_session_dir, effective_profile, key_overrides = (
-            resolve_ephemeral_subagent_auth(
-                "codex",
-                cwd=cwd,
-                context_scope_root=context_scope_root,
-                extra_directories=extra_directories,
-                prompt=prompt,
-                model=model,
-                profile_id=profile_id,
-                session_dir=session_dir,
-            )
-        )
-        codex_home = (
-            materialize_session_key_home("codex", resolved_session_dir, key_entry)
-            if key_entry is not None
-            else resolve_profile_config_dir("codex", effective_profile)
-        )
-        resolved_codex_home = codex_home.resolve()
         with agent_accessible_temp_dir(prefix="forersi-codex-sub-") as tmp_path:
+            key_entry, resolved_session_dir, effective_profile, key_overrides = (
+                resolve_ephemeral_subagent_auth(
+                    "codex",
+                    cwd=cwd,
+                    context_scope_root=context_scope_root,
+                    extra_directories=extra_directories,
+                    prompt=prompt,
+                    model=model,
+                    profile_id=profile_id,
+                    session_dir=session_dir,
+                    slot_root=tmp_path,
+                )
+            )
+            if key_entry is not None:
+                raw_key_home = key_overrides.get("CODEX_HOME")
+                codex_home = (
+                    Path(raw_key_home)
+                    if raw_key_home
+                    else materialize_session_key_home(
+                        "codex",
+                        resolved_session_dir,
+                        key_entry,
+                        slot_root=tmp_path if resolved_session_dir is None else None,
+                    )
+                )
+            else:
+                codex_home = resolve_profile_config_dir("codex", effective_profile)
+            resolved_codex_home = codex_home.resolve()
             last_msg_file = tmp_path / "last_message.txt"
             env_overrides: dict[str, str | None] = dict(key_overrides)
             merged_home = stage_merged_codex_home(

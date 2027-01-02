@@ -1175,15 +1175,16 @@ def _describe_member_bound_account(
     normalized = normalize_budget_harness_key(harness_key)
     auth_snap = describe_session_auth(normalized, workflow_directory, default_model=default_model)
     if auth_snap.mode == CredentialMode.API_KEY:
-        entry = select_member_session_api_key(
-            normalized,
-            workflow_directory,
-            workgroup_name,
-            agent_name,
-            default_model=default_model,
-        )
-        if entry is not None:
-            return (f"api_key:{entry.fingerprint[:8]}", f"API {entry.masked_tail}")
+        if auth_snap.healthy_keys:
+            entry = select_member_session_api_key(
+                normalized,
+                workflow_directory,
+                workgroup_name,
+                agent_name,
+                default_model=default_model,
+            )
+            if entry is not None:
+                return (f"api_key:{entry.fingerprint[:8]}", f"API {entry.masked_tail}")
         return ("api_key:exhausted", "API key")
     if is_non_oauth_auth_mode(auth_snap.mode, normalized):
         return ("default", None)

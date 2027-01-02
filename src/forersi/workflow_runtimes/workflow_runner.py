@@ -1623,6 +1623,17 @@ class WorkflowRunner:
                 await asyncio.sleep(poll_interval)
                 poll_interval = min(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8)
 
+            from forersi.agent_runtimes.account_profiles import (
+                unlink_session_process_oauth_leases,
+            )
+
+            with suppress(OSError):
+                await asyncio.to_thread(
+                    unlink_session_process_oauth_leases,
+                    session_dir,
+                    pids=[pid],
+                )
+
         if best_effort:
 
             def _settle_best_effort_record() -> None:

@@ -818,8 +818,11 @@ class AgentScheduler:
     ) -> bool:
         """Release `agent`'s reserved slot and wake any queued `create_agent` requests."""
         was_active = self.active_agents.pop(agent, None) is not None
-        should_release_lease = force_release_oauth_lease or (
-            was_active and agent.state in (AgentState.RETIRED, AgentState.FAILED)
+        should_release_lease = (
+            force_release_oauth_lease or agent.state in (AgentState.RETIRED, AgentState.FAILED)
+        ) and not is_non_oauth_auth_mode(
+            agent.agent_runtime.session_auth_mode(),
+            canonical_harness_name(agent.agent_runtime.harness_name),
         )
         notified = lease_released = False
         lease_args = (

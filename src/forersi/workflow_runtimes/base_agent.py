@@ -40,7 +40,6 @@ from forersi.agent_runtimes.account_profiles import (
     parse_burst_retry_delay_seconds,
     record_profile_burst_cooldown,
     record_profile_quota_exhausted,
-    release_member_session_oauth_lease,
 )
 from forersi.agent_runtimes.base_runtime import (
     DEFAULT_TURN_SAFETY_TIMEOUT_SECONDS,
@@ -84,6 +83,7 @@ from forersi.workflow_runtimes.handoffs.register import (
     read_operator_intent_revision_snapshot,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import (
+    API_KEY_FORBIDDEN_RE,
     INVALID_API_KEY_RE,
     SESSION_AUTH_EXPIRED_RE,
     TRANSIENT_CONTINUATION_PROMPT,
@@ -1299,7 +1299,15 @@ class BaseAgent:
                 else self.get_full_name()
             )
             rotated_expired_auth = False
-            if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
+            is_auth_fault = bool(
+                SESSION_AUTH_EXPIRED_RE.search(detail)
+                or INVALID_API_KEY_RE.search(detail)
+                or (
+                    self.agent_runtime.session_auth_mode() == "api_key"
+                    and API_KEY_FORBIDDEN_RE.search(detail)
+                )
+            )
+            if is_auth_fault:
                 rotated_expired_auth = await self.try_rotate_expired_auth_profile(detail)
                 if not rotated_expired_auth:
                     self.base_workflow.set_harness_auth_required(
@@ -2408,7 +2416,12 @@ class BaseAgent:
             ):
                 raise error
             detail = str(error).strip() or type(error).__name__
-            if classify_profile_quota_or_auth_fault(detail)[1]:
+            api_key_mode = self.agent_runtime.session_auth_mode() == "api_key"
+            is_auth_fault = bool(
+                classify_profile_quota_or_auth_fault(detail)[1]
+                or (api_key_mode and API_KEY_FORBIDDEN_RE.search(detail))
+            )
+            if is_auth_fault:
                 if (
                     credential_failovers < self.MAX_CREDENTIAL_FAILOVER_RETRIES
                     and await self.try_rotate_expired_auth_profile(detail)
@@ -2418,6 +2431,13 @@ class BaseAgent:
                         await asyncio.sleep(min(5.0, 0.5 * credential_failovers))
                     return max(0, attempt - 1), False, credential_failovers
                 self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
+                if api_key_mode and API_KEY_FORBIDDEN_RE.search(detail):
+                    forbidden_err = AgentQuotaExhaustedError(
+                        f"API key rejected (403) on {label}: {detail}",
+                        agent=self,
+                    )
+                    await self.set_state(AgentState.QUOTA_EXHAUSTED)
+                    raise forbidden_err from error
             typed_error, base_delay = classify_turn_error(
                 label,
                 error,
@@ -2711,6 +2731,22 @@ class BaseAgent:
             or self.state in (AgentState.RETIRED, AgentState.FAILED)
         ):
             return False
+        if self.agent_runtime.session_auth_mode() == "api_key":
+            rt = self.agent_runtime
+            try:
+                reloaded = await rt.try_reload_mid_turn_credentials()
+            except TURN_RUNTIME_EXCEPTIONS:
+                return False
+            if not reloaded:
+                return False
+            if not await asyncio.to_thread(self.has_substantive_work_history):
+                with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                    await rt.discard_unsettled_conversation(rebind_entry_pane=True)
+                self.clear_prompt_observation_state()
+            self.post_submission_quota_error = None
+            self.base_workflow.set_harness_auth_required(rt.harness_name, False)
+            self.base_workflow.publish_agent_states()
+            return True
         normalized = normalize_budget_harness_key(self.agent_runtime.harness_name)
         if normalized not in ISOLATED_PROFILE_HARNESSES or is_non_oauth_auth_mode(
             self.agent_runtime.session_auth_mode(), normalized
@@ -3940,13 +3976,6 @@ class BaseAgent:
             elif retire:
                 self.state = AgentState.RETIRED
                 self.base_workflow.publish_agent_states()
-                await asyncio.to_thread(
-                    release_member_session_oauth_lease,
-                    self.agent_runtime.harness_name,
-                    self.base_workflow.session_directory,
-                    self.workgroup.workgroup_name,
-                    self.agent_name,
-                )
             else:
                 self.state = self.idle_state
 

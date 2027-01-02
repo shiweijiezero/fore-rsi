@@ -18,6 +18,7 @@ from loguru import logger
 from websockets.exceptions import WebSocketException
 
 from forersi.agent_runtimes.account_profiles import (
+    API_KEY_FORBIDDEN_RE,
     BURST_RATE_LIMIT_RE,
     GENERIC_QUOTA_EXCEEDED_RE,
     INVALID_API_KEY_RE,
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
 
 __all__ = [
+    "API_KEY_FORBIDDEN_RE",
     "BURST_RATE_LIMIT_RE",
     "CONTEXT_OVERFLOW_RE",
     "DETERMINISTIC_MODEL_ARG_RE",

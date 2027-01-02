@@ -4,8 +4,11 @@
 """Quota ledger, waterfall deadline drain, control weights, and fault classification.
 
 Single state owner for:
-  - Deterministic `quota_state.json` exhaustion & burst-429 ledger and 4-harness quota-family matching;
+  - Deterministic `quota_state.json` exhaustion & burst-429 ledger, single declarative model-family spec,
+    and 4-harness quota-family matching;
   - Strict separation of local lock timeouts vs genuine `401` / expired OAuth (`#86`);
+  - Per-process exclusive `leases/<host>--<pid>--<session_hash>.json` load scanning with
+    `forersi.utils.process.is_pid_alive` liveness pruning (zero global lock, zero reverse reads);
   - High-level cached snapshot read/persist/reconcile API for `quota_monitor.py` (zero cross-package
     private imports) plus `#47` active-burn jittered refresh policy;
   - Pure user-ordered pool and within-pool waterfall drain by `min(weekly_reset_at, membership_expires_at)`
@@ -16,23 +19,24 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import socket
 import time
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field
 
 from forersi.agent_runtimes.model_catalog import (
     GOOGLE_AI_ULTRA_MODELS as _GOOGLE_AI_ULTRA_MODELS,
 )
-from forersi.config import WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
 from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
@@ -52,6 +56,7 @@ from .profile_store import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     SavedAccountProfile,
+    _load_pruned_quota_ledger,
     account_key,
     account_profile_lock_path,
     active_account_profile_id,
@@ -65,7 +70,6 @@ from .profile_store import (
     is_promoted_profile_dir,
     isolated_profiles_directory,
     list_account_profiles,
-    normalize_member_base_seat,
     pi_profile_model_tier,
     profile_credential_mtime_ns,
     quota_state_path,
@@ -78,11 +82,13 @@ from .profile_store import (
 )
 
 __all__ = [
+    "API_KEY_FORBIDDEN_RE",
     "BURST_RATE_LIMIT_RE",
     "CACHE_SECONDS",
     "CODEX_SPARK_TIER_TOKENS",
     "GEMINI_FLASH_TIER_TOKENS",
     "GENERIC_QUOTA_EXCEEDED_RE",
+    "HARNESS_QUOTA_FAMILY_SLUGS",
     "HEAVY_ACTIVE_BURN_REFRESH_SECONDS",
     "HEAVY_ACTIVE_BURN_SEAT_THRESHOLD",
     "INVALID_API_KEY_RE",
@@ -108,7 +114,9 @@ __all__ = [
     "format_compact_eta_seconds",
     "harness_model_matches_quota_key",
     "has_depleted_model_bucket",
+    "infer_model_family",
     "is_burst_rate_limit_fault",
+    "is_hard_quota_fault",
     "is_lock_timeout_detail",
     "is_profile_model_exhausted",
     "is_profile_quota_healthy",
@@ -148,9 +156,9 @@ HEAVY_ACTIVE_BURN_SEAT_THRESHOLD = 10.0
 HEAVY_ACTIVE_BURN_REFRESH_SECONDS = 210.0
 _HEAVY_ACTIVE_BURN_JITTER_RANGE: tuple[float, float] = (0.86, 1.14)
 _DEPLETED_PCT = 0.5
-_ACTIVE_OCCUPANCY_FILENAME = "active_occupancy.json"
+_LIVE_429_RECONCILE_COOLDOWN_SECONDS = 120.0
+_LEASES_DIR_NAME = "leases"
 _OCCUPANCY_TTL_SECONDS = 1800.0
-_STOPPED_SESSION_STATES = frozenset({"stopped", "completed", "failed", "cancelled", "canceled"})
 
 _CONTROL_SEAT_LOAD_WEIGHT = 0.25
 _WORKER_SEAT_LOAD_WEIGHT = 1.0
@@ -161,28 +169,98 @@ _CONTROL_GROUPS = frozenset(
     {"global", "watchdogs", "auditors", "supervisors", "knowledge", "checkers"}
 )
 
-_ETA_NUM, _ETA_UNIT = (
-    r"\d+(?:\.\d+)?",
-    r"(?:days?|hrs?|hours?|mins?|minutes?|secs?|seconds?|[dhms])",
+_URL_STRIP_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_THINKING_SUFFIX_RE = re.compile(r":(?:minimal|low|medium|high|xhigh|max|off)$")
+_ETA_NUM = r"\d+(?:\.\d+)?"
+_ETA_UNIT = (
+    r"(?:milliseconds?|millisecs?|ms|seconds?|secs?|minutes?|mins?|"
+    r"hours?|hrs?|days?|weeks?|wks?|months?|mo|[dhmsw])\b"
 )
 QUOTA_RESET_ETA_RE = re.compile(
     rf"(?:(?:resets?\s+in|try\s+again\s+in|retry\s+(?:after|in)|available(?:\s+again)?\s+in)\s+"
-    rf"({_ETA_NUM}\s*{_ETA_UNIT}(?:[\s,]*{_ETA_NUM}\s*{_ETA_UNIT})*)"
-    rf"|\"retryDelay\"\s*:\s*\"({_ETA_NUM}\s*s)\")",
+    rf"({_ETA_NUM}\s*{_ETA_UNIT}(?:(?:[\s,]+\band\b[\s,]+|[\s,]*){_ETA_NUM}\s*{_ETA_UNIT})*)"
+    rf"|\bretry[\s-]after\s*[:=]\s*({_ETA_NUM}\s*{_ETA_UNIT}(?:(?:[\s,]+\band\b[\s,]+|[\s,]*){_ETA_NUM}\s*{_ETA_UNIT})*)"
+    rf"|\bretry[\s-]after\s*[:=]?\s*({_ETA_NUM})(?!\s*[A-Za-z])"
+    rf"|\"retryDelay\"\s*:\s*\"({_ETA_NUM}\s*(?:ms|s))\")",
     re.IGNORECASE,
 )
 _ETA_CHUNK_RE = re.compile(rf"({_ETA_NUM})\s*({_ETA_UNIT})", re.IGNORECASE)
 _ISO_RESET_RE = re.compile(
-    r"resets?\s+(?:(?:at|on)\s+)?(\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
+    r"(?:resets?\s+(?:(?:at|on)\s+)?|resets?_at[\"']?\s*[:=]\s*[\"']?)"
+    r"(\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
     re.IGNORECASE,
 )
 _CLOCK_RESET_RE = re.compile(
-    r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?(?:\s*(am|pm)\b)?(?:\s*\(?(utc|gmt)\)?)?",
+    r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?(?:\s*(am|pm)\b)?"
+    r"(?:\s*\(?([A-Za-z_]+/[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)?|(?:UTC|GMT)[+-]\d{1,2}(?::?\d{2})?|[A-Za-z]{2,5})\)?)?",
     re.IGNORECASE,
 )
+_UTC_OFFSET_RE = re.compile(r"^(?:UTC|GMT)([+-])(\d{1,2})(?::?(\d{2}))?$", re.IGNORECASE)
+_CLOCK_TZ_OFFSETS: dict[str, int] = {
+    "utc": 0,
+    "gmt": 0,
+    "pst": -8 * 60,
+    "pdt": -7 * 60,
+    "mst": -7 * 60,
+    "mdt": -6 * 60,
+    "cst": -6 * 60,
+    "cdt": -5 * 60,
+    "est": -5 * 60,
+    "edt": -4 * 60,
+    "cet": 1 * 60,
+    "cest": 2 * 60,
+    "bst": 1 * 60,
+    "ist": 5 * 60 + 30,
+    "jst": 9 * 60,
+    "kst": 9 * 60,
+    "sgt": 8 * 60,
+    "hkt": 8 * 60,
+    "aest": 10 * 60,
+    "aedt": 11 * 60,
+    "nzst": 12 * 60,
+    "nzdt": 13 * 60,
+}
+_CLOCK_TZ_IANA_ALIASES: dict[str, str] = {
+    "pt": "America/Los_Angeles",
+    "mt": "America/Denver",
+    "ct": "America/Chicago",
+    "et": "America/New_York",
+}
 _ISO_CLOCK_SKEW_SECONDS = 300.0
 _ISO_CLOCK_SKEW_COOLDOWN_SECONDS = 60.0
-_UNIT_SECONDS: dict[str, float] = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}
+_ETA_UNIT_SECONDS: dict[str, float] = {
+    "ms": 0.001,
+    "millisec": 0.001,
+    "millisecs": 0.001,
+    "millisecond": 0.001,
+    "milliseconds": 0.001,
+    "s": 1.0,
+    "sec": 1.0,
+    "secs": 1.0,
+    "second": 1.0,
+    "seconds": 1.0,
+    "m": 60.0,
+    "min": 60.0,
+    "mins": 60.0,
+    "minute": 60.0,
+    "minutes": 60.0,
+    "h": 3600.0,
+    "hr": 3600.0,
+    "hrs": 3600.0,
+    "hour": 3600.0,
+    "hours": 3600.0,
+    "d": 86400.0,
+    "day": 86400.0,
+    "days": 86400.0,
+    "w": 604800.0,
+    "wk": 604800.0,
+    "wks": 604800.0,
+    "week": 604800.0,
+    "weeks": 604800.0,
+    "mo": 2592000.0,
+    "month": 2592000.0,
+    "months": 2592000.0,
+}
 
 # Strict separation: local lock timeouts NEVER classify as 401 (#86).
 _LOCK_TIMEOUT_RE = re.compile(
@@ -213,7 +291,7 @@ QUOTA_EXHAUSTED_RE = re.compile(
 )
 GENERIC_QUOTA_EXCEEDED_RE = re.compile(
     r"(?<!rate )(?<!concurrency )(?<!capacity )(?<!connection )(?<!context )"
-    r"(?<!disk )(?<!disc )(?<!storage )(?<!filesystem )(?<!inode )"
+    r"(?<!disk )(?<!disc )(?<!filesystem )(?<!file system )(?<!storage )(?<!inode )"
     r"\bquota(?:[_ ]limit)?[_ ](?:exceeded|reached|exhausted)\b"
     r"|resource[_ ]exhausted[^\n]{0,120}\b(?:quota|spend(?:ing)?\s+cap)\b",
     re.IGNORECASE,
@@ -226,7 +304,8 @@ BURST_RATE_LIMIT_RE = re.compile(
     re.IGNORECASE,
 )
 _HARD_QUOTA_RE = re.compile(
-    r"per[\s_-]*(?:day|week|month)\b|per(?:model)?perday\b"
+    r"(?<![/\w#?=&-])per[\s_-]*(?:day|week|month)\b"
+    r"|(?:requests?|tokens?|queries|calls|permodel)per(?:model)?per(?:day|week|month)\b"
     r"|(?:daily|weekly|monthly|project)\s+(?:spend(?:ing)?\s+|usage\s+)?(?:cap|quota|limit|allowance)\b"
     r"|\bspend(?:ing)?\s+cap\b|billing_hard_limit|credit balance is too low"
     r"|insufficient credits|out of credits|out of extra usage|payment required|\b(?:http|status)[_ =:]*402\b",
@@ -237,6 +316,12 @@ INVALID_API_KEY_RE = re.compile(
     r"|api[_ ]key[_ ](?:not[_ ]valid|invalid|expired)|no\s+api\s+key\s+found\s+for\b",
     re.IGNORECASE,
 )
+API_KEY_FORBIDDEN_RE = re.compile(
+    r"\b(?:http|status)[_ =:]*403\b|\b403\s+forbidden\b"
+    r"|\bpermission[_ ]?(?:denied|error)\b"
+    r"|(?:api[_ ]?key|account|organization)\s+(?:is\s+|has\s+been\s+)?(?:disabled|suspended|revoked|deactivated)",
+    re.IGNORECASE,
+)
 SESSION_AUTH_EXPIRED_RE = re.compile(
     r"authentication[_ ](?:error|failed(?!\s+or\s+timed\s+out\b)|required|unavailable)"
     r"|token[_ ]expired|not logged in(?:to)?"
@@ -244,6 +329,57 @@ SESSION_AUTH_EXPIRED_RE = re.compile(
     r"|re-authenticate|please sign in|sign in again",
     re.IGNORECASE,
 )
+# Single declarative model-family & canonical slug registry shared by quota_ledger, pool_bridge,
+# agent_scheduler, and antigravity/customizations.
+HARNESS_QUOTA_FAMILY_SLUGS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("agy", "Gemini"): (
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-3.1-pro",
+    ),
+    ("agy", "Claude"): ("claude-opus-5-5", "claude-sonnet-5-5"),
+    ("codex", "Codex"): ("gpt-5.4",),
+    ("codex", "Codex Spark"): ("gpt-5.3-codex-spark",),
+    ("claude", "Claude Sonnet"): ("claude-sonnet-4-6",),
+    ("claude", "Claude Opus"): ("claude-opus-4-6",),
+    ("claude", "Claude Haiku"): ("claude-haiku-4-5",),
+    ("pi", "Google Ultra"): ("google-ai-ultra/gemini-4-neon", "google-ai-ultra/gemini-4-carbon"),
+    ("pi", "Google Pro"): ("google/gemini-3.1-pro-preview",),
+    ("pi", "Google Flash"): ("google/gemini-3-flash-preview",),
+    ("pi", "Codex"): ("openai-codex/gpt-5.4",),
+    ("pi", "Codex Spark"): ("openai-codex/gpt-5.3-codex-spark",),
+}
+_COARSE_MODEL_FAMILY_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("gpt-", "o1", "o3", "o4", "codex"), "openai"),
+    (("claude",), "anthropic"),
+    (("gemini", "gemma"), "google"),
+    (("qwen",), "qwen"),
+    (("deepseek",), "deepseek"),
+    (("kimi", "moonshot"), "moonshot"),
+    (("glm", "chatglm"), "zhipu"),
+    (("llama",), "meta"),
+)
+_COARSE_HARNESS_DEFAULT_FAMILY: dict[str, str] = {
+    "codex": "openai",
+    "claude": "anthropic",
+    "antigravity": "google",
+}
+_PI_FAMILY_LABELS = {
+    "deepseek": "DeepSeek",
+    "openrouter": "OpenRouter",
+    "moonshot": "Moonshot",
+    "moonshotai": "Moonshot",
+    "moonshotai-cn": "Moonshot",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "xai": "xAI",
+    "groq": "Groq",
+    "mistral": "Mistral",
+    "kimi-coding": "Kimi",
+    "github-copilot": "Copilot",
+}
 _SHARED_FAMILIES = {
     "antigravity": frozenset({"Gemini", "Claude"}),
     "codex": frozenset({"Codex", "Codex Spark"}),
@@ -324,15 +460,38 @@ def is_lock_timeout_detail(detail: str) -> bool:
     return bool(detail and _LOCK_TIMEOUT_RE.search(detail))
 
 
+def is_hard_quota_fault(detail: str) -> bool:
+    """Return whether `detail` names a hard daily/weekly/monthly/billing cap (ignoring doc URLs)."""
+    if not detail:
+        return False
+    scrubbed = _URL_STRIP_RE.sub(" ", detail)
+    return bool(_HARD_QUOTA_RE.search(scrubbed))
+
+
 def is_burst_rate_limit_fault(detail: str) -> bool:
-    return bool(BURST_RATE_LIMIT_RE.search(detail)) and not bool(_HARD_QUOTA_RE.search(detail))
+    if not detail:
+        return False
+    scrubbed = _URL_STRIP_RE.sub(" ", detail)
+    return bool(BURST_RATE_LIMIT_RE.search(scrubbed)) and not bool(_HARD_QUOTA_RE.search(scrubbed))
+
+
+def _match_eta_seconds(match: re.Match[str]) -> float | None:
+    unit_text = match.group(1) or match.group(2) or match.group(4)
+    if unit_text:
+        return _parse_reset_eta_seconds(unit_text)
+    if bare_secs := match.group(3):
+        with suppress(ValueError):
+            val = float(bare_secs)
+            if math.isfinite(val) and val >= 0.0:
+                return max(1.0, float(math.ceil(val)))
+    return None
 
 
 def parse_burst_retry_delay_seconds(detail: str) -> float | None:
     if (
         detail
         and (match := QUOTA_RESET_ETA_RE.search(detail))
-        and (delay := _parse_reset_eta_seconds(match.group(1) or match.group(2) or "")) is not None
+        and (delay := _match_eta_seconds(match)) is not None
     ):
         return min(90.0, max(1.0, delay + 1.0))
     return None
@@ -351,8 +510,41 @@ def classify_profile_quota_or_auth_fault(detail: str) -> tuple[bool, bool]:
 
 def _parse_reset_eta_seconds(raw_eta: str) -> float | None:
     matches = _ETA_CHUNK_RE.findall(raw_eta.lower())
-    total = sum(float(amount) * _UNIT_SECONDS[unit[0]] for amount, unit in matches)
-    return float(math.ceil(total)) if matches and total > 0.0 else None
+    if not matches:
+        return None
+    total = 0.0
+    for amount, unit in matches:
+        factor = _ETA_UNIT_SECONDS.get(unit.strip().lower())
+        if factor is None:
+            return None
+        total += float(amount) * factor
+    if not math.isfinite(total) or total < 0.0:
+        return None
+    return max(1.0, float(math.ceil(total)))
+
+
+def _resolve_clock_timezone(raw_tz: str | None) -> tzinfo | None:
+    """Resolve an IANA zone, common abbreviation, or `UTC±HH[:MM]` offset; `None` if unrecognized."""
+    token = (raw_tz or "").strip()
+    if not token:
+        return datetime.now().astimezone().tzinfo
+    low = token.lower()
+    if (offset_mins := _CLOCK_TZ_OFFSETS.get(low)) is not None:
+        return UTC if offset_mins == 0 else timezone(timedelta(minutes=offset_mins))
+    if iana_alias := _CLOCK_TZ_IANA_ALIASES.get(low):
+        with suppress(ZoneInfoNotFoundError):
+            return ZoneInfo(iana_alias)
+    if offset_match := _UTC_OFFSET_RE.match(token):
+        sign = 1 if offset_match.group(1) == "+" else -1
+        hours = int(offset_match.group(2))
+        mins = int(offset_match.group(3) or "0")
+        if 0 <= hours <= 14 and 0 <= mins < 60:
+            return timezone(timedelta(minutes=sign * (hours * 60 + mins)))
+        return None
+    if "/" in token:
+        with suppress(ZoneInfoNotFoundError):
+            return ZoneInfo(token)
+    return None
 
 
 def compact_reset_eta(raw_eta: str) -> str:
@@ -376,7 +568,7 @@ def extract_quota_reset_timestamp(reason: str, *, now: float | None = None) -> f
         return None
     base_now = time.time() if now is None else now
     if (match := QUOTA_RESET_ETA_RE.search(reason)) and (
-        delay := _parse_reset_eta_seconds(match.group(1) or match.group(2) or "")
+        delay := _match_eta_seconds(match)
     ) is not None:
         return base_now + delay
     if iso_match := _ISO_RESET_RE.search(reason):
@@ -384,7 +576,7 @@ def extract_quota_reset_timestamp(reason: str, *, now: float | None = None) -> f
         raw = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
         with suppress(ValueError, OSError, OverflowError):
             parsed_dt = datetime.fromisoformat(raw)
-            epoch = (parsed_dt if parsed_dt.tzinfo else parsed_dt.astimezone()).timestamp()
+            epoch = (parsed_dt if parsed_dt.tzinfo else parsed_dt.replace(tzinfo=UTC)).timestamp()
             if epoch > base_now:
                 return epoch
             if base_now - epoch <= _ISO_CLOCK_SKEW_SECONDS:
@@ -404,8 +596,8 @@ def extract_quota_reset_timestamp(reason: str, *, now: float | None = None) -> f
             elif not (0 <= hour < 24 and 0 <= minute < 60):
                 return None
             tz = (
-                UTC
-                if (tz_str or "").lower() in ("utc", "gmt")
+                _resolve_clock_timezone(tz_str) or datetime.now().astimezone().tzinfo
+                if tz_str
                 else datetime.now().astimezone().tzinfo
             )
             scheduled = datetime.fromtimestamp(base_now, tz=tz).replace(
@@ -415,6 +607,18 @@ def extract_quota_reset_timestamp(reason: str, *, now: float | None = None) -> f
                 scheduled + timedelta(days=1) if scheduled.timestamp() <= base_now else scheduled
             ).timestamp()
     return None
+
+
+def infer_model_family(harness: str, model: str | None) -> str:
+    """Classify `(harness, model)` into a coarse provider/architecture family for cross-model review."""
+    slug = (model or "").strip().lower()
+    if "/" in slug:
+        slug = slug.rpartition("/")[2]
+    for prefixes, family in _COARSE_MODEL_FAMILY_PREFIXES:
+        if slug.startswith(prefixes):
+            return family
+    norm = "antigravity" if harness == "agy" else harness.strip().lower()
+    return _COARSE_HARNESS_DEFAULT_FAMILY.get(norm, norm or "unknown")
 
 
 def extract_quota_reset_hint(reason: str, *, now: float | None = None) -> str | None:
@@ -1334,61 +1538,105 @@ def earliest_profile_quota_reset(
     max_exhausted_at: float | None = None,
     profile_ids: Collection[str] | None = None,
     home: Path | None = None,
+    now: float | None = None,
 ) -> tuple[str, float] | None:
-    """Return `(profile_id, earliest_unlock_epoch)` across ledger exhaustions, burst cooldowns, and cached probes."""
-    normalized, cutoff = (
-        normalize_budget_harness_key(harness_key),
-        max_exhausted_at if max_exhausted_at is not None else time.time(),
-    )
+    """Return earliest `(profile_id, unlock_epoch)` across `quota_state.json`, burst cooldowns, and `subscription_quota/*.json`."""
+    normalized = normalize_budget_harness_key(harness_key)
+    base_now = time.time() if now is None else now
+    cutoff = max_exhausted_at if max_exhausted_at is not None else base_now
     allowed = (
         {pid.strip() for pid in profile_ids if pid and pid.strip()}
         if profile_ids is not None
         else None
     )
-    entries = (
-        [
-            (prof.profile_id, prof.exhausted_models)
-            for prof in list_account_profiles(normalized, home=home, now=cutoff)
-            if allowed is None or prof.profile_id in allowed
-        ]
-        if normalized in ISOLATED_PROFILE_HARNESSES
-        else [("default", profile_exhausted_models(normalized, "default", now=cutoff, home=home))]
+    profiles = [
+        prof
+        for prof in list_account_profiles(normalized, home=home, now=base_now)
+        if allowed is None or prof.profile_id in allowed
+    ]
+    # When querying for a paused session (`max_exhausted_at` = `paused_at`), keep recently-expired
+    # resets (`paused_at >= resets_at`) from the ledger so due resets are reported instead of `None`.
+    raw_ledger, _ = _load_pruned_quota_ledger(
+        normalized,
+        now=cutoff,
+        grace_seconds=86400.0 if max_exhausted_at is not None else 0.0,
+        home=home,
     )
     target_models = tuple(candidate_models) if candidate_models else (model,)
     best: tuple[str, float] | None = None
-    for profile_id, exhausted in entries:
-        cached_quota = peek_cached_account_quota(
-            normalized, profile_id=profile_id, home=home, now=cutoff
+    for prof in profiles:
+        profile_id = prof.profile_id
+        ledger_bucket = raw_ledger.get(profile_id, {})
+        if any(bool(row.get("auth_expired")) for row in ledger_bucket.values()):
+            continue
+        ledger_entries: list[tuple[str, float | None]] = []
+        for recorded_key, row in ledger_bucket.items():
+            exhausted_at = _valid_epoch(row.get("exhausted_at"))
+            reset_at = _valid_epoch(row.get("resets_at"))
+            if max_exhausted_at is not None:
+                if exhausted_at is not None and exhausted_at > max_exhausted_at + 5.0:
+                    continue
+                if reset_at is not None and reset_at < max_exhausted_at - 3600.0:
+                    continue
+            ledger_entries.append((recorded_key, reset_at))
+        seen_keys = {k for k, _ in ledger_entries}
+        for k, r in prof.exhausted_models:
+            if k not in seen_keys:
+                ledger_entries.append((k, r))
+
+        raw_snap = _read_raw_cached_account_quota(
+            normalized,
+            profile_id=profile_id,
+            expected_key=prof.quota_account_key or None,
+            home=home,
         )
         for target_model in target_models:
-            hits = [
+            effective_model = resolve_effective_harness_model(
+                normalized,
+                target_model,
+                profile_id=profile_id,
+                profile_dir=prof.config_directory,
+                is_default_profile=(profile_id == "default"),
+                home=home,
+            )
+            ledger_hits = [
                 reset_at
-                for key, reset_at in exhausted
+                for key, reset_at in ledger_entries
                 if harness_model_matches_quota_key(
-                    normalized, target_model, key, profile_id=profile_id, home=home
+                    normalized,
+                    effective_model,
+                    key,
+                    profile_id=profile_id,
+                    profile_dir=prof.config_directory,
+                    is_default_profile=(profile_id == "default"),
+                    home=home,
                 )
             ]
-            cached_reset = depleted_quota_reset_timestamp(
-                cached_quota, model=target_model, now=cutoff, harness=normalized
-            )
+            snap_hits: list[float] = []
+            if raw_snap is not None:
+                for row in raw_snap.readings:
+                    if (
+                        row.unit == "%"
+                        and row.remaining <= _DEPLETED_PCT
+                        and row.resets_at is not None
+                        and quota_pool_matches_model(row.pool, effective_model, harness=normalized)
+                    ):
+                        if max_exhausted_at is not None:
+                            if row.resets_at >= max_exhausted_at - 3600.0:
+                                snap_hits.append(float(row.resets_at))
+                        elif row.resets_at > cutoff:
+                            snap_hits.append(float(row.resets_at))
             burst_until = profile_burst_cooldown_until(
                 normalized, profile_id, model=target_model, home=home, now=cutoff
             )
-            unlock_candidates: list[float] = []
-            if hits:
-                known_hits = [reset_at for reset_at in hits if reset_at is not None]
-                if len(known_hits) == len(hits):
-                    unlock_candidates.append(max(known_hits))
-                elif cached_reset is not None:
-                    unlock_candidates.append(cached_reset)
-                else:
-                    continue
-            elif cached_reset is not None:
-                unlock_candidates.append(cached_reset)
+            known_resets = [r for r in ledger_hits if r is not None] + snap_hits
             if burst_until is not None and burst_until > cutoff:
-                unlock_candidates.append(burst_until)
-            if unlock_candidates:
-                unlock_at = max(unlock_candidates)
+                known_resets.append(burst_until)
+            has_unknown_only = (
+                bool(ledger_hits) and any(r is None for r in ledger_hits) and not snap_hits
+            )
+            if known_resets and not has_unknown_only:
+                unlock_at = max(known_resets)
                 if best is None or unlock_at < best[1]:
                     best = (profile_id, unlock_at)
     return best
@@ -1405,11 +1653,7 @@ def _quota_snapshot_path(
     effective_id = (
         (profile_id.strip() or "default")
         if profile_id is not None
-        else (
-            active_account_profile_id(normalized, home=home)
-            if normalized in ISOLATED_PROFILE_HARNESSES
-            else "default"
-        )
+        else active_account_profile_id(normalized, home=home)
     )
     stem = (
         normalized
@@ -1996,19 +2240,20 @@ def _reconcile_quota_state_from_readings(
     if not quota.readings or effective_id == SIGNED_OUT_PROFILE_ID:
         return
     target_ids = [effective_id]
-    if normalized in ISOLATED_PROFILE_HARNESSES:
-        fingerprint = inspect_profile_directory(
-            normalized,
-            resolve_profile_config_dir(normalized, effective_id, home=home),
-            is_default=(effective_id == "default"),
-            home=home,
-        ).fingerprint
-        if fingerprint:
-            target_ids.extend(
-                p.profile_id
-                for p in list_account_profiles(normalized, home=home)
-                if p.profile_id not in target_ids and p.fingerprint == fingerprint
-            )
+    fingerprint = inspect_profile_directory(
+        normalized,
+        resolve_profile_config_dir(normalized, effective_id, home=home),
+        is_default=(effective_id == "default"),
+        home=home,
+    ).fingerprint
+    if fingerprint:
+        target_ids.extend(
+            p.profile_id
+            for p in list_account_profiles(normalized, home=home)
+            if p.profile_id not in target_ids and p.fingerprint == fingerprint
+        )
+    # Guard against eventually-consistent delayed usage probes prematurely clearing a fresh live 429.
+    clear_cutoff = max(0.0, quota.checked - _LIVE_429_RECONCILE_COOLDOWN_SECONDS)
     for pid in target_ids:
         for recorded_key, _ in profile_exhausted_models(
             normalized, pid, include_auth_expired=False, now=quota.checked, home=home
@@ -2037,94 +2282,90 @@ def _reconcile_quota_state_from_readings(
                     pid,
                     exact_key=recorded_key,
                     preserve_auth_expired=True,
-                    max_exhausted_at=quota.checked,
+                    max_exhausted_at=clear_cutoff,
                     now=quota.checked,
                     home=home,
                 )
 
 
-_NON_OCCUPYING_MEMBER_STATES = frozenset(
-    {"retired", "completed", "stopped", "removed", "failed", "quota_exhausted"}
-)
-
-
-def active_occupancy_path(harness_key: str, *, home: Path | None = None) -> Path:
-    return harness_profiles_root(harness_key, home=home) / _ACTIVE_OCCUPANCY_FILENAME
-
-
-def occupancy_entry_is_live(entry: Mapping[str, object], *, now: float) -> bool:
-    """Validate occupancy against PID liveness, real `workflow.json` (`state`), and `agent_states.json`."""
-    updated_at = _valid_epoch(entry.get("updated_at"), after=-1.0)
-    if updated_at is None or now - updated_at > _OCCUPANCY_TTL_SECONDS:
-        return False
-    raw_pid = entry.get("pid")
-    entry_host = str(entry.get("host") or "").strip()
-    current_host = socket.gethostname()
-    if (
-        isinstance(raw_pid, int)
-        and not isinstance(raw_pid, bool)
-        and (not entry_host or entry_host == current_host)
-        and not is_pid_alive(raw_pid)
-    ):
-        return False
-    session_dir_raw = str(entry.get("session_dir") or "").strip()
-    if session_dir_raw and (session_dir := Path(session_dir_raw)).is_dir():
-        runtime_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME
-        workflow_doc = read_stat_cached_json(runtime_dir / WorkflowConfig.SESSION_RECORD_NAME)
-        if (
-            isinstance(workflow_doc, Mapping)
-            and str(workflow_doc.get("state") or "").strip().lower() in _STOPPED_SESSION_STATES
-        ):
-            return False
-        seat_key = str(entry.get("seat") or "").strip().lower()
-        states_doc = read_stat_cached_json(runtime_dir / "agent_states.json")
-        if (
-            seat_key
-            and isinstance(states_doc, Mapping)
-            and isinstance(members := states_doc.get("members"), list)
-        ):
-            seen_matching = False
-            seen_live = False
-            for member in members:
-                if not isinstance(member, Mapping):
-                    continue
-                workgroup = str(member.get("workgroup") or "").strip()
-                agent = str(member.get("agent") or "").strip()
-                if not agent:
-                    continue
-                _, _, _, base_full = normalize_member_base_seat(workgroup, agent)
-                if base_full == seat_key:
-                    seen_matching = True
-                    member_state = str(member.get("state") or "ready").strip().lower()
-                    if member_state not in _NON_OCCUPYING_MEMBER_STATES:
-                        seen_live = True
-            if seen_matching and not seen_live:
-                return False
-    return True
+def _leases_directory(harness_key: str, *, home: Path | None = None) -> Path:
+    return harness_profiles_root(harness_key, home=home) / _LEASES_DIR_NAME
 
 
 def read_live_occupancy_entries(
     harness_key: str, *, home: Path | None = None, now: float | None = None
 ) -> dict[str, Mapping[str, object]]:
+    """Scan per-process `leases/<host>--<pid>--<session_hash>.json`, unlinking dead PIDs / expired heartbeats."""
     normalized = normalize_budget_harness_key(harness_key)
     base_now = time.time() if now is None else now
-    raw = read_stat_cached_json(active_occupancy_path(normalized, home=home))
-    entries = raw.get("entries") if isinstance(raw, Mapping) else None
-    if not isinstance(entries, Mapping):
+    leases_dir = _leases_directory(normalized, home=home)
+    if not leases_dir.is_dir():
         return {}
-    return {
-        key: entry
-        for key, entry in entries.items()
-        if isinstance(key, str)
-        and isinstance(entry, Mapping)
-        and occupancy_entry_is_live(entry, now=base_now)
-    }
+    current_host = socket.gethostname()
+    live_entries: dict[str, Mapping[str, object]] = {}
+    with suppress(OSError), os.scandir(leases_dir) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".json") or not entry.is_file():
+                continue
+            lease_path = Path(entry.path)
+            doc = read_stat_cached_json(lease_path)
+            if not isinstance(doc, Mapping):
+                with suppress(OSError):
+                    lease_path.unlink(missing_ok=True)
+                invalidate_stat_cached_json(lease_path)
+                continue
+            heartbeat_at = _valid_epoch(
+                doc.get("heartbeat_at") if "heartbeat_at" in doc else doc.get("updated_at"),
+                after=-1.0,
+            )
+            raw_pid = doc.get("pid")
+            entry_host = str(doc.get("host") or "").strip()
+            stale = heartbeat_at is None or (base_now - heartbeat_at) > _OCCUPANCY_TTL_SECONDS
+            dead_same_host = (
+                isinstance(raw_pid, int)
+                and not isinstance(raw_pid, bool)
+                and (not entry_host or entry_host == current_host)
+                and not is_pid_alive(raw_pid)
+            )
+            if stale or dead_same_host:
+                with suppress(OSError):
+                    lease_path.unlink(missing_ok=True)
+                invalidate_stat_cached_json(lease_path)
+                continue
+            session_dir_str = str(doc.get("session_dir") or "").strip()
+            seats = doc.get("seats")
+            if not isinstance(seats, Mapping) or not seats:
+                continue
+            for seat_name, seat_data in seats.items():
+                if not isinstance(seat_name, str) or not isinstance(seat_data, Mapping):
+                    continue
+                profile_id = str(seat_data.get("profile_id") or "").strip()
+                if not profile_id:
+                    continue
+                raw_weight = seat_data.get("weight")
+                weight = (
+                    float(raw_weight)
+                    if isinstance(raw_weight, int | float)
+                    and not isinstance(raw_weight, bool)
+                    and float(raw_weight) > 0.0
+                    else 1.0
+                )
+                occupancy_key = f"{session_dir_str}::{seat_name}"
+                live_entries[occupancy_key] = {
+                    "session_dir": session_dir_str,
+                    "seat": seat_name,
+                    "profile_id": profile_id,
+                    "weight": weight,
+                    "pid": raw_pid if isinstance(raw_pid, int) else 0,
+                    "heartbeat_at": heartbeat_at,
+                }
+    return live_entries
 
 
 def active_profile_weighted_loads(
     harness_key: str, *, home: Path | None = None
 ) -> dict[str, float]:
-    """Return `{profile_id: weighted_seat_load}` from live `active_occupancy.json` entries."""
+    """Return `{profile_id: weighted_seat_load}` from live per-process `leases/*.json` files."""
     loads: dict[str, float] = {}
     for entry in read_live_occupancy_entries(harness_key, home=home).values():
         if not (profile_id := str(entry.get("profile_id") or "").strip()):

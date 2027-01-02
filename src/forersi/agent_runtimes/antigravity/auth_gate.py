@@ -13,6 +13,7 @@ Keeps authentication checks strictly off the per-turn hot path:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -197,14 +198,20 @@ async def has_agy_account_login(
     executable: Path, *, environment: Mapping[str, str] | None = None
 ) -> bool:
     """Return whether `agy login --status` succeeds for the active or supplied Antigravity profile."""
-    if environment is None and active_account_profile_id("antigravity") == SIGNED_OUT_PROFILE_ID:
+    if environment is None and (
+        await asyncio.to_thread(active_account_profile_id, "antigravity") == SIGNED_OUT_PROFILE_ID
+    ):
         return False
-    base = (
-        environment
+    clean = (
+        build_isolated_harness_env("antigravity", mode="quota_probe", base_env=environment)
         if environment is not None
-        else apply_harness_profile_environment("antigravity", os.environ)
+        else await asyncio.to_thread(
+            apply_harness_profile_environment,
+            "antigravity",
+            os.environ,
+            isolation_mode="quota_probe",
+        )
     )
-    clean = build_isolated_harness_env("antigravity", mode="quota_probe", base_env=base)
     cli_dir = _resolve_cli_dir(clean)
     is_def = True
     with suppress(OSError):
@@ -220,8 +227,11 @@ async def has_agy_account_login(
         with suppress(OSError, TimeoutError):
             rc, out, err = await run_auth_probe([str(executable), "models"], environment=clean)
             if rc == 0 and "Error:" not in out and "Error:" not in err:
-                _write_agy_models_cache(
-                    executable, environment=clean, models=parse_agy_models_table(out)
+                await asyncio.to_thread(
+                    _write_agy_models_cache,
+                    executable,
+                    environment=clean,
+                    models=parse_agy_models_table(out),
                 )
         return True
 
@@ -340,12 +350,12 @@ async def _has_session_agy_login(
     async def _probe_one(profile_id: str | None) -> bool:
         if profile_id is None:
             return await has_agy_account_login(executable)
-        env = build_isolated_harness_env(
+        env = await asyncio.to_thread(
+            apply_harness_profile_environment,
             "antigravity",
-            mode="quota_probe",
-            base_env=apply_harness_profile_environment(
-                "antigravity", os.environ, profile_id=profile_id
-            ),
+            os.environ,
+            profile_id=profile_id,
+            isolation_mode="quota_probe",
         )
         return await has_agy_account_login(executable, environment=env)
 
@@ -374,12 +384,7 @@ async def _verify_and_bind_interactive_key(
     if not rep.healthy_entries:
         os.environ.pop("GEMINI_API_KEYS", None)
         raise SystemExit(f"forersi: {rep.format_failure_summary(is_zh=False)}")
-    toks = [e.raw_token for e in rep.healthy_entries]
-    if len(toks) == 1:
-        os.environ.pop("GEMINI_API_KEYS", None)
-        os.environ["GEMINI_API_KEY"] = toks[0]
-    else:
-        os.environ["GEMINI_API_KEYS"] = ",".join(toks)
+    os.environ["GEMINI_API_KEYS"] = ",".join(e.raw_token for e in rep.healthy_entries)
 
 
 def _read_auth_state(*, home: Path | None = None) -> dict[str, object]:
