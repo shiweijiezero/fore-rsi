@@ -92,6 +92,15 @@ class LineageSlopeSummary:
     recent_step_deltas_pct: tuple[tuple[str, float], ...] = ()
     mean_recent_delta_pct: float | None = None
 
+    @property
+    def is_flat_plateau(self) -> bool:
+        """Return `True` when at least 2 recent measured steps average non-positive marginal gain."""
+        return (
+            len(self.recent_step_deltas_pct) >= 2
+            and self.mean_recent_delta_pct is not None
+            and self.mean_recent_delta_pct <= 0.0
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class StarvedReferenceBase:
@@ -547,9 +556,10 @@ def _fmt_lineage_slope(ls: LineageSlopeSummary) -> str:
         counts = f"{ls.active_count}act, {counts}"
     if ls.recent_step_deltas_pct and ls.mean_recent_delta_pct is not None:
         steps = " -> ".join(f"#{eid} {_fmt_signed_pct(d)}" for eid, d in ls.recent_step_deltas_pct)
+        plateau_tag = ", flat/plateau" if ls.is_flat_plateau else ""
         return (
             f"root #{ls.root_id} ({_clean_short_name(ls.root_name)}): "
-            f"{steps} (avg {_fmt_signed_pct(ls.mean_recent_delta_pct)}/step; {counts})"
+            f"{steps} (avg {_fmt_signed_pct(ls.mean_recent_delta_pct)}/step{plateau_tag}; {counts})"
         )
     return (
         f"root #{ls.root_id} ({_clean_short_name(ls.root_name)}): no scalar deltas yet ({counts})"
