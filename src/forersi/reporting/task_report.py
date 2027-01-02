@@ -506,20 +506,33 @@ def _render_comparisons(
         base_meta = replace(base_meta, total_explorations=total_explorations)
 
     sorted_entries = sorted(groups.items())
-    # Cap chart rendering to top series so sessions with dozens of metrics never spawn 64-chart storms.
+    # Lock declared task primary `target_metrics` ahead of auxiliary metrics so `MAX_REPORT_CHART_SERIES`
+    # truncation never evicts primary metrics while keeping chart rendering bounded.
+    target_metric_rank: dict[ComparisonKey, int] = {}
+    for item in items:
+        if item.status == "rejected":
+            continue
+        for target in item.target_metrics:
+            tkey = target.comparison_key()
+            if tkey not in target_metric_rank:
+                target_metric_rank[tkey] = len(target_metric_rank)
+
+    def _chart_series_sort_key(
+        kv: tuple[ComparisonKey, list[Observation]],
+    ) -> tuple[int, int, int, ComparisonKey]:
+        key, observations = kv
+        valid_count = sum(
+            1
+            for o in observations
+            if o.exploration_id != BASELINE_ID and o.measurement.status == "valid"
+        )
+        if key in target_metric_rank:
+            return (0, target_metric_rank[key], -valid_count, key)
+        return (1, 0, -valid_count, key)
+
     chart_keys = {
         key
-        for key, _ in sorted(
-            sorted_entries,
-            key=lambda kv: (
-                -sum(
-                    1
-                    for o in kv[1]
-                    if o.exploration_id != BASELINE_ID and o.measurement.status == "valid"
-                ),
-                kv[0],
-            ),
-        )[:MAX_REPORT_CHART_SERIES]
+        for key, _ in sorted(sorted_entries, key=_chart_series_sort_key)[:MAX_REPORT_CHART_SERIES]
     }
 
     pending_jobs: list[dict[str, object]] = []

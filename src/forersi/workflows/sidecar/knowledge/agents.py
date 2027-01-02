@@ -23,8 +23,12 @@ from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
     prune_covered_directories,
+    read_json_object,
     remove_directory_tree,
+    write_private_bytes,
+    write_private_json,
     write_private_text,
 )
 from forersi.utils.prompt_renderer import merge_prompts
@@ -85,6 +89,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     prune_orphan_companion_overlays,
     rebuild_knowledge_index,
     resolve_sibling_local_overlay_path,
+    restore_knowledge_files,
     snapshot_knowledge_files,
     stat_knowledge_files,
     validate_companion_overlay_tree,
@@ -112,6 +117,8 @@ from forersi.workflow_runtimes.workgroup import Workgroup
 KNOWLEDGE_WORKGROUP_NAME = "knowledge"
 LOCAL_OVERLAY_SNAPSHOT_PREFIX = "__local_overlay__/"
 KNOWLEDGE_OUTPUT_ENV_VAR = "FORERSI_KNOWLEDGE_OUTPUT"
+BATCH_REVIEW_STATE_FILENAME = "batch_review_state.json"
+BATCH_REVIEW_BASELINE_DIRNAME = "batch_review_baseline"
 DEFAULT_META_KNOWLEDGE_PACKAGE = "general"
 DEFAULT_META_KNOWLEDGE_SUBTOPIC = "research-and-learning"
 DEFAULT_META_KNOWLEDGE_SLICE = f"{DEFAULT_META_KNOWLEDGE_PACKAGE}/{DEFAULT_META_KNOWLEDGE_SUBTOPIC}"
@@ -228,6 +235,24 @@ class KnowledgeTurnOutcome(BaseModel):
 type _FileStatMap = Mapping[str, tuple[int, int, int]]
 
 MAX_KNOWLEDGE_CARD_UTF8_BYTES = 25 * 1024
+
+
+def _is_bundle_card_rel(rel_posix: str) -> bool:
+    """Return `True` when `rel_posix` is a `<topic/...>/<slug>/<slug>.md` page-bundle card."""
+    parts = rel_posix.split("/")
+    return (
+        len(parts) >= 3
+        and parts[-1].endswith(".md")
+        and parts[-1] != INDEX_FILENAME
+        and parts[-2] == parts[-1].removesuffix(".md")
+    )
+
+
+def _card_bundle_dir_rel(rel_posix: str) -> str:
+    """Return `<topic/...>/<slug>` directory relpath for either a bundle or single-file card."""
+    if _is_bundle_card_rel(rel_posix):
+        return "/".join(rel_posix.split("/")[:-1])
+    return rel_posix.removesuffix(".md")
 
 
 def _find_oversized_knowledge_cards(
@@ -1468,13 +1493,17 @@ class KnowledgeWorkflowBase[
         expected_tools: ExpectedToolCalls | None = None,
         register_lines: Sequence[str] = (),
     ) -> KnowledgeTurnOutcome:
-        """Run one `knowledge-1` turn editing `target_dir` directly with atomic index rebuilds."""
+        """Run one `knowledge-1` turn editing `target_dir` directly with atomic index rebuilds and safe rollback."""
         _ = register_lines
         target_dir = self.resolve_target_knowledge_dir()
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_dir)
+        search_session_dir = resolve_knowledge_search_session_dir(self)
 
         def _prepare_target() -> tuple[
-            dict[str, tuple[int, int, int]], dict[str, tuple[int, int, int]]
+            dict[str, tuple[int, int, int]],
+            dict[str, tuple[int, int, int]],
+            dict[str, bytes],
+            dict[str, bytes],
         ]:
             if not target_dir.is_dir():
                 initialize_empty_knowledge_tree(target_dir)
@@ -1484,9 +1513,34 @@ class KnowledgeWorkflowBase[
                 if paired_overlay_dir is not None and paired_overlay_dir.is_dir()
                 else {}
             )
-            return kb_stats, ov_stats
+            kb_snapshot = snapshot_knowledge_files(target_dir)
+            ov_snapshot = (
+                snapshot_knowledge_files(paired_overlay_dir)
+                if paired_overlay_dir is not None and paired_overlay_dir.is_dir()
+                else {}
+            )
+            return kb_stats, ov_stats, kb_snapshot, ov_snapshot
 
-        before_kb_stats, before_overlay_stats = await asyncio.to_thread(_prepare_target)
+        (
+            before_kb_stats,
+            before_overlay_stats,
+            before_kb_snapshot,
+            before_overlay_snapshot,
+        ) = await asyncio.to_thread(_prepare_target)
+
+        def _rollback_uncommitted_sync() -> None:
+            restore_knowledge_files(target_dir, before_kb_snapshot)
+            if paired_overlay_dir is not None and (
+                paired_overlay_dir.exists()
+                or paired_overlay_dir.is_symlink()
+                or before_overlay_snapshot
+            ):
+                restore_knowledge_files(paired_overlay_dir, before_overlay_snapshot)
+            with suppress(OSError, sqlite3.Error, ValueError):
+                sync_knowledge_search_index(
+                    target_dir,
+                    session_directory=search_session_dir,
+                )
 
         turn_num = self.checkpoint.curation_turn_number + 1
         active_gate = expected_tools or agent.curation_tools
@@ -1508,6 +1562,7 @@ class KnowledgeWorkflowBase[
             target_agent.pending_turn_diff = None
 
         _bind_turn_state(agent)
+        committed = False
         try:
             current_agent = agent
             while True:
@@ -1533,6 +1588,7 @@ class KnowledgeWorkflowBase[
                         )
                     if not failed_over:
                         raise
+                    await asyncio.to_thread(_rollback_uncommitted_sync)
                     ws_id = getattr(self, "active_workspace_id", "")
                     current_agent = await self.ensure_lead_member(ws_id)
                     _bind_turn_state(current_agent)
@@ -1551,6 +1607,7 @@ class KnowledgeWorkflowBase[
                     agent=current_agent,
                     step=active_gate.step,
                 )
+            committed = True
             submission = current_agent.pending_turn_submission
             turn_diff = current_agent.pending_turn_diff or KnowledgeTurnDiff(
                 (), (), (), 0, 0, 0, 0, ""
@@ -1562,6 +1619,14 @@ class KnowledgeWorkflowBase[
                 published=turn_diff.has_changes,
                 active_agent=current_agent,
             )
+        except BaseException:
+            if not committed:
+                try:
+                    await asyncio.to_thread(_rollback_uncommitted_sync)
+                except BaseException:
+                    with suppress(OSError, ValueError):
+                        _rollback_uncommitted_sync()
+            raise
         finally:
             for target_agent in dict.fromkeys((agent, locals().get("current_agent", agent))):
                 target_agent.active_target_knowledge_dir = None
@@ -1618,6 +1683,15 @@ class KnowledgeWorkflowBase[
         if group is not None and group.agents:
             await group.close_members()
 
+    def _has_declared_checker_quota(self) -> bool:
+        """Return `True` when an independent `Checker` role was configured with positive quota."""
+        if self.checker_role_cls is self.lead_role_cls:
+            return False
+        declared = self.agent_scheduler.declared_role_quotas_snapshot().get(
+            self.checker_role_cls, {}
+        )
+        return any(q == "unlimited" or int(q) > 0 for q in declared.values())
+
     async def _execute_batch_blind_review(
         self,
         workspace_id: str,
@@ -1631,10 +1705,15 @@ class KnowledgeWorkflowBase[
         evidence_context: Mapping[str, Any],
     ) -> BatchKnowledgeReviewSubmission | None:
         """Run one fresh zero-context whole-batch blind review via `KnowledgeCheckerAgent`."""
-        if (
-            self.checker_role_cls is self.lead_role_cls
-            or not self.agent_scheduler.has_healthy_role_quota(self.checker_role_cls)
-        ):
+        if self.checker_role_cls is self.lead_role_cls:
+            return None
+        if not self.agent_scheduler.has_healthy_role_quota(self.checker_role_cls):
+            if self._has_declared_checker_quota():
+                raise AgentQuotaExhaustedError(
+                    f"Checker quota exhausted before batch knowledge blind review #{round_number}; "
+                    "pausing cleanly for quota recovery without approving unreviewed cards.",
+                    quota_reported=True,
+                )
             return None
 
         # Zero-context invariant: every batch review starts in a brand-new Checker conversation.
@@ -1694,11 +1773,12 @@ class KnowledgeWorkflowBase[
                     )
                     if not failed_over:
                         logger.warning(
-                            "Checker quota exhausted during batch knowledge review on {}; "
-                            "falling back without blind review.",
+                            "Checker quota exhausted during batch knowledge review #{} on {}; "
+                            "pausing cleanly instead of approving unreviewed cards.",
+                            round_number,
                             self.session_directory,
                         )
-                        return None
+                        raise
                     await self._close_checker_members()
                     next_checker = await self.ensure_role_member(
                         workspace_id,
@@ -1749,7 +1829,7 @@ class KnowledgeWorkflowBase[
         target_kb_dir: Path,
         touched_cards: Sequence[str],
     ) -> list[str]:
-        """Normalize reviewer `rejected_cards` onto relative paths inside `target_kb_dir`."""
+        """Normalize reviewer `rejected_cards` onto relative paths inside `target_kb_dir` (single or bundle)."""
         resolved_target = target_kb_dir.expanduser().resolve()
         touched_set = set(touched_cards)
         normalized: list[str] = []
@@ -1761,13 +1841,25 @@ class KnowledgeWorkflowBase[
             if cand_path.is_absolute():
                 with suppress(ValueError):
                     cleaned = cand_path.resolve().relative_to(resolved_target).as_posix()
-            cleaned = cleaned.lstrip("/")
+            cleaned = cleaned.strip("/")
             if cleaned.startswith(f"{resolved_target.name}/"):
                 maybe = cleaned.removeprefix(f"{resolved_target.name}/")
-                if maybe in touched_set or (resolved_target / maybe).is_file():
+                if maybe in touched_set or (resolved_target / maybe).exists():
                     cleaned = maybe
-            if not cleaned.endswith(".md") and f"{cleaned}.md" in touched_set:
-                cleaned = f"{cleaned}.md"
+            if cleaned not in touched_set:
+                if not cleaned.endswith(".md"):
+                    slug = cleaned.rsplit("/", 1)[-1]
+                    bundle_cand = f"{cleaned}/{slug}.md"
+                    if bundle_cand in touched_set:
+                        cleaned = bundle_cand
+                    elif f"{cleaned}.md" in touched_set:
+                        cleaned = f"{cleaned}.md"
+                else:
+                    base = cleaned.removesuffix(".md")
+                    slug = base.rsplit("/", 1)[-1]
+                    bundle_cand = f"{base}/{slug}.md"
+                    if bundle_cand in touched_set:
+                        cleaned = bundle_cand
             if cleaned in touched_set and cleaned not in normalized:
                 normalized.append(cleaned)
         return normalized
@@ -1778,7 +1870,7 @@ class KnowledgeWorkflowBase[
         *,
         all_known_paths: set[str],
     ) -> str | None:
-        """Map any card, companion file, or `__local_overlay__` path to its owning card relpath."""
+        """Map any single-file card, bundle card, companion file, or overlay path to its owning card relpath."""
         if not rel_posix or _is_auto_index_rel(rel_posix):
             return None
         if rel_posix.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX):
@@ -1787,18 +1879,26 @@ class KnowledgeWorkflowBase[
                 return None
             parts = inner.split("/")
             for depth in range(2, len(parts) + 1):
-                candidate = "/".join(parts[:depth]) + ".md"
-                if candidate in all_known_paths:
-                    return candidate
+                prefix = "/".join(parts[:depth])
+                single_cand = f"{prefix}.md"
+                if single_cand in all_known_paths:
+                    return single_cand
+                bundle_cand = f"{prefix}/{parts[depth - 1]}.md"
+                if bundle_cand in all_known_paths:
+                    return bundle_cand
             return None
         if _is_card_rel(rel_posix, all_known_paths):
             return rel_posix
         if "/" in rel_posix:
             parts = rel_posix.split("/")
             for depth in range(2, len(parts)):
-                candidate = "/".join(parts[:depth]) + ".md"
-                if candidate in all_known_paths:
-                    return candidate
+                prefix = "/".join(parts[:depth])
+                single_cand = f"{prefix}.md"
+                if single_cand in all_known_paths:
+                    return single_cand
+                bundle_cand = f"{prefix}/{parts[depth - 1]}.md"
+                if bundle_cand in all_known_paths:
+                    return bundle_cand
         return None
 
     @staticmethod
@@ -1807,29 +1907,35 @@ class KnowledgeWorkflowBase[
         subtree_rel_prefix: str,
         expected_files: Mapping[str, bytes],
     ) -> None:
-        """Synchronize `root_dir / subtree_rel_prefix` exactly to `expected_files`."""
+        """Synchronize `root_dir / subtree_rel_prefix` atomically to `expected_files`."""
         resolved_root = root_dir.expanduser().resolve()
-        sub_dir = (resolved_root / subtree_rel_prefix.rstrip("/")).resolve()
+        sub_dir = (resolved_root / subtree_rel_prefix.rstrip("/")).resolve(strict=False)
         if not sub_dir.is_relative_to(resolved_root):
             return
-        if sub_dir.is_dir() and not sub_dir.is_symlink():
-            for dirpath, _dirnames, filenames in os.walk(sub_dir, topdown=False):
+        if sub_dir.is_symlink():
+            sub_dir.unlink(missing_ok=True)
+        elif sub_dir.is_dir():
+            for dirpath, _dirnames, filenames in os.walk(sub_dir, topdown=False, followlinks=False):
                 cur = Path(dirpath)
                 for fname in filenames:
                     fpath = cur / fname
                     with suppress(ValueError):
                         rel = fpath.relative_to(resolved_root).as_posix()
-                        if rel not in expected_files:
+                        if fpath.is_symlink() or rel not in expected_files:
                             fpath.unlink(missing_ok=True)
                 with suppress(OSError):
                     if cur != resolved_root and not any(cur.iterdir()):
                         cur.rmdir()
-        for rel, raw_bytes in expected_files.items():
-            dest = (resolved_root / rel).resolve()
+        for rel, raw_bytes in sorted(expected_files.items()):
+            dest = (resolved_root / rel).resolve(strict=False)
             if not dest.is_relative_to(resolved_root):
                 continue
-            dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-            dest.write_bytes(raw_bytes)
+            write_private_bytes(
+                dest,
+                raw_bytes,
+                mode=0o644,
+                dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+            )
         if not expected_files and sub_dir.is_dir() and not sub_dir.is_symlink():
             remove_directory_tree(sub_dir, ignore_errors=True)
         # Prune empty ancestor directories up to `resolved_root`.
@@ -1848,7 +1954,7 @@ class KnowledgeWorkflowBase[
         """Neutralize relative links in surviving cards that broke after dropping rejected cards."""
         md_link_re = re.compile(r"(!?)\[([^\[\]\n]*)\]\(([^()\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
         inline_rel_re = re.compile(
-            r"`((?:\.\./[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*)"
+            r"`((?:(?:\.\./)+[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*)"
             r"|(?:\./[a-z0-9][a-z0-9-]*/[A-Za-z0-9_./-]+))`"
         )
 
@@ -1946,42 +2052,80 @@ class KnowledgeWorkflowBase[
         cards_to_drop: Sequence[str],
         pre_run_bytes: Mapping[str, bytes],
     ) -> list[str]:
-        """Delete newly added rejected cards or restore pre-run card/companion/overlay bytes, sanitize links, and rebuild `index.md`."""
+        """Delete newly added rejected cards (single or full page-bundle) or restore pre-run bytes atomically."""
         dropped: list[str] = []
+        dirty_fts_paths: list[str] = []
         resolved_target = target_kb_dir.expanduser().resolve()
         for rel in cards_to_drop:
             if not rel or _is_auto_index_rel(rel):
                 continue
-            card_path = (resolved_target / rel).resolve()
+            card_path = (resolved_target / rel).resolve(strict=False)
             if not card_path.is_relative_to(resolved_target):
                 continue
-            stem = rel.removesuffix(".md")
-            comp_prefix = f"{stem}/"
-            overlay_prefix = f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{stem}/"
+            is_bundle = _is_bundle_card_rel(rel)
+            comp_dir_rel = _card_bundle_dir_rel(rel)
+            comp_prefix = f"{comp_dir_rel}/"
+            overlay_prefix = f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{comp_dir_rel}/"
             prior_comp_files = {k: v for k, v in pre_run_bytes.items() if k.startswith(comp_prefix)}
             prior_overlay_files = {
                 k.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX): v
                 for k, v in pre_run_bytes.items()
                 if k.startswith(overlay_prefix)
             }
+            if is_bundle:
+                bundle_dir = (resolved_target / comp_dir_rel).resolve(strict=False)
+                existed_now = bundle_dir.exists() or bundle_dir.is_symlink() or card_path.is_file()
+                self._restore_subtree_from_snapshot(resolved_target, comp_prefix, prior_comp_files)
+                prior_legacy_single_rel = f"{comp_dir_rel}.md"
+                if (prior_single := pre_run_bytes.get(prior_legacy_single_rel)) is not None:
+                    single_dest = (resolved_target / prior_legacy_single_rel).resolve(strict=False)
+                    if single_dest.is_relative_to(resolved_target):
+                        write_private_bytes(
+                            single_dest,
+                            prior_single,
+                            mode=0o644,
+                            dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+                        )
+                        dirty_fts_paths.append(prior_legacy_single_rel)
+                if paired_overlay_dir is not None and (
+                    paired_overlay_dir.is_dir() or prior_overlay_files
+                ):
+                    self._restore_subtree_from_snapshot(
+                        paired_overlay_dir, comp_prefix, prior_overlay_files
+                    )
+                if existed_now or rel in pre_run_bytes:
+                    dropped.append(rel)
+                    dirty_fts_paths.extend((rel, comp_dir_rel))
+                continue
+
             prior_content = pre_run_bytes.get(rel)
             if prior_content is not None:
-                # Pre-existing card modified in this batch: restore exact pre-run card + companion + overlay files.
-                card_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-                card_path.write_bytes(prior_content)
+                # Pre-existing single-file card modified in this batch: restore exact pre-run card + companions atomically.
+                write_private_bytes(
+                    card_path,
+                    prior_content,
+                    mode=0o644,
+                    dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+                )
                 self._restore_subtree_from_snapshot(resolved_target, comp_prefix, prior_comp_files)
-                if paired_overlay_dir is not None and paired_overlay_dir.is_dir():
+                if paired_overlay_dir is not None and (
+                    paired_overlay_dir.is_dir() or prior_overlay_files
+                ):
                     self._restore_subtree_from_snapshot(
                         paired_overlay_dir, comp_prefix, prior_overlay_files
                     )
                 dropped.append(rel)
+                dirty_fts_paths.extend((rel, comp_dir_rel))
             else:
-                # Newly added card in this batch: remove card file and restore/remove companion + overlay dirs.
-                if card_path.is_file():
+                # Newly added single-file card in this batch: remove card file and restore/remove companion + overlay dirs.
+                if card_path.is_file() or card_path.is_symlink():
                     card_path.unlink(missing_ok=True)
                     dropped.append(rel)
+                    dirty_fts_paths.extend((rel, comp_dir_rel))
                 self._restore_subtree_from_snapshot(resolved_target, comp_prefix, prior_comp_files)
-                if paired_overlay_dir is not None and paired_overlay_dir.is_dir():
+                if paired_overlay_dir is not None and (
+                    paired_overlay_dir.is_dir() or prior_overlay_files
+                ):
                     self._restore_subtree_from_snapshot(
                         paired_overlay_dir, comp_prefix, prior_overlay_files
                     )
@@ -2002,9 +2146,147 @@ class KnowledgeWorkflowBase[
                 sync_knowledge_search_index(
                     resolved_target,
                     session_directory=resolve_knowledge_search_session_dir(self),
-                    dirty_paths=[*dropped, *sanitized_rels],
+                    dirty_paths=[*dict.fromkeys((*dirty_fts_paths, *sanitized_rels))],
                 )
         return dropped
+
+    def _batch_review_state_path(self) -> Path:
+        return (
+            self.session_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / BATCH_REVIEW_STATE_FILENAME
+        )
+
+    def _batch_review_baseline_dir(self) -> Path:
+        return (
+            self.session_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / BATCH_REVIEW_BASELINE_DIRNAME
+        )
+
+    def _persist_batch_baseline_sync(self, pre_run_bytes: Mapping[str, bytes]) -> None:
+        """Persist pre-run baseline bytes atomically under `runtime/workflow/batch_review_baseline/`."""
+        base_dir = self._batch_review_baseline_dir()
+        remove_directory_tree(base_dir, ignore_errors=True)
+        kb_dir = base_dir / "kb"
+        ov_dir = base_dir / "overlay"
+        kb_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+        for rel, payload in sorted(pre_run_bytes.items()):
+            if rel.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX):
+                inner_rel = rel.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
+                dest = (ov_dir / inner_rel).resolve(strict=False)
+                if dest.is_relative_to(ov_dir.resolve(strict=False)):
+                    write_private_bytes(
+                        dest,
+                        payload,
+                        mode=0o600,
+                        dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+                    )
+            else:
+                dest = (kb_dir / rel).resolve(strict=False)
+                if dest.is_relative_to(kb_dir.resolve(strict=False)):
+                    write_private_bytes(
+                        dest,
+                        payload,
+                        mode=0o600,
+                        dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+                    )
+
+    def _load_batch_baseline_sync(self) -> dict[str, bytes]:
+        """Load persisted pre-run baseline bytes from `runtime/workflow/batch_review_baseline/`."""
+        base_dir = self._batch_review_baseline_dir()
+        out: dict[str, bytes] = {}
+        kb_dir = base_dir / "kb"
+        if kb_dir.is_dir():
+            for rel, data in snapshot_knowledge_files(kb_dir).items():
+                if not _is_auto_index_rel(rel):
+                    out[rel] = data
+        ov_dir = base_dir / "overlay"
+        if ov_dir.is_dir():
+            for rel, data in snapshot_knowledge_files(ov_dir).items():
+                if not _is_auto_index_rel(rel):
+                    out[f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{rel}"] = data
+        return out
+
+    def _save_batch_review_state_sync(
+        self,
+        *,
+        target_kb_dir: Path,
+        paired_overlay_dir: Path | None,
+        stage: Literal["author_round_1", "review_1", "revise_round", "review_2"],
+        batch_added: Sequence[str],
+        batch_modified: Sequence[str],
+        batch_removed: Sequence[str],
+        review_1: BatchKnowledgeReviewSubmission | None = None,
+    ) -> None:
+        write_private_json(
+            self._batch_review_state_path(),
+            {
+                "version": 1,
+                "target_knowledge_dir": str(target_kb_dir.expanduser().resolve()),
+                "paired_overlay_dir": (
+                    str(paired_overlay_dir.expanduser().resolve())
+                    if paired_overlay_dir is not None
+                    else None
+                ),
+                "stage": stage,
+                "batch_added": sorted(set(batch_added)),
+                "batch_modified": sorted(set(batch_modified)),
+                "batch_removed": sorted(set(batch_removed)),
+                "review_1": review_1.model_dump(mode="json") if review_1 is not None else None,
+            },
+            dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+        )
+
+    def _clear_batch_review_state_sync(self) -> None:
+        with suppress(OSError):
+            self._batch_review_state_path().unlink(missing_ok=True)
+        remove_directory_tree(self._batch_review_baseline_dir(), ignore_errors=True)
+
+    @classmethod
+    def _recompute_batch_changes_sync(
+        cls,
+        pre_run_bytes: Mapping[str, bytes],
+        target_kb_dir: Path,
+        paired_overlay_dir: Path | None,
+    ) -> tuple[set[str], set[str], set[str], int]:
+        """Compute exact `(added_cards, modified_cards, removed_cards, live_card_count)` vs `pre_run_bytes`."""
+        live_bytes = cls._capture_target_snapshot_sync(target_kb_dir, paired_overlay_dir)
+        all_known_paths = set(pre_run_bytes) | set(live_bytes)
+        batch_added: set[str] = set()
+        batch_modified: set[str] = set()
+        batch_removed: set[str] = set()
+
+        for rel in sorted(all_known_paths):
+            old_b = pre_run_bytes.get(rel)
+            new_b = live_bytes.get(rel)
+            if old_b == new_b:
+                continue
+            owner = cls._resolve_owning_card_rel(rel, all_known_paths=all_known_paths)
+            if owner is None:
+                continue
+            owner_existed_before = owner in pre_run_bytes
+            owner_exists_now = owner in live_bytes
+            if not owner_existed_before and owner_exists_now:
+                batch_added.add(owner)
+                batch_modified.discard(owner)
+                batch_removed.discard(owner)
+            elif owner_existed_before and owner_exists_now:
+                if owner not in batch_added:
+                    batch_modified.add(owner)
+                batch_removed.discard(owner)
+            elif owner_existed_before and not owner_exists_now:
+                batch_added.discard(owner)
+                batch_modified.discard(owner)
+                batch_removed.add(owner)
+
+        live_kb_paths = {
+            rel for rel in live_bytes if not rel.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
+        }
+        cards_after = sum(1 for rel in live_kb_paths if _is_card_rel(rel, live_kb_paths))
+        return batch_added, batch_modified, batch_removed, cards_after
 
     async def run_reviewed_batch_curation(
         self,
@@ -2015,74 +2297,92 @@ class KnowledgeWorkflowBase[
         register_lines: Sequence[str] = (),
         mode_label: str = "Knowledge curation",
     ) -> list[str]:
-        """Run unified Author -> Batch Blind Review (max 1 revise; reject drops dirty cards cleanly).
+        """Run crash/resume-safe Author -> Batch Blind Review (max 1 revise; reject drops dirty cards cleanly).
 
-        State flow:
-            Author Round 1 (draining any mid-round `steer_knowledge`)
-              --> [0 cards in target & 0 changes] -> fail explicitly (never silent COMPLETED)
-              --> Batch Blind Review #1 (fresh zero-context Checker; skipped if Checker quota=0)
-                  +-- `approve` -> settle COMPLETED (keeping all cards)
-                  +-- `revise`/`reject` -> Author Revise Round (ONLY 1 revise allowed!)
-                                        --> Batch Blind Review #2 (fresh zero-context Checker)
-                                            +-- approved cards kept
-                                            +-- rejected cards dropped/rolled back cleanly + `index.md` rebuilt
-                                            --> settle COMPLETED with user-facing drop summary in `report.md`
+        Persists the original pre-run baseline and active review stage to
+        `runtime/workflow/batch_review_state.json` + `batch_review_baseline/` so pause/resume never
+        treats unapproved Round 1 cards as a new baseline or bypasses blind review, and Review #2
+        exhaustion/unavailability never silently approves a Review #1-rejected batch.
         """
         target_kb_dir = self.resolve_target_knowledge_dir()
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb_dir)
-        pre_run_bytes = await asyncio.to_thread(
-            self._capture_target_snapshot_sync,
-            target_kb_dir,
-            paired_overlay_dir,
-        )
+        resolved_target_str = str(target_kb_dir.expanduser().resolve())
+
+        def _load_or_init_batch_state() -> tuple[
+            Literal["author_round_1", "review_1", "revise_round", "review_2"],
+            dict[str, bytes],
+            BatchKnowledgeReviewSubmission | None,
+        ]:
+            saved = read_json_object(self._batch_review_state_path())
+            if (
+                isinstance(saved, Mapping)
+                and str(saved.get("target_knowledge_dir") or "") == resolved_target_str
+                and saved.get("stage") in ("author_round_1", "review_1", "revise_round", "review_2")
+                and self._batch_review_baseline_dir().is_dir()
+            ):
+                stage: Literal["author_round_1", "review_1", "revise_round", "review_2"] = saved[
+                    "stage"
+                ]
+                restored_baseline = self._load_batch_baseline_sync()
+                restored_r1: BatchKnowledgeReviewSubmission | None = None
+                raw_r1 = saved.get("review_1")
+                if isinstance(raw_r1, Mapping):
+                    with suppress(ValidationError):
+                        restored_r1 = BatchKnowledgeReviewSubmission.model_validate(raw_r1)
+                if stage == "author_round_1":
+                    # Hard-crash recovery: restore target tree cleanly to pre-run baseline before retrying Round 1.
+                    kb_only = {
+                        k: v
+                        for k, v in restored_baseline.items()
+                        if not k.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
+                    }
+                    ov_only = {
+                        k.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX): v
+                        for k, v in restored_baseline.items()
+                        if k.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
+                    }
+                    if kb_only:
+                        restore_knowledge_files(target_kb_dir, kb_only)
+                        rebuild_knowledge_index(target_kb_dir)
+                    elif target_kb_dir.is_dir():
+                        restore_knowledge_files(target_kb_dir, {})
+                        initialize_empty_knowledge_tree(target_kb_dir)
+                    if paired_overlay_dir is not None and (
+                        paired_overlay_dir.exists() or paired_overlay_dir.is_symlink() or ov_only
+                    ):
+                        restore_knowledge_files(paired_overlay_dir, ov_only)
+                return stage, restored_baseline, restored_r1
+
+            baseline = self._capture_target_snapshot_sync(target_kb_dir, paired_overlay_dir)
+            self._persist_batch_baseline_sync(baseline)
+            self._save_batch_review_state_sync(
+                target_kb_dir=target_kb_dir,
+                paired_overlay_dir=paired_overlay_dir,
+                stage="author_round_1",
+                batch_added=(),
+                batch_modified=(),
+                batch_removed=(),
+                review_1=None,
+            )
+            return "author_round_1", baseline, None
+
+        stage, pre_run_bytes, review_1 = await asyncio.to_thread(_load_or_init_batch_state)
 
         batch_added: set[str] = set()
         batch_modified: set[str] = set()
         batch_removed: set[str] = set()
+        cards_after = 0
 
-        def _record_diff(diff: KnowledgeTurnDiff) -> None:
-            live_stats: set[str] = (
-                set(stat_knowledge_files(target_kb_dir)) if target_kb_dir.is_dir() else set()
+        async def _sync_batch_diff() -> tuple[list[str], int]:
+            nonlocal batch_added, batch_modified, batch_removed, cards_after
+            a, m, r, c_after = await asyncio.to_thread(
+                self._recompute_batch_changes_sync,
+                pre_run_bytes,
+                target_kb_dir,
+                paired_overlay_dir,
             )
-            if paired_overlay_dir is not None and paired_overlay_dir.is_dir():
-                live_stats.update(
-                    f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{rel}"
-                    for rel in stat_knowledge_files(paired_overlay_dir)
-                )
-            all_known_paths = (
-                set(pre_run_bytes)
-                | live_stats
-                | set(diff.added)
-                | set(diff.modified)
-                | set(diff.removed)
-            )
-            for rel in diff.added:
-                owner = self._resolve_owning_card_rel(rel, all_known_paths=all_known_paths)
-                if owner is None:
-                    continue
-                if owner == rel:
-                    batch_removed.discard(owner)
-                    if owner in pre_run_bytes:
-                        batch_modified.add(owner)
-                    else:
-                        batch_added.add(owner)
-                elif owner in live_stats and owner not in batch_added:
-                    batch_modified.add(owner)
-            for rel in diff.modified:
-                owner = self._resolve_owning_card_rel(rel, all_known_paths=all_known_paths)
-                if owner is not None and owner in live_stats and owner not in batch_added:
-                    batch_modified.add(owner)
-            for rel in diff.removed:
-                owner = self._resolve_owning_card_rel(rel, all_known_paths=all_known_paths)
-                if owner is None:
-                    continue
-                if owner == rel:
-                    batch_added.discard(owner)
-                    batch_modified.discard(owner)
-                    if owner in pre_run_bytes:
-                        batch_removed.add(owner)
-                elif owner in live_stats and owner not in batch_added:
-                    batch_modified.add(owner)
+            batch_added, batch_modified, batch_removed, cards_after = a, m, r, c_after
+            return sorted(batch_added | batch_modified), cards_after
 
         def _store_report_state(
             *,
@@ -2104,107 +2404,173 @@ class KnowledgeWorkflowBase[
                 "review_summary": review_summary,
             }
 
-        agent = await self.ensure_lead_member(workspace_id)
-        outcome = await self.execute_knowledge_turn(
-            agent,
-            template_name=template_name,
-            prompt_context={**prompt_context, "batch_review_feedback": None},
-            register_lines=register_lines,
-        )
-        _record_diff(outcome.turn_diff)
-        live_agent = (
-            outcome.active_agent if isinstance(outcome.active_agent, KnowledgeAgent) else agent
-        )
+        live_agent: LeadT | None = None
 
-        # Honor any mid-round `steer_knowledge` that arrived while Author Round 1 was running.
-        steer_followups = 0
-        while (
-            steer_followups < 2
-            and not (self.shutting_down or self.stop_requested.is_set() or self.task.should_stop)
-            and bool((self.checkpoint.pending_feedback or "").strip())
-        ):
-            steer_followups += 1
-            if await self.rotate_lead_if_needed(live_agent):
-                live_agent = await self.ensure_lead_member(workspace_id)
+        if stage == "author_round_1":
+            agent = await self.ensure_lead_member(workspace_id)
             outcome = await self.execute_knowledge_turn(
-                live_agent,
+                agent,
                 template_name=template_name,
                 prompt_context={**prompt_context, "batch_review_feedback": None},
                 register_lines=register_lines,
             )
-            _record_diff(outcome.turn_diff)
             live_agent = (
-                outcome.active_agent
-                if isinstance(outcome.active_agent, KnowledgeAgent)
-                else live_agent
+                outcome.active_agent if isinstance(outcome.active_agent, KnowledgeAgent) else agent
             )
 
-        touched_cards = sorted(batch_added | batch_modified)
-        if not touched_cards and not batch_removed and outcome.turn_diff.cards_after == 0:
-            raise RuntimeError(
-                f"{mode_label} produced zero cards in `{target_kb_dir}`; "
-                "refusing to mark an empty knowledge package as completed."
+            # Honor any mid-round `steer_knowledge` that arrived while Author Round 1 was running.
+            steer_followups = 0
+            while (
+                steer_followups < 2
+                and not (
+                    self.shutting_down or self.stop_requested.is_set() or self.task.should_stop
+                )
+                and bool((self.checkpoint.pending_feedback or "").strip())
+            ):
+                steer_followups += 1
+                if await self.rotate_lead_if_needed(live_agent):
+                    live_agent = await self.ensure_lead_member(workspace_id)
+                outcome = await self.execute_knowledge_turn(
+                    live_agent,
+                    template_name=template_name,
+                    prompt_context={**prompt_context, "batch_review_feedback": None},
+                    register_lines=register_lines,
+                )
+                live_agent = (
+                    outcome.active_agent
+                    if isinstance(outcome.active_agent, KnowledgeAgent)
+                    else live_agent
+                )
+
+            touched_cards, cards_after = await _sync_batch_diff()
+            if not touched_cards and not batch_removed and cards_after == 0:
+                await asyncio.to_thread(self._clear_batch_review_state_sync)
+                raise RuntimeError(
+                    f"{mode_label} produced zero cards in `{target_kb_dir}`; "
+                    "refusing to mark an empty knowledge package as completed."
+                )
+            stage = "review_1"
+            await asyncio.to_thread(
+                self._save_batch_review_state_sync,
+                target_kb_dir=target_kb_dir,
+                paired_overlay_dir=paired_overlay_dir,
+                stage="review_1",
+                batch_added=sorted(batch_added),
+                batch_modified=sorted(batch_modified),
+                batch_removed=sorted(batch_removed),
+                review_1=None,
             )
+        else:
+            touched_cards, cards_after = await _sync_batch_diff()
 
-        if (
-            self.shutting_down
-            or self.stop_requested.is_set()
-            or self.task.should_stop
-            or not touched_cards
-        ):
-            _store_report_state(review_rounds=0)
-            return []
-
-        # Batch Blind Review #1 (fresh zero-context Checker).
-        review_1 = await self._execute_batch_blind_review(
-            workspace_id,
-            round_number=1,
-            is_final_review=False,
-            target_kb_dir=target_kb_dir,
-            batch_added_cards=sorted(batch_added),
-            batch_modified_cards=sorted(batch_modified),
-            batch_removed_cards=sorted(batch_removed),
-            evidence_context=prompt_context,
-        )
-        if review_1 is None:
-            _store_report_state(review_rounds=0)
-            return []
-        async with self._steering_lock:
-            self.checkpoint.review_rounds_completed = 1
-            self.save_checkpoint()
-        if review_1.verdict == "approve":
-            _store_report_state(review_rounds=1, review_summary=review_1.summary)
-            return []
-
-        if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
-            _store_report_state(review_rounds=1, review_summary=review_1.summary)
-            return []
-
-        # Author Revise Round (STRICTLY ONCE — max 1 revise allowed!).
-        if await self.rotate_lead_if_needed(live_agent):
-            live_agent = await self.ensure_lead_member(workspace_id)
-        review_feedback_payload = {
-            "summary": review_1.summary,
-            "issues": list(review_1.issues),
-            "rejected_cards": list(review_1.rejected_cards),
-        }
-        revise_outcome = await self.execute_knowledge_turn(
-            live_agent,
-            template_name=template_name,
-            prompt_context={**prompt_context, "batch_review_feedback": review_feedback_payload},
-            register_lines=(
-                *register_lines,
-                f"- Batch blind review #1 requested revision ({len(review_1.issues)} issue(s)); this is the sole revision pass before final review.",
-            ),
-        )
-        _record_diff(revise_outcome.turn_diff)
-        touched_cards = sorted(batch_added | batch_modified)
         if not touched_cards:
-            _store_report_state(review_rounds=1, review_summary=review_1.summary)
+            await asyncio.to_thread(self._clear_batch_review_state_sync)
+            _store_report_state(
+                review_rounds=self.checkpoint.review_rounds_completed,
+                review_summary=review_1.summary if review_1 is not None else "",
+            )
             return []
 
         if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
-            _store_report_state(review_rounds=1, review_summary=review_1.summary)
+            # Keep `batch_review_state.json` intact so `resume` continues blind review on the original baseline.
+            _store_report_state(
+                review_rounds=self.checkpoint.review_rounds_completed,
+                review_summary=review_1.summary if review_1 is not None else "",
+            )
+            return []
+
+        if stage == "review_1":
+            # Batch Blind Review #1 (fresh zero-context Checker).
+            review_1 = await self._execute_batch_blind_review(
+                workspace_id,
+                round_number=1,
+                is_final_review=False,
+                target_kb_dir=target_kb_dir,
+                batch_added_cards=sorted(batch_added),
+                batch_modified_cards=sorted(batch_modified),
+                batch_removed_cards=sorted(batch_removed),
+                evidence_context=prompt_context,
+            )
+            if review_1 is None:
+                await asyncio.to_thread(self._clear_batch_review_state_sync)
+                _store_report_state(review_rounds=0)
+                return []
+            async with self._steering_lock:
+                self.checkpoint.review_rounds_completed = 1
+                self.save_checkpoint()
+            if review_1.verdict == "approve":
+                await asyncio.to_thread(self._clear_batch_review_state_sync)
+                _store_report_state(review_rounds=1, review_summary=review_1.summary)
+                return []
+            stage = "revise_round"
+            await asyncio.to_thread(
+                self._save_batch_review_state_sync,
+                target_kb_dir=target_kb_dir,
+                paired_overlay_dir=paired_overlay_dir,
+                stage="revise_round",
+                batch_added=sorted(batch_added),
+                batch_modified=sorted(batch_modified),
+                batch_removed=sorted(batch_removed),
+                review_1=review_1,
+            )
+
+        if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
+            _store_report_state(
+                review_rounds=1,
+                review_summary=review_1.summary if review_1 is not None else "",
+            )
+            return []
+
+        if stage == "revise_round":
+            # Author Revise Round (STRICTLY ONCE — max 1 revise allowed!).
+            if live_agent is None:
+                live_agent = await self.ensure_lead_member(workspace_id)
+            if await self.rotate_lead_if_needed(live_agent):
+                live_agent = await self.ensure_lead_member(workspace_id)
+            review_feedback_payload = (
+                {
+                    "summary": review_1.summary,
+                    "issues": list(review_1.issues),
+                    "rejected_cards": list(review_1.rejected_cards),
+                }
+                if review_1 is not None
+                else None
+            )
+            issue_count = len(review_1.issues) if review_1 is not None else 0
+            await self.execute_knowledge_turn(
+                live_agent,
+                template_name=template_name,
+                prompt_context={**prompt_context, "batch_review_feedback": review_feedback_payload},
+                register_lines=(
+                    *register_lines,
+                    f"- Batch blind review #1 requested revision ({issue_count} issue(s)); this is the sole revision pass before final review.",
+                ),
+            )
+            touched_cards, _ = await _sync_batch_diff()
+            if not touched_cards:
+                await asyncio.to_thread(self._clear_batch_review_state_sync)
+                _store_report_state(
+                    review_rounds=1,
+                    review_summary=review_1.summary if review_1 is not None else "",
+                )
+                return []
+            stage = "review_2"
+            await asyncio.to_thread(
+                self._save_batch_review_state_sync,
+                target_kb_dir=target_kb_dir,
+                paired_overlay_dir=paired_overlay_dir,
+                stage="review_2",
+                batch_added=sorted(batch_added),
+                batch_modified=sorted(batch_modified),
+                batch_removed=sorted(batch_removed),
+                review_1=review_1,
+            )
+
+        if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
+            _store_report_state(
+                review_rounds=1,
+                review_summary=review_1.summary if review_1 is not None else "",
+            )
             return []
 
         # Batch Blind Review #2 (final verdict — NO 2nd revise loop; drop rejected cards cleanly!).
@@ -2218,14 +2584,58 @@ class KnowledgeWorkflowBase[
             batch_removed_cards=sorted(batch_removed),
             evidence_context=prompt_context,
         )
+        if review_2 is None:
+            # NEVER approve a batch that Review #1 already rejected/revised when Review #2 could not run.
+            if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
+                _store_report_state(
+                    review_rounds=1,
+                    review_summary=review_1.summary if review_1 is not None else "",
+                )
+                return []
+            cards_to_drop = (
+                self._normalize_rejected_card_rels(
+                    review_1.rejected_cards,
+                    target_kb_dir=target_kb_dir,
+                    touched_cards=touched_cards,
+                )
+                if review_1 is not None
+                else []
+            )
+            if not cards_to_drop:
+                cards_to_drop = list(touched_cards)
+            dropped = await asyncio.to_thread(
+                self._drop_rejected_cards_sync,
+                target_kb_dir=target_kb_dir,
+                paired_overlay_dir=paired_overlay_dir,
+                cards_to_drop=cards_to_drop,
+                pre_run_bytes=pre_run_bytes,
+            )
+            if dropped:
+                self.refresh_mounted_knowledge_stores()
+            await asyncio.to_thread(self._clear_batch_review_state_sync)
+            fallback_summary = (
+                "Final blind review #2 unavailable; conservatively rolled back cards flagged in review #1."
+                if review_1 is None
+                else f"Final blind review #2 unavailable; conservatively rolled back cards flagged in review #1 ({review_1.summary})."
+            )
+            _store_report_state(
+                review_rounds=1,
+                dropped=dropped,
+                drop_reasons=(
+                    list(review_1.issues[:10])
+                    if (review_1 is not None and review_1.issues)
+                    else [fallback_summary]
+                ),
+                review_summary=fallback_summary,
+            )
+            return dropped
+
         async with self._steering_lock:
             self.checkpoint.review_rounds_completed = 2
             self.save_checkpoint()
-        if review_2 is None or review_2.verdict == "approve":
-            _store_report_state(
-                review_rounds=2,
-                review_summary=review_2.summary if review_2 is not None else review_1.summary,
-            )
+        if review_2.verdict == "approve":
+            await asyncio.to_thread(self._clear_batch_review_state_sync)
+            _store_report_state(review_rounds=2, review_summary=review_2.summary)
             return []
 
         cards_to_drop = self._normalize_rejected_card_rels(
@@ -2252,6 +2662,7 @@ class KnowledgeWorkflowBase[
                 dropped,
                 reasons_txt,
             )
+        await asyncio.to_thread(self._clear_batch_review_state_sync)
         _store_report_state(
             review_rounds=2,
             dropped=dropped,

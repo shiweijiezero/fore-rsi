@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING, Annotated, Literal
 from pydantic import Field
 
 from forersi.workflow_runtimes.knowledge.store import (
+    _BUNDLE_INDEX_BULLET_RE,
+    _CATEGORY_INDEX_BULLET_RE,
     FENCE_RE,
     HTML_COMMENT_RE,
     IGNORED_KNOWLEDGE_ASSET_NAMES,
@@ -34,7 +36,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     KNOWLEDGE_DIR_NAME,
     _bundle_card_path,
     extract_lead_summary,
-    find_enclosing_companion_card,
+    is_multi_package_collection_dir,
 )
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 
@@ -52,7 +54,7 @@ __all__ = [
     "tokenize_bilingual",
 ]
 
-_SCHEMA_VERSION = "5"
+_SCHEMA_VERSION = "6"
 _SQLITE_BUSY_TIMEOUT_MS = 30_000
 _AUTO_FAST_SYNC_DOC_THRESHOLD = 2000
 _WRITE_BATCH_SIZE = 500
@@ -457,10 +459,114 @@ def _extract_card_search_fields(
     return clean_title, summary, core, body_excerpt, pitfalls, snippet
 
 
-def _scan_card_companions(card_file: Path) -> tuple[tuple[str, ...], str, tuple[Path, ...]]:
+def _is_bundle_card_dir(directory: Path) -> Path | None:
+    """Return `<dir>/<dir.name>.md` when `directory` is a page-bundle card folder (never a topic dir with `index.md`)."""
+    idx = directory / INDEX_FILENAME
+    if idx.exists() or idx.is_symlink():
+        return None
+    return _bundle_card_path(directory)
+
+
+def _is_subtopic_slice_root(root: Path) -> bool:
+    """Return `True` when `root` is a focused subtopic slice where cards or bundles live directly under `root`."""
+    with suppress(OSError), os.scandir(root) as it:
+        for entry in it:
+            if (
+                entry.is_file(follow_symlinks=False)
+                and entry.name.endswith(".md")
+                and entry.name != INDEX_FILENAME
+                and not entry.name.startswith(".")
+            ):
+                return True
+    parent_idx = root.parent / INDEX_FILENAME
+    if (
+        root.parent != root
+        and parent_idx.is_file()
+        and not parent_idx.is_symlink()
+        and not is_multi_package_collection_dir(root.parent)
+    ):
+        return True
+    root_idx = root / INDEX_FILENAME
+    if root_idx.is_file() and not root_idx.is_symlink():
+        with suppress(OSError, UnicodeError):
+            raw = HTML_COMMENT_RE.sub("", root_idx.read_text(encoding="utf-8").lstrip("\ufeff"))
+            for raw_line in raw.splitlines():
+                if _BUNDLE_INDEX_BULLET_RE.match(raw_line) or _CATEGORY_INDEX_BULLET_RE.match(
+                    raw_line
+                ):
+                    return True
+    return False
+
+
+def _is_bundle_card_in_root(
+    card_file: Path,
+    root: Path,
+    *,
+    allow_root_bundles: bool = False,
+) -> bool:
+    """Return `True` when `card_file` is a `<slug>/<slug>.md` page-bundle main article under `root`."""
+    parent = card_file.parent
+    if (
+        parent == root
+        or (not allow_root_bundles and parent.parent == root)
+        or card_file.suffix != ".md"
+        or card_file.name == INDEX_FILENAME
+        or card_file.stem != parent.name
+    ):
+        return False
+    idx = parent / INDEX_FILENAME
+    return not idx.exists() and not idx.is_symlink()
+
+
+def _find_enclosing_card_in_root(
+    path: Path,
+    root: Path,
+    *,
+    allow_root_bundles: bool = False,
+) -> Path | None:
+    """Return the owning card if `path` sits inside a single-file `<slug>/` or page-bundle `<slug>/` subtree."""
+    resolved_root = root.expanduser().resolve(strict=False)
+    resolved_path = path.expanduser().resolve(strict=False)
+    if not resolved_path.is_relative_to(resolved_root) or resolved_path == resolved_root:
+        return None
+    cur = (
+        resolved_path
+        if (resolved_path.is_dir() and not resolved_path.is_symlink())
+        else resolved_path.parent
+    )
+    enclosing_card: Path | None = None
+    while cur != resolved_root and cur.is_relative_to(resolved_root):
+        if allow_root_bundles or cur.parent != resolved_root:
+            sibling_card = cur.parent / f"{cur.name}.md"
+            if sibling_card.is_file() and not sibling_card.is_symlink():
+                enclosing_card = sibling_card.resolve(strict=False)
+            bundle_card = _is_bundle_card_dir(cur)
+            if (
+                bundle_card is not None
+                and resolved_path != cur.resolve(strict=False)
+                and resolved_path != bundle_card.resolve(strict=False)
+            ):
+                enclosing_card = bundle_card.resolve(strict=False)
+        cur = cur.parent
+    return enclosing_card
+
+
+def _scan_card_companions(
+    card_file: Path,
+    *,
+    is_bundle: bool | None = None,
+) -> tuple[tuple[str, ...], str, tuple[Path, ...]]:
     """Inspect `<card_dir>/<slug>/` (single-file) or `<slug>/` (page-bundle) companions."""
-    is_bundle = card_file.parent.name == card_file.stem
-    comp_dir = card_file.parent if is_bundle else (card_file.parent / card_file.stem)
+    if is_bundle is None:
+        parent_idx = card_file.parent / INDEX_FILENAME
+        effective_bundle = (
+            card_file.parent.name == card_file.stem
+            and not parent_idx.exists()
+            and not parent_idx.is_symlink()
+        )
+    else:
+        effective_bundle = is_bundle
+    comp_dir = card_file.parent if effective_bundle else (card_file.parent / card_file.stem)
     if not comp_dir.is_dir() or comp_dir.is_symlink():
         return (), "", ()
     rel_names: list[str] = []
@@ -478,7 +584,7 @@ def _scan_card_companions(card_file: Path) -> tuple[tuple[str, ...], str, tuple[
             name = entry.name
             if name.startswith(".") or name in IGNORED_KNOWLEDGE_ASSET_NAMES:
                 continue
-            if is_bundle and not rel_prefix and name == card_file.name:
+            if effective_bundle and not rel_prefix and name in (card_file.name, INDEX_FILENAME):
                 continue
             if entry.is_symlink():
                 continue
@@ -524,37 +630,48 @@ def _scan_card_files(
 ) -> dict[str, tuple[int, int, str, str]]:
     """Scan all single-file and page-bundle cards under `root` -> `{rel: (mtime, size, full_path, comp_sig)}`."""
     found: dict[str, tuple[int, int, str, str]] = {}
-    base = start_dir if start_dir is not None else root
-    if not base.is_dir() or base.is_symlink():
+    raw_root = root.expanduser()
+    if not raw_root.is_dir() or raw_root.is_symlink():
         return found
-    if base != root and base.parent != root:
-        bundle_card = _bundle_card_path(base)
-        if bundle_card is not None:
+    resolved_root = raw_root.resolve()
+    raw_base = start_dir.expanduser() if start_dir is not None else resolved_root
+    if not raw_base.is_dir() or raw_base.is_symlink():
+        return found
+    base = raw_base.resolve()
+    if not base.is_relative_to(resolved_root):
+        return found
+    allow_root_bundles = _is_subtopic_slice_root(resolved_root)
+    if base != resolved_root:
+        if (
+            enclosing := _find_enclosing_card_in_root(
+                base, resolved_root, allow_root_bundles=allow_root_bundles
+            )
+        ) is not None:
             with suppress(OSError):
-                st = bundle_card.stat(follow_symlinks=False)
-                _, comp_sig, _ = _scan_card_companions(bundle_card)
-                rel_posix = bundle_card.relative_to(root).as_posix()
-                found[rel_posix] = (st.st_mtime_ns, st.st_size, str(bundle_card), comp_sig)
+                st = enclosing.stat(follow_symlinks=False)
+                enc_bundle = _is_bundle_card_in_root(
+                    enclosing, resolved_root, allow_root_bundles=allow_root_bundles
+                )
+                _, comp_sig, _ = _scan_card_companions(enclosing, is_bundle=enc_bundle)
+                rel_posix = enclosing.relative_to(resolved_root).as_posix()
+                found[rel_posix] = (st.st_mtime_ns, st.st_size, str(enclosing), comp_sig)
             return found
-    init_rel = "" if base == root else base.relative_to(root).as_posix()
-    # Allow cards directly under a sliced subtopic root (`base == root` when `root` itself is a
-    # subtopic slice without package-root `index.md`, or when cards live directly under a focused dir).
-    root_has_direct_cards = False
-    with suppress(OSError), os.scandir(base) as it:
-        for entry in it:
-            if (
-                entry.is_file(follow_symlinks=False)
-                and entry.name.endswith(".md")
-                and entry.name != INDEX_FILENAME
-                and not entry.name.startswith(".")
-            ):
-                root_has_direct_cards = True
-                break
+        if allow_root_bundles or base.parent != resolved_root:
+            bundle_card = _is_bundle_card_dir(base)
+            if bundle_card is not None:
+                with suppress(OSError):
+                    st = bundle_card.stat(follow_symlinks=False)
+                    _, comp_sig, _ = _scan_card_companions(bundle_card, is_bundle=True)
+                    rel_posix = bundle_card.relative_to(resolved_root).as_posix()
+                    found[rel_posix] = (st.st_mtime_ns, st.st_size, str(bundle_card), comp_sig)
+                return found
 
+    init_rel = "" if base == resolved_root else base.relative_to(resolved_root).as_posix()
     stack: list[tuple[str, str]] = [(str(base), init_rel)]
     while stack:
         cur_dir, rel_dir = stack.pop()
         is_root = rel_dir == ""
+        can_have_direct_cards = (not is_root) or allow_root_bundles
         md_entries: list[tuple[str, str, os.stat_result]] = []
         subdir_entries: list[tuple[str, str]] = []
         try:
@@ -567,7 +684,7 @@ def _scan_card_files(
                         continue
                     if entry.is_file(follow_symlinks=False):
                         if (
-                            (not is_root or root_has_direct_cards)
+                            can_have_direct_cards
                             and name.endswith(".md")
                             and name != INDEX_FILENAME
                         ):
@@ -585,18 +702,22 @@ def _scan_card_files(
             stem = name[:-3]
             comp_sig = ""
             if stem in subdir_names:
-                _, comp_sig, _ = _scan_card_companions(Path(full_path))
+                _, comp_sig, _ = _scan_card_companions(Path(full_path), is_bundle=False)
             found[rel_posix] = (st.st_mtime_ns, st.st_size, full_path, comp_sig)
         for name, full_path in subdir_entries:
-            if name in card_stems:
+            if can_have_direct_cards and name in card_stems:
                 continue
-            if not is_root:
-                bundle_card = _bundle_card_path(Path(full_path))
+            if can_have_direct_cards:
+                bundle_card = _is_bundle_card_dir(Path(full_path))
                 if bundle_card is not None:
                     with suppress(OSError):
                         st = bundle_card.stat(follow_symlinks=False)
-                        _, comp_sig, _ = _scan_card_companions(bundle_card)
-                        rel_posix = f"{rel_dir}/{name}/{bundle_card.name}"
+                        _, comp_sig, _ = _scan_card_companions(bundle_card, is_bundle=True)
+                        rel_posix = (
+                            f"{rel_dir}/{name}/{bundle_card.name}"
+                            if rel_dir
+                            else f"{name}/{bundle_card.name}"
+                        )
                         found[rel_posix] = (st.st_mtime_ns, st.st_size, str(bundle_card), comp_sig)
                     continue
             next_rel = f"{rel_dir}/{name}" if rel_dir else name
@@ -619,13 +740,14 @@ def _prepare_card_row(
     full_path: Path,
     mtime_ns: int,
     size_bytes: int,
+    is_bundle: bool | None = None,
 ) -> _PreparedCardRow | None:
     """Read card + companion docs and tokenize entirely outside any SQLite write lock."""
     try:
         raw_text = full_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    comp_names, comp_sig, comp_md_files = _scan_card_companions(full_path)
+    comp_names, comp_sig, comp_md_files = _scan_card_companions(full_path, is_bundle=is_bundle)
     comp_excerpt = _read_companion_markdown_excerpt(comp_md_files)
     title, summary, core, body_excerpt, pitfalls, snippet = _extract_card_search_fields(
         raw_text,
@@ -774,6 +896,7 @@ def _sync_single_root(
 ) -> tuple[int, int, int, int]:
     root_str = str(root)
     root_tok = _root_key_token(root_str)
+    allow_root_bundles = _is_subtopic_slice_root(root)
     added = updated = removed = unchanged = 0
 
     if dirty_paths is not None:
@@ -795,7 +918,11 @@ def _sync_single_root(
                 )
                 if not cand.is_relative_to(root) or cand == root:
                     continue
-                if (enclosing_card := find_enclosing_companion_card(cand, root)) is not None:
+                if (
+                    enclosing_card := _find_enclosing_card_in_root(
+                        cand, root, allow_root_bundles=allow_root_bundles
+                    )
+                ) is not None:
                     candidate_card_rels.add(enclosing_card.relative_to(root).as_posix())
                     continue
                 rel = cand.relative_to(root).as_posix()
@@ -820,9 +947,9 @@ def _sync_single_root(
             sorted_candidate_rels = sorted(candidate_card_rels)
 
             # Prepare all disk reads & tokenization OUTSIDE `_write_tx(conn)`.
-            to_prepare: list[tuple[str, Path, int, int]] = []
+            to_prepare: list[tuple[str, Path, int, int, bool]] = []
             to_delete_rels: list[str] = []
-            ghost_delete_prefixes: list[str] = []
+            ghost_delete_prefixes: list[tuple[str, str | None]] = []
             needs_write = int(root_row[0]) != idx_mtime or int(root_row[1]) != idx_size
 
             for dir_prefix in sorted_dir_prefixes:
@@ -840,16 +967,29 @@ def _sync_single_root(
                 ).fetchone()
                 card_file = root / rel
                 if card_file.is_file() and not card_file.is_symlink():
-                    stem_prefix = rel.removesuffix(".md")
-                    lo, hi = _prefix_range_bounds(stem_prefix)
-                    if conn.execute(
-                        "SELECT 1 FROM kb_docs WHERE root_path = ? AND rel_path >= ? AND rel_path < ? LIMIT 1",
-                        (root_str, lo, hi),
-                    ).fetchone():
-                        ghost_delete_prefixes.append(stem_prefix)
-                        needs_write = True
+                    card_is_bundle = _is_bundle_card_in_root(
+                        card_file, root, allow_root_bundles=allow_root_bundles
+                    )
+                    if card_is_bundle:
+                        bundle_prefix = rel.rsplit("/", 1)[0]
+                        lo, hi = _prefix_range_bounds(bundle_prefix)
+                        if conn.execute(
+                            "SELECT 1 FROM kb_docs WHERE root_path = ? AND rel_path >= ? AND rel_path < ? AND rel_path != ? LIMIT 1",
+                            (root_str, lo, hi, rel),
+                        ).fetchone():
+                            ghost_delete_prefixes.append((bundle_prefix, rel))
+                            needs_write = True
+                    else:
+                        stem_prefix = rel.removesuffix(".md")
+                        lo, hi = _prefix_range_bounds(stem_prefix)
+                        if conn.execute(
+                            "SELECT 1 FROM kb_docs WHERE root_path = ? AND rel_path >= ? AND rel_path < ? LIMIT 1",
+                            (root_str, lo, hi),
+                        ).fetchone():
+                            ghost_delete_prefixes.append((stem_prefix, None))
+                            needs_write = True
                     st = card_file.stat(follow_symlinks=False)
-                    _, comp_sig, _ = _scan_card_companions(card_file)
+                    _, comp_sig, _ = _scan_card_companions(card_file, is_bundle=card_is_bundle)
                     if (
                         row is not None
                         and int(row[0]) == st.st_mtime_ns
@@ -859,7 +999,7 @@ def _sync_single_root(
                         unchanged += 1
                         continue
                     needs_write = True
-                    to_prepare.append((rel, card_file, st.st_mtime_ns, st.st_size))
+                    to_prepare.append((rel, card_file, st.st_mtime_ns, st.st_size, card_is_bundle))
                 elif row is not None:
                     needs_write = True
                     to_delete_rels.append(rel)
@@ -868,24 +1008,42 @@ def _sync_single_root(
                 return 0, 0, 0, unchanged
 
             prepared_rows: list[_PreparedCardRow] = []
-            for rel, card_file, mtime_ns, size_bytes in to_prepare:
+            for rel, card_file, mtime_ns, size_bytes, card_is_bundle in to_prepare:
                 if (
                     prep := _prepare_card_row(
                         rel_posix=rel,
                         full_path=card_file,
                         mtime_ns=mtime_ns,
                         size_bytes=size_bytes,
+                        is_bundle=card_is_bundle,
                     )
                 ) is not None:
                     prepared_rows.append(prep)
 
             with _write_tx(conn):
-                for dir_prefix in (*sorted_dir_prefixes, *ghost_delete_prefixes):
+                for dir_prefix in sorted_dir_prefixes:
                     lo, hi = _prefix_range_bounds(dir_prefix)
                     stale_rows = conn.execute(
                         "SELECT doc_id FROM kb_docs WHERE root_path = ? AND rel_path >= ? AND rel_path < ?",
                         (root_str, lo, hi),
                     ).fetchall()
+                    for (doc_id,) in stale_rows:
+                        conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (int(doc_id),))
+                        conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (int(doc_id),))
+                        removed += 1
+
+                for ghost_prefix, keep_rel in ghost_delete_prefixes:
+                    lo, hi = _prefix_range_bounds(ghost_prefix)
+                    if keep_rel is not None:
+                        stale_rows = conn.execute(
+                            "SELECT doc_id FROM kb_docs WHERE root_path = ? AND rel_path >= ? AND rel_path < ? AND rel_path != ?",
+                            (root_str, lo, hi, keep_rel),
+                        ).fetchall()
+                    else:
+                        stale_rows = conn.execute(
+                            "SELECT doc_id FROM kb_docs WHERE root_path = ? AND rel_path >= ? AND rel_path < ?",
+                            (root_str, lo, hi),
+                        ).fetchall()
                     for (doc_id,) in stale_rows:
                         conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (int(doc_id),))
                         conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (int(doc_id),))
@@ -989,12 +1147,16 @@ def _sync_single_root(
         chunk = to_upsert[start : start + _WRITE_BATCH_SIZE]
         prepared_chunk: list[_PreparedCardRow] = []
         for rel, mtime_ns, size_bytes, full_path in chunk:
+            card_is_bundle = _is_bundle_card_in_root(
+                full_path, root, allow_root_bundles=allow_root_bundles
+            )
             if (
                 prep := _prepare_card_row(
                     rel_posix=rel,
                     full_path=full_path,
                     mtime_ns=mtime_ns,
                     size_bytes=size_bytes,
+                    is_bundle=card_is_bundle,
                 )
             ) is not None:
                 prepared_chunk.append(prep)

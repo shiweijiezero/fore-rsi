@@ -1593,19 +1593,27 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.viewer_active = active
 
     async def _sync_lightweight_sidebar_while_hidden(self) -> None:
-        """Refresh root workflow/alert state and push `sidebar.model.set` without Textual DOM work."""
+        """Refresh root workflow, inner sessions, and alert state and push `sidebar.model.set` without Textual DOM work."""
+        from forersi.config import WorkflowConfig
         from forersi.ui.tui.work_progress.session.pause_recovery import (
             diagnose_session_pause,
             read_pause_identity,
             resolve_pause_alert_targets,
         )
+        from forersi.ui.tui.work_progress.session.subworkflows import (
+            ChildSessionStatsCache,
+            read_json_object,
+            resolve_node_inner_sessions,
+            summarize_inner_sessions,
+        )
         from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
         from forersi.workflow_runtimes.monitoring.budget_pacing import read_operator_pause_state
         from forersi.workflow_runtimes.monitoring.view_state import read_view_state_snapshot
+        from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
 
         root_dir = self.root_session_directory
         lang = self.language
-        inners = self.root_inner_sessions
+        prior_inners = self.root_inner_sessions
 
         def _load_root_lightweight() -> tuple[
             WorkflowState | None,
@@ -1614,6 +1622,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             PauseDiagnostic | None,
             PauseAlertResolution,
             ViewStateSnapshot | None,
+            tuple[InnerSessionSummary, ...],
         ]:
             wf = WorkflowRunner.read_workflow_session(root_dir)
             raw_state = str(wf.get("state")) if wf is not None else ""
@@ -1649,6 +1658,31 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 and self.root_ssh_disconnect_error is None
                 and root_stopping is None
             )
+            refreshed_inners = prior_inners
+            with suppress(OSError, sqlite3.Error, ValueError):
+                root_ckpt = read_json_object(
+                    root_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+                )
+                root_subs = discover_session_subworkflows(root_dir)
+                root_items: list[ExplorationItem] = []
+                if (root_dir / "explorations" / "lineage.sqlite3").is_file():
+                    root_items = ExplorationPool(root_dir, read_only=True).list()
+                local_stats_cache: ChildSessionStatsCache = {}
+                root_node_inner = resolve_node_inner_sessions(
+                    root_dir,
+                    root_items,
+                    root_ckpt,
+                    stats_cache=local_stats_cache,
+                    discovered_subworkflows=root_subs,
+                )
+                refreshed_inners = summarize_inner_sessions(
+                    root_dir,
+                    root_items,
+                    root_ckpt,
+                    root_node_inner,
+                    stats_cache=local_stats_cache,
+                    discovered_subworkflows=root_subs,
+                )
             alerts = resolve_pause_alert_targets(
                 viewed_directory=root_dir,
                 root_directory=root_dir,
@@ -1657,7 +1691,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 root_live=root_live,
                 viewed_diagnostic=diag,
                 root_diagnostic=diag,
-                inner_sessions=inners,
+                inner_sessions=refreshed_inners,
                 language=lang,
             )
             return (
@@ -1667,6 +1701,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 diag,
                 alerts,
                 read_view_state_snapshot(root_dir),
+                refreshed_inners,
             )
 
         (
@@ -1676,11 +1711,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             root_diag,
             alerts,
             root_vs,
+            refreshed_inners,
         ) = await asyncio.to_thread(_load_root_lightweight)
         self.root_workflow_state = root_state
         self.root_task_stop = root_stop
         self.root_stopping_mode = root_stopping
         self.root_pause_diag = root_diag
+        self.root_inner_sessions = refreshed_inners
+        inners = refreshed_inners
         self.pause_alerts = replace(
             self.pause_alerts,
             global_alert_target=alerts.global_alert_target,
