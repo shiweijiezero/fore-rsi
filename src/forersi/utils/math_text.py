@@ -11,7 +11,6 @@ __all__ = [
     "CODE_SPAN_OR_FENCE_RE",
     "clean_inline_latex",
     "contains_cjk",
-    "is_likely_math_dollar_span",
     "render_latex_math",
     "render_markdown_math",
 ]

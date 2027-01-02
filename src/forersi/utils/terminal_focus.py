@@ -25,7 +25,6 @@ from forersi.utils.terminal import (
 )
 
 __all__ = [
-    "FocusEventKind",
     "TerminalFocusEvent",
     "TerminalFocusHub",
     "TerminalFocusSubscription",
@@ -182,6 +181,7 @@ class TerminalFocusHub:
         if supervisor is not None:
             with suppress(asyncio.CancelledError, *_TRANSIENT_ERRORS):
                 await supervisor
+        _evict_hub_if_idle(self)
 
     def _unsubscribe(self, record: _SubscriberRecord) -> asyncio.Task[None] | None:
         record.closed = True
@@ -235,6 +235,7 @@ class TerminalFocusHub:
                 self._supervisor_task = asyncio.create_task(self._run_supervisor())
             elif self._supervisor_task is current:
                 self._supervisor_task = None
+                _evict_hub_if_idle(self)
 
     async def _dispatch_loop(self, record: _SubscriberRecord) -> None:
         while not record.closed:
@@ -326,6 +327,19 @@ class TerminalFocusHub:
 _HUBS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, TerminalFocusHub]] = (
     WeakKeyDictionary()
 )
+
+
+def _evict_hub_if_idle(hub: TerminalFocusHub) -> None:
+    """Remove `hub` from the current event loop's registry once it has no active subscribers or supervisor."""
+    if hub._subscribers or hub._supervisor_task is not None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    loop_hubs = _HUBS.get(loop)
+    if loop_hubs is not None and loop_hubs.get(hub.terminal_session) is hub:
+        del loop_hubs[hub.terminal_session]
 
 
 def get_terminal_focus_hub(terminal_session: str) -> TerminalFocusHub:

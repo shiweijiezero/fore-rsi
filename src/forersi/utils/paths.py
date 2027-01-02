@@ -3,6 +3,7 @@
 
 """Git-root path resolution and atomic owner-only (`0700`) UTF-8 file writes."""
 
+import asyncio
 import errno
 import json
 import math
@@ -12,8 +13,8 @@ import shutil
 import stat
 import threading
 import time
-from collections.abc import Callable, Generator, Iterable, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Sequence
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile, gettempdir
@@ -23,6 +24,7 @@ __all__ = [
     "AGENT_ACCESSIBLE_DIR_MODE",
     "agent_accessible_temp_dir",
     "append_unique_lines",
+    "async_exclusive_file_lock",
     "copy_tree_without_escaping_symlinks",
     "exclusive_file_lock",
     "is_foreign_os_path",
@@ -829,7 +831,9 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
 
 @dataclass(slots=True)
 class _ProcessFileLockEntry:
-    rlock: threading.RLock = field(default_factory=threading.RLock)
+    owner_gate: threading.Semaphore = field(default_factory=lambda: threading.Semaphore(1))
+    state_lock: threading.Lock = field(default_factory=threading.Lock)
+    sync_owner_thread: int | None = None
     users: int = 0
     depth: int = 0
     handle: BinaryIO | None = None
@@ -863,24 +867,31 @@ def exclusive_file_lock(
     """Acquire a thread-reentrant and cross-process exclusive OS lock on `lock_path`.
 
     Serializes both multi-threaded callers inside the current Python process (via a per-path
-    `threading.RLock`, allowing deadlock-free same-thread re-entry) and separate OS processes (via
-    `try_lock_file_nonblocking` / `unlock_file`) within a bounded monotonic `timeout_seconds`.
+    gate supporting deadlock-free same-thread re-entry, shared with `async_exclusive_file_lock`)
+    and separate OS processes (via `try_lock_file_nonblocking` / `unlock_file`) within a bounded
+    monotonic `timeout_seconds`.
     """
     lock_path.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
     canonical = lock_path.resolve()
+    current_thread = threading.get_ident()
     with _PROCESS_LOCKS_GUARD:
         entry = _PROCESS_FILE_LOCKS.get(canonical)
         if entry is None:
             entry = _ProcessFileLockEntry()
             _PROCESS_FILE_LOCKS[canonical] = entry
         entry.users += 1
-    acquired = False
+    acquired_gate = False
     try:
         deadline = time.monotonic() + max(0.05, float(timeout_seconds))
-        remaining = max(0.05, deadline - time.monotonic())
-        if not entry.rlock.acquire(timeout=remaining):
-            raise TimeoutError(f"Timed out waiting for in-process lock on {canonical}")
-        acquired = True
+        with entry.state_lock:
+            reentrant = entry.sync_owner_thread == current_thread
+        if not reentrant:
+            remaining = max(0.05, deadline - time.monotonic())
+            if not entry.owner_gate.acquire(timeout=remaining):
+                raise TimeoutError(f"Timed out waiting for in-process lock on {canonical}")
+            acquired_gate = True
+            with entry.state_lock:
+                entry.sync_owner_thread = current_thread
         if entry.depth == 0:
             handle = open_lock_file_handle(canonical)
             locked = False
@@ -911,12 +922,150 @@ def exclusive_file_lock(
                     finally:
                         active_handle.close()
     finally:
-        if acquired:
-            entry.rlock.release()
+        if acquired_gate:
+            with entry.state_lock:
+                entry.sync_owner_thread = None
+            entry.owner_gate.release()
         with _PROCESS_LOCKS_GUARD:
             entry.users -= 1
             if entry.users == 0 and _PROCESS_FILE_LOCKS.get(canonical) is entry:
                 del _PROCESS_FILE_LOCKS[canonical]
+
+
+@asynccontextmanager
+async def async_exclusive_file_lock(
+    lock_path: Path,
+    *,
+    timeout_seconds: float = 15.0,
+    dir_mode: int = 0o700,
+    cancel_event: asyncio.Event | None = None,
+) -> AsyncGenerator[None]:
+    """Acquire an exclusive OS and cross-task lock on `lock_path` off the asyncio event loop.
+
+    Shares the per-path `_PROCESS_FILE_LOCKS` gate with `exclusive_file_lock` so concurrent
+    coroutines and worker threads serialize cleanly while offloading blocking gate waits, file
+    opens, and OS `flock`/`msvcrt.locking` calls via shielded `asyncio.to_thread` tasks and
+    yielding with `await asyncio.sleep(...)` on lock contention.
+    """
+    deadline = time.monotonic() + max(0.05, float(timeout_seconds))
+
+    def _prepare_lock_path() -> Path:
+        lock_path.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
+        return lock_path.resolve()
+
+    canonical = await asyncio.to_thread(_prepare_lock_path)
+    with _PROCESS_LOCKS_GUARD:
+        entry = _PROCESS_FILE_LOCKS.get(canonical)
+        if entry is None:
+            entry = _ProcessFileLockEntry()
+            _PROCESS_FILE_LOCKS[canonical] = entry
+        entry.users += 1
+
+    acquired_gate = False
+    handle: BinaryIO | None = None
+    locked = False
+    try:
+        cancel_flag = threading.Event()
+
+        def _acquire_gate() -> bool:
+            while not cancel_flag.is_set() and (cancel_event is None or not cancel_event.is_set()):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                if entry.owner_gate.acquire(timeout=min(0.05, remaining)):
+                    if cancel_flag.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                        entry.owner_gate.release()
+                        return False
+                    return True
+            return False
+
+        gate_task = asyncio.create_task(asyncio.to_thread(_acquire_gate))
+        try:
+            acquired_gate = await asyncio.shield(gate_task)
+        except asyncio.CancelledError:
+            cancel_flag.set()
+            while not gate_task.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(gate_task)
+            if not gate_task.cancelled() and gate_task.exception() is None and gate_task.result():
+                entry.owner_gate.release()
+            raise
+        if not acquired_gate:
+            raise TimeoutError(f"Timed out waiting for in-process lock on {canonical}")
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise TimeoutError(f"Cancelled waiting for file lock on {canonical}")
+
+        open_task = asyncio.create_task(asyncio.to_thread(open_lock_file_handle, canonical))
+        try:
+            handle = await asyncio.shield(open_task)
+        except asyncio.CancelledError:
+            while not open_task.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(open_task)
+            if not open_task.cancelled() and open_task.exception() is None:
+                handle = open_task.result()
+            raise
+
+        backoff = 0.02
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError(f"Cancelled waiting for file lock on {canonical}")
+            lock_task = asyncio.create_task(asyncio.to_thread(try_lock_file_nonblocking, handle))
+            try:
+                locked = await asyncio.shield(lock_task)
+            except asyncio.CancelledError:
+                while not lock_task.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.shield(lock_task)
+                if not lock_task.cancelled() and lock_task.exception() is None:
+                    locked = lock_task.result()
+                raise
+            if locked:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(f"Timed out waiting for file lock on {canonical}")
+            if cancel_event is not None:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(cancel_event.wait(), timeout=min(backoff, remaining))
+                if cancel_event.is_set():
+                    raise TimeoutError(f"Cancelled waiting for file lock on {canonical}")
+            else:
+                await asyncio.sleep(min(backoff, remaining))
+            backoff = min(0.25, backoff * 1.5)
+        yield
+    finally:
+        try:
+            if handle is not None:
+                active_handle = handle
+                was_locked = locked
+                handle = None
+                locked = False
+
+                def _release_handle() -> None:
+                    try:
+                        if was_locked:
+                            unlock_file(active_handle)
+                    finally:
+                        active_handle.close()
+
+                release_task = asyncio.create_task(asyncio.to_thread(_release_handle))
+                cancelled = False
+                while not release_task.done():
+                    try:
+                        await asyncio.shield(release_task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                if cancelled:
+                    raise asyncio.CancelledError
+        finally:
+            if acquired_gate:
+                entry.owner_gate.release()
+            with _PROCESS_LOCKS_GUARD:
+                entry.users -= 1
+                if entry.users == 0 and _PROCESS_FILE_LOCKS.get(canonical) is entry:
+                    del _PROCESS_FILE_LOCKS[canonical]
 
 
 def try_lock_file_nonblocking(handle: BinaryIO) -> bool:

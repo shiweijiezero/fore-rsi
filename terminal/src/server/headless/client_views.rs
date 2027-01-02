@@ -942,6 +942,9 @@ impl HeadlessServer {
         &mut self,
         mut msg: api::ApiRequestMessage,
     ) -> bool {
+        if Self::is_read_only_api_method(&msg.request.method) {
+            return self.handle_api_request_with_shutdown_check_inner(msg, false, false);
+        }
         let target_before = self.default_shell_target();
         let method_claims_geometry = Self::public_request_may_change_geometry(&msg.request.method);
         let explicit_public_focus_target = match &msg.request.method {

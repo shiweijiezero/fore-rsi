@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,9 @@ struct StaleFullLifecycleHookSession {
     agent_label: String,
     session_ref: crate::agent_meta::resume::AgentSessionRef,
 }
+
+const MAX_STALE_FULL_LIFECYCLE_HOOK_SESSIONS_PER_SOURCE: usize = 64;
+const MAX_STALE_FULL_LIFECYCLE_HOOK_SOURCES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ManagedAgentPhase {
@@ -134,7 +137,7 @@ pub struct TerminalState {
     managed_agent_launch_session: Option<crate::agent_meta::resume::PersistedAgentSession>,
     hook_report_sequences: HashMap<String, u64>,
     suppressed_full_lifecycle_hook_reports: HashMap<String, SuppressedFullLifecycleHookReport>,
-    stale_full_lifecycle_hook_sessions: HashMap<String, Vec<StaleFullLifecycleHookSession>>,
+    stale_full_lifecycle_hook_sessions: HashMap<String, VecDeque<StaleFullLifecycleHookSession>>,
     metadata_report_sequences: HashMap<String, u64>,
     metadata_report_agents: HashMap<String, Agent>,
     metadata_token_sequence_sources: std::collections::HashSet<String>,
@@ -1908,16 +1911,32 @@ impl TerminalState {
             agent_label,
             session_ref,
         };
+        if !self.stale_full_lifecycle_hook_sessions.contains_key(&source)
+            && self.stale_full_lifecycle_hook_sessions.len()
+                >= MAX_STALE_FULL_LIFECYCLE_HOOK_SOURCES
+        {
+            if let Some(evict_key) = self
+                .stale_full_lifecycle_hook_sessions
+                .keys()
+                .next()
+                .cloned()
+            {
+                self.stale_full_lifecycle_hook_sessions.remove(&evict_key);
+            }
+        }
         let source_stale_sessions = self
             .stale_full_lifecycle_hook_sessions
             .entry(source)
             .or_default();
-        if !source_stale_sessions
+        if let Some(existing_idx) = source_stale_sessions
             .iter()
-            .any(|existing| existing == &stale_session)
+            .position(|existing| existing == &stale_session)
         {
-            source_stale_sessions.push(stale_session);
+            source_stale_sessions.remove(existing_idx);
+        } else if source_stale_sessions.len() >= MAX_STALE_FULL_LIFECYCLE_HOOK_SESSIONS_PER_SOURCE {
+            source_stale_sessions.pop_front();
         }
+        source_stale_sessions.push_back(stale_session);
     }
 
     fn forget_stale_full_lifecycle_hook_session(

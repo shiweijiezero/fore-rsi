@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import hashlib
 import json
 import os
@@ -21,31 +22,30 @@ from functools import cache
 from importlib.metadata import PackageNotFoundError, distribution
 from itertools import count
 from pathlib import Path
-from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
+from typing import Any, Literal, NamedTuple, NotRequired, TypedDict, cast
 from weakref import WeakKeyDictionary
 
 from forersi.config import Config, read_ui_language, ui_language_path, user_state_dir
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
+from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
+    read_stream_line,
+    shield_async_cleanup,
+)
 
 __all__ = [
     "DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS",
     "DORMANT_JSON_WIRE_BYTE_CAP",
     "FORERSI_HOST_SUBSCRIPTIONS",
     "FORERSI_UI_SUBSCRIPTIONS",
-    "MAX_AGENT_PROMPT_BYTES",
-    "MAX_RPC_REQUEST_BYTES",
     "PANE_FOCUS_EVENTS",
     "PANE_FOCUS_SUBSCRIPTIONS",
-    "TERMINAL_RPC_CONNECT_TIMEOUT_SECONDS",
     "OuterPaneView",
     "PaneLocation",
     "call_terminal_rpc",
-    "call_terminal_rpc_or_stdin",
     "can_subscribe_terminal_events",
     "clamp_dormant_text_to_json_budget",
     "ensure_terminal_pane",
     "is_forersi_socket_path",
-    "json_wire_byte_len",
     "list_terminal_panes",
     "query_outer_pane_views",
     "remove_terminal_pane",
@@ -81,7 +81,10 @@ FORERSI_UI_SUBSCRIPTIONS: tuple[dict[str, str], ...] = (
 )
 FORERSI_HOST_SUBSCRIPTIONS: tuple[dict[str, str], ...] = ({"type": "forersi.command"},)
 
-_MAX_IDLE_RPC_CONNECTIONS = 8
+_MAX_IDLE_RPC_CONNECTIONS = 16
+_MAX_CONCURRENT_RPC_SOCKETS = 24
+_MAX_CONCURRENT_WAIT_RPC_SOCKETS = 64
+_BLOCKING_WAIT_RPC_METHODS = frozenset({"agent.wait", "events.wait", "pane.wait_for_output"})
 _MAX_UNIX_SOCKET_PATH_BYTES = 96
 _SHORT_CLIENT_SOCKET_FILENAME_LEN = 28  # "<16hex>-client.sock"
 _RPC_STREAM_READ_LIMIT_BYTES = 16 * 1024 * 1024
@@ -191,6 +194,30 @@ class _TerminalRpcConnection:
 _RPC_POOLS: WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[str, deque[_TerminalRpcConnection]]
 ] = WeakKeyDictionary()
+_RPC_SEMAPHORES: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, bool], asyncio.Semaphore]
+] = WeakKeyDictionary()
+
+_WIN_WAIT_NAMED_PIPE_W: Any = None
+_WIN_NMPWAIT_NOWAIT = 1
+_WIN_PIPE_LIVE_ERRORS = frozenset({5, 121, 231})  # ACCESS_DENIED, SEM_TIMEOUT, PIPE_BUSY
+if sys.platform == "win32":
+    with suppress(OSError, AttributeError, ValueError, TypeError):
+        _win_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _win_wait_named_pipe = _win_kernel32.WaitNamedPipeW
+        _win_wait_named_pipe.argtypes = (ctypes.c_wchar_p, ctypes.c_uint32)
+        _win_wait_named_pipe.restype = ctypes.c_int
+        _WIN_WAIT_NAMED_PIPE_W = _win_wait_named_pipe
+
+
+def _windows_named_pipe_reachable(socket_path: Path) -> bool:
+    """Probe whether the Win32 named pipe backing marker `socket_path` is live in the kernel."""
+    if sys.platform != "win32" or _WIN_WAIT_NAMED_PIPE_W is None:
+        return False
+    pipe_name = rf"\\.\pipe\{socket_path}"
+    if _WIN_WAIT_NAMED_PIPE_W(pipe_name, _WIN_NMPWAIT_NOWAIT):
+        return True
+    return ctypes.get_last_error() in _WIN_PIPE_LIVE_ERRORS
 
 
 async def call_terminal_rpc(
@@ -205,10 +232,13 @@ async def call_terminal_rpc(
     Eliminates per-call `forersi-terminal` subprocess forks on POSIX hosts across high-frequency
     `pane.ensure`, `pane.report_metadata`, `agent.get`, `agent.start`, `agent.prompt`,
     `agent.send_keys`, `agent.read`, `agent.wait`, and `session.snapshot` operations while
-    preserving CLI or `stdin` RPC fallback on Windows or unstarted sockets.
+    preserving CLI or `stdin` RPC fallback on Windows or unstarted sockets. Caps concurrent
+    client sockets per session via an `asyncio.Semaphore` (keeping blocking wait RPCs on a
+    separate semaphore so they never starve short queries).
 
     RPC flow:
-        pop idle `_TerminalRpcConnection` (or open `herdr.sock` + `ping(keepalive=True)`)
+        acquire per-session RPC semaphore (bounded by `timeout`)
+            --> pop idle `_TerminalRpcConnection` (or open `herdr.sock` + `ping(keepalive=True)`)
             --> send JSON line --> parse response (`CalledProcessError` on application error)
             --> return healthy connection to pool (up to `_MAX_IDLE_RPC_CONNECTIONS`)
     """
@@ -220,71 +250,109 @@ async def call_terminal_rpc(
 
     deadline = (time.monotonic() + max(0.05, float(timeout))) if timeout is not None else None
     loop = asyncio.get_running_loop()
-    loop_pools = _RPC_POOLS.setdefault(loop, {})
-    pool = loop_pools.setdefault(session, deque())
-    for _ in range(2):
-        conn: _TerminalRpcConnection | None = None
-        while pool:
-            candidate = pool.popleft()
-            if candidate.is_usable():
-                conn = candidate
-                break
-            candidate.close()
-        reused = conn is not None
-        if conn is None:
-            connect_timeout = TERMINAL_RPC_CONNECT_TIMEOUT_SECONDS
+    is_wait_method = method in _BLOCKING_WAIT_RPC_METHODS
+    sem_key = (session, is_wait_method)
+    loop_semaphores = _RPC_SEMAPHORES.setdefault(loop, {})
+    semaphore = loop_semaphores.get(sem_key)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(
+            _MAX_CONCURRENT_WAIT_RPC_SOCKETS if is_wait_method else _MAX_CONCURRENT_RPC_SOCKETS
+        )
+        loop_semaphores[sem_key] = semaphore
+
+    if deadline is not None:
+        sem_remaining = deadline - time.monotonic()
+        if sem_remaining <= 0.0:
+            raise TimeoutError(
+                f"Terminal RPC {method!r} timed out after {timeout:.1f}s for session {session!r}."
+            )
+        try:
+            await asyncio.wait_for(semaphore.acquire(), timeout=sem_remaining)
+        except TimeoutError as error:
+            raise TimeoutError(
+                f"Terminal RPC {method!r} timed out waiting for a socket slot for session {session!r}."
+            ) from error
+    else:
+        await semaphore.acquire()
+
+    try:
+        loop_pools = _RPC_POOLS.setdefault(loop, {})
+        pool = loop_pools.setdefault(session, deque())
+        for _ in range(2):
+            conn: _TerminalRpcConnection | None = None
+            while pool:
+                candidate = pool.popleft()
+                if candidate.is_usable():
+                    conn = candidate
+                    break
+                candidate.close()
+            reused = conn is not None
+            if conn is None:
+                connect_timeout = TERMINAL_RPC_CONNECT_TIMEOUT_SECONDS
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise TimeoutError(
+                            f"Terminal RPC {method!r} timed out after {timeout:.1f}s for session {session!r}."
+                        )
+                    connect_timeout = min(connect_timeout, remaining)
+                try:
+                    conn = await _open_keepalive_rpc_connection(
+                        socket_path, timeout=connect_timeout
+                    )
+                except TimeoutError as error:
+                    raise TimeoutError(
+                        f"Terminal RPC {method!r} timed out connecting to session {session!r}."
+                    ) from error
+                except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
+                    return None
+            req_timeout: float | None = None
             if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
+                req_timeout = deadline - time.monotonic()
+                if req_timeout <= 0.0:
+                    conn.close()
                     raise TimeoutError(
                         f"Terminal RPC {method!r} timed out after {timeout:.1f}s for session {session!r}."
                     )
-                connect_timeout = min(connect_timeout, remaining)
             try:
-                conn = await _open_keepalive_rpc_connection(socket_path, timeout=connect_timeout)
+                result = await conn.request(method, params, timeout=req_timeout)
             except TimeoutError as error:
-                raise TimeoutError(
-                    f"Terminal RPC {method!r} timed out connecting to session {session!r}."
-                ) from error
-            except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
-                return None
-        req_timeout: float | None = None
-        if deadline is not None:
-            req_timeout = deadline - time.monotonic()
-            if req_timeout <= 0.0:
                 conn.close()
                 raise TimeoutError(
                     f"Terminal RPC {method!r} timed out after {timeout:.1f}s for session {session!r}."
-                )
-        try:
-            result = await conn.request(method, params, timeout=req_timeout)
-        except TimeoutError as error:
-            conn.close()
-            raise TimeoutError(
-                f"Terminal RPC {method!r} timed out after {timeout:.1f}s for session {session!r}."
-                if timeout is not None
-                else f"Terminal RPC {method!r} timed out for session {session!r}."
-            ) from error
-        except subprocess.CalledProcessError:
-            if len(pool) < _MAX_IDLE_RPC_CONNECTIONS and conn.is_usable():
+                    if timeout is not None
+                    else f"Terminal RPC {method!r} timed out for session {session!r}."
+                ) from error
+            except subprocess.CalledProcessError:
+                if (
+                    loop_pools.get(session) is pool
+                    and len(pool) < _MAX_IDLE_RPC_CONNECTIONS
+                    and conn.is_usable()
+                ):
+                    pool.append(conn)
+                else:
+                    conn.close()
+                raise
+            except (OSError, ValueError, RuntimeError):
+                conn.close()
+                if reused:
+                    continue
+                return None
+            except BaseException:
+                conn.close()
+                raise
+            if (
+                loop_pools.get(session) is pool
+                and len(pool) < _MAX_IDLE_RPC_CONNECTIONS
+                and conn.is_usable()
+            ):
                 pool.append(conn)
             else:
                 conn.close()
-            raise
-        except (OSError, ValueError, RuntimeError):
-            conn.close()
-            if reused:
-                continue
-            return None
-        except BaseException:
-            conn.close()
-            raise
-        if len(pool) < _MAX_IDLE_RPC_CONNECTIONS and conn.is_usable():
-            pool.append(conn)
-        else:
-            conn.close()
-        return result
-    return None
+            return result
+        return None
+    finally:
+        semaphore.release()
 
 
 async def call_terminal_rpc_or_stdin(
@@ -424,8 +492,8 @@ async def wait_terminal_agent(
 def can_subscribe_terminal_events(session: str) -> bool:
     """Return whether `session` supports real-time `events.subscribe` streaming."""
     socket_path = terminal_socket_path(session)
-    if os.name == "nt":
-        return socket_path.exists()
+    if sys.platform == "win32":
+        return socket_path.exists() and _windows_named_pipe_reachable(socket_path)
     return _socket_path_fits_unix_limit(socket_path) and socket_path.exists()
 
 
@@ -490,8 +558,9 @@ async def subscribe_terminal_events(
             if process.returncode is None:
                 with suppress(ProcessLookupError, OSError):
                     process.kill()
-            with suppress(OSError):
-                await process.wait()
+            if process.returncode is None:
+                with suppress(TimeoutError, OSError):
+                    await shield_async_cleanup(asyncio.wait_for(process.wait(), timeout=2.0))
         return
 
     socket_path = terminal_socket_path(session)
@@ -717,14 +786,22 @@ async def run_terminal(
             stdout, stderr = await process.communicate(stdin_bytes)
     except (Exception, asyncio.CancelledError):
         # Control subcommands never own interactive TTY state; kill and drain pipes before propagating.
-        if process.returncode is None:
-            with suppress(ProcessLookupError, OSError):
-                process.kill()
-        try:
-            await asyncio.wait_for(process.communicate(), timeout=2.5)
-        except (TimeoutError, OSError):
-            with suppress(TimeoutError, OSError):
-                await asyncio.wait_for(process.wait(), timeout=0.5)
+        async def _kill_and_reap() -> None:
+            if process.returncode is None:
+                with suppress(ProcessLookupError, OSError):
+                    process.kill()
+            if process.returncode is not None:
+                return
+            try:
+                await asyncio.wait_for(process.communicate(), timeout=2.5)
+            except (TimeoutError, OSError):
+                if process.returncode is None:
+                    with suppress(ProcessLookupError, OSError):
+                        process.kill()
+                with suppress(TimeoutError, OSError):
+                    await asyncio.wait_for(process.wait(), timeout=1.0)
+
+        await shield_async_cleanup(_kill_and_reap())
         raise
     finally:
         if process.returncode is None:
@@ -999,13 +1076,17 @@ def resolve_terminal_session_name_from_socket_path(socket_path: Path, fallback: 
 
 
 async def _close_terminal_rpc_session(session: str) -> None:
-    """Close and evict any pooled persistent RPC sockets cached for `session`."""
+    """Close and evict any pooled persistent RPC sockets and semaphores cached for `session`."""
     loop = asyncio.get_running_loop()
     loop_pools = _RPC_POOLS.get(loop)
     pool = loop_pools.pop(session, None) if loop_pools is not None else None
     if pool:
         for conn in pool:
             conn.close()
+    loop_semaphores = _RPC_SEMAPHORES.get(loop)
+    if loop_semaphores is not None:
+        loop_semaphores.pop((session, False), None)
+        loop_semaphores.pop((session, True), None)
 
 
 def _socket_path_fits_unix_limit(socket_path: Path) -> bool:
