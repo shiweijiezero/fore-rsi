@@ -19,8 +19,8 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
@@ -508,6 +508,7 @@ class SessionMailbox:
         self.wake_bus = get_seat_wake_bus(self.session_directory)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._schema_initialized: bool = False
 
     @property
     def exists(self) -> bool:
@@ -522,18 +523,17 @@ class SessionMailbox:
                     self._conn.close()
                 self._conn = None
 
-    def _connect_locked(self) -> sqlite3.Connection | None:
-        if self._conn is not None:
-            return self._conn
+    def _open_connection_locked(self, *, create: bool = True) -> sqlite3.Connection | None:
         if self.read_only:
             if not self.db_path.is_file():
                 return None
-            conn = _connect_readonly_sqlite(
+            return _connect_readonly_sqlite(
                 self.db_path,
                 timeout_seconds=_SQLITE_BUSY_TIMEOUT_MS / 1000.0,
             )
-            self._conn = conn
-            return conn
+        db_existed = self.db_path.is_file()
+        if not create and not db_existed:
+            return None
         self.db_path.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         conn = sqlite3.connect(
             self.db_path,
@@ -542,29 +542,58 @@ class SessionMailbox:
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS};")
-        mode_row = conn.execute("PRAGMA journal_mode;").fetchone()
-        if not mode_row or str(mode_row[0]).lower() != "wal":
-            conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA temp_store = MEMORY;")
-        conn.executescript(_SCHEMA_SQL)
-        with suppress(OSError):
-            os.chmod(self.db_path, 0o600)
-        self._conn = conn
+        try:
+            conn.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS};")
+            if not self._schema_initialized or not db_existed:
+                mode_row = conn.execute("PRAGMA journal_mode;").fetchone()
+                if not mode_row or str(mode_row[0]).lower() != "wal":
+                    conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA temp_store = MEMORY;")
+            if not self._schema_initialized or not db_existed:
+                conn.executescript(_SCHEMA_SQL)
+                with suppress(OSError):
+                    os.chmod(self.db_path, 0o600)
+                self._schema_initialized = True
+        except BaseException:
+            with suppress(sqlite3.Error):
+                conn.close()
+            raise
         return conn
+
+    def _connect_locked(self, *, create: bool = True) -> sqlite3.Connection | None:
+        if self._conn is not None:
+            return self._conn
+        conn = self._open_connection_locked(create=create)
+        if conn is not None:
+            self._conn = conn
+        return conn
+
+    @contextmanager
+    def _use_conn(self, *, create: bool = True) -> Generator[sqlite3.Connection | None]:
+        """Acquire `self._lock` and yield a connection, closing immediately on Windows (`WinError 32`)."""
+        with self._lock:
+            if os.name == "nt":
+                conn = self._open_connection_locked(create=create)
+                try:
+                    yield conn
+                finally:
+                    if conn is not None:
+                        with suppress(sqlite3.Error):
+                            conn.close()
+                return
+            yield self._connect_locked(create=create)
 
     def ensure_initialized(self) -> bool:
         """Create `<session>/runtime/mailbox.sqlite3` and schema if writable."""
         if self.read_only:
             return self.exists
-        with self._lock:
-            return self._connect_locked() is not None
+        with self._use_conn(create=True) as conn:
+            return conn is not None
 
     def read_data_version(self) -> int | None:
         """Return `PRAGMA data_version` on this connection (changes ONLY on external commits)."""
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=False) as conn:
             if conn is None:
                 return None
             row = conn.execute("PRAGMA data_version;").fetchone()
@@ -604,8 +633,7 @@ class SessionMailbox:
             else classify_message_priority(clean_sender, coalesce_key=clean_key)
         )
         now = time.time()
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -729,8 +757,7 @@ class SessionMailbox:
         clean_seat = canonicalize_logical_seat(logical_seat)
         if not clean_seat:
             return []
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=False) as conn:
             if conn is None:
                 return []
             clauses = ["logical_seat = ?", "status = 'pending'"]
@@ -755,8 +782,7 @@ class SessionMailbox:
         clean_seat = canonicalize_logical_seat(logical_seat)
         if not clean_seat:
             return False
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=False) as conn:
             if conn is None:
                 return False
             if min_priority is not None:
@@ -794,8 +820,7 @@ class SessionMailbox:
         token = claim_token or uuid.uuid4().hex
         if not clean_seat or max_messages <= 0:
             return (token, [])
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -855,8 +880,7 @@ class SessionMailbox:
         if not claim_token and not ids:
             return 0
         now = time.time()
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -916,8 +940,7 @@ class SessionMailbox:
             return 0
         now = time.time()
         requeue_seats: list[str] = []
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1050,8 +1073,7 @@ class SessionMailbox:
         if not clean_seat or not clean_key:
             return 0
         now = time.time()
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1075,8 +1097,7 @@ class SessionMailbox:
         """Remove tentative `IN_FLIGHT` rows for `claim_token` when caller handles fallback elsewhere."""
         if self.read_only or not claim_token:
             return 0
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1121,8 +1142,7 @@ class SessionMailbox:
             else classify_message_priority(clean_sender, coalesce_key=clean_key)
         )
         now = time.time()
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1174,8 +1194,7 @@ class SessionMailbox:
             return 0
         now = time.time()
         clean_seat = canonicalize_logical_seat(logical_seat) if logical_seat else ""
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1228,8 +1247,7 @@ class SessionMailbox:
         if max_priority is not None:
             clauses.append("priority <= ?")
             params.append(int(max_priority))
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1272,8 +1290,7 @@ class SessionMailbox:
         clean_key = (coalesce_key or "").strip() or None
         payload_text = json.dumps(dict(payload or {}), ensure_ascii=False, sort_keys=True)
         now = time.time()
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1333,8 +1350,7 @@ class SessionMailbox:
         clean_ch = channel.strip()
         if not clean_ch:
             return []
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=False) as conn:
             if conn is None:
                 return []
             clauses = ["channel = ?", "status = 'pending'"]
@@ -1364,8 +1380,7 @@ class SessionMailbox:
         token = claim_token or uuid.uuid4().hex
         if not clean_ch or limit <= 0:
             return (token, [])
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1421,8 +1436,7 @@ class SessionMailbox:
         if not claim_token and not ids:
             return 0
         now = time.time()
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1477,8 +1491,7 @@ class SessionMailbox:
         if not claim_token and not ids:
             return 0
         channels: list[str] = []
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1543,8 +1556,7 @@ class SessionMailbox:
         if self.read_only:
             return 0
         clean_ch = (channel or "").strip()
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1592,8 +1604,7 @@ class SessionMailbox:
             ph = ",".join("?" for _ in kinds)
             clauses.append(f"kind IN ({ph})")
             params.extend(k.strip() for k in kinds)
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -1619,8 +1630,7 @@ class SessionMailbox:
 
     def list_channels(self) -> list[MailboxChannelSummary]:
         """Return all non-empty message channels ordered for TUI `Message space` display."""
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=False) as conn:
             if conn is None:
                 return []
             rows = conn.execute(
@@ -1689,8 +1699,7 @@ class SessionMailbox:
         clean_seat = canonicalize_logical_seat(logical_seat)
         if not clean_seat:
             return []
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=False) as conn:
             if conn is None:
                 return []
             clauses = ["logical_seat = ?"]
@@ -1734,16 +1743,14 @@ class SessionMailbox:
         )
         if not wf_dir.is_dir():
             return 0
-        with self._lock:
-            conn = self._connect_locked()
+        with self._use_conn(create=True) as conn:
             assert conn is not None
             if self._meta_get_locked(conn, "legacy_control_imported") == "1":
                 return 0
         imported = 0
         lock_path = wf_dir / "legacy_mailbox_import.lock"
         with exclusive_file_lock(lock_path):
-            with self._lock:
-                conn = self._connect_locked()
+            with self._use_conn(create=True) as conn:
                 assert conn is not None
                 if self._meta_get_locked(conn, "legacy_control_imported") == "1":
                     return 0
@@ -1827,8 +1834,7 @@ class SessionMailbox:
                     imported += 1
                 with suppress(OSError):
                     rot_file.unlink(missing_ok=True)
-            with self._lock:
-                conn = self._connect_locked()
+            with self._use_conn(create=True) as conn:
                 assert conn is not None
                 conn.execute("BEGIN IMMEDIATE;")
                 try:
@@ -1855,12 +1861,29 @@ def open_readonly_mailbox(session_directory: Path) -> SessionMailbox | None:
     return mb
 
 
-class CrossProcessMailboxWatcher:
-    """Zero-scan external-commit detector using SQLite `PRAGMA data_version`.
+def _mailbox_stat_token(db_path: Path) -> tuple[int, int, int, int] | None:
+    """Return a zero-handle `(db_mtime_ns, db_size, wal_mtime_ns, wal_size)` token for Windows."""
+    try:
+        db_st = db_path.stat()
+    except OSError:
+        return None
+    wal_mtime = 0
+    wal_size = 0
+    with suppress(OSError):
+        wal_st = db_path.with_name(f"{db_path.name}-wal").stat()
+        wal_mtime = wal_st.st_mtime_ns
+        wal_size = wal_st.st_size
+    return (db_st.st_mtime_ns, db_st.st_size, wal_mtime, wal_size)
 
-    When bound to the process's `SessionMailbox`, queries `PRAGMA data_version` on that same
-    connection so local writes never trigger spurious self-wakeups while commits from any other
-    process (or separate connection) bump `data_version` immediately.
+
+class CrossProcessMailboxWatcher:
+    """Zero-scan external-commit detector using SQLite `PRAGMA data_version` (or stat tokens on Windows).
+
+    On POSIX, when bound to the process's `SessionMailbox`, queries `PRAGMA data_version` on that
+    same connection so local writes never trigger spurious self-wakeups while commits from any
+    other process (or separate connection) bump `data_version` immediately. On Windows, tracks
+    zero-handle `os.stat()` tokens on `mailbox.sqlite3` and its `-wal` sibling so no idle SQLite
+    file handle blocks external `shutil.rmtree()` / `forersi delete` with `WinError 32`.
     """
 
     def __init__(
@@ -1876,6 +1899,7 @@ class CrossProcessMailboxWatcher:
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._last_data_version: int | None = None
+        self._last_stat_token: tuple[int, int, int, int] | None = None
 
     def close(self) -> None:
         """Close any standalone read-only sentinel SQLite connection."""
@@ -1885,9 +1909,22 @@ class CrossProcessMailboxWatcher:
                     self._conn.close()
                 self._conn = None
             self._last_data_version = None
+            self._last_stat_token = None
 
     def check_changed_sync(self) -> bool:
         """Return `True` iff an external connection/process committed since the last check."""
+        if os.name == "nt":
+            token = _mailbox_stat_token(self.db_path)
+            if token is None:
+                return False
+            with self._lock:
+                if self._last_stat_token is None:
+                    self._last_stat_token = token
+                    return True
+                if token != self._last_stat_token:
+                    self._last_stat_token = token
+                    return True
+                return False
         if not self.db_path.is_file():
             return False
         with self._lock:

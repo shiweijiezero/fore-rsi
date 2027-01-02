@@ -1403,6 +1403,13 @@ def remote_python_shell_command(
     bootstrap_b64 = base64.b64encode(bootstrap.encode("utf-8")).decode("ascii")
     runner = "import base64,sys;exec(base64.b64decode(sys.argv[2]).decode())"
     py = python_executable.strip().replace("\r", "").replace("\n", "") or "python3"
+    is_windows_path = "\\" in py or (len(py) >= 2 and py[1] == ":" and py[0].isalpha())
+    if is_windows_path:
+        if any(ch in py for ch in "&|<>^%;\"'\x00"):
+            raise ValueError(f"Unsafe characters in Windows Python executable path: {py!r}")
+        if any(ch.isspace() for ch in py):
+            return f'""{py}" -u -c "{runner}" {config_b64} {bootstrap_b64}"'
+        return f'{py} -u -c "{runner}" {config_b64} {bootstrap_b64}'
     quoted = shlex.quote(py)
     return f'{quoted} -u -c "{runner}" {config_b64} {bootstrap_b64}'
 
