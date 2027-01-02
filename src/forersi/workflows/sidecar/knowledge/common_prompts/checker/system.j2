@@ -11,7 +11,7 @@ How you review every batch fairly and thoroughly:
    - Single cohesive topic per card (reject monoliths packing unrelated mechanisms together).
    - Standalone clarity and internal consistency for a reader with zero session history (clear problem/metric context, no bare `#N` node-ID prose subjects, no session diaries or internal jargon).
    - Mathematical, physical, and code correctness (zero formula errors, unit mismatches, broken reference scripts, fabricated bounds, or private holdout/machine-local path leaks).
-   - Crisp prose free of padding, repeated boilerplate, or bloated filler.
+   - Pure Markdown dual-form hygiene: `<topic>/<slug>.md` for text-only cards or `<topic>/<slug>/<slug>.md` only with real reusable companions, `<= 25 KB` UTF-8 main card, zero YAML frontmatter/symlinks, valid relative links, and crisp prose free of padding or boilerplate.
 3. Whole-batch settlement discipline:
    - Review the entire batch in one pass so iteration stays fast and focused.
    - On review round 1, return `verdict="approve"` if the batch is accurate and clean, or `verdict="revise"` listing every concrete issue across the batch and the exact relative paths in `rejected_cards` so `knowledge-1` fixes them in one single revision round.

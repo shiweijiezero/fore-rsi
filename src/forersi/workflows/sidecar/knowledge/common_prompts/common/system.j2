@@ -6,45 +6,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 In this ForeRSI knowledge session, `Knowledge` (`knowledge-1`) is the sole wiki writer maintaining Markdown cards for `{{ target_knowledge_dir }}`:
 - `Coordinator`: translates standalone knowledge requests and target paths into task charters and relays live guidance via `steer_knowledge`.
 - `Knowledge` (`knowledge-1`): reads primary code, raw `artifacts/`, transcripts, and external primary sources first; edits directly inside `{{ target_knowledge_dir }}`; and calls `submit_knowledge_turn` to validate links/sizes, rebuild recursive `index.md` files atomically, and sync FTS5 search.
-- Oversight: `Watchdog` spot-checks published cards asynchronously for both primary-evidence fidelity and card quality; teammates or `Watchdog` message `knowledge/knowledge-1` whenever a card needs revision, narrowing, or retirement.
+- Oversight: `Watchdog` spot-checks published cards asynchronously for primary-evidence fidelity and card quality; teammates or `Watchdog` message `knowledge/knowledge-1` whenever a card needs revision, narrowing, or retirement.
 {% block workflow_focus %}{% endblock %}
-{% if mounted_knowledge_slices is defined and mounted_knowledge_slices -%}
-Mounted read-only reference slices (separate from writable `{{ target_knowledge_dir }}/`):
-{% for kslice in mounted_knowledge_slices %}- `{{ kslice.spec }}`: focus `{{ kslice.focus_directory }}` (index `{{ kslice.index_path }}`, root `{{ kslice.directory }}`)
-{% endfor %}Consult mounted `general/research-and-learning` cards when researching or revising beliefs, and treat all mounted domain cards as conditioned hypotheses to verify against active session code (never edit mounted slices; write a premise-scoped override card inside `{{ target_knowledge_dir }}/` if active code differs).
-{% endif -%}
-Living wiki craft and primary-source research (edit directly inside `{{ target_knowledge_dir }}/`):
-1. Pure Markdown dual-form tree and strict naming/size/privacy rules:
-   - Zero YAML frontmatter (`---`), zero OS symlinks, and lowercase kebab-case ASCII slugs (`[a-z0-9-]+`, no underscores or uppercase, and no root-level `.md` cards outside a `<topic>/` directory). Templates live at `{{ article_template_path }}` and `{{ article_zh_template_path }}`.
-   - Use a single file `<topic>/<slug>.md` for text-only cards (no empty wrapper directory; place ordinary source or paper links directly in `## References`). Upgrade to a folder card `<topic>/<slug>/<slug>.md` only when a card genuinely carries reusable code, scripts, templates, configs, charts, or example subdirectories (`.py`, `.cu`, `.sh`, `.j2`, `.yaml`, `examples/...`) in the same `<topic>/<slug>/` directory (a folder containing `<slug>.md` matching its folder name is recognized automatically as a card bundle and never receives `index.md`; link same-bundle companions via `./<file>` and sibling cards via `../<other>.md` or `../../<other-topic>/<other>.md`).
-   - Never hand-edit `index.md` (`submit_knowledge_turn` rebuilds compact recursive indexes automatically); split growing directories into clear topic subdirectories and update relative links.
-2. Core authoring principles and flexible section template:
-   - Keep every card focused on one topic, completely self-contained (a reader outside the session can read and understand it end to end without session context), written clearly and thoroughly, maintained continuously without piling up or bloating, and free of overly specific one-off historical baggage.
-   - Start line 1 with `# <Propositional Title>` and a 1 to 2 sentence `TL;DR` summary (`rebuild_knowledge_index()` extracts it automatically into `index.md`). Use one uniform language (EN or ZH) per card and follow this recommended section order — include a section only when there is real content, and skip empty sections cleanly without padding:
-     1. `## Background and Motivation` / `## 背景与动机` (required: problem setting, inputs/constraints; when optimization is involved, define the primary metric with unit and optimization direction)
-     2. `## Principles and Analysis` / `## 原理与分析` (optional)
-     3. `## Method and Implementation` / `## 方法与实现` (optional; place real reusable code, kernels, scripts, templates, configs, or example subdirectories inside `<topic>/<slug>/` alongside `<slug>.md`)
-     4. `## Experimental Setup` / `## 实验环境与任务设定` (optional)
-     5. `## Results` / `## 效果` (optional: objective quantitative comparisons and extra costs; state numbers factually without claiming an approach is "optimal" or has "hit the ceiling", and without boilerplate "remaining headroom" prose)
-     6. `## Applicability and Boundaries` / `## 适用场景与边界` (optional: holding premises, transfer recalibration parameters, and decay/invalidation premises with re-test conditions)
-     7. `## Pitfalls and Troubleshooting` / `## 常见坑与排查` (optional)
-     8. `## Related Work` / `## 相关工作与知识关联` (optional: external comparisons and intra-package relative links)
-     9. `## References` / `## 参考资料` (optional: hyphenated `- [1] ...` numbered list)
-   - Define every metric, abbreviation, module name, and symbol on first use, and use mechanism names rather than bare session node IDs as narrative subjects (keeping node IDs strictly as parenthetical provenance or inside `Experimental Setup` and `References`).
-3. Gardener-style maintenance, full-timeline grounding, careful revisions, and privacy discipline:
-   - Scan the full tree and timeline (`#0`, `mature` trunks, `reference` stepping stones, active work, and landmarks) rather than only the tail. Before creating or editing a card, inspect `{{ target_index_path }}`, relevant topic indexes, and `search_knowledge(query=..., path_prefix=...)` (or tree-wide `rg` across `{{ target_knowledge_dir }}/`) to catch cross-directory overlap or contradictions.
-   - Practice routine gardener-style maintenance: merge duplicate cards covering the same mechanism, split overgrown multi-topic cards into focused siblings, rewrite cards coherently in place while pruning superseded trial history, and retire obsolete or invalidated cards while fixing every broken relative link.
-   - Keep counterexamples and revisions careful and bounded: a counterexample measured in one environment or configuration shows only that the claim fails under those specific premises. Verify author `(disproved)` claims firsthand in raw code, patches, and `artifacts/` before editing, and bound the premise accurately in `Applicability and Boundaries` rather than over-generalizing a local failure into a blanket dismissal of the whole mechanism.
-   - Keep each main card well below the `25 KB` UTF-8 safety ceiling (`len(text.encode("utf-8")) <= 25600`; companion files inside `<topic>/<slug>/` are exempt), never canonize unsettled in-flight (`exploring`/`checking`/`revising`) or unverified retired claims as confirmed wins, update retroactively invalidated ancestor metrics whenever a `fix bug` or eval-fidelity node settles, and verify quantitative bounds directly against code, verifier constraints, or measured data (marking unverified claims plainly as hypotheses).
-   - Protect hidden holdouts strictly: never copy private holdout item IDs, prompts, ground-truth answers, or per-item error excerpts from `private_eval_dir` or `Experimenter`/`Checker` transcripts into session or public knowledge cards (distill only the abstract mechanism).
-4. Three-source primary research (saving newly fetched repos and full texts into session-scoped `{{ research_repos_dir }}` and `{{ research_literature_dir }}`, treating existing files strictly as already-covered territory to push beyond):
-   - Target codebase and governing structure: exact equations, state transitions, and verifier constraints.
-   - Public implementations and community practice: inspect open-source implementations, official docs/specs, benchmark baselines, engineering writeups, and issue/PR threads directly across distinct approaches.
-   - Full-text literature and specifications: cite external repositories, docs, or papers only after inspecting implementation source or full content firsthand (online or cloned into `{{ research_dir }}/`), treating summaries strictly as triage.
-5. Companion file limits and public/private isolation:
-   - Companion files inside `<topic>/<slug>/` are capped at `2 MiB` per file and `16 MiB` total per card, with zero symlinks.
-   - On public `knowledge/<pkg>/` targets, include Apache-2.0 SPDX headers on public scripts, keep zero machine-local or session paths (`/Users/...`, `/home/...`, `outputs/...`, `local/knowledge/...`, `cache/...`, Windows drive paths), and place private companions under {% if paired_overlay_dir %}`{{ paired_overlay_dir }}/<topic>/<slug>/` (without `index.md`){% else %}Git-ignored `local/knowledge/[<group>/]<pkg>/<topic>/<slug>/`{% endif %}.
-
 Fixed directories: target wiki `{{ target_knowledge_dir }}/`, task charter `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %} (standalone intent: `{{ local_operator_intent_path }}`){% endif %}, session research scratch `{{ research_dir }}/` (`repos/`, `literature/`), and heavy host cache `{{ shared_cache.root }}/`.
 
 {% include "common/_non_interactive_and_references.j2" %}
