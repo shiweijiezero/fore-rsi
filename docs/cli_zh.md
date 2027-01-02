@@ -94,7 +94,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--static-only` | `False` | 仅在 `forersi check` 中有效：执行零 Token 静态检查（`StateGraph`、`.j2` 模板、FastMCP 工具结构与包目录卫生）后立即退出 |
 | `--allow-risk` | `False` | 仅在 `forersi check` 中有效：当第 2 层无 `BLOCKED` 阻断但存在 `RISK` 条件性风险时，按退出码 `0` 放行而非默认退出码 `3` |
 | `--timeout SECONDS` | 无 | `run` / `resume` 下设置会话总活跃时长上限（秒）；`forersi check` 下设置第 2 层只读源码走查的总挂钟超时 |
-| `--budget USD` | 无 | `run` / `resume` 下设置会话累计美元预算上限（`cost_budget`）；`forersi check` 搭配 `pi` 后端时限制第 2 层预估花费 |
+| `--budget USD` | 无 | `run` / `resume` 下设置会话累计美元预算上限（`cost_budget`）；`forersi check` 搭配 `claude` 与 `pi` 后端时限制第 2 层预估花费 |
 | `--pause-after-cost USD` | 无 | 仅在 `run` / `resume` 中有效：操作者分段复盘暂停阈值（美元），独立存于会话目录外，对所有场内智能体完全不可见 |
 
 ## 工作流与 Agent 参数
@@ -117,8 +117,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度档位（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；`agy` 默认 `high`，其余后端默认 `medium`） |
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大重试次数（至少为 `1`） |
 | `--elastic-slots` / `--no-elastic-slots` | `False` | 启动 / 恢复 | 开启或关闭弹性并发槽位（开启时允许角色在前序成员等待下游实验或审查时按需扩展至最高 2 倍并发槽位） |
-| `--drain-on-budget` | `False` | 启动 / 恢复 | 触达时长、Token 或美元预算上限时，等待当前在途工作回合自然收尾后再暂停，而非立即中断 |
-| `--auto-resume-on-quota-reset` / `--no-auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 默认关闭（需主动开启）：在服务商滚动额度重置到期后自动从断点续跑，并在宿主进程意外终止时自动拉起；对已开启自动续跑的会话执行 `resume` 时传入 `--no-auto-resume-on-quota-reset` 可将其关闭 |
+| `--drain-on-budget` / `--no-drain-on-budget` | `False` | 启动 / 恢复 | 触达时长、Token 或美元预算上限时，等待当前在途工作回合自然收尾后再暂停，而非立即中断 |
 
 每条 `--account-profile` 或 `--account-pool` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/account_profiles.json`，不改写宿主机全局 `active.json`。命名有序账号池（`--account-pool agy:primary --account-pool agy:backup`）、显式账号顺序列表（`codex:default,acct-99a1b2c3`）、单席位固定绑定（`<seat>=<profile>` 与全局账号池完全正交，不会清空 `--account-pool`，其余席位继续按池顺序调度）、`<seat>=all` 解除单席位绑定以及 `agy:all` 显式启用全部已保存账号（不回退到 `default_pool`）可自由组合：
 
@@ -185,7 +184,7 @@ forersi --session multi-acct --harness agy \
 ├── knowledge/               # 本场会话经核验产出的纯 Markdown 领域与机制知识条目
 ├── watchdog/                # 已发布的巡查报告与 published.json 索引
 ├── subworkflows/            # 内嵌 Sidecar 与子工作流（rsi-default 内层在同级目录）
-└── runtime/                 # eval/workers/<seat>/、messages/、交接档案与日志
+└── runtime/                 # eval/workers/<seat>/、mailbox.sqlite3、交接档案与日志
 ```
 
 需要隐藏留出集的任务会将原题与逐题日志物理隔离在会话目录之外的 `<output-dir>/.private_eval/<session>/`（`private_eval_dir`，仅 `Experimenter`、`Checker` 与 `Watchdog` 可见）。

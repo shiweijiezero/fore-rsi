@@ -23,7 +23,7 @@ Each built-in workflow documents its roles, directory conventions, and extension
 | Task | `task-default` | Direct single-layer workflow for parallel exploration, benchmark runs, and blind verification | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
 | Task | `task-inference` | Direct single-layer workflow that profiles GPU limits and optimizes LLM serving engines | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
 | Sidecar | `sidecar-checker` | Reviews baselines, imports, and candidate promotions in a fresh session | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
-| Sidecar | `sidecar-watchdog` | Runs incremental circuit-breaker checks and periodic strategic reflections to steer or reset drifted workers | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
+| Sidecar | `sidecar-watchdog` | Runs self-scheduled circuit-breaker patrols and periodic strategic reviews to steer drifted seats, repair invalid pool records, and adjust quotas | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
 | Sidecar | `sidecar-knowledge-live` | Curates settled empirical trajectories and scouts uncovered primary blind spots into `<session>/knowledge/` | [sidecar/knowledge/live/README.md](../src/forersi/workflows/sidecar/knowledge/live/README.md) |
 | Sidecar | `sidecar-knowledge-distill` | Distills transferable mechanisms and boundaries from `--reference` sessions into a knowledge package | [sidecar/knowledge/distill/README.md](../src/forersi/workflows/sidecar/knowledge/distill/README.md) |
 | Sidecar | `sidecar-knowledge-survey` | Cross-verifies upstream repositories, full papers, and issues into a domain knowledge package | [sidecar/knowledge/survey/README.md](../src/forersi/workflows/sidecar/knowledge/survey/README.md) |
@@ -41,7 +41,7 @@ BaseWorkflow (async Python loop)
 ```
 
 - `BaseWorkflow`: Controls the loop in async Python, deciding when to start roles, what prompt to send next, and when the run finishes.
-- `Workgroup`: Groups collaborating agent instances with terminal panes, `runtime/messages/` team boards, point-to-point `scope="member"` inbox delivery, saved identities, and shared teardown. Isolate code branches on disk with separate directories or `ExplorationPool` checkouts as needed.
+- `Workgroup`: Groups collaborating agent instances with terminal panes, `runtime/mailbox.sqlite3` team mailbox, point-to-point `scope="member"` inbox delivery, saved identities, and shared teardown. Isolate code branches on disk with separate directories or `ExplorationPool` checkouts as needed.
 - `step_models`: Pydantic schemas attached to a `BaseAgent`. ForeRSI exposes the active schema as a loopback MCP tool for that turn, validates the submission, and returns the typed object to `await agent.ask(...)`.
 
 ## Write and run a workflow
@@ -216,7 +216,7 @@ At clean step boundaries, check `check_boundary_rotation_due(agent)` and retire 
 
 `Explorer` rotates cleanly onto a `-2` or `-3` successor seat when entering `REFLECT` after 3 compactions. Other stateful roles (`Coordinator`, `Experimenter`, `Supervisor`, `Watchdog`, `Knowledge`) rotate at a clean boundary once 4 auto-compactions rebound to 55% context usage (forced at 5 compactions). Rotation is decoupled from candidate non-adoption, keeping active nodes, worktrees, and in-flight experiments bound to the logical seat.
 
-Anchor turns (Turn 1, boundary rotation, model-quota failover, and task updates) deliver a single deduplicated handoff block under 12 KB with stable prefix bytes. In-place credential switches and `preempt_steer` preserve the live session without re-injecting a Turn-1 handoff, `Checker` reviews stay zero-context, and `kick_and_respawn` isolates drifted reasoning:
+Anchor turns (Turn 1, boundary rotation, model-quota failover, and task updates) deliver a single deduplicated handoff block under 12 KB with stable prefix bytes. In-place credential switches and `preempt_steer` preserve the live session without re-injecting a Turn-1 handoff, and `Checker` reviews stay zero-context:
 
 | Lifecycle transition | Persisted files under `<session>/runtime/` | What carries forward |
 | --- | --- | --- |
@@ -343,7 +343,7 @@ Layer 2 starts a zero-history read-only reviewer with direct access to on-disk w
 
 Nothing is copied or modified under `--output-dir` or `--reference`. The reviewer reads complete source files to catch concurrency races, deadlocks, rollback or isolation gaps, prompt-to-code contradictions, and principle violations.
 
-Run a static check in CI with `--static-only`, or run the full walkthrough with optional `--timeout`, `--budget` (on `pi`), or `--allow-risk` after reviewing conditional `RISK` findings:
+Run a static check in CI with `--static-only`, or run the full walkthrough with optional `--timeout`, `--budget` (on `claude` and `pi`), or `--allow-risk` after reviewing conditional `RISK` findings:
 
 ```bash
 forersi check --workflow ./my_workflow --static-only

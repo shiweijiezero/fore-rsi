@@ -23,7 +23,7 @@ ForeRSI 的工作流就是普通的 Python 类。你可以直接在命令行运�
 | 任务层 | `task-default` | 单层直接运行的多分支探索、实验评测与独立审查晋级 | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
 | 任务层 | `task-inference` | 单层直接运行的显卡瓶颈分析与大模型推理服务优化 | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
 | 通用子工作流 | `sidecar-checker` | 在全新会话中审查基线、历史导入与候选晋级 | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
-| 通用子工作流 | `sidecar-watchdog` | 执行轻量增量熔断巡检与周期战略反思，纠偏或秒级重置偏航槽位 | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
+| 通用子工作流 | `sidecar-watchdog` | 执行自调度熔断巡检与周期战略审视，纠偏偏航席位、修正无效池记录并按需调整角色并发 | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
 | 通用子工作流 | `sidecar-knowledge-live` | 在任务运行期间按结算批次整理实证卡片并异步主动拓荒盲区，写入 `<session>/knowledge/` | [sidecar/knowledge/live/README.md](../src/forersi/workflows/sidecar/knowledge/live/README.md) |
 | 通用子工作流 | `sidecar-knowledge-distill` | 从 `--reference` 历史会话提炼可迁移机制与边界，合入持久知识包 | [sidecar/knowledge/distill/README.md](../src/forersi/workflows/sidecar/knowledge/distill/README.md) |
 | 通用子工作流 | `sidecar-knowledge-survey` | 交叉核验外部开源仓库、完整论文与 Issue 历史，构建领域知识包 | [sidecar/knowledge/survey/README.md](../src/forersi/workflows/sidecar/knowledge/survey/README.md) |
@@ -41,7 +41,7 @@ BaseWorkflow（异步 Python 主循环）
 ```
 
 - `BaseWorkflow`：在异步 Python 中控制全局节奏，决定何时启动角色、下一轮发什么指令、何时结束会话。
-- `Workgroup`：把一组角色编入同一工作组，统一管理终端窗格、`runtime/messages/` 消息板与点对点 `scope="member"` 收件箱投递、成员身份持久化以及成组回收。代码隔离则按需交给独立目录或 `ExplorationPool` 检出路径。
+- `Workgroup`：把一组角色编入同一工作组，统一管理终端窗格、`runtime/mailbox.sqlite3` 事务邮箱与点对点 `scope="member"` 收件箱投递、成员身份持久化以及成组回收。代码隔离则按需交给独立目录或 `ExplorationPool` 检出路径。
 - `step_models`：绑定在 `BaseAgent` 上的 Pydantic 数据模型。每轮执行时，ForeRSI 自动把目标模型暴露为本地回环 MCP 工具，校验提交字段并把类型化结果返回给 `await agent.ask(...)`。
 
 ## 编写并运行第一个工作流
@@ -214,7 +214,7 @@ super().__init__(
 
 `Explorer` 仅在满 3 次自动压缩进入 `REFLECT` 时干净换班；其余有状态角色（`Coordinator`、`Experimenter`、`Supervisor`、`Watchdog`、`Knowledge`）则在满 4 次自动压缩且上下文回涨达到 55% 水位（满 5 次强制触发）时切换到 `-2`、`-3` 继任席位。席位换班与候选方案未采纳完全解耦，活跃节点、工作树与在途实验始终绑定逻辑席位名。
 
-首轮、水位换班、跨模型配额切换与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一去重交接块。同模型原地换号与 `preempt_steer` 保持在途会话不重注首轮交接，`Checker` 始终保持零历史白纸，`kick_and_respawn` 隔离偏航推理：
+首轮、水位换班、跨模型配额切换与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一去重交接块。同模型原地换号与 `preempt_steer` 保持在途会话不重注首轮交接，`Checker` 始终保持零历史白纸：
 
 | 切换时机 | `<session>/runtime/` 下的持久化档案 | 自动继承内容 |
 | --- | --- | --- |
@@ -333,7 +333,7 @@ result = await self.run_subworkflow(
 
 第 2 层启动零历史只读审查员，以只读权限直接开放磁盘上的工作流 Python 源码、`.j2` 模板、继承父包、伴随边车、`rsi-default` 耦合内层工作流、`--task` 与 `--reference` 目录，不拷贝也不改动任何文件。审查员通读完整源码，排查并发竞态、状态机死锁、回滚与隔离漏洞、提示词与代码矛盾以及原则违背。
 
-需要快速静态检查时加上 `--static-only`，完整走查可通过 `--timeout` 限制秒数、在 `pi` 后端用 `--budget` 限制美元预算，或在确认条件性风险后传 `--allow-risk` 放行：
+需要快速静态检查时加上 `--static-only`，完整走查可通过 `--timeout` 限制秒数、在 `claude` 与 `pi` 后端用 `--budget` 限制美元预算，或在确认条件性风险后传 `--allow-risk` 放行：
 
 ```bash
 forersi check --workflow ./my_workflow --static-only

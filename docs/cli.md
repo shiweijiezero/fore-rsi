@@ -94,7 +94,7 @@ Inside an attached workspace, click the detach button in the sidebar footer or p
 | `--static-only` | `False` | Valid with `forersi check` only: run zero-token static checks (`StateGraph`, `.j2` templates, FastMCP schemas, and package hygiene) and exit immediately |
 | `--allow-risk` | `False` | Valid with `forersi check` only: exit `0` instead of `3` when Layer 2 reports `RISK` findings with zero `BLOCKED` pillars |
 | `--timeout SECONDS` | None | Active runtime cap in seconds (`run` / `resume`), or wall-clock limit for the `forersi check` Layer 2 walkthrough |
-| `--budget USD` | None | Maximum cumulative USD spend (`run` / `resume` `cost_budget`), or Layer 2 spend cap for `forersi check` on `pi` |
+| `--budget USD` | None | Maximum cumulative USD spend (`run` / `resume` `cost_budget`), or Layer 2 spend cap for `forersi check` on `claude` and `pi` |
 | `--pause-after-cost USD` | None | Valid with `run` / `resume` only: operator-only segmented spend pause threshold in USD (stored outside `<session>/`, invisible to agents) |
 
 ## Workflow and agent options
@@ -117,8 +117,7 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--effort LEVEL` | Backend default | Run / Resume / Check | Reasoning effort level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) for the entry role or read-only walkthrough reviewer (`agy` defaults to `high`, others to `medium`) |
 | `--max-attempts INT` | `3` | Run / Resume | Maximum retry rounds per required tool call, proposal, review, or completion check (at least `1`) |
 | `--elastic-slots` / `--no-elastic-slots` | `False` | Run / Resume | Enable or disable opening up to 2x concurrent role slots while earlier members await downstream evaluations |
-| `--drain-on-budget` | `False` | Run / Resume | Let active in-flight worker turns finish cleanly when a time, token, or USD budget cap is reached instead of pausing immediately |
-| `--auto-resume-on-quota-reset` / `--no-auto-resume-on-quota-reset` | `False` | Run / Resume | Off by default (explicit opt-in): resume automatically from checkpoint after rolling quota resets and unexpected host process kills; pass `--no-auto-resume-on-quota-reset` on `resume` to turn it off for a session that previously enabled it |
+| `--drain-on-budget` / `--no-drain-on-budget` | `False` | Run / Resume | Let active in-flight worker turns finish cleanly when a time, token, or USD budget cap is reached instead of pausing immediately |
 
 Each `--account-profile` or `--account-pool` entry writes `<session>/runtime/harnesses/<harness>/account_profiles.json` (`0600`) without modifying global `active.json`. Named pools (`--account-pool agy:primary --account-pool agy:backup`), explicit profile lists (`codex:default,acct-99a1b2c3`), per-seat pins (`<seat>=<profile>`, which stay orthogonal to pool order and leave remaining profiles enabled for other seats), `<seat>=all` to clear a seat pin, and `agy:all` to opt into all saved accounts without falling back to `default_pool` compose cleanly:
 
@@ -185,7 +184,7 @@ Each local session stores its deliverables and runtime checkpoints under `<outpu
 ├── knowledge/               # Verified pure-Markdown domain articles curated in this session
 ├── watchdog/                # Published Watchdog review reports and published.json index
 ├── subworkflows/            # Attached sidecars and child subflows (inner rsi-default is sibling)
-└── runtime/                 # eval/workers/<seat>/, messages/, heritage, logs, checkpoints
+└── runtime/                 # eval/workers/<seat>/, mailbox.sqlite3, heritage, logs, checkpoints
 ```
 
 Optional blind holdout data stays physically outside `<output-dir>/<session>/` under `<output-dir>/.private_eval/<session>/` (`private_eval_dir`, accessible only to `Experimenter`, `Checker`, and `Watchdog`).

@@ -116,7 +116,7 @@ ForeRSI ships curated domain knowledge packages under `knowledge/` using the sin
 
 | Package | Mounted by default on | Focus |
 | --- | --- | --- |
-| `general` | `task-default`, `task-inference` (`general/research-and-learning` on `sidecar-knowledge-*`) | Research meta-knowledge, falsifiable priors, single-owner deep modules, structured concurrency, leakage-free validation, and plain technical prose |
-| `inference` | `task-inference` | Hot reload, CUDA Graph bucketing, absorbed and sparse MLA, chunked linear attention, MoE overlap, block quantization, KV prefetch, speculative decoding, PD disaggregation, and KL parity gates |
-| `quantum` | Mount on demand (`--knowledge quantum`) | ZX-calculus phase teleportation, Cartan KAK and Quantum Shannon synthesis, SABRE routing, e-graph `T`-count reduction, temporary-AND adders, catalytic phase gradients, SelectSwap QROAM, and coherent syndrome decoding |
-| `workflows` | `rsi-default` | Workflow packaging, step-boundary switching and rollback, seat formations, adaptive evaluation ladders, and stepping-stone banking with Watchdog oversight |
+| `general` | `task-default`, `task-inference` (`general/research-and-learning` on `sidecar-knowledge-*`) | Research meta-knowledge, Roofline/Amdahl bounds, sequential screening, single-owner deep modules, structured concurrency, leakage-free validation, proper scoring, and plain technical prose |
+| `inference` | `task-inference` | Absorbed MLA and quantized KV layouts, CUDA Graph bucketing, chunked prefill and host overlap, operator fusion, MoE grouped GEMM and load balancing, block quantization, tiered KV prefetch, speculative decoding, cache-aware routing, PD disaggregation, and KL parity |
+| `quantum` | Mount on demand (`--knowledge quantum`) | ZX phase teleportation and Clifford extraction, Cartan KAK and Quantum Shannon synthesis, SABRE routing and commutation-DAG cancellation, e-graph and TODD `T`-reduction, temporary-AND adders, catalytic phase gradients, SelectSwap QROAM, and tower-field `GF(2^m)` multiplication |
+| `workflows` | `rsi-default` | Workflow directory contracts and step-boundary inner switching, exploration lineage with blind verification and Watchdog governance, and Stigmergy coordination with knowledge curation and context rotation |

@@ -73,10 +73,12 @@ def _resolve_path(raw: str, roots: list[str]) -> Path | None:
         if rel.is_relative_to(base) and rel.is_file():
             return rel
         marker = f"/{base.name}/"
-        if marker in raw_posix:
-            sub = (base / raw_posix.split(marker, 1)[1]).resolve()
+        pos = raw_posix.rfind(marker)
+        while pos != -1:
+            sub = (base / raw_posix[pos + len(marker) :]).resolve()
             if sub.is_relative_to(base) and sub.is_file():
                 return sub
+            pos = raw_posix.rfind(marker, 0, pos + len(marker) - 1)
     return None
 
 

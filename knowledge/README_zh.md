@@ -116,7 +116,7 @@ ForeRSI 在 `knowledge/` 下按领域主题内置四套纯 Markdown 知识包：
 
 | 知识包名 | 默认挂载工作流 | 核心内容 |
 | --- | --- | --- |
-| `general` | `task-default`、`task-inference`（`sidecar-knowledge-*` 默认挂载 `general/research-and-learning`） | 科研与学习元知识、可证伪先验、单一所有者深模块、结构化并发与事务持久化、零泄漏交叉验证及清晰技术写作 |
-| `inference` | `task-inference` | 进程内热替换、静态图分桶、吸收式与稀疏 MLA、分块线性注意力、MoE 通信重叠、块量化、分层 KV 预取、投机解码、分离式预填充解码与 KL 校验 |
-| `quantum` | 按需挂载（`--knowledge quantum`） | ZX 演算相位传送、Cartan KAK 与量子香农酉矩阵综合、SABRE 双向路由、等价图饱和 `T` 门消减、临时逻辑与门加减法器、催化相位梯度、SelectSwap QROAM 与相干伴随式解码 |
-| `workflows` | `rsi-default` | 候选工作流封装、步边界切换与回滚、席位编队、自适应评测阶梯，以及垫脚石谱系封存与看门狗监督 |
+| `general` | `task-default`、`task-inference`（`sidecar-knowledge-*` 默认挂载 `general/research-and-learning`） | 科研与学习元知识、Roofline/Amdahl 瓶颈分解、序贯快筛、单一所有者深模块、结构化并发与事务持久化、零泄漏交叉验证、恰当评分规则及清晰技术写作 |
+| `inference` | `task-inference` | 吸收式 MLA 与量化 KV 布局、CUDA Graph 分桶、分块预填充与宿主重叠、布局感知算子融合、MoE 分组 GEMM 与负载均衡、块量化、分层 KV 预取、投机解码、缓存感知路由、分离式预填充解码与 KL 校验 |
+| `quantum` | 按需挂载（`--knowledge quantum`） | ZX 相位传送与 Clifford 图态提取、Cartan KAK 与量子香农综合、SABRE 路由与对易 DAG 消门、等价图与 TODD `T` 门消减、临时逻辑与门加法器、催化相位梯度、SelectSwap QROAM 与塔域 `GF(2^m)` 乘法 |
+| `workflows` | `rsi-default` | 工作流目录契约与步边界内层切换回滚、探索谱系与独立盲审及看门狗治理、磁盘优先 Stigmergy 协同与知识整理及上下文换班 |
