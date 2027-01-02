@@ -826,7 +826,6 @@ _WORKGROUP_TO_ROLE: dict[str, str] = {
     "explorers": "Explorer",
     "experimenters": "Experimenter",
     "supervisors": "Supervisor",
-    "maintainers": "Maintainer",
     "checkers": "Checker",
     "knowledge": "Knowledge",
     "watchdogs": "Watchdog",

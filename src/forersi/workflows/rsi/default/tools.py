@@ -38,6 +38,7 @@ from forersi.sessions.manager import stop_session
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
     prune_covered_directories,
+    read_jsonl_objects,
     remove_directory_tree,
     write_private_text,
 )
@@ -244,6 +245,8 @@ class WorkflowSwitchResult:
     rolled_back: bool = False
     rollback_target: str | None = None
     error: str = ""
+    switched_at_elapsed: float | None = None
+    pre_switch_node_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -809,11 +812,6 @@ class SupervisorAgent(BaseAgent):
             baseline_dir=base_dir,
             builtin_fallback=resolve_inner_builtin_fallback(self.workflow, inner_dir),
         )
-        pre_switch_ids = (
-            await asyncio.to_thread(snapshot_inner_non_baseline_ids, inner_dir)
-            if cid != BASELINE_ID
-            else []
-        )
         switch_res = await switch_inner_session_workflow_atomic(
             inner_dir,
             target_workflow=cand_dir,
@@ -823,16 +821,22 @@ class SupervisorAgent(BaseAgent):
         )
         if not switch_res.ok:
             if switch_res.rolled_back:
-                self._reconcile_checkpoint_after_switch_rollback(
+                await self._reconcile_checkpoint_after_switch_rollback(
                     inner_dir=inner_dir,
                     restored_target=switch_res.active_target,
                     baseline_dir=base_dir,
+                    fallback_switched_at_elapsed=switch_res.switched_at_elapsed,
+                    fallback_pre_switch_node_ids=switch_res.pre_switch_node_ids,
                 )
             raise ToolError(f"Switch to `{cand_dir}` failed: {switch_res.error}")
         self.workflow.register_managed_inner_session(inner_ref, make_active=True)
         self.workflow.record_candidate_inner_session(cid, inner_ref, register_managed=True)
-        elapsed_val, _ = await asyncio.to_thread(read_task_active_windows, inner_dir)
-        elapsed = round(max(0.0, float(elapsed_val or 0.0)), 3)
+        elapsed = (
+            round(max(0.0, float(switch_res.switched_at_elapsed)), 3)
+            if switch_res.switched_at_elapsed is not None
+            else 0.0
+        )
+        pre_switch_ids = list(switch_res.pre_switch_node_ids) if cid != BASELINE_ID else []
         if cid == BASELINE_ID:
             self.workflow.checkpoint.observing_candidate_id = None
             self.workflow.checkpoint.first_lap_hypothesis = None
@@ -860,14 +864,16 @@ class SupervisorAgent(BaseAgent):
             "switched_at_elapsed_seconds": elapsed,
         }
 
-    def _reconcile_checkpoint_after_switch_rollback(
+    async def _reconcile_checkpoint_after_switch_rollback(
         self,
         *,
         inner_dir: Path,
         restored_target: str | None,
         baseline_dir: Path | None,
+        fallback_switched_at_elapsed: float | None = None,
+        fallback_pre_switch_node_ids: Sequence[str] = (),
     ) -> None:
-        """Align `observing_candidate_id` / `first_lap_hypothesis` if rollback jumped to `v0`/builtin or another dir."""
+        """Align `observing_candidate_id` / `first_lap_hypothesis` off-loop while preserving prior windows."""
         ckpt = self.workflow.checkpoint
         hyp = ckpt.first_lap_hypothesis
         if hyp is None and ckpt.observing_candidate_id is None:
@@ -878,27 +884,50 @@ class SupervisorAgent(BaseAgent):
             and same_workflow_target(restored_target, hyp.switched_workflow_dir)
         ):
             return
-        matched_candidate_id: str | None = None
-        matched_candidate_dir: str | None = None
-        if (
-            restored_target is not None
-            and restored_target not in discover_builtin_workflows()
-            and not same_workflow_dir(restored_target, baseline_dir)
-        ):
-            with suppress(OSError, sqlite3.Error, ValueError):
-                for item in self.workflow.exploration_pool.list():
-                    if (
-                        item.exploration_id
-                        and item.exploration_id != BASELINE_ID
-                        and item.status in ACTIVE_EXPLORATION_STATUSES
-                        and item.code_workspace_path
-                        and same_workflow_dir(item.code_workspace_path, restored_target)
-                    ):
-                        matched_candidate_id = item.exploration_id
-                        matched_candidate_dir = str(Path(item.code_workspace_path).resolve())
-                        break
+
+        def _resolve_rollback_candidate() -> tuple[str | None, str | None, float | None, list[str]]:
+            matched_id: str | None = None
+            matched_dir: str | None = None
+            if (
+                restored_target is not None
+                and restored_target not in discover_builtin_workflows()
+                and not same_workflow_dir(restored_target, baseline_dir)
+            ):
+                with suppress(OSError, sqlite3.Error, ValueError):
+                    for item in self.workflow.exploration_pool.list():
+                        if (
+                            item.exploration_id
+                            and item.exploration_id != BASELINE_ID
+                            and item.status in ACTIVE_EXPLORATION_STATUSES
+                            and item.code_workspace_path
+                            and same_workflow_dir(item.code_workspace_path, restored_target)
+                        ):
+                            matched_id = item.exploration_id
+                            matched_dir = str(Path(item.code_workspace_path).resolve())
+                            break
+            if matched_id is None or matched_dir is None:
+                return None, None, None, []
+
+            prior_window = _recover_prior_candidate_window(inner_dir, matched_dir)
+            if prior_window is not None:
+                return matched_id, matched_dir, prior_window[0], prior_window[1]
+
+            if fallback_switched_at_elapsed is not None:
+                resolved_elapsed = round(max(0.0, float(fallback_switched_at_elapsed)), 3)
+                resolved_pre_ids = list(fallback_pre_switch_node_ids)
+            else:
+                elapsed_val, _ = read_task_active_windows(inner_dir)
+                resolved_elapsed = round(max(0.0, float(elapsed_val or 0.0)), 3)
+                resolved_pre_ids = snapshot_inner_non_baseline_ids(inner_dir)
+            return matched_id, matched_dir, resolved_elapsed, resolved_pre_ids
+
+        (
+            matched_candidate_id,
+            matched_candidate_dir,
+            resolved_elapsed,
+            resolved_pre_ids,
+        ) = await asyncio.to_thread(_resolve_rollback_candidate)
         if matched_candidate_id is not None and matched_candidate_dir is not None:
-            elapsed_val, _ = read_task_active_windows(inner_dir)
             ckpt.observing_candidate_id = matched_candidate_id
             ckpt.first_lap_hypothesis = FirstLapHypothesis(
                 switched_workflow_dir=matched_candidate_dir,
@@ -906,14 +935,14 @@ class SupervisorAgent(BaseAgent):
                 target_mechanism=hyp.target_mechanism if hyp else "",
                 expected_observable_delta=hyp.expected_observable_delta if hyp else "",
                 falsification_signal=hyp.falsification_signal if hyp else "",
-                switched_at_elapsed=round(max(0.0, float(elapsed_val or 0.0)), 3),
-                pre_switch_node_ids=snapshot_inner_non_baseline_ids(inner_dir),
+                switched_at_elapsed=resolved_elapsed or 0.0,
+                pre_switch_node_ids=resolved_pre_ids,
                 reviewed_sample_ids=[],
             )
         else:
             ckpt.observing_candidate_id = None
             ckpt.first_lap_hypothesis = None
-        self.workflow.save_checkpoint()
+        await asyncio.to_thread(self.workflow.save_checkpoint)
 
     async def record_upstream_issue(
         self, location: RequiredText, summary: RequiredText, evidence_path: str = ""
@@ -946,6 +975,88 @@ def snapshot_inner_non_baseline_ids(inner_dir: Path | None) -> list[str]:
             if it.exploration_id and it.exploration_id != BASELINE_ID
         )
     return []
+
+
+def _parse_history_elapsed(entry: Mapping[str, object]) -> float | None:
+    raw = entry.get("switched_at_elapsed_seconds")
+    if isinstance(raw, int | float) and not isinstance(raw, bool) and raw >= 0:
+        return round(float(raw), 3)
+    return None
+
+
+def _recover_prior_candidate_window(
+    inner_dir: Path,
+    candidate_dir: str,
+) -> tuple[float, list[str]] | None:
+    """Recover `(switched_at_elapsed, pre_switch_node_ids)` for a previously active candidate.
+
+    Skips only zero-elapsed aborted-launch pairs (`sequence is None` rollback immediately paired
+    with the preceding `switch` to the same target at the same elapsed clock). Any real runtime
+    transition (`sequence is not None` or advanced elapsed clock) is a hard window boundary.
+    """
+    history_path = (
+        WorkflowRunner.runtime_directory(inner_dir) / "workflow_archive" / "history.jsonl"
+    )
+    entries = read_jsonl_objects(history_path)
+    prior_elapsed: float | None = None
+    # Pending `(action, failed_target, restored_target, rollback_elapsed)` awaiting its matching
+    # immediately-preceding aborted `switch` entry at the exact same elapsed clock.
+    pending_abort: tuple[str, str, str, float] | None = None
+    for entry in reversed(entries):
+        action = str(entry.get("action") or "").strip().lower()
+        prev_spec = str(entry.get("previous_workflow_spec") or "").strip()
+        next_dir = str(entry.get("next_workflow_dir") or "").strip()
+        seq = entry.get("sequence")
+        entry_elapsed = _parse_history_elapsed(entry)
+
+        if pending_abort is not None:
+            abort_action, failed_target, restored_target, abort_elapsed = pending_abort
+            if (
+                action == "switch"
+                and next_dir
+                and same_workflow_target(next_dir, failed_target)
+                and entry_elapsed is not None
+                and abs(entry_elapsed - abort_elapsed) <= 1e-6
+            ):
+                pending_abort = None
+                continue
+            # Elapsed advanced or no matching aborted switch: the rollback itself is a hard boundary.
+            if abort_action == "rollback" and same_workflow_dir(restored_target, candidate_dir):
+                prior_elapsed = abort_elapsed
+            pending_abort = None
+            break
+
+        if seq is None and action in ("rollback", "rollback_failed"):
+            if prev_spec and entry_elapsed is not None:
+                pending_abort = (action, prev_spec, next_dir, entry_elapsed)
+                continue
+            if action == "rollback" and same_workflow_dir(next_dir, candidate_dir):
+                prior_elapsed = entry_elapsed
+            break
+
+        # Real transition (`sequence is not None` or non-rollback entry): hard window boundary.
+        if next_dir and same_workflow_dir(next_dir, candidate_dir):
+            prior_elapsed = entry_elapsed
+        break
+
+    if pending_abort is not None:
+        abort_action, _, restored_target, abort_elapsed = pending_abort
+        if abort_action == "rollback" and same_workflow_dir(restored_target, candidate_dir):
+            prior_elapsed = abort_elapsed
+
+    if prior_elapsed is None:
+        return None
+    pre_ids: list[str] = []
+    if (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
+        with suppress(OSError, sqlite3.Error, ValueError):
+            pre_ids = sorted(
+                it.exploration_id
+                for it in ExplorationPool(inner_dir, read_only=True).list()
+                if it.exploration_id
+                and it.exploration_id != BASELINE_ID
+                and (it.started_at_seconds is None or float(it.started_at_seconds) < prior_elapsed)
+            )
+    return prior_elapsed, pre_ids
 
 
 class CheckerAgent(BaseAgent):
@@ -1600,7 +1711,7 @@ def build_rollback_chain(
 async def pause_inner_session(
     inner_dir: Path,
     *,
-    timeout_seconds: float = 45.0,
+    timeout_seconds: float = 90.0,
     silent: bool = False,
 ) -> bool:
     """Request cooperative clean-boundary pause over `herdr.sock` without killing experiments."""
@@ -1753,7 +1864,7 @@ async def _ensure_inner_stopped_before_rollback(inner_dir: Path) -> tuple[bool, 
     cur_state, _ = await asyncio.to_thread(observe_inner_session_state, inner_dir)
     if cur_state != WorkflowState.RUNNING:
         return True, ""
-    if await pause_inner_session(inner_dir, timeout_seconds=15.0):
+    if await pause_inner_session(inner_dir, timeout_seconds=30.0):
         return True, ""
     with suppress(OSError, ValueError, RuntimeError):
         await stop_session(inner_dir.name, inner_dir.parent, honor_binding=False)
@@ -1856,6 +1967,7 @@ async def switch_inner_session_workflow_atomic(
         inner_mb.close()
 
     elapsed = await read_elapsed_seconds()
+    pre_switch_node_ids = tuple(await asyncio.to_thread(snapshot_inner_non_baseline_ids, inner_dir))
     with suppress(OSError):
         await asyncio.to_thread(
             archive_prior_session_workflow,
@@ -1885,7 +1997,12 @@ async def switch_inner_session_workflow_atomic(
     )
     if ok:
         await asyncio.to_thread(write_rec, "active", elapsed_seconds=elapsed)
-        return WorkflowSwitchResult(ok=True, active_target=target_spec)
+        return WorkflowSwitchResult(
+            ok=True,
+            active_target=target_spec,
+            switched_at_elapsed=elapsed,
+            pre_switch_node_ids=pre_switch_node_ids,
+        )
 
     # Ensure no late-starting orphan from the failed launch stays alive before rollback.
     stopped_ok, stop_err = await _ensure_inner_stopped_before_rollback(inner_dir)
@@ -1913,6 +2030,8 @@ async def switch_inner_session_workflow_atomic(
             rolled_back=False,
             rollback_target=None,
             error=full_err,
+            switched_at_elapsed=elapsed,
+            pre_switch_node_ids=pre_switch_node_ids,
         )
 
     normalized_chain: list[str] = []
@@ -1963,6 +2082,8 @@ async def switch_inner_session_workflow_atomic(
                 rolled_back=True,
                 rollback_target=fb_spec,
                 error=f"{err} (rolled back to `{fb_spec}`)",
+                switched_at_elapsed=elapsed,
+                pre_switch_node_ids=pre_switch_node_ids,
             )
         attempt_errors.append(f"`{fb_spec}`: {rb_err}")
         orphan_stopped, orphan_err = await _ensure_inner_stopped_before_rollback(inner_dir)
@@ -1998,6 +2119,8 @@ async def switch_inner_session_workflow_atomic(
         rolled_back=False,
         rollback_target=None,
         error=full_err,
+        switched_at_elapsed=elapsed,
+        pre_switch_node_ids=pre_switch_node_ids,
     )
 
 

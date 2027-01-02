@@ -87,7 +87,6 @@ MIRROR_CHUNK_BYTES = 262_144
 BUILTIN_ROLE_NAMES: dict[str, str] = {
     "coordinator": "Coordinator",
     "supervisor": "Supervisor",
-    "maintainer": "Maintainer",
     "auditor": "Auditor",
     "verifier": "Verifier",
     "designer": "Designer",
@@ -107,7 +106,6 @@ ROLE_LABELS_ZH: dict[str, str] = {
     "Auditor": "稽核",
     "Verifier": "核验",
     "Supervisor": "监督",
-    "Maintainer": "维护",
     "Designer": "设计",
     "Knowledge": "知识",
 }
@@ -121,7 +119,6 @@ ROLE_NOUNS_ZH: dict[str, str] = {
     "Auditor": "稽核者",
     "Verifier": "核验者",
     "Supervisor": "监督者",
-    "Maintainer": "维护者",
     "Designer": "设计者",
     "Knowledge": "知识",
 }
@@ -1324,7 +1321,7 @@ def workgroup_rank(workgroup_name: str) -> int:
     """Order `global` (`0`), oversight (`1`), lead/author (`2`), review (`3`), and evaluation (`4`) workgroups."""
     if workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME:
         return 0
-    if workgroup_name in ("supervisors", "maintainers", "watchdogs", "auditors"):
+    if workgroup_name in ("supervisors", "watchdogs", "auditors"):
         return 1
     if workgroup_name in (
         "explorers",

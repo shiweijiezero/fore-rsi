@@ -1578,7 +1578,6 @@ def agent_sort_key(agent_name: str) -> tuple[int, str, int, int]:
     role_rank = {
         "coordinator": 0,
         "supervisor": 1,
-        "maintainer": 1,
         "watchdog": 1,
         "auditor": 1,
         "explorer": 2,

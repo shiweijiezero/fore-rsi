@@ -101,6 +101,9 @@ __all__ = [
     "RsiDefaultWorkflow",
 ]
 
+_ACTIVE_BUDGET_REFRESH_INTERVAL_SECONDS = 3.0
+_IDLE_BUDGET_REFRESH_INTERVAL_SECONDS = 60.0
+
 
 class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent, CheckerAgent]):
     """Orchestrate event-driven `Supervisor` workflow evolution, read-only blind `Checker`, and unified `Watchdog`."""
@@ -485,7 +488,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
 
     def after_checkpoint_restored(self) -> None:
         super().after_checkpoint_restored()
-        self.refresh_combined_budget_usage()
+        self.refresh_combined_budget_usage(force=True)
 
     def extra_retire_cleanup(self) -> None:
         self.checkpoint.observing_candidate_id = None
@@ -523,13 +526,34 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         combined = self._effective_usage(summary).combined_usage
         self._apply_combined_usage(summary, combined)
 
-    def refresh_combined_budget_usage(self) -> None:
-        if (
-            self.shutting_down
-            or not self.checkpoint.managed_inner_sessions
-            or (monotonic() - self._last_budget_refresh_at) < 3.0
-        ):
+    def _has_declared_usage_budget(self) -> bool:
+        rev = self.task.current_task
+        if rev is None:
+            return False
+        constraints = rev.task_submission.constraints
+        return (
+            constraints.cost_budget is not None
+            or constraints.token_budget is not None
+            or bool(constraints.harness_budgets)
+        )
+
+    def _has_armed_operator_pause(self) -> bool:
+        op_state = read_operator_pause_state(self.session_directory)
+        return op_state is not None and not op_state.triggered
+
+    def refresh_combined_budget_usage(self, *, force: bool = False) -> None:
+        if self.shutting_down or not self.checkpoint.managed_inner_sessions:
             return
+        if not force:
+            since_last = monotonic() - self._last_budget_refresh_at
+            if since_last < _ACTIVE_BUDGET_REFRESH_INTERVAL_SECONDS:
+                return
+            if (
+                since_last < _IDLE_BUDGET_REFRESH_INTERVAL_SECONDS
+                and not self._has_declared_usage_budget()
+                and not self._has_armed_operator_pause()
+            ):
+                return
         self._last_budget_refresh_at = monotonic()
         self.on_usage_updated(self.cached_usage_summary or self.collect_usage())
         if self.task.should_stop or self.stop_requested.is_set() or self._silent_operator_pause:
@@ -537,10 +561,15 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
 
     async def refresh_combined_budget_usage_async(self) -> None:
         """Offload periodic combined outer + inner usage scanning off the event loop."""
+        if self.shutting_down or not self.checkpoint.managed_inner_sessions:
+            return
+        since_last = monotonic() - self._last_budget_refresh_at
+        if since_last < _ACTIVE_BUDGET_REFRESH_INTERVAL_SECONDS:
+            return
         if (
-            self.shutting_down
-            or not self.checkpoint.managed_inner_sessions
-            or (monotonic() - self._last_budget_refresh_at) < 3.0
+            since_last < _IDLE_BUDGET_REFRESH_INTERVAL_SECONDS
+            and not self._has_declared_usage_budget()
+            and not await asyncio.to_thread(self._has_armed_operator_pause)
         ):
             return
         self._last_budget_refresh_at = monotonic()
@@ -821,7 +850,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 if pause_only:
                     await pause_inner_session(
                         inner_dir,
-                        timeout_seconds=20.0,
+                        timeout_seconds=90.0,
                         silent=self._silent_operator_pause,
                     )
                 else:

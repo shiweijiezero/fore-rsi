@@ -719,7 +719,6 @@ class WorkflowRunner:
                 for prefix, fallback_builtin in (
                     ("task-", "task-default"),
                     ("rsi-", "rsi-default"),
-                    ("forersi-maintain", "forersi-maintain"),
                     ("sidecar-checker", "sidecar-checker"),
                     ("sidecar-watchdog", "sidecar-watchdog"),
                     ("sidecar-knowledge-live", "sidecar-knowledge-live"),

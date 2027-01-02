@@ -225,8 +225,8 @@ def classify_message_priority(
     ):
         return MessagePriority.WATCHDOG
     if short.startswith(
-        ("coordinator", "supervisor", "checker", "maintainer", "sidecar-checker", "blind-checker")
-    ) or raw.startswith(("global/coordinator", "supervisors/", "checkers/", "maintainers/")):
+        ("coordinator", "supervisor", "checker", "sidecar-checker", "blind-checker")
+    ) or raw.startswith(("global/coordinator", "supervisors/", "checkers/")):
         return MessagePriority.OVERSIGHT
     return MessagePriority.PEER
 
