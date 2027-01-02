@@ -621,7 +621,6 @@ def _patch_applies_on_git_ancestor(
         return True
     if not diff_body:
         return False
-    from forersi.workflow_runtimes.workspaces.provisioning import run_git
 
     return (
         run_git(

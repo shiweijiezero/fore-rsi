@@ -90,6 +90,7 @@ FINGERPRINT_IGNORED_SUFFIXES = (
 ALWAYS_SKIPPED_UNTRACKED_DIRS = frozenset(
     {
         ".git",
+        "artifacts",
         "__pycache__",
         ".mypy_cache",
         ".pytest_cache",
@@ -854,6 +855,131 @@ def _scan_porcelain_z_changes(raw_status: bytes) -> tuple[bool, bool]:
     return has_unstaged_tracked, has_untracked
 
 
+def _collect_untracked_from_git(
+    resolved: Path,
+    *,
+    base_env: Mapping[str, str],
+) -> tuple[list[str], list[tuple[str, Path]]]:
+    """Collect filtered untracked files and nested-repo files from a Git checkout."""
+    untracked_paths: list[str] = []
+    nested_untracked_files: list[tuple[str, Path]] = []
+    total_bytes = 0
+
+    def _within_budget(candidate: Path) -> bool:
+        nonlocal total_bytes
+        if candidate.is_symlink():
+            return True
+        try:
+            file_size = candidate.stat().st_size
+        except OSError:
+            return False
+        if (
+            file_size > MAX_SNAPSHOT_UNTRACKED_FILE_BYTES
+            or total_bytes + file_size > MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES
+        ):
+            return False
+        total_bytes += file_size
+        return True
+
+    untracked_proc = run_git(
+        resolved,
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+        env=base_env,
+        timeout=30,
+        check=True,
+        binary=True,
+    )
+    for raw_entry in untracked_proc.stdout.split(b"\x00"):
+        if not raw_entry:
+            continue
+        decoded = raw_entry.decode("utf-8", errors="surrogateescape")
+        if decoded.endswith("/"):
+            dir_rel = Path(decoded.rstrip("/")).as_posix()
+            if is_ignored_fingerprint_rel_path(
+                dir_rel, untracked=True, skipped_dirs=ALWAYS_SKIPPED_UNTRACKED_DIRS
+            ):
+                continue
+            sub_dir = safe_checkout_entry(resolved, dir_rel)
+            if sub_dir is None or sub_dir.is_symlink() or not sub_dir.is_dir():
+                continue
+            sub_is_git = (sub_dir / ".git").exists()
+            for sub_rel in list_non_ignored_workspace_files(
+                sub_dir,
+                skipped_dirs=(
+                    ALWAYS_SKIPPED_UNTRACKED_DIRS if sub_is_git else FINGERPRINT_SKIPPED_DIRS
+                ),
+                ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+                use_git_ls_files=sub_is_git,
+                skip_egg_info=True,
+            ):
+                full_rel = f"{dir_rel}/{sub_rel}"
+                if is_ignored_fingerprint_rel_path(
+                    full_rel, untracked=True, skipped_dirs=ALWAYS_SKIPPED_UNTRACKED_DIRS
+                ):
+                    continue
+                sub_file = safe_regular_checkout_file(resolved, full_rel)
+                if sub_file is not None and _within_budget(sub_file):
+                    nested_untracked_files.append((full_rel, sub_file))
+            continue
+        rel_posix = Path(decoded).as_posix()
+        if is_ignored_fingerprint_rel_path(
+            rel_posix, untracked=True, skipped_dirs=ALWAYS_SKIPPED_UNTRACKED_DIRS
+        ):
+            continue
+        entry = safe_checkout_entry(resolved, rel_posix)
+        if entry is None:
+            continue
+        if entry.is_symlink():
+            if is_safe_relative_symlink(resolved, entry) and _within_budget(entry):
+                untracked_paths.append(rel_posix)
+        elif entry.is_file() and _within_budget(entry):
+            untracked_paths.append(rel_posix)
+    return untracked_paths, nested_untracked_files
+
+
+def _stage_nested_untracked_files(
+    resolved: Path,
+    nested_untracked_files: Sequence[tuple[str, Path]],
+    *,
+    index_env: Mapping[str, str],
+) -> bool:
+    """Hash and stage nested-repo regular files directly into `index_env`'s Git index."""
+    index_entries: list[bytes] = []
+    for offset in range(0, len(nested_untracked_files), 64):
+        chunk = nested_untracked_files[offset : offset + 64]
+        hash_proc = run_git(
+            resolved,
+            ["hash-object", "-w", "--no-filters", "--", *(str(p) for _, p in chunk)],
+            env=index_env,
+            timeout=60,
+            check=True,
+        )
+        oids = [line.strip() for line in hash_proc.stdout.splitlines() if line.strip()]
+        if len(oids) != len(chunk):
+            return False
+        for (full_rel, sub_file), blob_oid in zip(chunk, oids, strict=True):
+            mode = (
+                "100755"
+                if (os.name != "nt" and bool(sub_file.stat().st_mode & 0o111))
+                else "100644"
+            )
+            index_entries.append(
+                f"{mode} {blob_oid}\t".encode("ascii")
+                + full_rel.encode("utf-8", errors="surrogateescape")
+            )
+    if index_entries:
+        run_git(
+            resolved,
+            ["update-index", "-z", "--index-info"],
+            input_bytes=b"\x00".join(index_entries) + b"\x00",
+            env=index_env,
+            timeout=60,
+            check=True,
+            binary=True,
+        )
+    return True
+
+
 def _write_worktree_tree(
     resolved: Path,
     *,
@@ -892,80 +1018,9 @@ def _write_worktree_tree(
             else None
         )
 
-    untracked_paths: list[str] = []
-    nested_untracked_files: list[tuple[str, Path]] = []
-    total_bytes = 0
-
-    def _within_budget(candidate: Path) -> bool:
-        nonlocal total_bytes
-        if candidate.is_symlink():
-            return True
-        try:
-            file_size = candidate.stat().st_size
-        except OSError:
-            return False
-        if (
-            file_size > MAX_SNAPSHOT_UNTRACKED_FILE_BYTES
-            or total_bytes + file_size > MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES
-        ):
-            return False
-        total_bytes += file_size
-        return True
-
-    if has_untracked:
-        untracked_proc = run_git(
-            resolved,
-            ["ls-files", "--others", "--exclude-standard", "-z"],
-            env=base_env,
-            timeout=30,
-            check=True,
-            binary=True,
-        )
-        for raw_entry in untracked_proc.stdout.split(b"\x00"):
-            if not raw_entry:
-                continue
-            decoded = raw_entry.decode("utf-8", errors="surrogateescape")
-            if decoded.endswith("/"):
-                dir_rel = Path(decoded.rstrip("/")).as_posix()
-                if is_ignored_fingerprint_rel_path(
-                    dir_rel, untracked=True, skipped_dirs=ALWAYS_SKIPPED_UNTRACKED_DIRS
-                ):
-                    continue
-                sub_dir = safe_checkout_entry(resolved, dir_rel)
-                if sub_dir is None or sub_dir.is_symlink() or not sub_dir.is_dir():
-                    continue
-                sub_is_git = (sub_dir / ".git").exists()
-                for sub_rel in list_non_ignored_workspace_files(
-                    sub_dir,
-                    skipped_dirs=(
-                        ALWAYS_SKIPPED_UNTRACKED_DIRS if sub_is_git else FINGERPRINT_SKIPPED_DIRS
-                    ),
-                    ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
-                    use_git_ls_files=sub_is_git,
-                    skip_egg_info=True,
-                ):
-                    full_rel = f"{dir_rel}/{sub_rel}"
-                    if is_ignored_fingerprint_rel_path(
-                        full_rel, untracked=True, skipped_dirs=ALWAYS_SKIPPED_UNTRACKED_DIRS
-                    ):
-                        continue
-                    sub_file = safe_regular_checkout_file(resolved, full_rel)
-                    if sub_file is not None and _within_budget(sub_file):
-                        nested_untracked_files.append((full_rel, sub_file))
-                continue
-            rel_posix = Path(decoded).as_posix()
-            if is_ignored_fingerprint_rel_path(
-                rel_posix, untracked=True, skipped_dirs=ALWAYS_SKIPPED_UNTRACKED_DIRS
-            ):
-                continue
-            entry = safe_checkout_entry(resolved, rel_posix)
-            if entry is None:
-                continue
-            if entry.is_symlink():
-                if is_safe_relative_symlink(resolved, entry) and _within_budget(entry):
-                    untracked_paths.append(rel_posix)
-            elif entry.is_file() and _within_budget(entry):
-                untracked_paths.append(rel_posix)
+    untracked_paths, nested_untracked_files = (
+        _collect_untracked_from_git(resolved, base_env=base_env) if has_untracked else ([], [])
+    )
 
     with tempfile.TemporaryDirectory(prefix="forersi-git-tree-") as temp_dir:
         temp_root = Path(temp_dir)
@@ -1008,113 +1063,50 @@ def _write_worktree_tree(
                 check=True,
                 binary=True,
             )
-        if nested_untracked_files:
-            index_entries: list[bytes] = []
-            for offset in range(0, len(nested_untracked_files), 64):
-                chunk = nested_untracked_files[offset : offset + 64]
-                hash_proc = run_git(
-                    resolved,
-                    ["hash-object", "-w", "--no-filters", "--", *(str(p) for _, p in chunk)],
-                    env=index_env,
-                    timeout=60,
-                    check=True,
-                )
-                oids = [line.strip() for line in hash_proc.stdout.splitlines() if line.strip()]
-                if len(oids) != len(chunk):
-                    return None
-                for (full_rel, sub_file), blob_oid in zip(chunk, oids, strict=True):
-                    mode = (
-                        "100755"
-                        if (os.name != "nt" and bool(sub_file.stat().st_mode & 0o111))
-                        else "100644"
-                    )
-                    index_entries.append(
-                        f"{mode} {blob_oid}\t".encode("ascii")
-                        + full_rel.encode("utf-8", errors="surrogateescape")
-                    )
-            if index_entries:
-                run_git(
-                    resolved,
-                    ["update-index", "-z", "--index-info"],
-                    input_bytes=b"\x00".join(index_entries) + b"\x00",
-                    env=index_env,
-                    timeout=60,
-                    check=True,
-                    binary=True,
-                )
+        if nested_untracked_files and not _stage_nested_untracked_files(
+            resolved, nested_untracked_files, index_env=index_env
+        ):
+            return None
         tree_proc = run_git(resolved, ["write-tree"], env=index_env, timeout=30, check=True)
         return tree_proc.stdout.strip() or EMPTY_TREE_OID
 
 
-def _collect_external_source_paths(
+def _filter_non_git_ignored(
     resolved: Path,
+    candidates: Sequence[str],
     *,
-    target_git_dir: Path | None,
+    git_dir: Path,
     base_env: Mapping[str, str],
 ) -> list[str]:
-    tracked: list[str] = []
-    untracked: list[str] = []
-    if target_git_dir is not None and (resolved / ".git").exists():
-        t_proc = run_git(
-            resolved, ["ls-files", "--cached", "-z"], env=base_env, timeout=30, binary=True
-        )
-        o_proc = run_git(
-            resolved,
-            ["ls-files", "--others", "--exclude-standard", "-z"],
-            env=base_env,
-            timeout=30,
-            binary=True,
-        )
-        if t_proc.returncode == 0 and o_proc.returncode == 0:
-            tracked = [
-                rel
-                for raw in t_proc.stdout.split(b"\x00")
-                if raw
-                and not is_ignored_fingerprint_rel_path(
-                    (rel := Path(raw.decode("utf-8", errors="surrogateescape")).as_posix()),
-                    untracked=False,
-                )
-            ]
-            untracked = [
-                rel
-                for raw in o_proc.stdout.split(b"\x00")
-                if raw
-                and not (dec := raw.decode("utf-8", errors="surrogateescape")).endswith("/")
-                and not is_ignored_fingerprint_rel_path(
-                    (rel := Path(dec).as_posix()),
-                    untracked=True,
-                    skipped_dirs=ALWAYS_SKIPPED_UNTRACKED_DIRS,
-                )
-            ]
-    if not tracked and not untracked:
-        untracked = list_non_ignored_workspace_files(
-            resolved,
-            skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
-            ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
-            use_git_ls_files=False,
-            skip_egg_info=True,
-        )
-    if target_git_dir is not None and untracked:
-        check_env = {**base_env, "GIT_DIR": str(target_git_dir), "GIT_WORK_TREE": str(resolved)}
-        payload = (
-            b"\x00".join(p.encode("utf-8", errors="surrogateescape") for p in untracked) + b"\x00"
-        )
-        ign_proc = run_git(
-            resolved,
-            ["check-ignore", "--no-index", "-z", "--stdin"],
-            input_bytes=payload,
-            env=check_env,
-            timeout=15.0,
-            binary=True,
-        )
-        if ign_proc.returncode == 0 and ign_proc.stdout:
-            ignored = {
-                Path(raw.decode("utf-8", errors="surrogateescape")).as_posix()
-                for raw in ign_proc.stdout.split(b"\x00")
-                if raw
-            }
-            untracked = [p for p in untracked if p not in ignored]
+    if not candidates:
+        return []
+    check_env = {**base_env, "GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(resolved)}
+    payload = (
+        b"\x00".join(p.encode("utf-8", errors="surrogateescape") for p in candidates) + b"\x00"
+    )
+    ign_proc = run_git(
+        resolved,
+        ["check-ignore", "--no-index", "-z", "--stdin"],
+        input_bytes=payload,
+        env=check_env,
+        timeout=15.0,
+        binary=True,
+    )
+    if ign_proc.returncode == 0 and ign_proc.stdout:
+        ignored = {
+            Path(raw.decode("utf-8", errors="surrogateescape")).as_posix()
+            for raw in ign_proc.stdout.split(b"\x00")
+            if raw
+        }
+        return [p for p in candidates if p not in ignored]
+    return list(candidates)
 
+
+def _select_bounded_paths(
+    resolved: Path,
+    tracked: Sequence[str],
+    untracked: Sequence[str],
+) -> list[str]:
     selected: list[str] = []
     seen: set[str] = set()
     for rel in tracked:
@@ -1162,10 +1154,37 @@ def _write_non_git_tree(
     base_env: Mapping[str, str],
     target_git_dir: Path | None,
 ) -> str | None:
-    rel_paths = _collect_external_source_paths(
-        resolved, target_git_dir=target_git_dir, base_env=base_env
-    )
-    if not rel_paths and target_git_dir is not None:
+    tracked: list[str] = []
+    untracked: list[str] = []
+    nested_untracked_files: list[tuple[str, Path]] = []
+    used_git_listing = False
+    if (resolved / ".git").exists():
+        t_proc = run_git(
+            resolved, ["ls-files", "--cached", "-z"], env=base_env, timeout=30, binary=True
+        )
+        if t_proc.returncode == 0:
+            tracked = [
+                rel
+                for raw in t_proc.stdout.split(b"\x00")
+                if raw
+                and not is_ignored_fingerprint_rel_path(
+                    (rel := Path(raw.decode("utf-8", errors="surrogateescape")).as_posix()),
+                    untracked=False,
+                )
+            ]
+            untracked, nested_untracked_files = _collect_untracked_from_git(
+                resolved, base_env=base_env
+            )
+            used_git_listing = True
+    if not used_git_listing:
+        untracked = list_non_ignored_workspace_files(
+            resolved,
+            skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+            ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+            use_git_ls_files=False,
+            skip_egg_info=True,
+        )
+    if not tracked and not untracked and not nested_untracked_files:
         return EMPTY_TREE_OID
     with tempfile.TemporaryDirectory(prefix="forersi-git-tree-") as temp_dir:
         temp_root = Path(temp_dir)
@@ -1179,6 +1198,13 @@ def _write_non_git_tree(
                 timeout=15,
                 check=True,
             )
+        if not used_git_listing and untracked:
+            untracked = _filter_non_git_ignored(
+                resolved, untracked, git_dir=git_dir, base_env=base_env
+            )
+        rel_paths = _select_bounded_paths(resolved, tracked, untracked)
+        if not rel_paths and not nested_untracked_files:
+            return EMPTY_TREE_OID
         tree_env = {
             **base_env,
             "GIT_DIR": str(git_dir),
@@ -1200,6 +1226,10 @@ def _write_non_git_tree(
                 check=True,
                 binary=True,
             )
+        if nested_untracked_files and not _stage_nested_untracked_files(
+            resolved, nested_untracked_files, index_env=tree_env
+        ):
+            return None
         tree_proc = run_git(resolved, ["write-tree"], env=tree_env, timeout=30, check=True)
         return tree_proc.stdout.strip() or EMPTY_TREE_OID
 

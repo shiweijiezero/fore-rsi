@@ -72,7 +72,6 @@ _GIT_VERSION_RE = re.compile(r"(\d+)\.(\d+)")
 _REPO_WORKTREE_POINTER_RE = re.compile(r"[/\\]runtime[/\\]repo\.git[/\\]worktrees[/\\]([^/\\]+)$")
 
 _REPO_INFO_EXCLUDES: tuple[str, ...] = (
-    "artifacts/",
     "*.pyc",
     "*.pyo",
     "*.egg-info/",

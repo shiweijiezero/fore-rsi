@@ -42,7 +42,7 @@ __all__ = ["UsageLedger"]
 
 LedgerEntryKind = Literal["baseline", "turn", "discarded", "ephemeral", "subworkflow"]
 RecordScope = Literal["live", "sealed", "ephemeral", "subworkflow"]
-NodeSliceScope = Literal["live", "sealed", "ephemeral", "subworkflow", "subworkflow_node", "saved"]
+NodeSliceScope = Literal["live", "sealed", "ephemeral", "subworkflow", "saved"]
 NodeTargetKind = Literal["node", "prenode"]
 type _MemberKey = tuple[str, str, str]
 type _EpochKey = tuple[RecordScope, _MemberKey, str]
@@ -347,21 +347,21 @@ class UsageLedger:
                         meta_map=meta_view,
                     )
 
-        if role_lookup:
-            for mkey, meta in list((meta_view or self._member_meta).items()):
-                if (
-                    "/" not in mkey[0]
-                    and (resolved := infer_role_name(mkey[1], role_lookup)) != meta.role
-                ):
-                    target_meta = meta_view if meta_view is not None else self._member_meta
-                    target_meta[mkey] = replace(meta, role=resolved)
-        return self._project_locked(
-            active_seconds=active_seconds,
-            experiment_seconds=experiment_seconds,
-            experiment_unit_seconds=experiment_unit_seconds,
-            epochs_override=epochs_view,
-            meta_override=meta_view,
-        )
+            if role_lookup:
+                for mkey, meta in list((meta_view or self._member_meta).items()):
+                    if (
+                        "/" not in mkey[0]
+                        and (resolved := infer_role_name(mkey[1], role_lookup)) != meta.role
+                    ):
+                        target_meta = meta_view if meta_view is not None else self._member_meta
+                        target_meta[mkey] = replace(meta, role=resolved)
+            return self._project_locked(
+                active_seconds=active_seconds,
+                experiment_seconds=experiment_seconds,
+                experiment_unit_seconds=experiment_unit_seconds,
+                epochs_override=epochs_view,
+                meta_override=meta_view,
+            )
 
     @staticmethod
     def _resolve_member_role(
@@ -632,7 +632,7 @@ class UsageLedger:
         elif sub.summary.by_node and is_same_pool_node_sidecar(sub_name, sub.workflow_name):
             for raw_nid, sub_u in sub.summary.by_node.items():
                 if (nid := str(raw_nid).strip()) and sub_u.is_nonzero:
-                    sk = ("subworkflow_node", sub_name, "", "node", nid)
+                    sk = ("subworkflow", sub_name, "", "node", nid)
                     if (prior := self._node_slices.get(sk)) is None or sub_u.rank >= prior.rank:
                         self._node_slices[sk] = sub_u
 
@@ -684,12 +684,9 @@ class UsageLedger:
 
         sub_totals: dict[str, TokenUsage] = defaultdict(TokenUsage)
         for sub_name, nmap in saved.subworkflow_by_node.items():
-            scope: NodeSliceScope = (
-                "subworkflow_node" if is_same_pool_node_sidecar(sub_name) else "subworkflow"
-            )
             for nid, sub_u in nmap.items():
                 if sub_u.is_nonzero:
-                    self._node_slices[(scope, sub_name, "", "node", nid)] = sub_u
+                    self._node_slices[("subworkflow", sub_name, "", "node", nid)] = sub_u
                     sub_totals[nid] = sub_totals[nid].add(sub_u)
 
         for nid, node_u in saved.by_node.items():
@@ -787,7 +784,7 @@ class UsageLedger:
                 continue
             if kind == "node":
                 by_node[target_id] = by_node.get(target_id, TokenUsage()).add(u)
-                if scope in ("subworkflow", "subworkflow_node"):
+                if scope == "subworkflow":
                     smap = subworkflow_by_node.setdefault(source, {})
                     smap[target_id] = smap.get(target_id, TokenUsage()).add(u)
             else:
