@@ -320,7 +320,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 
 ### 多订阅账号按有序池瀑布消耗与并发溢出
 
-当前会话启用两个及以上已保存 OAuth 账号时，ForeRSI 按你指定的账号池顺序（`--account-pool`）依次消耗，并在同一账号池内按 `min(周重置时间, 会员到期日)` 瀑布排空单个账号直到达到 `--account-concurrency-cap`（默认每号 `25` 个加权席位，控制席位按 `0.25` 计权）后再溢出到下一个健康账号。租约保存在 `<session>/runtime/harnesses/<harness>/account_profiles.json`，同一基础席位（`explorer-1` 及其 `-2`、`-3` 继任成员）在连续对话期间保持固定，保护本地历史与云端提示词缓存。
+当前会话启用两个及以上已保存 OAuth 账号时，ForeRSI 按你指定的账号池顺序（`--account-pool`）依次消耗，并在同一账号池内按 `min(周重置时间, 会员到期日)` 瀑布排空单个账号直到达到 `--account-concurrency-cap`（默认每号 `64` 个加权席位，控制席位按 `0.25` 计权）后再溢出到下一个健康账号。租约保存在 `<session>/runtime/harnesses/<harness>/account_profiles.json`，同一基础席位（`explorer-1` 及其 `-2`、`-3` 继任成员）在连续对话期间保持固定，保护本地历史与云端提示词缓存。
 
 单个账号触发 `429` 额度耗尽时，系统只冷却对应模型家族配额桶（例如 Antigravity 的 Gemini 与第三方 Claude/OpenAI 桶独立冷却），并将受影响席位原地切到池内健康账号，保持原席位名与会话 ID 不变。短时每分钟突发 `429` 限流会记录短暂突发冷却并即时切换到健康兄弟账号，不会污染长周期额度耗尽状态。若整个账号的 OAuth 凭证过期，该账号下跨模型家族的全部席位会一并切到健康备用账号，重新登录后恢复。
 
@@ -335,7 +335,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 ```bash
 forersi --session multi-acct --harness agy \
   --account-pool agy:primary \
-  --account-concurrency-cap 25 \
+  --account-concurrency-cap 64 \
   --account-profile agy:explorers/explorer-1=alice@example.com \
   --account-profile codex:default,bob@example.com
 ```

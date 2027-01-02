@@ -119,6 +119,8 @@ REMOTE_HANDSHAKE_TIMEOUT_SECONDS = 60.0
 REMOTE_CONTROL_HANDSHAKE_TIMEOUT_SECONDS = 135.0
 # Responder emits keepalives every 15s; 45s read timeout detects silently dropped TCP pipes (#64).
 REMOTE_KEEPALIVE_READ_TIMEOUT_SECONDS = HEARTBEAT_INTERVAL_SECONDS * 3.0
+REMOTE_INITIAL_KEEPALIVE_MAX_WAIT_SECONDS = 600.0
+MEMBER_PANE_SYNC_DEBOUNCE_SECONDS = 2.0
 REMOTE_STDIN_DRAIN_TIMEOUT_SECONDS = 15.0
 REMOTE_QUIT_DRAIN_TIMEOUT_SECONDS = 1.0
 _MAX_STDERR_TAIL_BYTES = 16_384
@@ -256,7 +258,6 @@ class RemoteSessionMirror:
         self.batch_in_progress = False
         self._mirrored_append_offsets: dict[str, int] = {}
         self._resync_required = False
-        self._has_synced_once = False
         self._inflight_commands: OrderedDict[
             str, tuple[dict[str, object], Callable[[], None], bool]
         ] = OrderedDict()
@@ -266,6 +267,9 @@ class RemoteSessionMirror:
         self.pane_sync_task: asyncio.Task[None] | None = None
         self._pane_focus_subscription: TerminalFocusSubscription | None = None
         self.pane_sync_pending = False
+        self._pane_sync_immediate = False
+        self._pane_sync_wake = asyncio.Event()
+        self._last_pane_sync_at = 0.0
         self._closing = False
         self._ssh_error_marker = (
             self.mirror_directory / WorkflowConfig.RUNTIME_DIR_NAME / ".client-ssh-error"
@@ -320,9 +324,17 @@ class RemoteSessionMirror:
             raise last_error or RuntimeError(f"SSH connection to {self.ssh_target} failed.")
         try:
             current_frame = first_frame
+            keepalive_ceiling = time.monotonic() + max(
+                handshake_timeout, REMOTE_INITIAL_KEEPALIVE_MAX_WAIT_SECONDS
+            )
             while True:
                 if current_frame.get("type") == "keepalive":
-                    remaining = handshake_deadline - time.monotonic()
+                    now_mono = time.monotonic()
+                    handshake_deadline = min(
+                        keepalive_ceiling,
+                        max(handshake_deadline, now_mono + REMOTE_KEEPALIVE_READ_TIMEOUT_SECONDS),
+                    )
+                    remaining = handshake_deadline - now_mono
                     if remaining <= 0:
                         raise TimeoutError(
                             f"SSH handshake with {self.ssh_target} timed out after "
@@ -350,12 +362,15 @@ class RemoteSessionMirror:
                     )
                 if bool(current_frame.get("batch_complete", True)):
                     break
-                remaining = handshake_deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"SSH handshake with {self.ssh_target} timed out after "
-                        f"{handshake_timeout:.0f}s."
-                    )
+                # Active multi-chunk initial sync: refresh per-frame read deadline on delta progress.
+                now_mono = time.monotonic()
+                handshake_deadline = max(
+                    handshake_deadline, now_mono + REMOTE_KEEPALIVE_READ_TIMEOUT_SECONDS
+                )
+                keepalive_ceiling = max(
+                    keepalive_ceiling, now_mono + REMOTE_INITIAL_KEEPALIVE_MAX_WAIT_SECONDS
+                )
+                remaining = handshake_deadline - now_mono
                 assert self.process is not None
                 current_frame = await read_next_protocol_frame(
                     self.process,
@@ -366,7 +381,6 @@ class RemoteSessionMirror:
         except BaseException:
             await self._reset_failed_handshake()
             raise
-        self._has_synced_once = True
         self._ssh_error_marker.unlink(missing_ok=True)
         return self.remote_session_is_live()
 
@@ -781,7 +795,7 @@ class RemoteSessionMirror:
             self._pending_herdr_commands.pop(0)
 
     async def refresh_member_panes(self, changed_paths: set[str]) -> None:
-        """Schedule non-blocking sidebar pane hydration when transcripts or states change."""
+        """Schedule debounced sidebar pane hydration when transcripts or states change."""
         if self.mounted_workspace_id is None:
             return
         if (
@@ -792,13 +806,16 @@ class RemoteSessionMirror:
                 p.startswith(("runtime/harnesses/", "runtime/turn_senders/")) for p in changed_paths
             )
         ):
-            self.schedule_member_pane_sync()
+            self.schedule_member_pane_sync(immediate=("runtime/workflow.json" in changed_paths))
 
-    def schedule_member_pane_sync(self) -> None:
-        """Coalesce background member pane hydration so large rosters never block TUI startup."""
+    def schedule_member_pane_sync(self, *, immediate: bool = False) -> None:
+        """Coalesce and debounce background member pane hydration so 30+ panes never hammer IPC."""
         if self.mounted_workspace_id is None:
             return
         self.pane_sync_pending = True
+        if immediate:
+            self._pane_sync_immediate = True
+            self._pane_sync_wake.set()
         if self.pane_sync_task is None or self.pane_sync_task.done():
             self.pane_sync_task = asyncio.create_task(self._drain_member_pane_sync())
         if self._pane_focus_subscription is None or self._pane_focus_subscription.closed:
@@ -808,11 +825,22 @@ class RemoteSessionMirror:
 
     def _on_member_pane_focus(self, _event: TerminalFocusEvent) -> None:
         if self.mounted_workspace_id is not None and self.process is not None:
-            self.schedule_member_pane_sync()
+            self.schedule_member_pane_sync(immediate=True)
 
     async def _drain_member_pane_sync(self) -> None:
         while self.pane_sync_pending:
+            if not self._pane_sync_immediate and self._last_pane_sync_at > 0.0:
+                remaining = MEMBER_PANE_SYNC_DEBOUNCE_SECONDS - (
+                    time.monotonic() - self._last_pane_sync_at
+                )
+                if remaining > 0.0:
+                    self._pane_sync_wake.clear()
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._pane_sync_wake.wait(), timeout=remaining)
+                    if not self.pane_sync_pending:
+                        break
             self.pane_sync_pending = False
+            self._pane_sync_immediate = False
             try:
                 await self.synchronize_member_panes()
             except asyncio.CancelledError:
@@ -821,6 +849,8 @@ class RemoteSessionMirror:
                 logger.debug(
                     "Background SSH mirror pane hydration failed ({}): {}", self.ssh_target, error
                 )
+            finally:
+                self._last_pane_sync_at = time.monotonic()
 
     async def synchronize_member_panes(self) -> None:
         """Mount lightweight stubs at startup and lazily hydrate focused panes with bounded LRU (#109)."""
@@ -1016,7 +1046,7 @@ class RemoteSessionMirror:
             return
         if self._local_command_task is None or self._local_command_task.done():
             self._local_command_task = asyncio.create_task(self._listen_local_herdr_commands())
-        self.schedule_member_pane_sync()
+        self.schedule_member_pane_sync(immediate=True)
         backoff_seconds = 1.5
         while not self._closing:
             reader_task: asyncio.Task[dict[str, object]] | None = None
@@ -1107,7 +1137,7 @@ class RemoteSessionMirror:
             try:
                 await self.start(resume_remote=False)
                 await self.forward_local_controls()
-                self.schedule_member_pane_sync()
+                self.schedule_member_pane_sync(immediate=True)
                 backoff_seconds = 1.5
             except (EOFError, TimeoutError, RuntimeError, OSError, ValueError) as reconnect_err:
                 if self._closing:
@@ -1218,6 +1248,8 @@ class RemoteSessionMirror:
     async def cancel_member_pane_sync(self) -> None:
         """Cancel any in-flight background member pane hydration or focus subscription cleanly."""
         self.pane_sync_pending = False
+        self._pane_sync_immediate = False
+        self._pane_sync_wake.set()
         active_task, self.pane_sync_task = self.pane_sync_task, None
         focus_sub, self._pane_focus_subscription = self._pane_focus_subscription, None
         if focus_sub is not None:
@@ -1317,7 +1349,7 @@ def prune_stale_remote_mirrors(
         if directory in protected:
             continue
         try:
-            with session_startup(directory.name):
+            with session_startup(directory.name, timeout_seconds=0.0):
                 # Re-verify storage binding under the session startup lock before deleting.
                 with suppress(OSError, sqlite3.Error):
                     live_parent = read_session_bindings().get(directory.name)

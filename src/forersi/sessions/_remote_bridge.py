@@ -28,7 +28,7 @@ import threading
 import time
 import uuid
 import zlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -82,7 +82,8 @@ REMOTE_HOST_RESOURCES_RELATIVE_PATH = "runtime/remote_host_resources.json"
 REMOTE_OPERATOR_PAUSE_RELATIVE_PATH = ".operator-pause.json"
 HOST_RESOURCES_POLL_INTERVAL_SECONDS = 5.0
 ACCOUNT_SNAPSHOT_INTERVAL_SECONDS = 30.0
-SQLITE_SYNC_DEBOUNCE_SECONDS = 2.0
+SQLITE_SYNC_DEBOUNCE_SECONDS = 3.0
+SQLITE_SYNC_MAX_INTERVAL_SECONDS = 15.0
 WORKFLOW_LOG_TAIL_BYTE_CAP = 131_072
 APPEND_STREAM_CHUNK_BYTES = 524_288
 MAX_SYNCED_FILE_BYTES = 2_097_152
@@ -113,8 +114,6 @@ _EXCLUDED_DIRS = frozenset(
         "scratch",
         "browser_sandbox",
         "staging",
-        "portable_workflow",
-        "portable_active_workflow",
         "git_lineage",
         "ephemeral_subagents",
         "tool_outputs",
@@ -500,16 +499,19 @@ def run_remote_bridge(encoded_argument: str | None = None) -> None:
 
     known_sigs: dict[str, tuple[int, ...]] = {}
     streamed_offsets: dict[str, tuple[int, int, int, int, int]] = {}
-    sqlite_state: dict[str, tuple[tuple[int, ...], float]] = {}
+    sqlite_state: dict[str, tuple[tuple[int, ...] | None, float, int]] = {}
     sqlite_conns: dict[str, tuple[tuple[int, int], sqlite3.Connection]] = {}
     last_workflow_states: dict[str, str] = {}
+
+    def _touch_heartbeat() -> None:
+        last_main_loop_tick[0] = time.monotonic()
 
     _refresh_account_pools_snapshot(session_dir, background=False)
     last_acct_at = last_host_at = time.monotonic()
     host_res_bytes = _serialize_host_resources(session_dir)
 
     try:
-        u0, a0, r0 = _collect_session_delta(
+        _stream_session_delta(
             session_dir,
             known_sigs,
             streamed_offsets,
@@ -517,10 +519,10 @@ def run_remote_bridge(encoded_argument: str | None = None) -> None:
             sqlite_state=sqlite_state,
             sqlite_conns=sqlite_conns,
             last_workflow_states=last_workflow_states,
+            touch_heartbeat=_touch_heartbeat,
             initial=True,
         )
-        _emit_delta_frames(u0, a0, r0, initial=True)
-        last_main_loop_tick[0] = time.monotonic()
+        _touch_heartbeat()
 
         while not stop_event.is_set():
             wake_delta.wait(timeout=0.5)
@@ -528,14 +530,14 @@ def run_remote_bridge(encoded_argument: str | None = None) -> None:
             if stop_event.is_set():
                 break
             now = time.monotonic()
-            last_main_loop_tick[0] = now
+            _touch_heartbeat()
             if now - last_host_at >= HOST_RESOURCES_POLL_INTERVAL_SECONDS:
                 host_res_bytes = _serialize_host_resources(session_dir)
                 last_host_at = now
             if now - last_acct_at >= ACCOUNT_SNAPSHOT_INTERVAL_SECONDS:
                 _refresh_account_pools_snapshot(session_dir, background=True)
                 last_acct_at = now
-            updates, appends, removed = _collect_session_delta(
+            _stream_session_delta(
                 session_dir,
                 known_sigs,
                 streamed_offsets,
@@ -543,10 +545,9 @@ def run_remote_bridge(encoded_argument: str | None = None) -> None:
                 sqlite_state=sqlite_state,
                 sqlite_conns=sqlite_conns,
                 last_workflow_states=last_workflow_states,
+                touch_heartbeat=_touch_heartbeat,
                 initial=False,
             )
-            if updates or appends or removed:
-                _emit_delta_frames(updates, appends, removed, initial=False)
     finally:
         for _, conn in sqlite_conns.values():
             with suppress(sqlite3.Error, OSError):
@@ -943,9 +944,7 @@ def _handle_control_command(
         if not _send_remote_forersi_command(
             target_name, "rotate_coordinator", target=agent, session_dir=target_dir
         ):
-            raise RuntimeError(
-                f"Failed to deliver rotate_coordinator command to session {target_name!r}."
-            )
+            _enqueue_mailbox_rotate_coordinator(target_dir, agent)
     elif kind == "push_task_revision":
         fname = str(payload.get("filename") or "")
         stem = fname.removeprefix("revision_").removesuffix(".json")
@@ -1052,6 +1051,146 @@ def _handle_control_command(
                 )
     else:
         raise ValueError(f"Unsupported remote control kind: {kind!r}")
+
+
+def _enqueue_mailbox_rotate_coordinator(target_dir: Path, agent_name: str) -> None:
+    """Fallback pure-stdlib SQLite enqueue of `coordinator_rotate` into `runtime/mailbox.sqlite3`."""
+    db_path = win_long_path(target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "mailbox.sqlite3")
+    db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db_existed = db_path.is_file()
+    payload_text = json.dumps({"agent_name": agent_name}, ensure_ascii=False, sort_keys=True)
+    now = time.time()
+    with closing(sqlite3.connect(db_path, timeout=5.0, isolation_level=None)) as conn:
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        mode_row = conn.execute("PRAGMA journal_mode;").fetchone()
+        if not mode_row or str(mode_row[0]).lower() != "wal":
+            conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS mailbox_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    logical_seat TEXT NOT NULL,
+                    scope TEXT NOT NULL DEFAULT 'member',
+                    sender TEXT NOT NULL,
+                    recipient TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL,
+                    priority INTEGER NOT NULL DEFAULT 10,
+                    delivery TEXT NOT NULL DEFAULT 'next_step',
+                    coalesce_key TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    claim_token TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    acked_at REAL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_messages_seat_status_prio
+                    ON messages(logical_seat, status, priority DESC, id ASC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_messages_seat_coalesce_status
+                    ON messages(logical_seat, coalesce_key, status)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_messages_claim_token
+                    ON messages(claim_token)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS control_commands (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    coalesce_key TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    claim_token TEXT,
+                    created_at REAL NOT NULL,
+                    acked_at REAL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_control_channel_status_id
+                    ON control_commands(channel, status, id ASC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_control_channel_coalesce_status
+                    ON control_commands(channel, coalesce_key, status)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_control_claim_token
+                    ON control_commands(claim_token)
+                """
+            )
+            existing = conn.execute(
+                """
+                SELECT id FROM control_commands
+                WHERE channel = ? AND coalesce_key = ? AND status = 'pending'
+                ORDER BY id DESC LIMIT 1
+                """,
+                ("session_control", "coordinator_rotate"),
+            ).fetchone()
+            if existing is not None:
+                conn.execute(
+                    """
+                    UPDATE control_commands
+                    SET kind = ?, source = ?, payload_json = ?, created_at = ?
+                    WHERE id = ?
+                    """,
+                    ("coordinator_rotate", "operator", payload_text, now, int(existing[0])),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO control_commands (
+                        channel, kind, source, payload_json, coalesce_key,
+                        status, claim_token, created_at, acked_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)
+                    """,
+                    (
+                        "session_control",
+                        "coordinator_rotate",
+                        "operator",
+                        payload_text,
+                        "coordinator_rotate",
+                        now,
+                    ),
+                )
+            conn.execute("COMMIT;")
+        except BaseException:
+            with suppress(sqlite3.Error):
+                conn.execute("ROLLBACK;")
+            raise
+    if not db_existed and os.name != "nt":
+        with suppress(OSError):
+            os.chmod(db_path, 0o600)
 
 
 def _apply_workflow_preferences(
@@ -1234,20 +1373,90 @@ def _apply_remote_operator_intent(
 # ------------------------------------------------------------------
 
 
-def _collect_session_delta(
+def _sqlite_sync_interval_seconds(db_bytes: int) -> float:
+    """Compute adaptive minimum SQLite sync interval scaled by serialized database size."""
+    if db_bytes <= 0:
+        return SQLITE_SYNC_DEBOUNCE_SECONDS
+    scaled = (db_bytes / 1_048_576.0) * SQLITE_SYNC_DEBOUNCE_SECONDS
+    return min(SQLITE_SYNC_MAX_INTERVAL_SECONDS, max(SQLITE_SYNC_DEBOUNCE_SECONDS, scaled))
+
+
+class _DeltaFrameStream:
+    """Incrementally emit bounded `<= MAX_DELTA_FRAME_ENCODED_BYTES` delta frames without RAM spikes."""
+
+    def __init__(
+        self,
+        *,
+        initial: bool,
+        touch_heartbeat: Callable[[], None],
+    ) -> None:
+        self._initial = initial
+        self._touch_heartbeat = touch_heartbeat
+        self._cur_updates: dict[str, str] = {}
+        self._cur_appends: list[tuple[str, str]] = []
+        self._cur_bytes = 0
+        self._emitted_any = False
+
+    def add_update(self, rel_key: str, raw: bytes) -> None:
+        blob = _encode_blob(raw)
+        sz = len(rel_key) + len(blob) + 16
+        if (self._cur_updates or self._cur_appends) and (
+            self._cur_bytes + sz > MAX_DELTA_FRAME_ENCODED_BYTES
+        ):
+            self._flush(batch_complete=False)
+        self._cur_updates[rel_key] = blob
+        self._cur_bytes += sz
+        self._touch_heartbeat()
+
+    def add_append(self, rel_key: str, raw: bytes) -> None:
+        blob = _encode_blob(raw)
+        sz = len(rel_key) + len(blob) + 16
+        if (self._cur_updates or self._cur_appends) and (
+            self._cur_bytes + sz > MAX_DELTA_FRAME_ENCODED_BYTES
+        ):
+            self._flush(batch_complete=False)
+        self._cur_appends.append((rel_key, blob))
+        self._cur_bytes += sz
+        self._touch_heartbeat()
+
+    def finish(self, removed: Sequence[str]) -> None:
+        if self._cur_updates or self._cur_appends or removed or self._emitted_any or self._initial:
+            self._flush(batch_complete=True, removed=removed)
+
+    def _flush(self, *, batch_complete: bool, removed: Sequence[str] = ()) -> None:
+        is_first_initial = self._initial and not self._emitted_any
+        frame: dict[str, object] = {
+            "type": "delta",
+            "initial": is_first_initial,
+            "batch_complete": batch_complete,
+            "updates": self._cur_updates,
+            "appends": self._cur_appends,
+            "removed": list(removed),
+        }
+        if is_first_initial:
+            frame["protocol_version"] = PROTOCOL_VERSION
+        _emit_frame(frame)
+        self._emitted_any = True
+        self._cur_updates = {}
+        self._cur_appends = []
+        self._cur_bytes = 0
+        self._touch_heartbeat()
+
+
+def _stream_session_delta(
     session_dir: Path,
     known_sigs: dict[str, tuple[int, ...]],
     streamed_offsets: dict[str, tuple[int, int, int, int, int]],
     host_resources_bytes: bytes,
     *,
-    sqlite_state: dict[str, tuple[tuple[int, ...], float]],
+    sqlite_state: dict[str, tuple[tuple[int, ...] | None, float, int]],
     sqlite_conns: dict[str, tuple[tuple[int, int], sqlite3.Connection]],
     last_workflow_states: dict[str, str],
+    touch_heartbeat: Callable[[], None],
     initial: bool = False,
-) -> tuple[dict[str, str], list[tuple[str, str]], list[str]]:
-    """Collect deltas strictly from managed files inside `session_dir` and `@inner/` sessions."""
-    updates: dict[str, str] = {}
-    appends: list[tuple[str, str]] = []
+) -> None:
+    """Stream deltas incrementally from managed files in `session_dir` and `@inner/` sessions."""
+    frame_stream = _DeltaFrameStream(initial=initial, touch_heartbeat=touch_heartbeat)
     seen_paths: set[str] = set()
     scan_targets: list[tuple[Path, str]] = [
         (session_dir, ""),
@@ -1271,9 +1480,8 @@ def _collect_session_delta(
                 state_transitioned.add(prefix)
             last_workflow_states[prefix] = eff_state
 
-    now = time.monotonic()
-
     def _sync_file(rel_key: str, full: Path, parts: Sequence[str], *, scope_prefix: str) -> None:
+        touch_heartbeat()
         try:
             st = win_long_path(full).stat()
         except OSError:
@@ -1287,31 +1495,41 @@ def _collect_session_delta(
             prev_entry = sqlite_state.get(rel_key)
             if prev_entry is not None and prev_entry[0] == db_sig and rel_key in known_sigs:
                 return
+            now_mono = time.monotonic()
             if (
                 not initial
                 and prev_entry is not None
                 and scope_prefix not in state_transitioned
-                and (now - prev_entry[1]) < SQLITE_SYNC_DEBOUNCE_SECONDS
+                and (now_mono - prev_entry[1]) < _sqlite_sync_interval_seconds(prev_entry[2])
             ):
                 return
-            if (raw := _snapshot_sqlite_bytes(full)) is None:
+            raw = _snapshot_sqlite_bytes(full)
+            touch_heartbeat()
+            if raw is None:
+                prev_sig = prev_entry[0] if prev_entry is not None else None
+                prev_size = prev_entry[2] if prev_entry is not None else int(st.st_size)
+                sqlite_state[rel_key] = (
+                    prev_sig,
+                    time.monotonic(),
+                    max(prev_size, int(st.st_size)),
+                )
                 return
-            updates[rel_key] = _encode_blob(raw)
+            frame_stream.add_update(rel_key, raw)
             known_sigs[rel_key] = db_sig
-            sqlite_state[rel_key] = (db_sig, now)
+            sqlite_state[rel_key] = (db_sig, time.monotonic(), len(raw))
             return
 
         if _is_append_stream_path(parts):
-            chunks, full_bytes, new_state = _read_append_chunks(
-                full, st, streamed_offsets.get(rel_key)
+            new_state = _stream_append_file(
+                full,
+                st,
+                streamed_offsets.get(rel_key),
+                rel_key,
+                frame_stream,
             )
             if new_state is not None:
                 streamed_offsets[rel_key] = new_state
                 known_sigs[rel_key] = new_state
-                if full_bytes is not None:
-                    updates[rel_key] = _encode_blob(full_bytes)
-                else:
-                    appends.extend((rel_key, _encode_blob(c)) for c in chunks)
             return
 
         sig = _file_signature(full, parts, st)
@@ -1319,7 +1537,7 @@ def _collect_session_delta(
             return
         if (raw := _read_syncable_bytes(full, parts, st.st_size)) is None:
             return
-        updates[rel_key] = _encode_blob(raw)
+        frame_stream.add_update(rel_key, raw)
         known_sigs[rel_key] = sig
 
     for target_root, prefix in scan_targets:
@@ -1365,7 +1583,7 @@ def _collect_session_delta(
                 seen_paths.add(rel_key)
                 sig = (st.st_mtime_ns, st.st_size)
                 if known_sigs.get(rel_key) != sig:
-                    updates[rel_key] = _encode_blob(op_path.read_bytes())
+                    frame_stream.add_update(rel_key, op_path.read_bytes())
                     known_sigs[rel_key] = sig
 
     if host_resources_bytes:
@@ -1374,7 +1592,7 @@ def _collect_session_delta(
             hr_key = f"{prefix}{REMOTE_HOST_RESOURCES_RELATIVE_PATH}"
             seen_paths.add(hr_key)
             if known_sigs.get(hr_key) != hr_sig:
-                updates[hr_key] = _encode_blob(host_resources_bytes)
+                frame_stream.add_update(hr_key, host_resources_bytes)
                 known_sigs[hr_key] = hr_sig
 
     removed = sorted(k for k in known_sigs if k not in seen_paths)
@@ -1385,7 +1603,7 @@ def _collect_session_delta(
         if (cached_conn := sqlite_conns.pop(k, None)) is not None:
             with suppress(sqlite3.Error, OSError):
                 cached_conn[1].close()
-    return updates, appends, removed
+    frame_stream.finish(removed)
 
 
 def _operator_pause_state_path(target_dir: Path) -> Path:
@@ -1435,62 +1653,6 @@ def _emit_frame(payload: Mapping[str, object]) -> None:
         sys.stdout.buffer.flush()
 
 
-def _emit_delta_frames(
-    updates: Mapping[str, str],
-    appends: Sequence[tuple[str, str]],
-    removed: Sequence[str],
-    *,
-    initial: bool,
-) -> None:
-    if not updates and not appends and not removed:
-        if initial:
-            _emit_frame(
-                {
-                    "type": "delta",
-                    "protocol_version": PROTOCOL_VERSION,
-                    "initial": True,
-                    "batch_complete": True,
-                    "updates": {},
-                    "appends": [],
-                    "removed": [],
-                }
-            )
-        return
-    chunks: list[tuple[dict[str, str], list[tuple[str, str]]]] = []
-    cur_u: dict[str, str] = {}
-    cur_a: list[tuple[str, str]] = []
-    cur_bytes = 0
-    for key, blob in updates.items():
-        sz = len(key) + len(blob) + 16
-        if (cur_u or cur_a) and cur_bytes + sz > MAX_DELTA_FRAME_ENCODED_BYTES:
-            chunks.append((cur_u, cur_a))
-            cur_u, cur_a, cur_bytes = {}, [], 0
-        cur_u[key] = blob
-        cur_bytes += sz
-    for pair in appends:
-        sz = len(pair[0]) + len(pair[1]) + 16
-        if (cur_u or cur_a) and cur_bytes + sz > MAX_DELTA_FRAME_ENCODED_BYTES:
-            chunks.append((cur_u, cur_a))
-            cur_u, cur_a, cur_bytes = {}, [], 0
-        cur_a.append(pair)
-        cur_bytes += sz
-    if cur_u or cur_a or not chunks:
-        chunks.append((cur_u, cur_a))
-    last_idx = len(chunks) - 1
-    for idx, (u_map, a_list) in enumerate(chunks):
-        frame: dict[str, object] = {
-            "type": "delta",
-            "initial": initial and idx == 0,
-            "batch_complete": idx == last_idx,
-            "updates": u_map,
-            "appends": a_list,
-            "removed": list(removed) if idx == 0 else [],
-        }
-        if initial and idx == 0:
-            frame["protocol_version"] = PROTOCOL_VERSION
-        _emit_frame(frame)
-
-
 def _is_append_stream_path(parts: Sequence[str]) -> bool:
     if not parts or not parts[-1].endswith(".jsonl"):
         return False
@@ -1499,11 +1661,14 @@ def _is_append_stream_path(parts: Sequence[str]) -> bool:
     )
 
 
-def _read_append_chunks(
+def _stream_append_file(
     full: Path,
     st: os.stat_result,
     prior: tuple[int, int, int, int, int] | None,
-) -> tuple[list[bytes], bytes | None, tuple[int, int, int, int, int] | None]:
+    rel_key: str,
+    frame_stream: _DeltaFrameStream,
+) -> tuple[int, int, int, int, int] | None:
+    """Stream an append-only `.jsonl` file in `APPEND_STREAM_CHUNK_BYTES` chunks without full-file RAM loads."""
     file_size = int(st.st_size)
     sig_head = (int(st.st_dev), int(st.st_ino))
     if (
@@ -1512,7 +1677,7 @@ def _read_append_chunks(
         and prior[2] == file_size
         and prior[3] == int(st.st_mtime_ns)
     ):
-        return [], None, None
+        return None
     try:
         with win_long_path(full).open("rb") as fh:
             if prior is not None and prior[:2] == sig_head and file_size > prior[2]:
@@ -1521,25 +1686,28 @@ def _read_append_chunks(
                 head_crc = zlib.crc32(fh.read(prefix_len)) if prefix_len > 0 else 0
                 if head_crc == prior[4]:
                     fh.seek(start_offset)
-                    delta_chunks: list[bytes] = []
                     pos = start_offset
                     while chunk := fh.read(APPEND_STREAM_CHUNK_BYTES):
-                        delta_chunks.append(chunk)
+                        frame_stream.add_append(rel_key, chunk)
                         pos += len(chunk)
                     new_head_crc = head_crc
                     if start_offset < 256 and pos > start_offset:
                         fh.seek(0)
                         new_head_crc = zlib.crc32(fh.read(min(256, pos)))
-                    return delta_chunks, None, (*sig_head, pos, int(st.st_mtime_ns), new_head_crc)
+                    post_mtime_ns = int(os.fstat(fh.fileno()).st_mtime_ns)
+                    return (*sig_head, pos, post_mtime_ns, new_head_crc)
             fh.seek(0)
-            raw = fh.read()
-            return (
-                [],
-                raw,
-                (*sig_head, len(raw), int(st.st_mtime_ns), zlib.crc32(raw[:256]) if raw else 0),
-            )
+            first_chunk = fh.read(APPEND_STREAM_CHUNK_BYTES)
+            frame_stream.add_update(rel_key, first_chunk)
+            pos = len(first_chunk)
+            head_crc = zlib.crc32(first_chunk[:256]) if first_chunk else 0
+            while chunk := fh.read(APPEND_STREAM_CHUNK_BYTES):
+                frame_stream.add_append(rel_key, chunk)
+                pos += len(chunk)
+            post_mtime_ns = int(os.fstat(fh.fileno()).st_mtime_ns)
+            return (*sig_head, pos, post_mtime_ns, head_crc)
     except OSError:
-        return [], None, None
+        return None
 
 
 def _resolve_target_workflow_dir(session_dir: Path, raw_sub: object) -> Path | None:

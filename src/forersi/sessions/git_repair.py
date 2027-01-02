@@ -18,7 +18,6 @@ from loguru import logger
 
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import (
-    PORTABLE_BASELINE_WORKSPACE_NAME,
     is_inside,
     open_session_sqlite,
     resolve_session_path,
@@ -284,7 +283,7 @@ def _build_workspace_topology(
 
 
 def _select_primary_standalone_common_dir(session_root: Path, workspaces_root: Path) -> Path | None:
-    """Return the primary standalone `.git` directory (`#0` / `0-portable` / first local repo)."""
+    """Return the primary standalone `.git` directory (`#0` or first local repo)."""
     database_path = session_root / "explorations" / "lineage.sqlite3"
     if database_path.is_file():
         with (
@@ -307,10 +306,7 @@ def _select_primary_standalone_common_dir(session_root: Path, workspaces_root: P
                     and (ws / ".git").is_dir()
                 ):
                     return (ws / ".git").resolve()
-    for cand in (
-        workspaces_root / PORTABLE_BASELINE_WORKSPACE_NAME,
-        *sorted(workspaces_root.iterdir()),
-    ):
+    for cand in sorted(workspaces_root.iterdir()):
         if cand.is_dir() and not cand.is_symlink() and (cand / ".git").is_dir():
             return (cand / ".git").resolve()
     return None

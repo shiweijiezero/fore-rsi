@@ -3,20 +3,52 @@
 
 """Top-level command dispatch for the `forersi` CLI."""
 
+from __future__ import annotations
+
 import asyncio
+import subprocess
 import sys
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
+from typing import TYPE_CHECKING, NoReturn
 
-from forersi.cli.parser import parse_args
+from forersi.cli.parser import parse_cli_request
 from forersi.cli.validation import CliUsageError, usage_error
 from forersi.config import Config
 from forersi.utils.paths import resolve_project_path
 
+if TYPE_CHECKING:
+    from forersi.sessions.portability import ResolvedSessionTarget
+
 __all__ = [
     "main",
 ]
+
+
+def _exit_for_subprocess_error(error: subprocess.CalledProcessError) -> NoReturn:
+    """Print captured subprocess output cleanly to stderr and exit with its non-zero status."""
+    detail = ""
+    for stream in (error.stderr, error.stdout):
+        if isinstance(stream, bytes):
+            text = stream.decode("utf-8", errors="replace").strip()
+        elif isinstance(stream, str):
+            text = stream.strip()
+        else:
+            text = ""
+        if text:
+            detail = text
+            break
+    if detail:
+        print(detail, file=sys.stderr)
+    else:
+        print(f"forersi: {error}", file=sys.stderr)
+    code = error.returncode
+    if code == 0:
+        code = 1
+    elif code < 0:
+        code = 128 - code
+    raise SystemExit(code) from None
 
 
 async def main(args: Sequence[str] | None = None) -> None:
@@ -25,17 +57,17 @@ async def main(args: Sequence[str] | None = None) -> None:
     Called by `forersi.__main__.cli`.
 
     Execution flow:
-        parse_args --> config.ssh is set                       --> stream remote deltas & render locally --> END
-                   +-> session_action == "check"               --> dispatch_workflow_check --> END
-                   +-> non-interactive session_action          --> dispatch_local_session_action --> END
-                   +-> session route (`--detach` skips TTY & nested-pane checks)
-                           +-- session_action == "resume"      --> resume_existing_workflow(activate=True)
-                           +-- saved workflow record exists    --> resume_existing_workflow(activate=False)
-                           +-- new session name                --> run_new_workflow (detached host)
-                       +-- config.detach                       --> print session directory --> END
-                       +-> attach terminal client
-                           +-- user detaches (Ctrl+B, q)       --> keep RUNNING host alive; stop idle terminal if stopped --> END
-                           +-- user interrupts (Ctrl+C)        --> stop_session --> END
+        parse_cli_request --> config.ssh is set                --> stream remote deltas & render locally --> END
+                          +-> session_action == "check"        --> dispatch_workflow_check --> END
+                          +-> non-interactive session_action   --> dispatch_local_session_action --> END
+                          +-> session route (`--detach` skips TTY & nested-pane checks)
+                                  +-- session_action == "resume"      --> resume_existing_workflow(activate=True)
+                                  +-- saved workflow record exists    --> resume_existing_workflow(activate=False)
+                                  +-- new session name                --> run_new_workflow (detached host)
+                              +-- config.detach                       --> print session directory --> END
+                              +-> attach terminal client
+                                  +-- user detaches (Ctrl+B, q)       --> keep RUNNING host alive; stop idle terminal if stopped --> END
+                                  +-- user interrupts (Ctrl+C)        --> stop_session --> END
     """
     arguments = args if args is not None else sys.argv[1:]
     if arguments and arguments[0] == "_remote-bridge":
@@ -43,14 +75,17 @@ async def main(args: Sequence[str] | None = None) -> None:
 
         cli_main(arguments[1:])
         return
-    config = parse_args(arguments)
+    resolved = parse_cli_request(arguments)
+    config = resolved.config
 
-    # Defer heavy runtime/TUI/SQLite imports until after `parse_args` so `--help` and `--version` exit immediately.
+    # Defer heavy runtime/TUI/SQLite imports until after `parse_cli_request` so `--help` and `--version` exit immediately.
     if config.ssh is not None:
         from forersi.sessions.remote_ssh import dispatch_remote_ssh_command
 
         try:
             await dispatch_remote_ssh_command(config, arguments)
+        except subprocess.CalledProcessError as error:
+            _exit_for_subprocess_error(error)
         except (OSError, ValueError, RuntimeError) as error:
             raise SystemExit(f"forersi: {error}") from None
         return
@@ -63,6 +98,7 @@ async def main(args: Sequence[str] | None = None) -> None:
     if config.session_action == "check":
         await dispatch_workflow_check(
             config,
+            resolved_references=resolved.references,
             explicit_output_dir=explicit_output_dir,
         )
         return
@@ -70,6 +106,7 @@ async def main(args: Sequence[str] | None = None) -> None:
     if config.session_action in ("list", "stop", "delete"):
         await dispatch_local_session_action(
             config,
+            inspected_target=resolved.target,
             explicit_output_dir=explicit_output_dir,
         )
         return
@@ -93,9 +130,9 @@ async def main(args: Sequence[str] | None = None) -> None:
         stop_session,
     )
     from forersi.sessions.portability import (
-        ResolvedSessionTarget,
         inspect_cli_session_target,
         materialize_cli_session_target,
+        rebase_relocated_session_directory,
     )
     from forersi.ui.tui.host_terminal import (
         can_handoff_to_gpu_terminal,
@@ -114,16 +151,18 @@ async def main(args: Sequence[str] | None = None) -> None:
             raise SystemExit("forersi: Nested ForeRSI sessions are disabled by default.")
 
     project_output_dir = config.output_dir
-    try:
-        inspected_target: ResolvedSessionTarget = await asyncio.to_thread(
-            inspect_cli_session_target,
-            config.session,
-            project_output_dir,
-            explicit_output_dir=explicit_output_dir,
-            allow_new_directory=config.session_action in (None, "run"),
-        )
-    except (OSError, ValueError, RuntimeError) as error:
-        usage_error(str(error))
+    inspected_target = resolved.target
+    if inspected_target is None:
+        try:
+            inspected_target = await asyncio.to_thread(
+                inspect_cli_session_target,
+                config.session,
+                project_output_dir,
+                explicit_output_dir=explicit_output_dir,
+                allow_new_directory=config.session_action in (None, "run"),
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            usage_error(str(error))
 
     if not inspected_target.saved_record_exists and config.workflow.harness is None:
         from forersi.agent_runtimes.authentication import detect_default_harness
@@ -141,6 +180,7 @@ async def main(args: Sequence[str] | None = None) -> None:
         saved=inspected_target.saved_record_exists,
         reference_output_dir=project_output_dir,
         explicit_output_dir=explicit_output_dir,
+        account_specs_validated_harness=resolved.account_specs_validated_harness,
     )
 
     try:
@@ -177,6 +217,13 @@ async def main(args: Sequence[str] | None = None) -> None:
                             raise ValueError(
                                 f"Session {inspected_target.session_name!r} does not exist."
                             )
+                        # Invariant: rebase relocated session paths before budget checks or pause writes.
+                        await asyncio.to_thread(
+                            rebase_relocated_session_directory,
+                            target_session_dir,
+                            output_dir=inspected_target.output_dir,
+                            cache_dir=explicit_cache_dir,
+                        )
                         await asyncio.to_thread(
                             validate_saved_session_budget_limits,
                             config,
@@ -245,17 +292,16 @@ async def main(args: Sequence[str] | None = None) -> None:
                 inspected_target,
                 cache_dir=explicit_cache_dir,
             )
+            prevalidated_references = False
             if not inspected_target.saved_record_exists and config.workflow.references:
-                resolved_references = await asyncio.to_thread(
-                    WorkflowRunner.resolve_reference_sessions,
+                config.workflow.references = await asyncio.to_thread(
+                    _validate_resolved_reference_directories,
                     config.workflow.references,
+                    resolved.references,
                     project_output_dir,
-                    cache_dir=explicit_cache_dir,
                     explicit_output_dir=explicit_output_dir,
                 )
-                config.workflow.references = tuple(
-                    str(reference.directory) for reference in resolved_references
-                )
+                prevalidated_references = True
             config.session = name
             config.output_dir = resolve_session_storage(name, config.output_dir)
             record = WorkflowRunner.session_record_path(config.output_dir, name)
@@ -272,10 +318,19 @@ async def main(args: Sequence[str] | None = None) -> None:
                 )
                 focus_progress = True
             else:
-                await run_new_workflow(config, terminal, arguments, lock_held=True)
+                await run_new_workflow(
+                    config,
+                    terminal,
+                    arguments,
+                    lock_held=True,
+                    prevalidated_workflow=resolved.workflow_validated,
+                    prevalidated_references=prevalidated_references,
+                )
                 focus_progress = False
     except SessionLockedError as error:
         raise SystemExit(f"forersi: {error}") from None
+    except subprocess.CalledProcessError as error:
+        _exit_for_subprocess_error(error)
     except (CliUsageError, ValueError) as error:
         usage_error(str(error))
     except (OSError, RuntimeError) as error:
@@ -292,6 +347,8 @@ async def main(args: Sequence[str] | None = None) -> None:
         # Local sessions always attach with `live=True` so double-Ctrl+C confirmation activates
         # dynamically whenever the session runs (including after clicking Resume from paused state).
         stop_requested = await terminal.run(progress=focus_progress, live=True)
+    except subprocess.CalledProcessError as error:
+        _exit_for_subprocess_error(error)
     finally:
         try:
             with session_startup(name):
@@ -308,13 +365,52 @@ async def main(args: Sequence[str] | None = None) -> None:
         except SessionLockedError as error:
             if stop_requested:
                 raise SystemExit(f"forersi: {error}") from None
+        except subprocess.CalledProcessError as error:
+            if stop_requested:
+                _exit_for_subprocess_error(error)
+
+
+def _validate_resolved_reference_directories(
+    raw_names: Sequence[str],
+    resolved_references: Sequence[ResolvedSessionTarget],
+    project_output_dir: Path,
+    *,
+    explicit_output_dir: bool,
+) -> tuple[str, ...]:
+    """Validate pre-inspected `--reference` sessions once without re-reading `sessions.sqlite3`."""
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+    if len(resolved_references) != len(raw_names):
+        resolved_sessions = WorkflowRunner.resolve_reference_sessions(
+            raw_names,
+            project_output_dir,
+            explicit_output_dir=explicit_output_dir,
+        )
+        return tuple(str(reference.directory) for reference in resolved_sessions)
+
+    validated_dirs: list[str] = []
+    seen_dirs: set[Path] = set()
+    for raw_name, inspected in zip(raw_names, resolved_references, strict=True):
+        if not inspected.saved_record_exists:
+            raise ValueError(f"Referenced session {raw_name!r} does not exist.")
+        ref_dir = inspected.session_directory.resolve()
+        if ref_dir in seen_dirs:
+            continue
+        seen_dirs.add(ref_dir)
+        try:
+            WorkflowRunner.validate_reference_session_directory(ref_dir)
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+            raise ValueError(
+                f"Referenced session {raw_name!r} uses an incompatible or corrupted format "
+                f"({error}); delete it with 'forersi delete --session {inspected.session_name}' "
+                f"or omit '--reference {raw_name}'."
+            ) from error
+        validated_dirs.append(str(ref_dir))
+    return tuple(validated_dirs)
 
 
 async def _cleanup_detached_idle_terminal(name: str, output_dir: Path) -> None:
     """Stop an unattached terminal server after detaching from a non-running session."""
-    import subprocess
-    from contextlib import suppress
-
     from forersi.sessions.manager import resolve_session_storage
     from forersi.utils.terminal import run_terminal, terminal_attached_clients
     from forersi.workflow_runtimes.types import WorkflowState
@@ -333,6 +429,7 @@ async def _cleanup_detached_idle_terminal(name: str, output_dir: Path) -> None:
 async def dispatch_workflow_check(
     config: Config,
     *,
+    resolved_references: Sequence[ResolvedSessionTarget] = (),
     explicit_output_dir: bool = False,
 ) -> None:
     """Execute `forersi check`: Layer-1 physical static check followed by read-only LLM walkthrough.
@@ -364,19 +461,27 @@ async def dispatch_workflow_check(
     reference_dirs: tuple[Path, ...] = ()
     if config.workflow.references:
         try:
-            bindings = await asyncio.to_thread(read_session_bindings)
             resolved_list: list[Path] = []
-            for ref_name in config.workflow.references:
-                inspected_ref = await asyncio.to_thread(
-                    inspect_cli_session_target,
-                    ref_name,
-                    config.output_dir,
-                    bindings=bindings,
-                    explicit_output_dir=explicit_output_dir,
-                    allow_new_directory=False,
-                    bind_storage=False,
-                    allow_bound_fallback=True,
-                )
+            if len(resolved_references) == len(config.workflow.references):
+                inspected_refs = list(resolved_references)
+            else:
+                bindings = await asyncio.to_thread(read_session_bindings)
+                inspected_refs = [
+                    await asyncio.to_thread(
+                        inspect_cli_session_target,
+                        ref_name,
+                        config.output_dir,
+                        bindings=bindings,
+                        explicit_output_dir=explicit_output_dir,
+                        allow_new_directory=False,
+                        bind_storage=False,
+                        allow_bound_fallback=True,
+                    )
+                    for ref_name in config.workflow.references
+                ]
+            for ref_name, inspected_ref in zip(
+                config.workflow.references, inspected_refs, strict=True
+            ):
                 if not inspected_ref.saved_record_exists:
                     raise ValueError(f"Referenced session {ref_name!r} does not exist.")
                 ref_path = inspected_ref.session_directory.resolve()
@@ -402,6 +507,8 @@ async def dispatch_workflow_check(
             knowledge=config.workflow.knowledge,
             reference_workflow_specs=reference_workflow_specs,
         )
+    except subprocess.CalledProcessError as error:
+        _exit_for_subprocess_error(error)
     except (ValueError, OSError, RuntimeError) as error:
         raise SystemExit(f"forersi: {error}") from None
 
@@ -420,6 +527,8 @@ async def dispatch_workflow_check(
             config=config,
             reference_directories=reference_dirs,
         )
+    except subprocess.CalledProcessError as error:
+        _exit_for_subprocess_error(error)
     except ValueError as error:
         usage_error(str(error))
     except (OSError, RuntimeError) as error:
@@ -434,6 +543,7 @@ async def dispatch_workflow_check(
 async def dispatch_local_session_action(
     config: Config,
     *,
+    inspected_target: ResolvedSessionTarget | None = None,
     explicit_output_dir: bool = False,
 ) -> None:
     """Execute non-interactive local `list`, `stop`, or `delete` commands."""
@@ -455,20 +565,28 @@ async def dispatch_local_session_action(
     except OSError as error:
         raise SystemExit(f"forersi: {error}") from None
     if config.session_action == "list":
-        await list_sessions(config.output_dir)
+        try:
+            await list_sessions(config.output_dir)
+        except subprocess.CalledProcessError as error:
+            _exit_for_subprocess_error(error)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise SystemExit(f"forersi: {error}") from None
         return
-    try:
-        inspected_action_target = await asyncio.to_thread(
-            inspect_cli_session_target,
-            config.session,
-            config.output_dir,
-            explicit_output_dir=explicit_output_dir,
-            bind_storage=False,
-        )
-    except ValueError as error:
-        usage_error(str(error))
-    except (OSError, RuntimeError) as error:
-        raise SystemExit(f"forersi: {error}") from None
+
+    inspected_action_target = inspected_target
+    if inspected_action_target is None:
+        try:
+            inspected_action_target = await asyncio.to_thread(
+                inspect_cli_session_target,
+                config.session,
+                config.output_dir,
+                explicit_output_dir=explicit_output_dir,
+                bind_storage=False,
+            )
+        except ValueError as error:
+            usage_error(str(error))
+        except (OSError, RuntimeError) as error:
+            raise SystemExit(f"forersi: {error}") from None
 
     try:
         name = inspected_action_target.session_name
@@ -491,6 +609,8 @@ async def dispatch_local_session_action(
                 and inspected_action_target.stale_bound_output is not None
             ):
                 unbind_session_storage(name, inspected_action_target.stale_bound_output)
+    except subprocess.CalledProcessError as error:
+        _exit_for_subprocess_error(error)
     except CliUsageError as error:
         usage_error(str(error))
     except (ValueError, OSError, RuntimeError) as error:
@@ -505,9 +625,10 @@ def validate_session_launch_state(
     saved: bool,
     reference_output_dir: Path | None = None,
     explicit_output_dir: bool = False,
+    account_specs_validated_harness: str | None = None,
 ) -> None:
     """Verify existing vs new session invariants before allocating terminal or host processes."""
-    # Lazy-import `WorkflowRunner` after `parse_args` fast-exit paths.
+    # Lazy-import `WorkflowRunner` after `parse_cli_request` fast-exit paths.
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     if saved and (
@@ -557,26 +678,31 @@ def validate_session_launch_state(
                     f"Harness {resolved_harness!r} does not support --effort "
                     f"{config.workflow.entry_effort!r} (supported: {supported_list})."
                 )
-        if config.workflow.account_pools:
-            from forersi.agent_runtimes.account_profiles import validate_cli_account_pool_specs
-
-            try:
-                validate_cli_account_pool_specs(
-                    config.workflow.account_pools,
-                    default_harness=effective_harness,
+        if account_specs_validated_harness != effective_harness:
+            if config.workflow.account_pools:
+                from forersi.agent_runtimes.account_profiles import (
+                    validate_cli_account_pool_specs,
                 )
-            except ValueError as error:
-                usage_error(str(error))
-        if config.workflow.account_profiles:
-            from forersi.agent_runtimes.account_profiles import validate_cli_account_profile_specs
 
-            try:
-                validate_cli_account_profile_specs(
-                    config.workflow.account_profiles,
-                    default_harness=effective_harness,
+                try:
+                    validate_cli_account_pool_specs(
+                        config.workflow.account_pools,
+                        default_harness=effective_harness,
+                    )
+                except ValueError as error:
+                    usage_error(str(error))
+            if config.workflow.account_profiles:
+                from forersi.agent_runtimes.account_profiles import (
+                    validate_cli_account_profile_specs,
                 )
-            except ValueError as error:
-                usage_error(str(error))
+
+                try:
+                    validate_cli_account_profile_specs(
+                        config.workflow.account_profiles,
+                        default_harness=effective_harness,
+                    )
+                except ValueError as error:
+                    usage_error(str(error))
     if saved and config.session_action is None:
         from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS
 

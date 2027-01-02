@@ -148,7 +148,7 @@ async def _view_remote_ssh_session(
                         sqlite3.Error,
                         RuntimeError,
                     ),
-                    session_startup(mirror.local_session_name, timeout_seconds=5.0),
+                    session_startup(mirror.local_session_name),
                 ):
                     drain_deadline = monotonic() + 0.3
                     attached = await terminal_attached_clients(mirror.local_session_name)
