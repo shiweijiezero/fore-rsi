@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Bounded human-readable Markdown index writer for `<session>/explorations/exploration_map.md`."""
+"""Pure derived lineage tree and metrics index writer for `<session>/explorations/exploration_map.md`."""
 
 from __future__ import annotations
 
-import ast
 import json
-import re
-import stat
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -28,29 +25,14 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationItemStatus,
     ExplorationPool,
-    collect_workspace_code_footprint,
-    find_unabsorbed_adoptable_nodes,
     format_seconds,
-    format_synthesis_cadence_summary,
-    resolve_top_level_root_map,
 )
-from forersi.workflow_runtimes.exploration_pool.lineage_queries import (
-    UnabsorbedAdoptableNodes,
-    build_comparison_catalog,
-)
-from forersi.workflow_runtimes.exploration_pool.task_state import (
-    ExplorationCadencePolicy,
-    read_reference_landmarks,
-    resolve_exploration_cadence_policy,
-)
-from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
+from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
+from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
-from forersi.workflow_runtimes.monitoring.session_snapshot import (
-    extract_dead_end_triples,
-    read_agent_state_rows,
-)
+from forersi.workflow_runtimes.monitoring.session_snapshot import read_agent_state_rows
 from forersi.workflow_runtimes.workspaces.provisioning import (
     is_imported_code_snapshot,
     is_populated_checkout_directory,
@@ -60,7 +42,6 @@ from . import (
     BASELINE_ID,
     CatalogMetricEntry,
     ComparisonKey,
-    compact_report_cell,
     compute_ancestors_map,
     extract_unmatched_catalog_landmarks,
     format_catalog_external_anchor_clauses,
@@ -89,35 +70,10 @@ __all__ = [
 EXPLORATION_MAP_FILENAME = "exploration_map.md"
 MAX_EXPLORATION_MAP_BYTES = 65_536
 MAX_MAP_CATALOG_ITEMS = 20
-MAX_MAP_CAUSAL_ROWS = 28
 MAX_MAP_GRAPH_LINES = 48
 MAX_MAP_MATURE_ITEMS = 20
 MAX_MAP_REFERENCE_ITEMS = 12
-MAX_MAP_ACTIVE_ITEMS = 16
 MAX_MAP_SETTLED_ITEMS = 16
-MAX_MAP_UNMERGED_LEAVES = 16
-MAX_MAP_SYNTHESIS_ATTEMPTS = 12
-MAX_MAP_KNOWLEDGE_ENTRIES = 12
-MAX_MAP_INFRA_ENTRIES = 10
-
-_INFRA_INDEX_SUFFIXES: frozenset[str] = frozenset({".py", ".sh", ".md"})
-_INFRA_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-
-_MAX_GOAL_CHARS = 800
-_MAX_NODE_NAME_CHARS = 64
-_MAX_NODE_DESC_CHARS = 95
-_MAX_NODE_METRICS_CHARS = 110
-_MAX_ACTIVE_DESC_CHARS = 140
-_MAX_SETTLED_NOTE_CHARS = 95
-
-_ACTIVE_STATUS_PRIORITY: Mapping[str, int] = {
-    "pending_confirmation": 0,
-    "experimenting": 1,
-    "queued_for_experiment": 2,
-    "exploring": 3,
-    "approved": 4,
-    "selecting": 5,
-}
 
 
 def write_exploration_map(
@@ -127,10 +83,9 @@ def write_exploration_map(
     outcome: str | None = None,
     items: Sequence[ExplorationItem] | None = None,
     usage: SessionUsageSummary | None = None,
-    knowledge_store: KnowledgeStore | None = None,
     filename: str = EXPLORATION_MAP_FILENAME,
 ) -> Path:
-    """Write a single-pass structurally bounded `<session>/explorations/exploration_map.md`."""
+    """Write a pure derived tree and metrics index to `<session>/explorations/exploration_map.md`."""
     directory = pool.directory.parent
     pool.directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     map_path = pool.directory / filename
@@ -140,13 +95,6 @@ def write_exploration_map(
     counts: Counter[ExplorationItemStatus] = Counter(it.status for it in resolved)
     active_count = sum(counts[st] for st in ACTIVE_EXPLORATION_STATUSES)
     budget_line = _format_budget_line(directory, pool=pool, usage=usage, is_zh=is_zh)
-    exec_line: str | None = None
-    cadence = resolve_exploration_cadence_policy(directory)
-    cadence_line = (
-        f"探索与合流节律策略：{cadence.format_summary(is_zh=True)}"
-        if is_zh
-        else f"Exploration cadence policy: {cadence.format_summary(is_zh=False)}"
-    )
 
     raw_catalog = list(
         build_comparison_catalog(resolved, landmarks=read_reference_landmarks(directory))
@@ -154,7 +102,6 @@ def write_exploration_map(
     catalog = parse_catalog_entries(raw_catalog)
     unmatched_landmarks = extract_unmatched_catalog_landmarks(raw_catalog)
     valid_leaders, ref_leaders = resolve_catalog_leader_ids(catalog)
-    all_leaders = valid_leaders | ref_leaders
     ancestors = compute_ancestors_map(resolved)
     metrics = summarize_frontier_metrics(resolved)
     mature = [it for it in resolved if it.status == "mature" and it.exploration_id is not None]
@@ -188,24 +135,16 @@ def write_exploration_map(
         for it in resolved
         if it.status in ("retired", "rejected") and it.exploration_id is not None
     ]
-    kb = knowledge_store if knowledge_store is not None else KnowledgeStore(directory)
 
-    root_map = resolve_top_level_root_map(resolved)
-    unabs = find_unabsorbed_adoptable_nodes(resolved)
-    unabs_ids = {
-        it.exploration_id
-        for it in (*unabs.stepping_stones, *unabs.orthogonal_mature)
-        if it.exploration_id is not None
-    }
     displayed_mature = _select_bounded_nodes(
         selected_mature,
         limit=MAX_MAP_MATURE_ITEMS,
-        pinned_ids={BASELINE_ID, *valid_leaders, *metrics.pareto_ids, *unabs_ids},
+        pinned_ids={BASELINE_ID, *valid_leaders, *metrics.pareto_ids},
     )
     displayed_reference = _select_bounded_nodes(
         list(reversed(reference)),
         limit=MAX_MAP_REFERENCE_ITEMS,
-        pinned_ids={*ref_leaders, *unabs_ids},
+        pinned_ids=set(ref_leaders),
     )
     displayed_settled = _select_bounded_nodes(
         list(reversed(settled)),
@@ -227,23 +166,8 @@ def write_exploration_map(
         counts,
         active_count,
         budget_line,
-        exec_line,
-        cadence_line,
         outcome,
-        _MAX_GOAL_CHARS,
         is_zh,
-    )
-    lines.extend(
-        _render_hot_index(
-            resolved,
-            by_id,
-            directory,
-            is_zh,
-            root_map=root_map,
-            unabs=unabs,
-            metrics=metrics,
-            leader_ids=all_leaders,
-        )
     )
     lines.extend(
         _render_catalog(
@@ -251,18 +175,6 @@ def write_exploration_map(
             MAX_MAP_CATALOG_ITEMS,
             is_zh,
             unmatched_landmarks=unmatched_landmarks,
-            target_metric_order=target_metric_order,
-        )
-    )
-    lines.extend(
-        _render_causal_table(
-            resolved,
-            metrics=metrics,
-            leader_ids=all_leaders,
-            limit=MAX_MAP_CAUSAL_ROWS,
-            is_zh=is_zh,
-            root_map=root_map,
-            spot_check_ids=spot_check_ids,
             target_metric_order=target_metric_order,
         )
     )
@@ -320,48 +232,16 @@ def write_exploration_map(
             is_zh,
         )
     )
-    lines.extend(
-        _render_synthesis_lines(
-            resolved,
-            mature_items=mature,
-            ancestors_by_id=ancestors,
-            pool=pool,
-            is_zh=is_zh,
-            unabs=unabs,
-            cadence_policy=cadence,
-        )
-    )
-    lines.extend(
-        _render_footprint_lines(
-            resolved,
-            selected_mature=selected_mature,
-            reference_items=reference,
-            valid_leaders=valid_leaders,
-            footprints=footprints,
-            is_zh=is_zh,
-        )
-    )
-    lines.extend(
-        _render_knowledge_lines(
-            kb,
-            directory,
-            is_zh,
-            MAX_MAP_KNOWLEDGE_ENTRIES,
-        )
-    )
-    lines.extend(
-        _render_shared_infra_lines(
-            directory,
-            is_zh=is_zh,
-            limit=MAX_MAP_INFRA_ENTRIES,
-        )
-    )
 
     rendered = "\n".join(lines).rstrip() + "\n"
     if len(rendered.encode("utf-8")) > MAX_EXPLORATION_MAP_BYTES:
         rendered = _trim_to_byte_budget(rendered, is_zh=is_zh)
     write_private_text(map_path, rendered)
     return map_path
+
+
+def _normalize_inline_text(text: str) -> str:
+    return " ".join(text.split())
 
 
 def _read_active_spot_check_node_ids(session_dir: Path) -> frozenset[str]:
@@ -423,7 +303,7 @@ def _read_unbound_study_seats(session_dir: Path, *, is_zh: bool) -> list[str]:
         if agent_short in ckpt_agents:
             slot_idx = ckpt_agents.index(agent_short)
             focus = ckpt_feedbacks.get(f"slot:{slot_idx}", "")
-        focus_clean = compact_report_cell(focus, max_chars=96) if focus else ""
+        focus_clean = _normalize_inline_text(focus) if focus else ""
         if is_zh:
             suffix = f"：{focus_clean}" if focus_clean else ""
             lines.append(f"- `{member}`（在途未建节点 `{step}`）{suffix}")
@@ -482,7 +362,7 @@ def _select_bounded_nodes(
     limit: int,
     pinned_ids: AbstractSet[str],
 ) -> list[ExplorationItem]:
-    """Select up to `limit` items in input priority order, pinning frontier/unabsorbed nodes first."""
+    """Select up to `limit` items in input priority order, pinning frontier nodes first."""
     if len(items) <= limit:
         return list(items)
     pinned = [
@@ -497,181 +377,6 @@ def _select_bounded_nodes(
         if it.exploration_id is not None:
             keep.add(it.exploration_id)
     return [it for it in items if it.exploration_id is not None and it.exploration_id in keep]
-
-
-def _render_causal_table(
-    items: Sequence[ExplorationItem],
-    *,
-    metrics: FrontierMetricSummary,
-    leader_ids: AbstractSet[str],
-    limit: int,
-    is_zh: bool,
-    root_map: Mapping[str, str] | None = None,
-    spot_check_ids: AbstractSet[str] = frozenset(),
-    target_metric_order: Sequence[ComparisonKey] = (),
-) -> list[str]:
-    """Render a compact 5-second objective causal table straight from SQLite exploration rows."""
-    ordered = [it for it in items if it.exploration_id is not None]
-    if not ordered:
-        return []
-    if len(ordered) > limit:
-        resolved_root_map = (
-            root_map if root_map is not None else resolve_top_level_root_map(ordered)
-        )
-        latest_settled_by_root: dict[str, str] = {}
-        for it in ordered:
-            eid = it.exploration_id or ""
-            if eid != BASELINE_ID and it.status in ("mature", "reference"):
-                root_id = resolved_root_map.get(eid) or eid
-                latest_settled_by_root[root_id] = eid
-
-        keep: set[str] = set()
-
-        def _add_until(candidates: Sequence[str], cap: int) -> None:
-            for cid in candidates:
-                if len(keep) >= cap:
-                    break
-                if cid:
-                    keep.add(cid)
-
-        _add_until(
-            [it.exploration_id for it in ordered if it.exploration_id == BASELINE_ID],
-            limit,
-        )
-        _add_until(
-            [
-                it.exploration_id
-                for it in ordered
-                if it.exploration_id is not None
-                and (it.exploration_id in leader_ids or it.exploration_id in metrics.pareto_ids)
-            ],
-            limit,
-        )
-        settled_root_tips = [
-            eid for eid in reversed(list(latest_settled_by_root.values())) if eid not in keep
-        ]
-        active_prioritized = [
-            it.exploration_id
-            for _, it in sorted(
-                (
-                    (idx, it)
-                    for idx, it in enumerate(ordered)
-                    if it.exploration_id is not None and it.status in ACTIVE_EXPLORATION_STATUSES
-                ),
-                key=lambda pair: (_ACTIVE_STATUS_PRIORITY.get(pair[1].status, 6), pair[0]),
-            )
-            if it.exploration_id is not None
-        ]
-        # Reserve room for settled root tips so bursts of active branches never crowd out settled roots.
-        reserve_for_roots = min(len(settled_root_tips), max(0, limit - len(keep)) // 2)
-        _add_until(active_prioritized, max(len(keep), limit - reserve_for_roots))
-        _add_until(settled_root_tips, limit)
-        _add_until(
-            [
-                it.exploration_id
-                for it in reversed(ordered)
-                if it.exploration_id is not None and it.status in ("mature", "reference")
-            ],
-            limit,
-        )
-        _add_until(active_prioritized, limit)
-        _add_until(
-            [it.exploration_id for it in reversed(ordered) if it.exploration_id is not None],
-            limit,
-        )
-        shown = [it for it in ordered if it.exploration_id in keep][:limit]
-    else:
-        shown = ordered
-
-    lines = [
-        "## 探索总览表" if is_zh else "## Exploration Map Table",
-        "",
-        "| 节点 | 父节点 | 状态 | 方案一句话 | 立项预期 | 客观分项变化 | 官方结论 |"
-        if is_zh
-        else "| Node | Parents | Status | Approach | Expected | Metric Delta | Official Conclusion |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
-    ]
-    for it in shown:
-        eid = it.exploration_id or ""
-        safe_eid = _escape_table_cell(eid)
-        parents = _escape_table_cell(", ".join(f"#{p}" for p in it.parent_exploration_ids) or "—")
-        approach = _escape_table_cell(compact_report_cell(it.name or it.description, max_chars=44))
-        expected_txt = _escape_table_cell(
-            compact_report_cell(it.expected_outcome or "—", max_chars=52)
-        )
-        nm = metrics.by_node.get(eid)
-        if nm and nm.headlines:
-            if target_metric_order and len(nm.oriented) == len(nm.headlines):
-                ordered_headlines = [
-                    headline
-                    for _, headline in sorted(
-                        zip(nm.oriented.keys(), nm.headlines, strict=True),
-                        key=lambda pair: _metric_priority_rank(pair[0], target_metric_order),
-                    )
-                ]
-            else:
-                ordered_headlines = list(nm.headlines)
-            metric_txt = compact_report_cell("; ".join(ordered_headlines[:2]), max_chars=72)
-        elif it.status == "reference":
-            metric_txt = compact_report_cell(
-                format_mature_brief_metrics(eid, item=it, metrics=metrics, is_zh=is_zh),
-                max_chars=72,
-            )
-        else:
-            metric_txt = compact_report_cell(it.experiment_summary or "—", max_chars=48)
-        conclusion_raw = (
-            it.checker_conclusion
-            or (it.branch_stop_reason if it.checker_name else None)
-            or (
-                ("Checker 已批准入树" if is_zh else "Checker approved")
-                if it.status in ("mature", "reference") and it.checker_name
-                else (
-                    it.branch_stop_reason
-                    or (
-                        ("待 Checker 审核" if is_zh else "pending Checker review")
-                        if it.status == "pending_confirmation"
-                        else "—"
-                    )
-                )
-            )
-        )
-        conclusion = _escape_table_cell(compact_report_cell(conclusion_raw, max_chars=72))
-        status_cell = f"`{it.status}`" + (
-            (" (抽检中)" if is_zh else " (spot-checking)") if eid in spot_check_ids else ""
-        )
-        lines.append(
-            f"| `#{safe_eid}` | {parents} | {status_cell} | {approach} | {expected_txt} | {_escape_table_cell(metric_txt)} | {conclusion} |"
-        )
-    if len(ordered) > len(shown):
-        om = len(ordered) - len(shown)
-        lines.append("")
-        lines.append(
-            f"（其余 {om} 个历史节点已折叠，完整记录详见 `explorations/lineage.sqlite3`。）"
-            if is_zh
-            else f"({om} earlier nodes folded; query `explorations/lineage.sqlite3` for full history.)"
-        )
-    lines.append("")
-    return lines
-
-
-def _balance_backticks(text: str) -> str:
-    if text.count("`") % 2 == 0:
-        return text
-    for suffix in ("...", "…"):
-        if text.endswith(suffix):
-            stem = text[: -len(suffix)]
-            if stem.endswith("`"):
-                return stem[:-1] + suffix
-            return f"{stem}`{suffix}"
-    if text.endswith("`"):
-        return text[:-1]
-    return f"{text}`"
-
-
-def _escape_table_cell(text: str) -> str:
-    collapsed = " ".join(text.split())
-    escaped = re.sub(r"(?<!\\)((?:\\\\)*)\|", r"\1\\|", collapsed)
-    return _balance_backticks(escaped)
 
 
 def _trim_to_byte_budget(rendered: str, *, is_zh: bool) -> str:
@@ -713,17 +418,10 @@ def _render_header(
     counts: Counter[ExplorationItemStatus],
     active_count: int,
     budget_line: str | None,
-    exec_line: str | None,
-    cadence_line: str | None,
     outcome: str | None,
-    goal_max_chars: int | None,
     is_zh: bool,
 ) -> list[str]:
-    goal_txt = (
-        compact_report_cell(goal.strip(), max_chars=goal_max_chars)
-        if goal_max_chars
-        else goal.strip()
-    )
+    goal_txt = _normalize_inline_text(goal)
     lines = [
         "# 会话探索地图" if is_zh else "# Session Exploration Map",
         "",
@@ -739,220 +437,13 @@ def _render_header(
             else "Directory layout: records `explorations/<id>/record.md`, checkouts `workspaces/<id>/`, knowledge `knowledge/`."
         ),
     ]
-    for opt in (budget_line, exec_line, cadence_line):
-        if opt:
-            lines.append(opt)
+    if budget_line:
+        lines.append(budget_line)
     if outcome:
-        fmt_out = format_report_outcome(outcome, is_zh=is_zh) or outcome
-        lines.append(
-            f"当前状态：{compact_report_cell(fmt_out, max_chars=180)}"
-            if is_zh
-            else f"Outcome: {compact_report_cell(fmt_out, max_chars=180)}"
-        )
+        fmt_out = _normalize_inline_text(format_report_outcome(outcome, is_zh=is_zh) or outcome)
+        lines.append(f"当前状态：{fmt_out}" if is_zh else f"Outcome: {fmt_out}")
     lines.append("")
     return lines
-
-
-def _format_lineage_diversity_line(
-    items: Sequence[ExplorationItem],
-    by_id: dict[str, ExplorationItem],
-    *,
-    is_zh: bool,
-    root_map: Mapping[str, str] | None = None,
-) -> str | None:
-    """Summarize active and settled node counts per top-level root above unabsorbed stepping stones."""
-    resolved_root_map = root_map if root_map is not None else resolve_top_level_root_map(items)
-    if not resolved_root_map:
-        return None
-    buckets: dict[str, list[int]] = {}
-    for it in items:
-        eid = it.exploration_id
-        if not eid or eid not in resolved_root_map:
-            continue
-        rid = resolved_root_map[eid]
-        counts = buckets.setdefault(rid, [0, 0, 0, 0])
-        if it.status in ACTIVE_EXPLORATION_STATUSES:
-            counts[0] += 1
-        elif it.status == "mature":
-            counts[1] += 1
-        elif it.status == "reference":
-            counts[2] += 1
-        elif it.status == "retired":
-            counts[3] += 1
-    if not buckets:
-        return None
-    ranked = sorted(
-        buckets.items(),
-        key=lambda kv: (
-            -kv[1][0],
-            -(kv[1][1] + kv[1][2]),
-            -sum(kv[1]),
-            int(kv[0]) if kv[0].isdigit() else 10**9,
-            kv[0],
-        ),
-    )
-    parts: list[str] = []
-    for rid, (act, mat, ref, ret) in ranked[:6]:
-        r_item = by_id.get(rid)
-        r_name = compact_report_cell(r_item.name, max_chars=24) if r_item else ""
-        tag = f"`#{rid}` ({r_name})" if r_name else f"`#{rid}`"
-        if is_zh:
-            parts.append(f"{tag}: 在途 {act} / 成熟 {mat} / 参考 {ref} / 已退役 {ret}")
-        else:
-            parts.append(f"{tag}: {act} active / {mat} mature / {ref} ref / {ret} retired")
-    if len(ranked) > 6:
-        om = len(ranked) - 6
-        parts.append(f"其余 {om} 条顶层分支" if is_zh else f"+{om} more root(s)")
-    sep = "；" if is_zh else "; "
-    if is_zh:
-        return f"- 谱系分布（共 {len(ranked)} 条顶层分支）：{sep.join(parts)}"
-    return f"- Lineage distribution ({len(ranked)} top-level roots): {sep.join(parts)}"
-
-
-def _render_hot_index(
-    items: Sequence[ExplorationItem],
-    by_id: dict[str, ExplorationItem],
-    session_dir: Path,
-    is_zh: bool,
-    *,
-    root_map: Mapping[str, str] | None = None,
-    unabs: UnabsorbedAdoptableNodes | None = None,
-    metrics: FrontierMetricSummary | None = None,
-    leader_ids: AbstractSet[str] = frozenset(),
-) -> list[str]:
-    _ = session_dir
-    rows: list[str] = []
-    resolved_root_map = root_map if root_map is not None else resolve_top_level_root_map(items)
-    if lineage_line := _format_lineage_diversity_line(
-        items, by_id, is_zh=is_zh, root_map=resolved_root_map
-    ):
-        rows.append(lineage_line)
-
-    # 1) Unextended frontier tips (settled mature/reference leaves with zero non-rejected children).
-    parent_ids_with_children: set[str] = set()
-    for it in items:
-        if it.status == "rejected":
-            continue
-        for pid in it.parent_exploration_ids:
-            clean_pid = pid.strip().lstrip("#")
-            if clean_pid:
-                parent_ids_with_children.add(clean_pid)
-    pareto_set = metrics.pareto_ids if metrics is not None else frozenset()
-    frontier_tips = [
-        it
-        for it in reversed(items)
-        if it.exploration_id not in (None, BASELINE_ID)
-        and it.status in ("mature", "reference")
-        and not it.cleanup_pending
-        and it.exploration_id not in parent_ids_with_children
-    ]
-    if frontier_tips:
-        frontier_tips.sort(
-            key=lambda it: (
-                0 if it.exploration_id in leader_ids else 1,
-                0 if it.exploration_id in pareto_set else 1,
-                0 if it.status == "mature" else 1,
-            )
-        )
-        tip_tags = ", ".join(
-            f"`#{it.exploration_id}` ({compact_report_cell(it.name, max_chars=36)})"
-            for it in frontier_tips[:6]
-        )
-        extra_tips = len(frontier_tips) - min(6, len(frontier_tips))
-        if is_zh:
-            more = (
-                f" 等共 {len(frontier_tips)} 个"
-                if extra_tips > 0
-                else f"（共 {len(frontier_tips)} 个）"
-            )
-            rows.append(f"- 未延展前沿末梢{more}：{tip_tags}")
-        else:
-            more = f" (+{extra_tips} more)" if extra_tips > 0 else ""
-            rows.append(f"- Unextended frontier tips ({len(frontier_tips)}): {tip_tags}{more}")
-
-    # 2) Active per-parent crowding count.
-    active_by_parent: dict[str, list[str]] = {}
-    for it in items:
-        eid = it.exploration_id
-        if not eid or eid == BASELINE_ID or it.status not in ACTIVE_EXPLORATION_STATUSES:
-            continue
-        clean_parents = [
-            p.strip().lstrip("#")
-            for p in dict.fromkeys(it.parent_exploration_ids)
-            if isinstance(p, str) and p.strip().lstrip("#")
-        ]
-        for p_key in clean_parents or ["root"]:
-            active_by_parent.setdefault(p_key, []).append(eid)
-    if active_by_parent:
-        ranked_crowding = sorted(
-            active_by_parent.items(),
-            key=lambda kv: (-len(kv[1]), int(kv[0]) if kv[0].isdigit() else 10**9, kv[0]),
-        )
-        crowd_parts: list[str] = []
-        for p_key, child_ids in ranked_crowding[:6]:
-            p_lbl = "root" if p_key == "root" else f"`#{p_key}`"
-            c_txt = ", ".join(f"`#{cid}`" for cid in child_ids[:4]) + (
-                f" +{len(child_ids) - 4}" if len(child_ids) > 4 else ""
-            )
-            if is_zh:
-                crowd_parts.append(f"{p_lbl}（{len(child_ids)} 路：{c_txt}）")
-            else:
-                crowd_parts.append(f"{p_lbl} ({len(child_ids)}: {c_txt})")
-        sep = "；" if is_zh else "; "
-        rows.append(
-            f"- 在途父节点拥挤度：{sep.join(crowd_parts)}"
-            if is_zh
-            else f"- Active per-parent crowding: {sep.join(crowd_parts)}"
-        )
-
-    # 3) Trunk concentration ratio.
-    resolved_unabs = unabs if unabs is not None else find_unabsorbed_adoptable_nodes(items)
-    if resolved_root_map:
-        root_counts = Counter(resolved_root_map.values())
-        total_non_base = sum(root_counts.values())
-        if total_non_base > 0:
-            lead_root = resolved_root_map.get(resolved_unabs.primary_leader_id)
-            if lead_root is None:
-                lead_root = max(
-                    root_counts.items(),
-                    key=lambda kv: (kv[1], -(int(kv[0]) if kv[0].isdigit() else 10**9)),
-                )[0]
-            lead_cnt = root_counts.get(lead_root, 0)
-            pct = round(100.0 * lead_cnt / total_non_base)
-            if is_zh:
-                rows.append(
-                    f"- 主干集中度：{lead_cnt}/{total_non_base}（{pct}%）位于顶层分支 `#{lead_root}`（共 {len(root_counts)} 条顶层分支）"
-                )
-            else:
-                rows.append(
-                    f"- Trunk concentration: {lead_cnt}/{total_non_base} ({pct}%) under top-level root `#{lead_root}` across {len(root_counts)} root(s)"
-                )
-
-    if resolved_unabs.has_any:
-        bits = [
-            f"{lbl}: {', '.join(f'`#{it.exploration_id}` ({compact_report_cell(it.name, max_chars=_MAX_NODE_NAME_CHARS)})' for it in group[:4])}"
-            for lbl, group in (
-                (
-                    "待合流垫脚石" if is_zh else "stepping stones",
-                    resolved_unabs.stepping_stones,
-                ),
-                (
-                    "未合流正交分支" if is_zh else "orthogonal mature",
-                    resolved_unabs.orthogonal_mature,
-                ),
-            )
-            if group
-        ]
-        if bits:
-            rows.append(
-                f"- 待合流垫脚石与可复用资产（未并入 `#{resolved_unabs.primary_leader_id}`）：{'; '.join(bits)}"
-                if is_zh
-                else f"- Unabsorbed stepping stones & reusable assets (outside `#{resolved_unabs.primary_leader_id}`): {'; '.join(bits)}"
-            )
-    if triples := extract_dead_end_triples(items, by_id, limit=10):
-        rows.append("- 最近已证伪死路三元组：" if is_zh else "- Recent falsified dead-end triples:")
-        rows.extend(f"  {t}" for t in triples)
-    return (["## 当前要点" if is_zh else "## Current Snapshot", "", *rows, ""]) if rows else []
 
 
 def _render_catalog(
@@ -1100,14 +591,14 @@ def _format_node_summary_body(
     is_zh: bool,
 ) -> str:
     raw_metrics = format_mature_brief_metrics(eid, item=item, metrics=metrics, is_zh=is_zh)
-    m_txt = compact_report_cell(raw_metrics, max_chars=_MAX_NODE_METRICS_CHARS)
+    m_txt = _normalize_inline_text(raw_metrics)
     conclusion = (item.checker_conclusion or "").strip()
     raw_desc = (
         item.description
         if (conclusion and raw_metrics.strip() == conclusion)
         else (conclusion or item.description)
     )
-    desc = compact_report_cell(raw_desc, max_chars=_MAX_NODE_DESC_CHARS)
+    desc = _normalize_inline_text(raw_desc)
     return f"{m_txt}; {desc}" if (desc and desc != m_txt) else m_txt
 
 
@@ -1170,7 +661,7 @@ def _render_mature_lines(
             badges.append("里程碑" if is_zh else "milestone")
         badge_s = f" [{' | '.join(badges)}]" if badges else ""
         body = _format_node_summary_body(eid, item=item, metrics=metrics, is_zh=is_zh)
-        name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
+        name = _normalize_inline_text(item.name)
         rec = _rel_record(pool, directory, eid)
         ws = workspace_hints.get(eid, "")
         lines.append(
@@ -1215,7 +706,7 @@ def _render_reference_lines(
     for item in shown:
         eid = item.exploration_id or ""
         body = _format_node_summary_body(eid, item=item, metrics=metrics, is_zh=is_zh)
-        name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
+        name = _normalize_inline_text(item.name)
         rec = _rel_record(pool, directory, eid)
         ws = workspace_hints.get(eid, "")
         lines.append(
@@ -1242,30 +733,14 @@ def _render_active_lines(
     if not active and not unbound_study_lines:
         return []
     lines = ["## 在途活跃分支" if is_zh else "## Live In-Flight Branches", ""]
-    if len(active) > MAX_MAP_ACTIVE_ITEMS:
-        # Prioritize oldest in-flight pending_confirmation/experimenting/queued/exploring branches.
-        prioritized = sorted(
-            enumerate(active),
-            key=lambda pair: (_ACTIVE_STATUS_PRIORITY.get(pair[1].status, 6), pair[0]),
-        )
-        keep_idx = {idx for idx, _ in prioritized[:MAX_MAP_ACTIVE_ITEMS]}
-        shown = tuple(it for idx, it in enumerate(active) if idx in keep_idx)
-    else:
-        shown = tuple(active)
-    for item in shown:
+    for item in active:
         eid = item.exploration_id or ""
-        name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
+        name = _normalize_inline_text(item.name)
         owner = item.explorer_name or item.workgroup_name or ("未分配" if is_zh else "unassigned")
         spot_tag = (" (抽检中)" if is_zh else " (spot-checking)") if eid in spot_check_ids else ""
+        desc = _normalize_inline_text(item.description)
         lines.append(
-            f"- `#{eid}` {name} (`{item.status}`{spot_tag}, {owner}, {_parent_clause(item.parent_exploration_ids, is_zh)}): {compact_report_cell(item.description, max_chars=_MAX_ACTIVE_DESC_CHARS)}"
-        )
-    if len(active) > len(shown):
-        om = len(active) - len(shown)
-        lines.append(
-            f"- （其余 {om} 个在途分支详见 `explorations/lineage.sqlite3`。）"
-            if is_zh
-            else f"- ({om} earlier active branches omitted; see `explorations/lineage.sqlite3`.)"
+            f"- `#{eid}` {name} (`{item.status}`{spot_tag}, {owner}, {_parent_clause(item.parent_exploration_ids, is_zh)}): {desc}"
         )
     lines.extend(unbound_study_lines)
     lines.append("")
@@ -1310,8 +785,8 @@ def _render_settled_lines(
             badge = f" [{'未复核单方退役' if is_zh else 'unverified self-retirement'} | record: `{rec}`{hint}]"
         else:
             badge = f" [record: `{rec}`{hint}]"
-        note = compact_report_cell(_settled_summary(item), max_chars=_MAX_SETTLED_NOTE_CHARS)
-        name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
+        note = _normalize_inline_text(_settled_summary(item))
+        name = _normalize_inline_text(item.name)
         lines.append(
             f"- `#{eid}` {name} (`{item.status}`, {_parent_clause(item.parent_exploration_ids, is_zh)}){badge}: {note}"
         )
@@ -1391,343 +866,11 @@ def _format_budget_line(
     )
 
 
-def _render_synthesis_lines(
-    items: Sequence[ExplorationItem],
-    *,
-    mature_items: Sequence[ExplorationItem],
-    ancestors_by_id: dict[str, frozenset[str]],
-    pool: ExplorationPool,
-    is_zh: bool,
-    unabs: UnabsorbedAdoptableNodes | None = None,
-    cadence_policy: ExplorationCadencePolicy | None = None,
-) -> list[str]:
-    m_anc = {
-        aid
-        for it in mature_items
-        if it.exploration_id
-        for aid in ancestors_by_id.get(it.exploration_id, ())
-        if aid != BASELINE_ID
-    }
-    unmerged = [
-        it
-        for it in items
-        if it.exploration_id not in (None, BASELINE_ID)
-        and it.exploration_id not in m_anc
-        and it.status == "mature"
-    ]
-    attempts = [
-        it
-        for it in items
-        if it.exploration_id and it.status != "rejected" and len(it.parent_exploration_ids) >= 2
-    ]
-    resolved_unabs = unabs if unabs is not None else find_unabsorbed_adoptable_nodes(items)
-    lead_id = resolved_unabs.primary_leader_id or BASELINE_ID
-    unabs_mature = [*resolved_unabs.stepping_stones, *resolved_unabs.orthogonal_mature]
-    if len(unmerged) < 2 and not unabs_mature and not attempts:
-        return []
-
-    out = ["## 合流参考" if is_zh else "## Synthesis Reference", ""]
-    cp = (
-        cadence_policy
-        if cadence_policy is not None
-        else resolve_exploration_cadence_policy(pool.directory.parent)
-    )
-    cad_txt = format_synthesis_cadence_summary(
-        items,
-        max_inflight_merges=cp.max_inflight_syntheses,
-        min_non_merge_spacing=cp.min_non_merge_nodes_between_syntheses,
-    )
-    out.append(
-        f"- 当前合流节律策略：{cp.format_summary(is_zh=True)}（{cad_txt}）。"
-        if is_zh
-        else f"- Active synthesis cadence: {cp.format_summary(is_zh=False)} ({cad_txt})."
-    )
-    if unabs_mature:
-        tags = ", ".join(
-            f"`#{it.exploration_id}` ({compact_report_cell(it.name, max_chars=_MAX_NODE_NAME_CHARS)})"
-            for it in unabs_mature[:MAX_MAP_UNMERGED_LEAVES]
-        )
-        out.append(
-            f"- 尚未并入 `#{lead_id}` 的垫脚石或正交成熟分支：{tags}。"
-            if is_zh
-            else f"- Unabsorbed stepping stones / orthogonal mature branches (outside `#{lead_id}`): {tags}."
-        )
-    elif len(unmerged) >= 2:
-        tags = ", ".join(
-            f"`#{it.exploration_id}` ({compact_report_cell(it.name, max_chars=_MAX_NODE_NAME_CHARS)})"
-            for it in unmerged[-MAX_MAP_UNMERGED_LEAVES:]
-        )
-        out.append(
-            f"- 尚未合流的独立成熟分支：{tags}。"
-            if is_zh
-            else f"- Independent unmerged mature branches: {tags}."
-        )
-    if attempts:
-        out.append(
-            "- 已记录的多父合流尝试：" if is_zh else "- Recorded multi-parent synthesis attempts:"
-        )
-        for it in attempts[-MAX_MAP_SYNTHESIS_ATTEMPTS:]:
-            ps = " ".join(f"#{p}" for p in dict.fromkeys(it.parent_exploration_ids))
-            out.append(
-                f"  - `#{it.exploration_id}` ({ps}, `{it.status}`): {compact_report_cell(_settled_summary(it), max_chars=140)}"
-            )
-    out.append("")
-    return out
-
-
-def _render_footprint_lines(
-    items: Sequence[ExplorationItem],
-    *,
-    selected_mature: Sequence[ExplorationItem] = (),
-    reference_items: Sequence[ExplorationItem] = (),
-    valid_leaders: AbstractSet[str] = frozenset(),
-    footprints: Mapping[str, tuple[int, str, int] | None] = {},
-    is_zh: bool,
-) -> list[str]:
-    base_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
-    base_fp = (
-        footprints.get(BASELINE_ID)
-        if BASELINE_ID in footprints
-        else (summarize_item_code_footprint(base_item) if base_item else None)
-    )
-    lead: ExplorationItem | None = None
-    for cand in selected_mature:
-        eid = cand.exploration_id or ""
-        if eid != BASELINE_ID and eid in valid_leaders and footprints.get(eid) is not None:
-            lead = cand
-            break
-    if lead is None:
-        for cand in selected_mature:
-            eid = cand.exploration_id or ""
-            if eid != BASELINE_ID and footprints.get(eid) is not None:
-                lead = cand
-                break
-    if lead is None:
-        for cand in reversed(reference_items):
-            eid = cand.exploration_id or ""
-            if footprints.get(eid) is not None:
-                lead = cand
-                break
-    if lead is None and base_item is not None and base_fp is not None:
-        lead = base_item
-    if lead is None:
-        lead = next(
-            (
-                it
-                for it in reversed(items)
-                if it.exploration_id != BASELINE_ID
-                and it.status in ("mature", "reference")
-                and is_populated_checkout_directory(it.code_workspace_path)
-            ),
-            base_item
-            if (
-                base_item is not None
-                and is_populated_checkout_directory(base_item.code_workspace_path)
-            )
-            else None,
-        )
-    if not (lead and lead.code_workspace_path):
-        return []
-    sfp = (
-        (lead.verified_workspace_fingerprint or lead.submitted_workspace_fingerprint)
-        if lead.status in ("mature", "reference", "retired")
-        else None
-    )
-    fp = collect_workspace_code_footprint(
-        Path(lead.code_workspace_path),
-        baseline_total_lines=base_fp[0] if base_fp else None,
-        workspace_fingerprint=sfp,
-    )
-    raw_top = fp.get("top_largest_files")
-    top_n = len(raw_top) if isinstance(raw_top, list) else 0
-    top_txt = (
-        f"Top-{top_n}: " + ", ".join(f"`{n}` ({c}L)" for n, c in raw_top)
-        if isinstance(raw_top, list) and raw_top
-        else ("无" if is_zh else "none")
-    )
-    dv = fp.get("delta_vs_baseline_lines")
-    dt = (
-        (
-            f"（较 #0 {'+' if dv >= 0 else ''}{dv}L）"
-            if is_zh
-            else f" (vs #0 {'+' if dv >= 0 else ''}{dv}L)"
-        )
-        if isinstance(dv, int)
-        else ""
-    )
-    fp_line = (
-        f"- 参考工作区体量（`#{lead.exploration_id}`）：{fp['source_files']} 个源码文件、共 {fp['total_lines']} 行{dt}；{top_txt}"
-        if is_zh
-        else f"- Reference workspace footprint (`#{lead.exploration_id}`): {fp['source_files']} source file(s), {fp['total_lines']} lines{dt}; {top_txt}"
-    )
-    return [
-        "## 参考工作区体量" if is_zh else "## Workspace Code Footprint",
-        "",
-        fp_line,
-        "",
-    ]
-
-
-def _render_knowledge_lines(
-    kb: KnowledgeStore,
-    session_dir: Path,
-    is_zh: bool,
-    max_entries: int,
-) -> list[str]:
-    """Render concise `path` + `title` pointers for session knowledge without inlining long summaries."""
-    resolved_sess = list(kb.list_session())
-    resolved_pkg = list(kb.list_packages())
-    if not (resolved_sess or resolved_pkg):
-        return []
-    if max_entries <= 0:
-        n = len(resolved_sess) + len(resolved_pkg)
-        idx = _rel_posix(kb.session_index_path, session_dir)
-        return [
-            f"（知识索引共 {n} 条，详见 `{idx}` 与 `search_knowledge`。）"
-            if is_zh
-            else f"(Knowledge index: {n} entries; inspect `{idx}` or call `search_knowledge`.)",
-            "",
-        ]
-    out = ["## 知识索引" if is_zh else "## Knowledge Index", ""]
-    if resolved_sess:
-        idx = _rel_posix(kb.session_index_path, session_dir)
-        total_sess = len(resolved_sess)
-        shown_sess = resolved_sess[:max_entries]
-        if total_sess > max_entries:
-            count_note = (
-                f"展示 {max_entries} / 共 {total_sess} 张"
-                if is_zh
-                else f"{max_entries} of {total_sess} cards"
-            )
-        else:
-            count_note = f"共 {total_sess} 张" if is_zh else f"{total_sess} cards"
-        out.append(
-            f"- [本场知识] {count_note}，索引：`{idx}`（按需用 `search_knowledge` 检索）"
-            if is_zh
-            else f"- [session knowledge] {count_note}, index: `{idx}` (use `search_knowledge` to query on demand)"
-        )
-        for entry in shown_sess:
-            rel_path = _rel_posix(entry.path, session_dir)
-            title = compact_report_cell(entry.title, max_chars=80)
-            out.append(f"  - `{rel_path}`: {title}")
-    if resolved_pkg:
-        cats = Counter(
-            f"{e.package_name}/{e.category}" if e.package_name else e.category for e in resolved_pkg
-        )
-        cat_s = ", ".join(f"{k}: {v}" for k, v in sorted(cats.items()))
-        idxs = ", ".join(f"`{_rel_posix(p, session_dir)}`" for p in kb.active_package_index_paths())
-        out.append(
-            f"- [挂载知识包] 共 {len(resolved_pkg)} 条（{cat_s}），索引：{idxs}"
-            if is_zh
-            else f"- [mounted knowledge] {len(resolved_pkg)} entries ({cat_s}), index: {idxs}"
-        )
-    out.append("")
-    return out
-
-
-def _extract_infra_one_line_summary(path: Path) -> str:
-    """Extract a 1-line summary for one `runtime/infra/*.{py,sh,md}` artifact."""
-    try:
-        with path.open("rb") as fh:
-            raw_bytes = fh.read(65_536)
-    except OSError:
-        return ""
-    text = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff")
-    suffix = path.suffix.lower()
-    if suffix == ".py":
-        try:
-            tree = ast.parse(text)
-            doc = ast.get_docstring(tree)
-        except SyntaxError:
-            doc = None
-        if doc:
-            for line in doc.splitlines():
-                if cleaned := line.strip():
-                    return compact_report_cell(cleaned, max_chars=120)
-        return ""
-    if suffix == ".sh":
-        for line in text.splitlines():
-            stripped = line.strip()
-            if not stripped.startswith("#") or stripped.startswith("#!"):
-                continue
-            if "spdx-" in stripped.lower():
-                continue
-            comment_body = stripped.lstrip("#").strip()
-            if comment_body:
-                return compact_report_cell(comment_body, max_chars=120)
-        return ""
-    if suffix == ".md":
-        cleaned_md = _INFRA_HTML_COMMENT_RE.sub("", text)
-        first_body = ""
-        for line in cleaned_md.splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if stripped.startswith("# ") and not stripped.startswith("## "):
-                heading = stripped[2:].strip()
-                if heading:
-                    return compact_report_cell(heading, max_chars=120)
-            if not first_body:
-                first_body = stripped
-        return compact_report_cell(first_body, max_chars=120) if first_body else ""
-    return ""
-
-
-def _render_shared_infra_lines(
-    session_dir: Path,
-    *,
-    is_zh: bool,
-    limit: int = MAX_MAP_INFRA_ENTRIES,
-) -> list[str]:
-    """Auto-index `<session>/runtime/infra/*.{py,sh,md}` sorted by `mtime` descending (zero manifest)."""
-    infra_dir = session_dir / "runtime" / "infra"
-    if not infra_dir.is_dir() or infra_dir.is_symlink():
-        return []
-    entries: list[tuple[int, str, Path]] = []
-    with suppress(OSError):
-        for child in infra_dir.iterdir():
-            name = child.name
-            if name.startswith(".") or child.is_symlink():
-                continue
-            if child.suffix.lower() not in _INFRA_INDEX_SUFFIXES:
-                continue
-            with suppress(OSError):
-                st = child.stat(follow_symlinks=False)
-                if stat.S_ISREG(st.st_mode):
-                    entries.append((st.st_mtime_ns, name, child))
-    if not entries:
-        return []
-    entries.sort(key=lambda row: (-row[0], row[1]))
-    total = len(entries)
-    shown = entries[:limit]
-    if is_zh:
-        heading = (
-            f"## 共享基础设施（runtime/infra/，最新 {len(shown)} / 共 {total} 项）"
-            if total > limit
-            else "## 共享基础设施（runtime/infra/）"
-        )
-    else:
-        heading = (
-            f"## Shared Infra (runtime/infra/) ({len(shown)} of {total})"
-            if total > limit
-            else "## Shared Infra (runtime/infra/)"
-        )
-    out = [heading, ""]
-    for _, name, child in shown:
-        summary = _extract_infra_one_line_summary(child)
-        if summary:
-            out.append(f"- `runtime/infra/{name}`: {summary}")
-        else:
-            out.append(f"- `runtime/infra/{name}`")
-    out.append("")
-    return out
-
-
 def _settled_summary(item: ExplorationItem) -> str:
     causal = (item.checker_conclusion or item.branch_stop_reason or "").strip()
     exp = (item.experiment_summary or "").strip()
     if causal:
-        return f"{causal} ({exp})" if (exp and exp not in causal and len(exp) <= 96) else causal
+        return f"{causal} ({exp})" if (exp and exp not in causal) else causal
     return exp or item.description
 
 

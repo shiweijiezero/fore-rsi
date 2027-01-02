@@ -3,10 +3,18 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {{ snapshot_brief }}
+{%- if search_shape_summary is defined and search_shape_summary %}
+
+{{ search_shape_summary }}
+{%- endif %}
 {%- if inner_snapshot_brief %}
 
 Managed inner session:
 {{ inner_snapshot_brief }}
+{%- if inner_search_shape_summary is defined and inner_search_shape_summary %}
+
+{{ inner_search_shape_summary }}
+{%- endif %}
 {%- endif %}
 
 {{ watchdog_self_telemetry }}

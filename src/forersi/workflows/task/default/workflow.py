@@ -649,7 +649,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return min(elastic_cap, base_cap + passive_waiting)
 
     def effective_exploration_policy(self) -> ExplorationCadencePolicy:
-        """Resolve active synthesis concurrency, merge spacing, and knowledge thresholds."""
+        """Resolve active live knowledge-curation cadence thresholds."""
         rev = self.task.current_task
         ckpt_data = self.checkpoint.model_dump(mode="json")
         policy = resolve_exploration_cadence_policy(
@@ -680,11 +680,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     ) -> None:
         """Preserve Watchdog cadence overrides across unrelated revisions while yielding to explicit edits."""
         self._sync_checkpoint_cadence_overrides(
-            (
-                "max_inflight_syntheses",
-                "min_non_merge_nodes_between_syntheses",
-                "knowledge_curation_interval",
-            ),
+            ("knowledge_curation_interval",),
             previous=previous,
             current=current,
         )
@@ -694,16 +690,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def apply_watchdog_exploration_policy(
         self,
         *,
-        max_inflight_syntheses: int | None = None,
-        min_non_merge_nodes_between_syntheses: int | None = None,
         knowledge_curation_interval: int | None = None,
     ) -> dict[str, int]:
-        """Atomically persist Watchdog-tuned synthesis and knowledge cadence overrides."""
+        """Atomically persist Watchdog-tuned knowledge cadence overrides."""
         applied = self._apply_watchdog_cadence_overrides(
-            max_inflight_syntheses=max_inflight_syntheses,
-            min_non_merge_nodes_between_syntheses=min_non_merge_nodes_between_syntheses,
             knowledge_curation_interval=knowledge_curation_interval,
-            persist_synthesis_fields=True,
         )
         if applied:
             self.explorers.wake_all()
@@ -2197,8 +2188,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             ),
             "has_experimenter": self.has_team_experimenter(),
             "exploration_policy": policy,
-            "max_inflight_syntheses": policy.max_inflight_syntheses,
-            "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
             "knowledge_curation_interval": policy.knowledge_curation_interval,
         }
 

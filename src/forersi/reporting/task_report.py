@@ -162,9 +162,7 @@ def _write_task_report_with_status(
 
     kb = knowledge_store if knowledge_store is not None else KnowledgeStore(directory)
     if write_brief:
-        write_exploration_map(
-            pool, goal, outcome=outcome, items=items, usage=usage, knowledge_store=kb
-        )
+        write_exploration_map(pool, goal, outcome=outcome, items=items, usage=usage)
 
     reference_landmarks = read_reference_landmarks(directory)
     assets_dir = directory / REPORT_ASSETS_DIRECTORY

@@ -66,8 +66,6 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     baseline_settled: bool = False
     study_rounds: int = 0
     network_reachability: str = ""
-    max_inflight_syntheses_override: int | None = None
-    min_non_merge_nodes_between_syntheses_override: int | None = None
     knowledge_curation_interval_override: int | None = None
     requested_directions: list[str] = Field(default_factory=list)
     experimenter_env_ready: bool = False

@@ -46,8 +46,6 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
-    DEFAULT_MAX_INFLIGHT_SYNTHESES,
-    DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     REFERENCE_LANDMARKS_FILENAME,
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
@@ -83,8 +81,6 @@ _ACTIVE_CLOCK_COALESCE_TOLERANCE_SECONDS = 1.0
 
 __all__ = [
     "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
-    "DEFAULT_MAX_INFLIGHT_SYNTHESES",
-    "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "REFERENCE_LANDMARKS_FILENAME",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
@@ -205,12 +201,6 @@ class TaskConstraints(BaseModel):
     harness_budgets: dict[RequiredText, HarnessBudget] = Field(
         default_factory=dict,
         description="Per-harness token/cost caps keyed by 'agy', 'codex', 'claude', or 'pi'.",
-    )
-    max_inflight_syntheses: Annotated[int, Field(strict=True, ge=0)] = Field(
-        default=DEFAULT_MAX_INFLIGHT_SYNTHESES,
-    )
-    min_non_merge_nodes_between_syntheses: Annotated[int, Field(strict=True, ge=0)] = Field(
-        default=DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     )
     knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] | None = Field(
         default=None,
@@ -447,8 +437,6 @@ class Task:
     def update_runtime_preferences(
         self,
         *,
-        max_inflight_syntheses: int | None = None,
-        min_non_merge_nodes_between_syntheses: int | None = None,
         knowledge_curation_interval: int | None = None,
         clear_knowledge_curation_interval: bool = False,
         team_roles: Mapping[str, Sequence[AgentAllocation]] | None = None,
@@ -505,24 +493,6 @@ class Task:
                     raise ValueError("`token_budget` must be > 0.")
                 if current_constraints.token_budget != clean_tok:
                     constraint_updates["token_budget"] = clean_tok
-            if max_inflight_syntheses is not None:
-                clean_max = int(max_inflight_syntheses)
-                if clean_max < 0:
-                    raise ValueError("`max_inflight_syntheses` must be >= 0.")
-                if (
-                    current_constraints.max_inflight_syntheses != clean_max
-                    or active_policy.max_inflight_syntheses != clean_max
-                ):
-                    constraint_updates["max_inflight_syntheses"] = clean_max
-            if min_non_merge_nodes_between_syntheses is not None:
-                clean_gap = int(min_non_merge_nodes_between_syntheses)
-                if clean_gap < 0:
-                    raise ValueError("`min_non_merge_nodes_between_syntheses` must be >= 0.")
-                if (
-                    current_constraints.min_non_merge_nodes_between_syntheses != clean_gap
-                    or active_policy.min_non_merge_nodes_between_syntheses != clean_gap
-                ):
-                    constraint_updates["min_non_merge_nodes_between_syntheses"] = clean_gap
             if clear_knowledge_curation_interval and knowledge_curation_interval is not None:
                 raise ValueError(
                     "Cannot pass both `knowledge_curation_interval` and `clear_knowledge_curation_interval=True`."

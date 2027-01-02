@@ -38,7 +38,9 @@ from forersi.workflow_runtimes.evaluation.report import (
 from forersi.workflow_runtimes.exploration_pool import (
     SETTLED_EXPLORATION_STATUSES,
     ExplorationPool,
+    compute_search_shape_snapshot,
     find_affected_descendants,
+    format_search_shape_snapshot,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_latest_task_revision,
@@ -520,8 +522,22 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 include_spend=True,
                 transcript_text_view_dir=text_view_dir,
             )
+
+            def _read_search_shape_brief(session_dir: Path) -> str:
+                pool_items = read_pool_items_safe(session_dir)
+                if not pool_items:
+                    return ""
+                return format_search_shape_snapshot(
+                    compute_search_shape_snapshot(
+                        ExplorationPool(session_dir, read_only=True),
+                        items=pool_items,
+                    )
+                )
+
+            search_shape_summary = await asyncio.to_thread(_read_search_shape_brief, target_dir)
             inner_snap: SessionSnapshot | None = None
             inner_brief = ""
+            inner_search_shape_summary = ""
             if inner_target_dir is not None:
                 inner_snap = await asyncio.to_thread(capture_session_snapshot, inner_target_dir)
                 inner_brief = await asyncio.to_thread(
@@ -529,6 +545,9 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     inner_snap,
                     include_spend=True,
                     transcript_text_view_dir=text_view_dir,
+                )
+                inner_search_shape_summary = await asyncio.to_thread(
+                    _read_search_shape_brief, inner_target_dir
                 )
 
             is_reflection = bool(
@@ -564,7 +583,9 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "target_session_directory": target_dir,
                     "inner_session_directory": inner_target_dir,
                     "snapshot_brief": snapshot_brief,
+                    "search_shape_summary": search_shape_summary,
                     "inner_snapshot_brief": inner_brief,
+                    "inner_search_shape_summary": inner_search_shape_summary,
                     "eval_workers_dir": snapshot.eval_workers_dir
                     or (inner_snap.eval_workers_dir if inner_snap is not None else None),
                     "private_eval_dir": snapshot.private_eval_dir
