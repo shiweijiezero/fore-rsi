@@ -106,6 +106,7 @@ from forersi.workflow_runtimes.standards import PRINCIPLES_DIR, resolve_principl
 from forersi.workflow_runtimes.types import RequiredText, WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspaces.provisioning import same_directory
 
 from .checkpoint import DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
 
@@ -138,6 +139,7 @@ __all__ = [
     "is_disallowed_inner_workflow_class",
     "is_disallowed_inner_workflow_name",
     "is_outer_workflows_knowledge_spec",
+    "normalize_candidate_id",
     "observe_inner_session_state",
     "pause_inner_session",
     "provision_readonly_review_snapshot",
@@ -145,6 +147,8 @@ __all__ = [
     "read_inner_workflow_dir",
     "resolve_inner_builtin_fallback",
     "run_detached_inner_cli",
+    "same_workflow_dir",
+    "same_workflow_target",
     "snapshot_inner_non_baseline_ids",
     "stage_managed_inner_session_files",
     "supervisor_principle_file_paths",
@@ -264,6 +268,57 @@ def is_disallowed_inner_workflow_class(workflow_cls: type[object]) -> bool:
     )
 
 
+def normalize_candidate_id(raw: str | None) -> str | None:
+    """Normalize an optional candidate exploration ID, stripping whitespace and leading `#`."""
+    cleaned = (raw or "").strip().lstrip("#").strip()
+    return cleaned or None
+
+
+def same_workflow_dir(left: str | Path | None, right: str | Path | None) -> bool:
+    """Return `True` when two workflow directory paths refer to the same directory across OS/symlinks."""
+    if left is None or right is None:
+        return False
+    left_text, right_text = str(left).strip(), str(right).strip()
+    if not left_text or not right_text:
+        return False
+    left_path = Path(left_text).expanduser()
+    right_path = Path(right_text).expanduser()
+    with suppress(OSError, ValueError):
+        left_res = left_path.resolve()
+        right_res = right_path.resolve()
+        if os.path.normcase(str(left_res)) == os.path.normcase(str(right_res)):
+            return True
+        return same_directory(left_res, right_res)
+    return os.path.normcase(left_text) == os.path.normcase(right_text)
+
+
+def same_workflow_target(left: str | Path | None, right: str | Path | None) -> bool:
+    """Return `True` when two workflow targets (built-in names or local directories) are equivalent."""
+    if left is None or right is None:
+        return False
+    left_norm = _normalize_workflow_target(left)
+    right_norm = _normalize_workflow_target(right)
+    if not left_norm or not right_norm:
+        return False
+    builtins = discover_builtin_workflows()
+    if left_norm in builtins or right_norm in builtins:
+        return left_norm == right_norm
+    return same_workflow_dir(left_norm, right_norm)
+
+
+def _contract_subprocess_env() -> dict[str, str]:
+    """Build subprocess env prepending this worktree's `forersi` source root onto `PYTHONPATH`."""
+    env = dict(detached_session_process_env() or os.environ)
+    src_root = Path(__file__).resolve().parents[4]
+    if (src_root / "forersi").is_dir():
+        src_str = str(src_root)
+        existing = env.get("PYTHONPATH", "")
+        parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+        if not any(os.path.normcase(p) == os.path.normcase(src_str) for p in parts):
+            env["PYTHONPATH"] = os.pathsep.join([src_str, *parts])
+    return env
+
+
 def _run_candidate_contract_subprocess(
     cand_dir: Path,
     *,
@@ -285,9 +340,12 @@ def _run_candidate_contract_subprocess(
                 "1" if require_task_layer else "0",
                 "1" if check_contracts else "0",
             ],
+            env=_contract_subprocess_env(),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_seconds,
             check=False,
             creationflags=BACKGROUND_PROCESS_FLAGS,
@@ -718,9 +776,13 @@ class SupervisorAgent(BaseAgent):
         except ValueError as error:
             raise ToolError(str(error)) from error
         base_dir = self.workflow.baseline_workspace_path()
-        prev_dir = await asyncio.to_thread(read_inner_workflow_dir, inner_dir) or (
-            str(base_dir) if base_dir else None
-        )
+        live_dir = await asyncio.to_thread(read_inner_workflow_dir, inner_dir)
+        persisted_prev = await asyncio.to_thread(read_inner_previous_workflow_dir, inner_dir)
+        prev_dir: str | None = None
+        for raw_prev in (live_dir, persisted_prev, base_dir):
+            if raw_prev is not None and not same_workflow_dir(raw_prev, cand_dir):
+                prev_dir = str(Path(raw_prev).expanduser().resolve())
+                break
         rollback_chain = await asyncio.to_thread(
             build_rollback_chain,
             inner_dir,
@@ -742,6 +804,12 @@ class SupervisorAgent(BaseAgent):
             action="rollback" if cid == BASELINE_ID else "switch",
         )
         if not switch_res.ok:
+            if switch_res.rolled_back:
+                self._reconcile_checkpoint_after_switch_rollback(
+                    inner_dir=inner_dir,
+                    restored_target=switch_res.active_target,
+                    baseline_dir=base_dir,
+                )
             raise ToolError(f"Switch to `{cand_dir}` failed: {switch_res.error}")
         self.workflow.register_managed_inner_session(inner_ref, make_active=True)
         self.workflow.record_candidate_inner_session(cid, inner_ref, register_managed=True)
@@ -773,6 +841,61 @@ class SupervisorAgent(BaseAgent):
             "rolled_back_to_v0": cid == BASELINE_ID,
             "switched_at_elapsed_seconds": elapsed,
         }
+
+    def _reconcile_checkpoint_after_switch_rollback(
+        self,
+        *,
+        inner_dir: Path,
+        restored_target: str | None,
+        baseline_dir: Path | None,
+    ) -> None:
+        """Align `observing_candidate_id` / `first_lap_hypothesis` if rollback jumped to `v0`/builtin or another dir."""
+        ckpt = self.workflow.checkpoint
+        hyp = ckpt.first_lap_hypothesis
+        if hyp is None and ckpt.observing_candidate_id is None:
+            return
+        if (
+            hyp is not None
+            and restored_target is not None
+            and same_workflow_target(restored_target, hyp.switched_workflow_dir)
+        ):
+            return
+        matched_candidate_id: str | None = None
+        matched_candidate_dir: str | None = None
+        if (
+            restored_target is not None
+            and restored_target not in discover_builtin_workflows()
+            and not same_workflow_dir(restored_target, baseline_dir)
+        ):
+            with suppress(OSError, sqlite3.Error, ValueError):
+                for item in self.workflow.exploration_pool.list():
+                    if (
+                        item.exploration_id
+                        and item.exploration_id != BASELINE_ID
+                        and item.status in ACTIVE_EXPLORATION_STATUSES
+                        and item.code_workspace_path
+                        and same_workflow_dir(item.code_workspace_path, restored_target)
+                    ):
+                        matched_candidate_id = item.exploration_id
+                        matched_candidate_dir = str(Path(item.code_workspace_path).resolve())
+                        break
+        if matched_candidate_id is not None and matched_candidate_dir is not None:
+            elapsed_val, _ = read_task_active_windows(inner_dir)
+            ckpt.observing_candidate_id = matched_candidate_id
+            ckpt.first_lap_hypothesis = FirstLapHypothesis(
+                switched_workflow_dir=matched_candidate_dir,
+                previous_workflow_dir=str(baseline_dir) if baseline_dir else None,
+                target_mechanism=hyp.target_mechanism if hyp else "",
+                expected_observable_delta=hyp.expected_observable_delta if hyp else "",
+                falsification_signal=hyp.falsification_signal if hyp else "",
+                switched_at_elapsed=round(max(0.0, float(elapsed_val or 0.0)), 3),
+                pre_switch_node_ids=snapshot_inner_non_baseline_ids(inner_dir),
+                reviewed_sample_ids=[],
+            )
+        else:
+            ckpt.observing_candidate_id = None
+            ckpt.first_lap_hypothesis = None
+        self.workflow.save_checkpoint()
 
     async def record_upstream_issue(
         self, location: RequiredText, summary: RequiredText, evidence_path: str = ""
@@ -1125,8 +1248,12 @@ def validate_workflow_check(
             raise ToolError(
                 f"`inspected_files` entry `{raw}` must not reference `.private_eval` paths."
             )
-        if _resolve_inspected_file(raw, search_bases) is None:
+        resolved_file = _resolve_inspected_file(raw, search_bases)
+        if resolved_file is None:
             raise ToolError(f"`inspected_files` entry `{raw}` does not exist on disk.")
+        with suppress(OSError, ValueError):
+            if _contains_private_eval_reference(str(resolved_file.resolve())):
+                raise ToolError(f"`inspected_files` entry `{raw}` resolves inside `.private_eval`.")
 
     if not decision.approved and decision.rejection_kind not in (
         "premise_or_bloat",
@@ -1150,14 +1277,19 @@ def validate_workflow_check(
             audit_snapshot_dir is not None
             and audit_snapshot_dir.is_dir()
             and audit_candidate_dir is not None
-            and audit_candidate_dir.is_dir()
-            and collect_workflow_files(audit_snapshot_dir)
-            != collect_workflow_files(audit_candidate_dir)
         ):
-            raise ToolError(
-                "Candidate workflow directory changed while blind review was in progress; "
-                "re-submit for a fresh blind check."
-            )
+            if not audit_candidate_dir.is_dir():
+                raise ToolError(
+                    "Candidate workflow directory disappeared while blind review was in progress; "
+                    "re-submit for a fresh blind check."
+                )
+            if collect_workflow_files(audit_snapshot_dir) != collect_workflow_files(
+                audit_candidate_dir
+            ):
+                raise ToolError(
+                    "Candidate workflow directory changed while blind review was in progress; "
+                    "re-submit for a fresh blind check."
+                )
 
     if decision.confirmed_stop_condition:
         rev = workflow.task.current_task
@@ -1375,9 +1507,11 @@ def build_rollback_chain(
     builtin_fallback: str | None = None,
 ) -> tuple[str, ...]:
     """Build ordered deduplicated `[prev, v0, builtin]` rollback targets excluding `disallowed_target`."""
-    disallowed = _normalize_workflow_target(disallowed_target) if disallowed_target else ""
     builtins = discover_builtin_workflows()
     ordered: list[str] = []
+
+    def _already_present(candidate: str | Path) -> bool:
+        return any(same_workflow_target(candidate, existing) for existing in ordered)
 
     def _append_dir(raw_dir: str | Path | None) -> None:
         if raw_dir is None:
@@ -1387,9 +1521,12 @@ def build_rollback_chain(
             return
         with suppress(OSError, ValueError):
             resolved = Path(text).expanduser().resolve()
-            resolved_str = str(resolved)
-            if resolved.is_dir() and resolved_str != disallowed and resolved_str not in ordered:
-                ordered.append(resolved_str)
+            if (
+                resolved.is_dir()
+                and not same_workflow_target(resolved, disallowed_target)
+                and not _already_present(resolved)
+            ):
+                ordered.append(str(resolved))
 
     for hint in previous_hints:
         _append_dir(hint)
@@ -1406,8 +1543,8 @@ def build_rollback_chain(
             cleaned
             and cleaned in builtins
             and not is_disallowed_inner_workflow_name(cleaned)
-            and cleaned != disallowed
-            and cleaned not in ordered
+            and not same_workflow_target(cleaned, disallowed_target)
+            and not _already_present(cleaned)
         ):
             ordered.append(cleaned)
             break
@@ -1419,10 +1556,8 @@ async def pause_inner_session(
     *,
     timeout_seconds: float = 45.0,
     silent: bool = False,
-    clear_request_on_timeout: bool = True,
 ) -> bool:
     """Request cooperative clean-boundary pause over `herdr.sock` without killing experiments."""
-    _ = clear_request_on_timeout
     from forersi.utils.terminal import send_forersi_command
 
     state, _ = await asyncio.to_thread(observe_inner_session_state, inner_dir)
@@ -1676,7 +1811,11 @@ async def switch_inner_session_workflow_atomic(
     builtins = discover_builtin_workflows()
     for raw_fb in rollback_chain:
         fb_spec = _normalize_workflow_target(raw_fb)
-        if not fb_spec or fb_spec == target_spec or fb_spec in normalized_chain:
+        if (
+            not fb_spec
+            or same_workflow_target(fb_spec, target_spec)
+            or any(same_workflow_target(fb_spec, existing) for existing in normalized_chain)
+        ):
             continue
         if fb_spec not in builtins and not Path(fb_spec).is_dir():
             continue

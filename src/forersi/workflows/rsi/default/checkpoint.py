@@ -63,6 +63,14 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     staged_inner_task_file: str | None = None
     auto_launch_inner_session: bool | None = None
 
+    @field_validator("observing_candidate_id", "blind_check_candidate_id", mode="before")
+    @classmethod
+    def normalize_optional_candidate_id(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = value.strip().lstrip("#").strip()
+        return cleaned or None
+
     @field_validator("wake_after_inner_events", mode="after")
     @classmethod
     def enforce_outer_wake_events_floor(cls, value: int) -> int:

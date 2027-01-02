@@ -83,10 +83,12 @@ from .tools import (
     SupervisorAgent,
     is_disallowed_inner_workflow_class,
     is_disallowed_inner_workflow_name,
+    normalize_candidate_id,
     observe_inner_session_state,
     pause_inner_session,
     read_inner_previous_workflow_dir,
     read_inner_workflow_dir,
+    same_workflow_dir,
 )
 
 __all__ = [
@@ -160,15 +162,15 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             self.checkpoint.observing_candidate_id,
             self.checkpoint.blind_check_candidate_id,
         ):
-            if isinstance(raw_cid, str) and raw_cid.strip():
-                protected.add(raw_cid.strip())
+            if normalized := normalize_candidate_id(raw_cid):
+                protected.add(normalized)
 
-        protected_dirs: set[Path] = set()
+        protected_dirs: list[Path] = []
         if (hyp := self.checkpoint.first_lap_hypothesis) is not None:
             for raw_path in (hyp.switched_workflow_dir, hyp.previous_workflow_dir):
                 if raw_path and raw_path.strip():
                     with suppress(OSError, ValueError):
-                        protected_dirs.add(Path(raw_path.strip()).expanduser().resolve())
+                        protected_dirs.append(Path(raw_path.strip()).expanduser().resolve())
 
         for inner_dir in self.list_existing_managed_inner_directories(exclude_references=False):
             for raw_dir in (
@@ -177,16 +179,17 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             ):
                 if raw_dir:
                     with suppress(OSError, ValueError):
-                        protected_dirs.add(Path(raw_dir).expanduser().resolve())
+                        protected_dirs.append(Path(raw_dir).expanduser().resolve())
 
         if protected_dirs and not self.exploration_pool.is_empty():
             with suppress(OSError, sqlite3.Error, ValueError):
                 for item in self.exploration_pool.list():
                     if not item.exploration_id or not item.code_workspace_path:
                         continue
-                    with suppress(OSError, ValueError):
-                        if Path(item.code_workspace_path).expanduser().resolve() in protected_dirs:
-                            protected.add(item.exploration_id)
+                    if any(
+                        same_workflow_dir(item.code_workspace_path, pdir) for pdir in protected_dirs
+                    ):
+                        protected.add(item.exploration_id)
         return protected
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
@@ -811,7 +814,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         inner_dir,
                         timeout_seconds=20.0,
                         silent=self._silent_operator_pause,
-                        clear_request_on_timeout=False,
                     )
                 else:
                     if state == WorkflowState.RUNNING:
