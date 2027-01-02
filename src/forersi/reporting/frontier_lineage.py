@@ -36,9 +36,6 @@ from . import (
 )
 
 __all__ = [
-    "MAX_FRONTIER_ACTIVE_ITEMS",
-    "MAX_FRONTIER_GRAPH_LINES",
-    "MAX_FRONTIER_GRAPH_NODES",
     "MIN_FOLDED_CHAIN_INTERIOR",
     "PARSIMONY_METRIC_REL_TOL",
     "FrontierMetricSummary",
@@ -55,10 +52,7 @@ __all__ = [
 ]
 
 PARSIMONY_METRIC_REL_TOL = 1e-4
-MAX_FRONTIER_GRAPH_NODES = 40
-MAX_FRONTIER_GRAPH_LINES = 40
 MIN_FOLDED_CHAIN_INTERIOR = 5
-MAX_FRONTIER_ACTIVE_ITEMS = 12
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,9 +348,10 @@ def render_frontier_lineage_graph(
     imported_snapshot_ids: AbstractSet[str] = frozenset(),
     ranked_mature_ids: Sequence[str] = (),
     is_zh: bool,
-    max_tree_lines: int = MAX_FRONTIER_GRAPH_LINES,
+    max_tree_lines: int | None = None,
 ) -> list[str]:
-    """Render a compact, depth-folded ASCII exploration DAG for `exploration_map.md`."""
+    """Render a complete, depth-folded ASCII exploration DAG for `exploration_map.md`."""
+    _ = ranked_mature_ids
     ordered = [it for it in resolved_items if it.exploration_id is not None]
     if not ordered:
         return []
@@ -379,36 +374,6 @@ def render_frontier_lineage_graph(
     backbone = set(seeds)
     for sid in seeds:
         backbone.update(aid for aid in ancestors_by_id.get(sid, ()) if aid in by_id)
-
-    if len(backbone) > MAX_FRONTIER_GRAPH_NODES:
-        core = [
-            *(x for x in (BASELINE_ID,) if x in by_id),
-            *(
-                s
-                for s in sorted(pareto_ids | set(leader_ids) | set(reference_leader_ids))
-                if s in by_id and s != BASELINE_ID
-            ),
-        ]
-        active_recent = [
-            it.exploration_id
-            for it in ordered
-            if it.exploration_id and it.status in ACTIVE_EXPLORATION_STATUSES
-        ][-MAX_FRONTIER_ACTIVE_ITEMS:]
-        reference_recent = [
-            it.exploration_id for it in ordered if it.exploration_id and it.status == "reference"
-        ][-MAX_FRONTIER_ACTIVE_ITEMS:]
-        kept: set[str] = set()
-        for sid in core:
-            kept.add(sid)
-            kept.update(aid for aid in ancestors_by_id.get(sid, ()) if aid in by_id)
-        for sid in [*active_recent, *ranked_mature_ids, *reference_recent]:
-            if len(kept) >= MAX_FRONTIER_GRAPH_NODES:
-                break
-            if sid in by_id and sid not in kept:
-                extra = {sid, *(aid for aid in ancestors_by_id.get(sid, ()) if aid in by_id)}
-                if len(kept | extra) <= MAX_FRONTIER_GRAPH_NODES:
-                    kept.update(extra)
-        backbone = kept
 
     folded_m: Counter[str] = Counter()
     folded_ref: Counter[str] = Counter()
@@ -610,7 +575,7 @@ def render_frontier_lineage_graph(
                     )
                 )
 
-    if len(lines) > max_tree_lines:
+    if max_tree_lines is not None and len(lines) > max_tree_lines:
         keep = max(1, max_tree_lines - 1)
         omitted = len(lines) - keep
         lines = [

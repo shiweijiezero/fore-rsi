@@ -1204,29 +1204,103 @@ def _apply_remote_operator_intent(
             rev_path, (json.dumps({"revision": cur_rev + 1}) + "\n").encode("utf-8")
         )
 
-    queue_path = (
-        target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "coordinator_events.jsonl"
+    _enqueue_remote_coordinator_intent_notice(
+        target_dir,
+        source=source,
+        summary=summary or "Operator updated operator_intent.md remotely.",
     )
-    row = {
+
+
+def _enqueue_remote_coordinator_intent_notice(
+    session_dir: Path,
+    *,
+    source: str,
+    summary: str,
+) -> None:
+    """Write one `intent_notice` command directly to `<session>/runtime/mailbox.sqlite3` (pure stdlib)."""
+    cleaned_summary = summary.strip()
+    if not cleaned_summary:
+        return
+    clean_source = source.strip() or "remote"
+    now_epoch = time.time()
+    payload = {
         "event_id": uuid.uuid4().hex[:12],
         "kind": "intent_notice",
-        "source": source,
-        "summary": summary or "Operator updated operator_intent.md remotely.",
+        "source": clean_source,
+        "summary": cleaned_summary,
         "candidate_id": None,
         "coalesce_key": "",
         "relay_to_team": True,
         "metadata": {},
         "created_at_utc": datetime.now(UTC).isoformat(),
     }
-    line = json.dumps(row, ensure_ascii=False) + "\n"
-    with exclusive_file_lock(
-        queue_path.with_suffix(".lock"), timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS
-    ):
-        prior = queue_path.read_text(encoding="utf-8") if queue_path.is_file() else ""
-        write_private_bytes(
-            queue_path,
-            (f"{prior.rstrip()}\n{line}" if prior.strip() else line).encode("utf-8"),
+    db_path = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "mailbox.sqlite3"
+    db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 10000;")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS control_commands (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT '',
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                coalesce_key TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                claim_token TEXT,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                acked_at REAL
+            );
+            """
         )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_control_channel_status_id
+                ON control_commands(channel, status, id ASC);
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_control_channel_coalesce_status
+                ON control_commands(channel, coalesce_key, status);
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_control_claim_token
+                ON control_commands(claim_token);
+            """
+        )
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute(
+                """
+                INSERT INTO control_commands (
+                    channel, kind, source, payload_json, coalesce_key, status,
+                    claim_token, attempt_count, created_at, acked_at
+                ) VALUES (?, ?, ?, ?, ?, 'pending', NULL, 0, ?, NULL)
+                """,
+                (
+                    "coordinator",
+                    "intent_notice",
+                    clean_source,
+                    json.dumps(payload, ensure_ascii=False),
+                    None,
+                    now_epoch,
+                ),
+            )
+            conn.execute("COMMIT;")
+        except BaseException:
+            with suppress(sqlite3.Error):
+                conn.execute("ROLLBACK;")
+            raise
+    finally:
+        with suppress(sqlite3.Error):
+            conn.close()
 
 
 # ------------------------------------------------------------------

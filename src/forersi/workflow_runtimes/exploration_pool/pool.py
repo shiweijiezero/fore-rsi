@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import builtins
 import json
-import math
 import re
 import sqlite3
 import threading
+import uuid
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from datetime import UTC, datetime
@@ -26,8 +26,14 @@ from urllib.parse import quote
 
 from loguru import logger
 
+from forersi.config import WorkflowConfig
 from forersi.sessions.location import rebase_workspace_path_string
-from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, remove_directory_tree, write_private_text
+from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
+    read_json_object,
+    remove_directory_tree,
+    write_private_text,
+)
 from forersi.workflow_runtimes.evaluation.report import (
     ExperimentResultRecord,
     classify_experiment_result_metric_status,
@@ -39,10 +45,12 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     EXPLORATION_DB_FILENAME,
     EXPLORATION_RECORD_FILENAME,
     EXPLORATIONS_DIR_NAME,
+    NODE_ALLOWED_TRANSITIONS,
     SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationItemStatus,
     SessionProgress,
+    StaleNodeStateError,
     exploration_item_directory,
     resolve_round_experiment_duration_seconds,
 )
@@ -55,6 +63,7 @@ from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
     CREATE_INVALIDATED_NODE_BACKUPS_TABLE_SQL,
     INSERT_EXPLORATION_SQL,
     SQLITE_BUSY_TIMEOUT_SECONDS,
+    UPDATE_EXPLORATION_CAS_SQL,
     UPDATE_EXPLORATION_SQL,
     DatabaseCommitToken,
     allocate_item_workspace,
@@ -73,6 +82,10 @@ from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     ReferenceLandmark,
     read_reference_landmarks,
+)
+from forersi.workflow_runtimes.monitoring.activity_log import (
+    read_activity_records,
+    summarize_node_active_work_seconds,
 )
 from forersi.workflow_runtimes.types import BASELINE_ID
 
@@ -660,21 +673,244 @@ class ExplorationPool:
                 self.on_settled()
         return exploration_id
 
-    def increment_active_work_seconds(self, exploration_id: str, delta_seconds: float) -> None:
-        """Atomically accumulate active Explorer work seconds onto `exploration_id` in SQLite."""
-        if self.read_only:
-            return
-        eid = exploration_id.strip().lstrip("#")
-        delta = round(float(delta_seconds), 3)
-        if not eid or not math.isfinite(delta) or delta <= 0.0:
-            return
+    def _read_prenode_watermarks(self) -> dict[str, float]:
+        """Read `prenode_settled_by_seat` watermarks from `<session>/runtime/workflow/checkpoint.json`."""
+        ckpt_path = (
+            self.workspace
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / "checkpoint.json"
+        )
+        raw = read_json_object(ckpt_path) if ckpt_path.is_file() else None
+        if not isinstance(raw, Mapping):
+            return {}
+        raw_map = raw.get("prenode_settled_by_seat")
+        if not isinstance(raw_map, Mapping):
+            return {}
+        out: dict[str, float] = {}
+        for seat, val in raw_map.items():
+            if (
+                isinstance(seat, str)
+                and seat.strip()
+                and isinstance(val, int | float)
+                and not isinstance(val, bool)
+                and float(val) > 0.0
+            ):
+                out[seat.strip()] = float(val)
+        return out
+
+    def _resolve_persisted_active_work_seconds(
+        self,
+        exploration_id: str,
+        *,
+        existing: float | None,
+    ) -> float | None:
+        """Compute total active work seconds (`prenode + bound`) for `exploration_id` from `activity.jsonl`."""
+        activity_totals = summarize_node_active_work_seconds(
+            read_activity_records(self.workspace),
+            prenode_watermarks=self._read_prenode_watermarks(),
+        )
+        from_log = activity_totals.get(exploration_id)
+        if from_log is None and existing is None:
+            return None
+        return round(max(float(existing or 0.0), float(from_log or 0.0)), 3)
+
+    def flush_active_work_seconds(
+        self,
+        exploration_ids: Collection[str] | None = None,
+    ) -> int:
+        """Persist final `activity.jsonl` active-work totals into `lineage.sqlite3` in one short tx.
+
+        Called on workflow pause/stop so in-progress active nodes carry honest `active_work_seconds`
+        without per-turn SQLite writes during normal execution.
+        """
+        if self.read_only or not self.database_path.is_file():
+            return 0
+        activity_totals = summarize_node_active_work_seconds(
+            read_activity_records(self.workspace),
+            prenode_watermarks=self._read_prenode_watermarks(),
+        )
+        if not activity_totals:
+            return 0
+        filter_ids = (
+            {eid.strip().lstrip("#") for eid in exploration_ids if eid and eid.strip()}
+            if exploration_ids is not None
+            else None
+        )
+        updated_count = 0
         with self.write_transaction(notify=False) as (database, _undo):
-            database.execute(
-                "UPDATE explorations "
-                "SET active_work_seconds = ROUND(COALESCE(active_work_seconds, 0.0) + ?, 3) "
-                "WHERE exploration_id = ?",
-                (delta, eid),
+            rows = database.execute(
+                "SELECT exploration_id, active_work_seconds FROM explorations"
+            ).fetchall()
+            for row in rows:
+                eid = str(row["exploration_id"])
+                if filter_ids is not None and eid not in filter_ids:
+                    continue
+                logged = activity_totals.get(eid)
+                if logged is None:
+                    continue
+                existing = float(row["active_work_seconds"] or 0.0)
+                final_val = round(max(existing, logged), 3)
+                if final_val > existing + 1e-3:
+                    database.execute(
+                        "UPDATE explorations SET active_work_seconds = ? WHERE exploration_id = ?",
+                        (final_val, eid),
+                    )
+                    updated_count += 1
+        return updated_count
+
+    def transition_status(
+        self,
+        exploration_id: str,
+        *,
+        expected_status: ExplorationItemStatus | Collection[ExplorationItemStatus],
+        expected_row_version: int,
+        next_status: ExplorationItemStatus,
+        updates: Mapping[str, object] | None = None,
+        allow_oversight_override: bool = False,
+        record_entry: str | None = None,
+        parent_entries: Mapping[str, str] | None = None,
+    ) -> ExplorationItem:
+        """Atomically transition `exploration_id` with optimistic CAS on `(status, row_version)`.
+
+        Enforces `NODE_ALLOWED_TRANSITIONS`, rejects ordinary `SETTLED -> *` resurrections,
+        stamps/clears `submission_token` atomically on `pending_confirmation`, persists final
+        `active_work_seconds` from `activity.jsonl` on submission/settlement, and bumps
+        `row_version = row_version + 1` inside `BEGIN IMMEDIATE`.
+        """
+        eid = exploration_id.strip().lstrip("#")
+        expected_set: frozenset[str] = (
+            frozenset({expected_status})
+            if isinstance(expected_status, str)
+            else frozenset(expected_status)
+        )
+        now = self.sample_elapsed_seconds()
+        persisted_active_work = (
+            self._resolve_persisted_active_work_seconds(eid, existing=None)
+            if (
+                next_status == "pending_confirmation" or next_status in SETTLED_EXPLORATION_STATUSES
             )
+            else None
+        )
+        with self.write_transaction() as (database, undo):
+            item = self.fetch_item(database, eid)
+            if item.status not in expected_set or item.row_version != expected_row_version:
+                raise StaleNodeStateError(
+                    eid,
+                    expected_status=expected_status,
+                    expected_row_version=expected_row_version,
+                    actual_status=item.status,
+                    actual_row_version=item.row_version,
+                )
+            allowed_targets = NODE_ALLOWED_TRANSITIONS.get(item.status, frozenset())
+            oversight_demote = (
+                allow_oversight_override
+                and item.status in ("mature", "reference")
+                and next_status == "retired"
+            )
+            if next_status not in allowed_targets and not oversight_demote:
+                raise StaleNodeStateError(
+                    eid,
+                    expected_status=expected_status,
+                    expected_row_version=expected_row_version,
+                    actual_status=item.status,
+                    actual_row_version=item.row_version,
+                    reason=f"transition {item.status!r} -> {next_status!r} is forbidden",
+                )
+
+            merged_changes: dict[str, object] = dict(updates or {})
+            merged_changes["status"] = next_status
+            merged_changes["row_version"] = item.row_version + 1
+            if next_status == "pending_confirmation":
+                raw_tok = merged_changes.get("submission_token")
+                if not isinstance(raw_tok, str) or not raw_tok.strip():
+                    merged_changes["submission_token"] = uuid.uuid4().hex
+            elif "submission_token" not in merged_changes:
+                merged_changes["submission_token"] = None
+
+            if persisted_active_work is not None and "active_work_seconds" not in merged_changes:
+                merged_changes["active_work_seconds"] = round(
+                    max(float(item.active_work_seconds or 0.0), persisted_active_work), 3
+                )
+            if (
+                item.started_at_seconds is None
+                and "started_at_seconds" not in merged_changes
+                and now is not None
+            ):
+                merged_changes["started_at_seconds"] = round(now, 3)
+
+            candidate = ExplorationItem.model_validate(
+                {
+                    **item.model_dump(),
+                    **merged_changes,
+                    "exploration_id": eid,
+                },
+                context={"from_storage": True},
+            )
+            if candidate.status in ("retired", "rejected") and candidate.reusable_contributions:
+                candidate = candidate.model_copy(update={"reusable_contributions": []})
+
+            is_prior_settled_reuse = (
+                bool(merged_changes.get("reused_from", item.reused_from))
+                and item.status in SETTLED_EXPLORATION_STATUSES
+            )
+            timing_patches = self._settle_candidate_timing_and_spans(
+                eid,
+                item=item,
+                candidate=candidate,
+                merged_changes=merged_changes,
+                now=now,
+                is_prior_settled_reuse=is_prior_settled_reuse,
+                measured_at_override=None,
+                undo=undo,
+            )
+            updated = candidate.model_copy(update=timing_patches) if timing_patches else candidate
+            if updated.status not in ("queued_for_experiment", "experimenting") and (
+                updated.experiment_claimed_by is not None
+                or updated.experiment_requested_label is not None
+                or updated.experiment_started_at_elapsed is not None
+            ):
+                updated = updated.model_copy(
+                    update={
+                        "experiment_claimed_by": None,
+                        "experiment_requested_label": None,
+                        "experiment_started_at_elapsed": None,
+                    }
+                )
+            parents = self.resolve_validated_parent_entries(
+                database,
+                exploration_id=eid,
+                previous_parents=item.parent_exploration_ids,
+                updated_parents=updated.parent_exploration_ids,
+                parent_entries=parent_entries,
+            )
+            params = row_values(updated, session_directory=self.workspace)
+            params["expected_status"] = item.status
+            params["expected_row_version"] = item.row_version
+            cursor = database.execute(UPDATE_EXPLORATION_CAS_SQL, params)
+            if cursor.rowcount != 1:
+                live = self.fetch_item(database, eid)
+                raise StaleNodeStateError(
+                    eid,
+                    expected_status=expected_status,
+                    expected_row_version=expected_row_version,
+                    actual_status=live.status,
+                    actual_row_version=live.row_version,
+                    reason="concurrent write during CAS",
+                )
+
+        directory = self.item_directory(eid)
+        self._sync_node_record_file(eid, fallback_before=item, extra_entry=record_entry)
+        self.append_parent_followups(eid, directory, parents)
+        became_reclaimable = (
+            updated.status in SETTLED_EXPLORATION_STATUSES
+            and not updated.cleanup_pending
+            and (item.status not in SETTLED_EXPLORATION_STATUSES or item.cleanup_pending)
+        )
+        if became_reclaimable and self.on_settled is not None:
+            with logger.catch(message="Exploration settled but settlement notification failed"):
+                self.on_settled()
+        return updated
 
     def update(
         self,
@@ -705,6 +941,15 @@ class ExplorationPool:
         ):
             return self.get(exploration_id)
         now = self.sample_elapsed_seconds()
+        requested_status = (changes or {}).get("status", fields.get("status"))
+        persisted_active_work = (
+            self._resolve_persisted_active_work_seconds(exploration_id, existing=None)
+            if (
+                requested_status == "pending_confirmation"
+                or requested_status in SETTLED_EXPLORATION_STATUSES
+            )
+            else None
+        )
         pending_retry_archive: tuple[int, builtins.list[dict[str, object]]] | None = None
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
@@ -720,6 +965,15 @@ class ExplorationPool:
                     raise ValueError(
                         f"Exploration #{exploration_id} is already settled ({item.status!r}) "
                         f"and cannot transition back to active status {target_status!r}."
+                    )
+                if target_status in SETTLED_EXPLORATION_STATUSES and target_status != item.status:
+                    raise StaleNodeStateError(
+                        exploration_id,
+                        expected_status=item.status,
+                        expected_row_version=item.row_version,
+                        actual_status=item.status,
+                        actual_row_version=item.row_version,
+                        reason=f"ordinary settled transition {item.status!r} -> {target_status!r} is forbidden",
                     )
                 mutated_eval = [
                     key
@@ -783,6 +1037,21 @@ class ExplorationPool:
             ):
                 merged_changes["started_at_seconds"] = round(now, 3)
 
+            merged_changes["row_version"] = item.row_version + 1
+            eff_next_status = merged_changes.get("status", item.status)
+            if eff_next_status == "pending_confirmation":
+                if "submission_token" not in merged_changes and not item.submission_token:
+                    merged_changes["submission_token"] = uuid.uuid4().hex
+            elif (
+                eff_next_status != item.status
+                and "submission_token" not in merged_changes
+                and item.submission_token is not None
+            ):
+                merged_changes["submission_token"] = None
+            if persisted_active_work is not None and "active_work_seconds" not in merged_changes:
+                merged_changes["active_work_seconds"] = round(
+                    max(float(item.active_work_seconds or 0.0), persisted_active_work), 3
+                )
             candidate = ExplorationItem.model_validate(
                 {
                     **item.model_dump(),
@@ -1069,6 +1338,7 @@ class ExplorationPool:
                     updates.update(extra_updates_fn(item, all_candidate_results))
                 updates.setdefault("experiment_results", all_candidate_results)
 
+                updates["row_version"] = item.row_version + 1
                 updated = ExplorationItem.model_validate(
                     {
                         **item.model_dump(),
@@ -1170,6 +1440,7 @@ class ExplorationPool:
                 cursor = database.execute(
                     """UPDATE explorations
                        SET status = 'experimenting',
+                           row_version = row_version + 1,
                            experiment_claimed_by = ?,
                            experimenter_name = ?,
                            experiment_run_seq = CASE
@@ -1255,6 +1526,7 @@ class ExplorationPool:
                     database.execute(
                         """UPDATE explorations
                            SET status = 'queued_for_experiment',
+                               row_version = row_version + 1,
                                experiment_claimed_by = NULL,
                                experiment_started_at_elapsed = NULL
                            WHERE exploration_id = ?""",
@@ -1263,7 +1535,8 @@ class ExplorationPool:
                 else:
                     database.execute(
                         """UPDATE explorations
-                           SET experiment_claimed_by = NULL,
+                           SET row_version = row_version + 1,
+                               experiment_claimed_by = NULL,
                                experiment_requested_label = NULL,
                                experiment_started_at_elapsed = NULL
                            WHERE exploration_id = ?""",
@@ -1596,6 +1869,10 @@ class ExplorationPool:
                     **item.model_dump(),
                     "exploration_id": exploration_id,
                     "status": new_status,
+                    "row_version": item.row_version + 1,
+                    "submission_token": (
+                        None if new_status != "pending_confirmation" else item.submission_token
+                    ),
                     "branch_stop_reason": new_stop_reason,
                     "measurements": new_measurements,
                     "experiment_results": remaining_results,
@@ -1761,6 +2038,7 @@ class ExplorationPool:
                     3,
                 )
 
+            snapshot_payload["row_version"] = current_item.row_version + 1
             restored = ExplorationItem.model_validate(
                 snapshot_payload,
                 context={"from_storage": True},

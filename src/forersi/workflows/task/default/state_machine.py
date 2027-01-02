@@ -175,6 +175,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
                     ExplorerStep.STUDY,
                     ExplorerStep.REFLECT,
                     ExplorerStep.WORK,
+                    ExplorerStep.AWAIT_EXPERIMENT,
                 }
             ),
         ),

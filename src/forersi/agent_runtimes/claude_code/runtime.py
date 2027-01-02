@@ -377,6 +377,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.acknowledge_profile_reload()
         options = [
             *session_arguments,
+            *(("--allow-account-switch",) if "--resume" in session_arguments else ()),
             *permission_flags,
             *isolated_harness_cli_flags("claude"),
             *self.claude_add_dir_args(),
@@ -494,7 +495,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "--verbose",
             "--include-hook-events",
             "--forward-subagent-text",
-            *(("--allow-account-switch",) if "--resume" in common_options else ()),
             *common_options,
         ]
         if instructions.is_file() and instructions.stat().st_size > 0:

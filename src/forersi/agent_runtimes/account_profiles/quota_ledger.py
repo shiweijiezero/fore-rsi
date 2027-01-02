@@ -37,7 +37,7 @@ from pydantic import BaseModel, Field
 from forersi.agent_runtimes.model_catalog import (
     GOOGLE_AI_ULTRA_MODELS as _GOOGLE_AI_ULTRA_MODELS,
 )
-from forersi.agent_runtimes.model_catalog import QUOTA_FAMILY_MODEL_SLUGS
+from forersi.agent_runtimes.model_catalog import QUOTA_FAMILY_MODEL_SLUGS, normalize_model_slug
 from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
 from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
@@ -93,17 +93,23 @@ __all__ = [
     "HEAVY_ACTIVE_BURN_REFRESH_SECONDS",
     "HEAVY_ACTIVE_BURN_SEAT_THRESHOLD",
     "INVALID_API_KEY_RE",
+    "MODEL_INCOMPATIBLE_RE",
+    "MODEL_INCOMPATIBLE_TTL_SECONDS",
     "QUOTA_EXHAUSTED_RE",
     "QUOTA_RESET_ETA_RE",
     "SESSION_AUTH_EXPIRED_RE",
     "AccountLockTimeoutError",
     "AccountQuota",
+    "ProfileFaultKind",
     "ProfileRunwayAssessment",
     "QuotaReading",
     "active_profile_weighted_loads",
+    "all_profiles_model_incompatible",
     "classify_harness_model_quota_family",
+    "classify_profile_fault_kind",
     "classify_profile_quota_or_auth_fault",
     "clear_profile_burst_cooldown",
+    "clear_profile_model_incompatible",
     "clear_profile_quota_exhaustion",
     "compact_reset_eta",
     "currency_pool_matches_model",
@@ -115,10 +121,13 @@ __all__ = [
     "format_compact_eta_seconds",
     "harness_model_matches_quota_key",
     "has_depleted_model_bucket",
+    "is_account_forbidden_fault",
     "is_burst_rate_limit_fault",
     "is_hard_quota_fault",
     "is_lock_timeout_detail",
+    "is_model_incompatible_fault",
     "is_profile_model_exhausted",
+    "is_profile_model_incompatible",
     "is_profile_quota_healthy",
     "models_match_quota_key",
     "parse_burst_retry_delay_seconds",
@@ -126,9 +135,12 @@ __all__ = [
     "persist_quota_snapshot",
     "profile_burst_cooldown_until",
     "profile_exhausted_models",
+    "profile_incompatible_models",
     "quota_pool_matches_model",
     "read_fresh_quota_snapshot",
+    "reconcile_profile_supported_models",
     "record_profile_burst_cooldown",
+    "record_profile_model_incompatible",
     "record_profile_quota_exhausted",
     "resolve_effective_harness_model",
     "resolve_quota_exhaustion_key",
@@ -147,6 +159,16 @@ _PI_DEFAULT_POOL_KEY = "pi-default/*"
 _GOOGLE_AI_ULTRA_POOL_KEY = "google-ai-ultra/*"
 _BURST_COOLDOWN_MIN_SECONDS = 15.0
 _BURST_COOLDOWN_MAX_SECONDS = 90.0
+MODEL_INCOMPATIBLE_TTL_SECONDS = 2700.0
+
+type ProfileFaultKind = Literal[
+    "none",
+    "quota_exhausted",
+    "auth_expired",
+    "account_forbidden",
+    "model_incompatible",
+    "burst_rate_limit",
+]
 
 CACHE_SECONDS = 300.0
 _CACHE_JITTER_RANGE: tuple[float, float] = (0.85, 1.20)
@@ -322,6 +344,15 @@ API_KEY_FORBIDDEN_RE = re.compile(
     r"|(?:api[_ ]?key|account|organization)\s+(?:is\s+|has\s+been\s+)?(?:disabled|suspended|revoked|deactivated)",
     re.IGNORECASE,
 )
+MODEL_INCOMPATIBLE_RE = re.compile(
+    r"(?:your\s+(?:account|plan|subscription|tier|organization)\s+(?:does\s+not\s+(?:have\s+access\s+to|include|support)|cannot\s+access)\s+[^\n]{0,80}\b(?:model|claude|opus|sonnet|gpt|codex|gemini|spark)\b)"
+    r"|(?:model\s+[`'\"]?[A-Za-z0-9._:/-]{2,80}[`'\"]?\s+(?:is\s+)?(?:not\s+(?:available|supported|enabled|allowed|accessible)|unavailable)\s+(?:for|on|under|with)\s+(?:your|this)\s+(?:account|plan|subscription|tier|organization|free\s+tier|pro\s+plan|plus\s+plan))"
+    r"|(?:(?:requires?|available\s+only\s+(?:on|for|with)|restricted\s+to)\s+(?:an?\s+)?(?:ultra|max|pro|plus|team|enterprise|paid)\s+(?:plan|tier|subscription))"
+    r"|(?:you\s+do\s+not\s+have\s+access\s+to\s+(?:the\s+)?model\b)"
+    r"|(?:model[_ ]not[_ ](?:allowed|enabled|permitted|entitled|accessible)\b)"
+    r"|(?:downgraded\s+to\s+[^\n]{0,60}\btier\b)",
+    re.IGNORECASE,
+)
 SESSION_AUTH_EXPIRED_RE = re.compile(
     r"authentication[_ ](?:error|failed(?!\s+or\s+timed\s+out\b)|required|unavailable)"
     r"|token[_ ]expired|not logged in(?:to)?"
@@ -448,9 +479,44 @@ def parse_burst_retry_delay_seconds(detail: str) -> float | None:
     return None
 
 
+def is_account_forbidden_fault(detail: str) -> bool:
+    """Return whether `detail` signals a 403 suspended/revoked/forbidden account (distinct from 401)."""
+    if not detail or is_lock_timeout_detail(detail) or is_os_io_error_text(detail):
+        return False
+    if is_model_incompatible_fault(detail):
+        return False
+    return bool(API_KEY_FORBIDDEN_RE.search(detail))
+
+
+def is_model_incompatible_fault(detail: str) -> bool:
+    """Return whether `detail` explicitly indicates account/tier incompatibility with the requested model."""
+    if not detail or is_lock_timeout_detail(detail) or is_os_io_error_text(detail):
+        return False
+    return bool(MODEL_INCOMPATIBLE_RE.search(detail))
+
+
+def classify_profile_fault_kind(detail: str) -> ProfileFaultKind:
+    """Classify one turn/probe error into a mutually exclusive profile fault category."""
+    if not detail or is_lock_timeout_detail(detail) or is_os_io_error_text(detail):
+        return "none"
+    if is_model_incompatible_fault(detail):
+        return "model_incompatible"
+    if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
+        return "auth_expired"
+    if API_KEY_FORBIDDEN_RE.search(detail):
+        return "account_forbidden"
+    if is_burst_rate_limit_fault(detail):
+        return "burst_rate_limit"
+    if QUOTA_EXHAUSTED_RE.search(detail) or GENERIC_QUOTA_EXCEEDED_RE.search(detail):
+        return "quota_exhausted"
+    return "none"
+
+
 def classify_profile_quota_or_auth_fault(detail: str) -> tuple[bool, bool]:
-    """Return `(is_quota_fault, is_auth_fault)`, excluding lock timeouts (#86) and OS disk/IO errors."""
+    """Return `(is_quota_fault, is_auth_fault)`, excluding lock timeouts (#86), OS IO, and model incompatibility."""
     if is_lock_timeout_detail(detail) or is_os_io_error_text(detail):
+        return False, False
+    if is_model_incompatible_fault(detail):
         return False, False
     is_auth = bool(SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail))
     is_quota = not is_burst_rate_limit_fault(detail) and bool(
@@ -1050,21 +1116,38 @@ def _valid_epoch(value: object, *, after: float = 0.0) -> float | None:
     return None
 
 
+def _canonical_incompatible_model_slug(harness_key: str, model: str | None) -> str:
+    """Canonicalize `model` into a stable per-profile incompatibility slug via `model_catalog`."""
+    if not model or not model.strip():
+        return ""
+    cleaned = model.strip()
+    if cleaned == _WILD_MODEL_KEY:
+        return ""
+    slug = normalize_model_slug(cleaned)
+    if slug:
+        return slug
+    token = normalize_quota_model_key(cleaned)
+    return "" if token == _WILD_MODEL_KEY else token
+
+
 def _load_locked_quota_ledger(
     normalized: str, *, now: float, grace_seconds: float = 0.0, home: Path | None = None
 ) -> tuple[
     dict[str, dict[str, dict[str, object]]],
     dict[str, dict[str, dict[str, object]]],
+    dict[str, dict[str, dict[str, object]]],
     bool,
 ]:
-    """Read and prune both `profiles` and `burst_cooldowns` in `quota_state.json` under lock."""
+    """Read and prune `profiles`, `burst_cooldowns`, and `model_incompatible` in `quota_state.json` under lock."""
     raw = read_json_object(quota_state_path(normalized, home=home))
     if not isinstance(raw, Mapping):
-        return {}, {}, False
+        return {}, {}, {}, False
     profiles_map = raw.get("profiles")
     burst_raw = raw.get("burst_cooldowns")
+    incompat_raw = raw.get("model_incompatible")
     cleaned: dict[str, dict[str, dict[str, object]]] = {}
     cleaned_bursts: dict[str, dict[str, dict[str, object]]] = {}
+    cleaned_incompat: dict[str, dict[str, dict[str, object]]] = {}
     mutated = False
     live_default: str | None = None
     if isinstance(profiles_map, Mapping):
@@ -1089,7 +1172,7 @@ def _load_locked_quota_ledger(
                         continue
                 rec_mtime = entry.get("cred_mtime_ns")
                 if (
-                    entry.get("auth_expired") is True
+                    (entry.get("auth_expired") is True or entry.get("account_forbidden") is True)
                     and isinstance(rec_mtime, int)
                     and not isinstance(rec_mtime, bool)
                     and profile_credential_mtime_ns(normalized, profile_id, home=home) > rec_mtime
@@ -1130,13 +1213,42 @@ def _load_locked_quota_ledger(
     elif burst_raw is not None:
         mutated = True
 
-    return cleaned, cleaned_bursts, mutated
+    if isinstance(incompat_raw, Mapping):
+        for profile_id, bucket in incompat_raw.items():
+            if not isinstance(profile_id, str) or not isinstance(bucket, Mapping):
+                mutated = True
+                continue
+            kept_incompat: dict[str, dict[str, object]] = {}
+            for slug, entry in bucket.items():
+                if not isinstance(slug, str) or not isinstance(entry, Mapping):
+                    mutated = True
+                    continue
+                expires_at = _valid_epoch(entry.get("expires_at"))
+                if expires_at is None or expires_at <= now:
+                    mutated = True
+                    continue
+                rec_mtime = entry.get("cred_mtime_ns")
+                if (
+                    isinstance(rec_mtime, int)
+                    and not isinstance(rec_mtime, bool)
+                    and profile_credential_mtime_ns(normalized, profile_id, home=home) > rec_mtime
+                ):
+                    mutated = True
+                    continue
+                kept_incompat[slug] = dict(entry)
+            if kept_incompat:
+                cleaned_incompat[profile_id] = kept_incompat
+    elif incompat_raw is not None:
+        mutated = True
+
+    return cleaned, cleaned_bursts, cleaned_incompat, mutated
 
 
 def _persist_quota_state(
     normalized: str,
     profiles_map: Mapping[str, Mapping[str, Mapping[str, object]]],
     burst_cooldowns: Mapping[str, Mapping[str, Mapping[str, object]]] = {},
+    model_incompatible: Mapping[str, Mapping[str, Mapping[str, object]]] | None = None,
     *,
     home: Path | None = None,
 ) -> None:
@@ -1144,6 +1256,7 @@ def _persist_quota_state(
         normalized,
         profiles_map=profiles_map,
         burst_cooldowns=burst_cooldowns,
+        model_incompatible=model_incompatible,
         home=home,
     )
 
@@ -1184,7 +1297,7 @@ def record_profile_burst_cooldown(
     with exclusive_file_lock(
         account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
     ):
-        profiles_map, burst_map, _ = _load_locked_quota_ledger(
+        profiles_map, burst_map, incompat_map, _ = _load_locked_quota_ledger(
             normalized, now=base_now, grace_seconds=86400.0, home=home
         )
         bucket = burst_map.setdefault(clean_id, {})
@@ -1195,7 +1308,7 @@ def record_profile_burst_cooldown(
             "cooldown_until": effective_until,
             "reason": reason.strip()[:300],
         }
-        _persist_quota_state(normalized, profiles_map, burst_map, home=home)
+        _persist_quota_state(normalized, profiles_map, burst_map, incompat_map, home=home)
     return effective_until
 
 
@@ -1217,7 +1330,7 @@ def clear_profile_burst_cooldown(
     with exclusive_file_lock(
         account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
     ):
-        profiles_map, burst_map, mutated = _load_locked_quota_ledger(
+        profiles_map, burst_map, incompat_map, mutated = _load_locked_quota_ledger(
             normalized, now=base_now, grace_seconds=86400.0, home=home
         )
         if bucket := burst_map.get(clean_id):
@@ -1240,7 +1353,220 @@ def clear_profile_burst_cooldown(
                 burst_map.pop(clean_id, None)
                 mutated = True
         if mutated:
-            _persist_quota_state(normalized, profiles_map, burst_map, home=home)
+            _persist_quota_state(normalized, profiles_map, burst_map, incompat_map, home=home)
+
+
+def record_profile_model_incompatible(
+    harness_key: str,
+    profile_id: str,
+    model: str | None,
+    *,
+    reason: str = "",
+    ttl_seconds: float = MODEL_INCOMPATIBLE_TTL_SECONDS,
+    home: Path | None = None,
+    now: float | None = None,
+) -> float | None:
+    """Mark `(profile_id, canonical_model_slug)` incompatible for `ttl_seconds` (default 45m).
+
+    Scoped strictly to the specific model slug so the profile remains eligible for other models it
+    supports, and auto-clears on re-login or fresh probe listing the model.
+    """
+    normalized = normalize_budget_harness_key(harness_key)
+    clean_id = profile_id.strip() or "default"
+    slug = _canonical_incompatible_model_slug(normalized, model)
+    if not slug:
+        return None
+    base_now = time.time() if now is None else now
+    expires_at = base_now + max(60.0, float(ttl_seconds))
+    with exclusive_file_lock(
+        account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
+    ):
+        profiles_map, burst_map, incompat_map, _ = _load_locked_quota_ledger(
+            normalized, now=base_now, grace_seconds=86400.0, home=home
+        )
+        bucket = incompat_map.setdefault(clean_id, {})
+        bucket[slug] = {
+            "recorded_at": base_now,
+            "expires_at": expires_at,
+            "reason": reason.strip()[:400],
+            "cred_mtime_ns": profile_credential_mtime_ns(normalized, clean_id, home=home),
+        }
+        _persist_quota_state(normalized, profiles_map, burst_map, incompat_map, home=home)
+    return expires_at
+
+
+def clear_profile_model_incompatible(
+    harness_key: str,
+    profile_id: str,
+    *,
+    model: str | None = None,
+    home: Path | None = None,
+    now: float | None = None,
+) -> None:
+    """Clear `model_incompatible` marker(s) for `(profile_id, model)` or all models if `model=None`."""
+    normalized = normalize_budget_harness_key(harness_key)
+    clean_id = profile_id.strip() or "default"
+    base_now = time.time() if now is None else now
+    if not quota_state_path(normalized, home=home).is_file():
+        return
+    target_slug = (
+        _canonical_incompatible_model_slug(normalized, model) if model is not None else None
+    )
+    with exclusive_file_lock(
+        account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
+    ):
+        profiles_map, burst_map, incompat_map, mutated = _load_locked_quota_ledger(
+            normalized, now=base_now, grace_seconds=86400.0, home=home
+        )
+        if bucket := incompat_map.get(clean_id):
+            if target_slug is None:
+                incompat_map.pop(clean_id, None)
+                mutated = True
+            elif target_slug in bucket:
+                bucket.pop(target_slug, None)
+                if not bucket:
+                    incompat_map.pop(clean_id, None)
+                mutated = True
+        if mutated:
+            _persist_quota_state(normalized, profiles_map, burst_map, incompat_map, home=home)
+
+
+def profile_incompatible_models(
+    harness_key: str,
+    profile_id: str,
+    *,
+    home: Path | None = None,
+    now: float | None = None,
+) -> tuple[tuple[str, float], ...]:
+    """Return active `(canonical_slug, expires_at)` incompatibility pairs for `(harness, profile_id)`."""
+    normalized = normalize_budget_harness_key(harness_key)
+    clean_id = profile_id.strip() or "default"
+    base_now = time.time() if now is None else now
+    raw = read_stat_cached_json(quota_state_path(normalized, home=home))
+    incompat_raw = raw.get("model_incompatible") if isinstance(raw, Mapping) else None
+    bucket = incompat_raw.get(clean_id) if isinstance(incompat_raw, Mapping) else None
+    if not isinstance(bucket, Mapping):
+        return ()
+    live_mtime: int | None = None
+    active: list[tuple[str, float]] = []
+    for slug, entry in sorted(bucket.items()):
+        if not isinstance(slug, str) or not isinstance(entry, Mapping):
+            continue
+        expires_at = _valid_epoch(entry.get("expires_at"), after=base_now)
+        if expires_at is None:
+            continue
+        rec_mtime = entry.get("cred_mtime_ns")
+        if isinstance(rec_mtime, int) and not isinstance(rec_mtime, bool):
+            if live_mtime is None:
+                live_mtime = profile_credential_mtime_ns(normalized, clean_id, home=home)
+            if live_mtime > rec_mtime:
+                continue
+        active.append((slug, expires_at))
+    return tuple(active)
+
+
+def is_profile_model_incompatible(
+    harness_key: str,
+    profile_id: str,
+    model: str | None,
+    *,
+    home: Path | None = None,
+    now: float | None = None,
+) -> bool:
+    """Return `True` when `(profile_id, model)` has an active `model_incompatible` entry."""
+    normalized = normalize_budget_harness_key(harness_key)
+    target_slug = _canonical_incompatible_model_slug(normalized, model)
+    if not target_slug:
+        return False
+    return any(
+        slug == target_slug
+        for slug, _ in profile_incompatible_models(normalized, profile_id, home=home, now=now)
+    )
+
+
+def reconcile_profile_supported_models(
+    harness_key: str,
+    profile_id: str,
+    supported_models: Sequence[str],
+    *,
+    target_models: Sequence[str | None] = (),
+    home: Path | None = None,
+    now: float | None = None,
+) -> None:
+    """Reconcile per-model incompatibility against a fresh non-empty probe model list (`rc == 0` only).
+
+    NEVER marks anything incompatible when `supported_models` is empty. Clears incompatible entries
+    for any model present in `supported_models`, and marks any `target_models` absent from the
+    non-empty supported list with `MODEL_INCOMPATIBLE_TTL_SECONDS`.
+    """
+    normalized = normalize_budget_harness_key(harness_key)
+    clean_id = profile_id.strip() or "default"
+    supported_slugs = {
+        slug
+        for raw_model in supported_models
+        if (slug := _canonical_incompatible_model_slug(normalized, raw_model))
+    }
+    if not supported_slugs:
+        return
+    base_now = time.time() if now is None else now
+    target_slugs = [
+        slug
+        for raw_target in target_models
+        if (slug := _canonical_incompatible_model_slug(normalized, raw_target))
+    ]
+    with exclusive_file_lock(
+        account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
+    ):
+        profiles_map, burst_map, incompat_map, mutated = _load_locked_quota_ledger(
+            normalized, now=base_now, grace_seconds=86400.0, home=home
+        )
+        bucket = incompat_map.get(clean_id)
+        if bucket:
+            for slug in list(bucket):
+                if slug in supported_slugs:
+                    bucket.pop(slug, None)
+                    mutated = True
+            if not bucket:
+                incompat_map.pop(clean_id, None)
+        missing_targets = [slug for slug in target_slugs if slug not in supported_slugs]
+        if missing_targets:
+            dest = incompat_map.setdefault(clean_id, {})
+            cred_mtime = profile_credential_mtime_ns(normalized, clean_id, home=home)
+            expires_at = base_now + MODEL_INCOMPATIBLE_TTL_SECONDS
+            for slug in missing_targets:
+                dest[slug] = {
+                    "recorded_at": base_now,
+                    "expires_at": expires_at,
+                    "reason": f"Model '{slug}' absent from fresh {normalized} probe catalog.",
+                    "cred_mtime_ns": cred_mtime,
+                }
+                mutated = True
+        if mutated:
+            _persist_quota_state(normalized, profiles_map, burst_map, incompat_map, home=home)
+
+
+def all_profiles_model_incompatible(
+    harness_key: str,
+    profiles: Sequence[SavedAccountProfile],
+    *,
+    model: str | None,
+    home: Path | None = None,
+    now: float | None = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Return `(True, incompatible_profile_ids)` when every enabled profile is incompatible with `model`."""
+    normalized = normalize_budget_harness_key(harness_key)
+    if not profiles or not _canonical_incompatible_model_slug(normalized, model):
+        return False, ()
+    base_now = time.time() if now is None else now
+    incompatible: list[str] = []
+    for profile in profiles:
+        if is_profile_model_incompatible(
+            normalized, profile.profile_id, model, home=home, now=base_now
+        ):
+            incompatible.append(profile.profile_id)
+        else:
+            return False, ()
+    return bool(incompatible), tuple(incompatible)
 
 
 def profile_burst_cooldown_until(
@@ -1283,11 +1609,12 @@ def record_profile_quota_exhausted(
     resets_at: float | None,
     runtime_model: str | None = None,
     auth_expired: bool = False,
+    account_forbidden: bool = False,
     identity: str | None = None,
     home: Path | None = None,
     now: float | None = None,
 ) -> float | None:
-    if is_lock_timeout_detail(reason) and not auth_expired:
+    if is_lock_timeout_detail(reason) and not auth_expired and not account_forbidden:
         return None
     normalized, clean_id, base_now = (
         normalize_budget_harness_key(harness_key),
@@ -1297,7 +1624,7 @@ def record_profile_quota_exhausted(
     with exclusive_file_lock(
         account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
     ):
-        state, burst_map, _ = _load_locked_quota_ledger(
+        state, burst_map, incompat_map, _ = _load_locked_quota_ledger(
             normalized, now=base_now, grace_seconds=86400.0, home=home
         )
         bucket = state.setdefault(clean_id, {})
@@ -1318,17 +1645,27 @@ def record_profile_quota_exhausted(
                 and prev_id != recorded_id
             ]:
                 bucket.pop(key, None)
-        model_key = resolve_quota_exhaustion_key(
-            normalized,
-            model,
-            runtime_model=runtime_model,
-            reason=reason,
-            auth_expired=auth_expired,
-            profile_id=clean_id,
-            home=home,
+        whole_account_block = auth_expired or account_forbidden
+        model_key = (
+            _WILD_MODEL_KEY
+            if account_forbidden
+            else resolve_quota_exhaustion_key(
+                normalized,
+                model,
+                runtime_model=runtime_model,
+                reason=reason,
+                auth_expired=auth_expired,
+                profile_id=clean_id,
+                home=home,
+            )
         )
-        valid_reset = _valid_epoch(resets_at, after=base_now) or _valid_epoch(
-            (bucket.get(model_key) or {}).get("resets_at"), after=base_now
+        valid_reset = (
+            None
+            if whole_account_block
+            else (
+                _valid_epoch(resets_at, after=base_now)
+                or _valid_epoch((bucket.get(model_key) or {}).get("resets_at"), after=base_now)
+            )
         )
         entry: dict[str, object] = {
             "exhausted_at": base_now,
@@ -1338,18 +1675,21 @@ def record_profile_quota_exhausted(
         if auth_expired:
             entry["auth_expired"] = True
             entry["cred_mtime_ns"] = profile_credential_mtime_ns(normalized, clean_id, home=home)
+        if account_forbidden:
+            entry["account_forbidden"] = True
+            entry["cred_mtime_ns"] = profile_credential_mtime_ns(normalized, clean_id, home=home)
         if recorded_id:
             entry["identity"] = recorded_id
         bucket[model_key] = entry
         if (
-            not auth_expired
+            not whole_account_block
             and model is not None
             and not harness_model_matches_quota_key(
                 normalized, model, model_key, profile_id=clean_id, home=home
             )
         ):
             bucket[normalize_quota_model_key(model)] = dict(entry)
-        _persist_quota_state(normalized, state, burst_map, home=home)
+        _persist_quota_state(normalized, state, burst_map, incompat_map, home=home)
     return valid_reset
 
 
@@ -1374,7 +1714,7 @@ def clear_profile_quota_exhaustion(
     with exclusive_file_lock(
         account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
     ):
-        state, burst_map, mutated = _load_locked_quota_ledger(
+        state, burst_map, incompat_map, mutated = _load_locked_quota_ledger(
             normalized, now=base_now, grace_seconds=86400.0, home=home
         )
         target_ids = [clean_id]
@@ -1412,7 +1752,9 @@ def clear_profile_quota_exhaustion(
                         row.get("resets_at"),
                         _valid_epoch(row.get("exhausted_at")),
                     )
-                    if preserve_auth_expired and row.get("auth_expired") is True:
+                    if preserve_auth_expired and (
+                        row.get("auth_expired") is True or row.get("account_forbidden") is True
+                    ):
                         continue
                     if exact_key is not None and key != exact_key:
                         continue
@@ -1438,7 +1780,7 @@ def clear_profile_quota_exhaustion(
                     state.pop(target_id, None)
                     mutated = True
         if mutated:
-            _persist_quota_state(normalized, state, burst_map, home=home)
+            _persist_quota_state(normalized, state, burst_map, incompat_map, home=home)
 
 
 def profile_exhausted_models(
@@ -1507,7 +1849,10 @@ def earliest_profile_quota_reset(
     for prof in profiles:
         profile_id = prof.profile_id
         ledger_bucket = raw_ledger.get(profile_id, {})
-        if any(bool(row.get("auth_expired")) for row in ledger_bucket.values()):
+        if any(
+            bool(row.get("auth_expired")) or bool(row.get("account_forbidden"))
+            for row in ledger_bucket.values()
+        ):
             continue
         ledger_entries: list[tuple[str, float | None]] = []
         seen_keys: set[str] = set()
@@ -1542,6 +1887,10 @@ def earliest_profile_quota_reset(
                 is_default_profile=(profile_id == "default"),
                 home=home,
             )
+            if is_profile_model_incompatible(
+                normalized, profile_id, effective_model, home=home, now=base_now
+            ):
+                continue
             ledger_hits = [
                 reset_at
                 for key, reset_at in ledger_entries
@@ -2085,6 +2434,10 @@ def evaluate_profile_runway_slack(
         is_default_profile=is_default,
         home=home,
     )
+    if is_profile_model_incompatible(
+        normalized, profile.profile_id, effective_model, home=home, now=base_now
+    ):
+        return None
     if profile.membership_expires_at is not None and profile.membership_expires_at <= base_now:
         return None
     if any(

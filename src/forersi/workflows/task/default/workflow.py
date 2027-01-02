@@ -17,14 +17,12 @@ Preserves the public Custom Workflow SDK (`docs/workflows.md`), SQLite/JSON stor
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import sqlite3
 import sys
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 
@@ -35,12 +33,17 @@ from forersi.agent_runtimes.usage.store import (
 )
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import exclusive_file_lock, remove_directory_tree
+from forersi.utils.paths import remove_directory_tree
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes._run_settlement import (
     drain_tasks_uncancelled,
     run_teardown_sequence,
+)
+from forersi.workflow_runtimes._supervision import (
+    FatalSessionError,
+    OneForOneSupervisor,
+    RestartPolicy,
 )
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
@@ -51,6 +54,7 @@ from forersi.workflow_runtimes.evaluation.report import (
 )
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
+    SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationSubmission,
     find_affected_descendants,
@@ -64,16 +68,18 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     resolve_default_knowledge_curation_interval,
     resolve_exploration_cadence_policy,
 )
+from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     NETWORK_REACHABILITY_ENV_VAR,
 )
+from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_SESSION
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.task_pool_workflow import (
     SESSION_RECOVERY_COALESCE_KEY,
     TaskPoolWorkflow,
 )
-from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.types import WatchdogPoolRepairResult, WorkflowState
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
 )
@@ -181,8 +187,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.experiments = ExperimenterDriver(self)
         self.explorers = ExplorerPoolDriver(self)
         self._active_pool_workspace_id: str | None = None
-        self._pool_tasks: set[asyncio.Task[Any]] = set()
-        self._pool_tasks_changed = asyncio.Event()
+        self._pool_supervisor: OneForOneSupervisor | None = None
+        self._pool_stop_event = asyncio.Event()
 
     # ------------------------------------------------------------------
     # Primary lifecycle entry points and offline session recovery
@@ -220,8 +226,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 coalesce_key=SESSION_RECOVERY_COALESCE_KEY,
             )
 
-        self.subflow_tasks.create_task(self.watch_session_maintenance())
-        self.subflow_tasks.create_task(self.publish_task_reports())
+        self.subflow_tasks.spawn(
+            "watch_session_maintenance",
+            self.watch_session_maintenance,
+            policy=RestartPolicy.PERMANENT,
+        )
+        self.subflow_tasks.spawn(
+            "publish_task_reports",
+            self.publish_task_reports,
+            policy=RestartPolicy.PERMANENT,
+        )
         needs_reparse = bool(self.subworkflow_reparse_task)
         if self.is_resident_coordinator_enabled():
             receive_task_worker = (
@@ -300,8 +314,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.request_report_refresh()
 
         self._active_pool_workspace_id = workspace_id
-        self._pool_tasks.clear()
-        self._pool_tasks_changed.clear()
+        self._pool_stop_event = asyncio.Event()
+        pool_supervisor = OneForOneSupervisor(
+            name="task-default:pool",
+            stop_event=self._pool_stop_event,
+            cancel_on_exit=True,
+            fatal_exceptions=(FatalSessionError, AgentQuotaExhaustedError),
+        )
+        self._pool_supervisor = pool_supervisor
         stop_waiter = asyncio.create_task(
             self.wait_for_first_signal(
                 self.task.wait_for_stop(),
@@ -310,87 +330,89 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
         settled_return: Literal[WorkflowState.STOPPED] | None = None
         try:
-            self.ensure_worker_pool_capacity()
-            self.publish_agent_states()
-            await sync_workflow_sidebar_panes(self)
-            await self.checker_sidecar.ensure_ready_if_enabled(revision)
-            if not self.should_stop_execution():
-                self.spawn_pool_worker_task(run_attached_watchdog_sidecar(self))
-                self.spawn_pool_worker_task(self.knowledge_live_sidecar.run())
-                self.spawn_pool_worker_task(self.checker_sidecar.run_spot_check_scheduler())
-                for extra_coro in self.extra_subflow_workers(workspace_id, revision):
-                    self.spawn_pool_worker_task(extra_coro)
+            async with pool_supervisor:
+                self.ensure_worker_pool_capacity()
+                self.publish_agent_states()
+                await sync_workflow_sidebar_panes(self)
+                await self.checker_sidecar.ensure_ready_if_enabled(revision)
+                if not self.should_stop_execution():
+                    pool_supervisor.spawn(
+                        "attached-watchdog",
+                        lambda: run_attached_watchdog_sidecar(self),
+                        policy=RestartPolicy.PERMANENT,
+                    )
+                    pool_supervisor.spawn(
+                        "attached-knowledge-live",
+                        self.knowledge_live_sidecar.run,
+                        policy=RestartPolicy.PERMANENT,
+                    )
+                    pool_supervisor.spawn(
+                        "checker-spot-check-scheduler",
+                        self.checker_sidecar.run_spot_check_scheduler,
+                        policy=RestartPolicy.PERMANENT,
+                    )
+                    for idx, extra_coro in enumerate(
+                        self.extra_subflow_workers(workspace_id, revision)
+                    ):
+                        pool_supervisor.create_task(extra_coro, name=f"extra-subflow-{idx}")
 
-            while not stop_waiter.done() and not self.should_stop_execution() and self._pool_tasks:
-                self._pool_tasks_changed.clear()
-                change_waiter = asyncio.create_task(self._pool_tasks_changed.wait())
+                fatal_waiter = asyncio.create_task(pool_supervisor.wait_fatal())
                 try:
-                    done, _ = await asyncio.wait(
-                        {*tuple(self._pool_tasks), stop_waiter, change_waiter},
+                    await asyncio.wait(
+                        {stop_waiter, fatal_waiter},
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
-                    if not change_waiter.done():
-                        change_waiter.cancel()
-                        await asyncio.gather(change_waiter, return_exceptions=True)
-                for finished in done:
-                    if finished in (stop_waiter, change_waiter):
-                        continue
-                    self._pool_tasks.discard(finished)
-                    if (
-                        not finished.cancelled()
-                        and (worker_err := finished.exception()) is not None
-                    ):
-                        raise worker_err
-                if self.should_stop_execution():
-                    break
-            if (
-                self.config.drain_on_budget
-                and not self.shutting_down
-                and not self.stop_requested.is_set()
-                and self.task.recorded_stop is not None
-                and self.task.recorded_stop.is_budget_limit
-            ):
-                active_workers = set(
-                    (
-                        *self.explorers.active_slot_tasks(),
-                        *self.experiments.active_worker_tasks(),
+                    if not fatal_waiter.done():
+                        fatal_waiter.cancel()
+                        await asyncio.gather(fatal_waiter, return_exceptions=True)
+                if pool_supervisor.fatal_error is not None:
+                    raise pool_supervisor.fatal_error
+
+                if (
+                    self.config.drain_on_budget
+                    and not self.shutting_down
+                    and not self.stop_requested.is_set()
+                    and self.task.recorded_stop is not None
+                    and self.task.recorded_stop.is_budget_limit
+                ):
+                    pool_supervisor.disable_restarts()
+                    self.subflow_tasks.disable_restarts()
+                    active_workers = set(
+                        (
+                            *self.explorers.active_slot_tasks(),
+                            *self.experiments.active_worker_tasks(),
+                        )
                     )
-                )
-                if active_workers:
-                    operator_stop = asyncio.create_task(self.stop_requested.wait())
-                    try:
-                        while (
-                            active_workers
-                            and not self.shutting_down
-                            and not self.stop_requested.is_set()
-                        ):
-                            done, _ = await asyncio.wait(
-                                {*active_workers, operator_stop},
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
-                            if operator_stop in done:
-                                break
-                            for finished in done:
-                                active_workers.discard(finished)
-                                self._pool_tasks.discard(finished)
-                                if (
-                                    not finished.cancelled()
-                                    and (worker_err := finished.exception()) is not None
-                                ):
-                                    raise worker_err
-                    finally:
-                        if not operator_stop.done():
-                            operator_stop.cancel()
-                            await asyncio.gather(operator_stop, return_exceptions=True)
+                    if active_workers:
+                        operator_stop = asyncio.create_task(self.stop_requested.wait())
+                        try:
+                            while (
+                                active_workers
+                                and not self.shutting_down
+                                and not self.stop_requested.is_set()
+                            ):
+                                done, _ = await asyncio.wait(
+                                    {*active_workers, operator_stop},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                if operator_stop in done:
+                                    break
+                                for finished in done:
+                                    active_workers.discard(finished)
+                        finally:
+                            if not operator_stop.done():
+                                operator_stop.cancel()
+                                await asyncio.gather(operator_stop, return_exceptions=True)
+                self._pool_stop_event.set()
         finally:
             self._active_pool_workspace_id = None
+            self._pool_supervisor = None
+            self._pool_stop_event.set()
             active_exc = sys.exc_info()[1]
             self._latch_pool_primary_exit(active_exc)
             if active_exc is not None and not self._run_settlement.is_completed:
                 self.pausing_on_shutdown = True
-            active_handles = tuple(self._pool_tasks)
-            self._pool_tasks.clear()
             self.explorers.clear_slot_tasks()
             wave_handles = self.experiments.clear_worker_tasks()
             concluding_completed = self.is_concluding_as_completed(active_exc)
@@ -403,10 +425,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     settled_return = await self.finalize_run_outcome()
 
             await run_teardown_sequence(
-                lambda: drain_tasks_uncancelled(
-                    (stop_waiter, *active_handles, *wave_handles),
-                    cancel=True,
-                ),
+                lambda: drain_tasks_uncancelled((stop_waiter, *wave_handles), cancel=True),
                 lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
                 lambda: self.checker_sidecar.close(completed=concluding_completed),
                 _finalize_if_clean_exit,
@@ -568,7 +587,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             mailbox.close()
         ckpt = load_checkpoint(session_directory)
         ckpt.pending_agent_inboxes.clear()
-        ckpt.pending_checks.clear()
         ckpt.explorer_active_steps.clear()
         ckpt.experiment_return_steps.clear()
         ckpt.slot_feedbacks.clear()
@@ -584,12 +602,91 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Return `workspace_id` while the active worker pool is running inside `run_workflow`."""
         return self._active_pool_workspace_id
 
-    def spawn_pool_worker_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
-        """Register and wake supervision on a worker coroutine inside `run_workflow`'s live task pool."""
-        task_handle = asyncio.create_task(coro)
-        self._pool_tasks.add(task_handle)
-        self._pool_tasks_changed.set()
-        return task_handle
+    def spawn_pool_worker_task(
+        self,
+        target: Coroutine[Any, Any, Any] | Callable[[], Awaitable[Any]],
+        *,
+        name: str | None = None,
+        policy: RestartPolicy = RestartPolicy.TEMPORARY,
+        on_crash_cleanup: Callable[[Exception], Awaitable[Any]] | None = None,
+        group: str | None = None,
+        escalate_when_group_empty: bool = False,
+    ) -> asyncio.Task[Any]:
+        """Register a supervised worker coroutine or factory inside `OneForOneSupervisor`."""
+        sup = self._pool_supervisor
+        if callable(target):
+            factory = cast("Callable[[], Awaitable[Any]]", target)
+            if sup is not None:
+                return sup.spawn(
+                    name or "pool-worker",
+                    factory,
+                    policy=policy,
+                    on_crash_cleanup=on_crash_cleanup,
+                    group=group,
+                    escalate_when_group_empty=escalate_when_group_empty,
+                )
+
+            async def _run_factory() -> Any:
+                return await factory()
+
+            return asyncio.create_task(_run_factory(), name=name)
+        coro = cast("Coroutine[Any, Any, Any]", target)
+        if sup is not None:
+            return sup.create_task(coro, name=name)
+        return asyncio.create_task(coro, name=name)
+
+    def has_settled_baseline(self) -> bool:
+        """Return `True` when `#0` exists and has settled in `lineage.sqlite3`."""
+        try:
+            return self.exploration_pool.get(BASELINE_ID).status in SETTLED_EXPLORATION_STATUSES
+        except FileNotFoundError:
+            return False
+
+    def enqueue_requested_direction(self, direction: str) -> None:
+        """Persist one Coordinator/operator requested direction into `mailbox.sqlite3`."""
+        cleaned = direction.strip()
+        if not cleaned or self.storage_abandoned:
+            return
+        self.mailbox.enqueue_command(
+            CONTROL_CHANNEL_SESSION,
+            "requested_direction",
+            source="coordinator",
+            payload={"direction": cleaned},
+            coalesce_key=f"requested_direction:{cleaned[:120]}",
+        )
+
+    def list_requested_directions(self) -> list[str]:
+        """Return queued requested directions from `mailbox.sqlite3` in FIFO order."""
+        if self.storage_abandoned:
+            return []
+        cmds = self.mailbox.peek_commands(
+            CONTROL_CHANNEL_SESSION,
+            kinds=("requested_direction",),
+        )
+        out: list[str] = []
+        for cmd in cmds:
+            raw_d = str(cmd.payload.get("direction") or "").strip()
+            if raw_d and raw_d not in out:
+                out.append(raw_d)
+        return out
+
+    def consume_requested_direction(self, direction: str) -> bool:
+        """Acknowledge `direction` from `mailbox.sqlite3` once an Explorer opens a node for it."""
+        cleaned = direction.strip()
+        if not cleaned or self.storage_abandoned:
+            return False
+        cmds = self.mailbox.peek_commands(
+            CONTROL_CHANNEL_SESSION,
+            kinds=("requested_direction",),
+        )
+        matched = [
+            cmd.command_id
+            for cmd in cmds
+            if str(cmd.payload.get("direction") or "").strip() == cleaned
+        ]
+        if not matched:
+            return False
+        return self.mailbox.ack_commands(command_ids=matched) > 0
 
     def ensure_worker_pool_capacity(self) -> None:
         """Align `ExplorerSlot` and `Experimenter` worker coroutines and live `Explorer` extra tools with quotas."""
@@ -732,7 +829,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         duration_seconds: float,
         step: str = "",
     ) -> None:
-        """Attribute completed Explorer turn work to SQLite `active_work_seconds` or pre-node buffer."""
+        """Buffer pre-node Explorer study time in memory; bound-node work lives in `activity.jsonl`."""
         _ = step
         if (
             self.storage_abandoned
@@ -743,11 +840,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         clean_ids = tuple(
             dict.fromkeys(nid.strip().lstrip("#") for nid in node_ids if nid and nid.strip())
         )
-        if clean_ids:
-            share = float(duration_seconds) / len(clean_ids)
-            for eid in clean_ids:
-                self.exploration_pool.increment_active_work_seconds(eid, share)
-        else:
+        if not clean_ids:
             self.explorers.record_prenode_work_seconds(agent, float(duration_seconds))
 
     def on_coordinator_resumed(self) -> None:
@@ -758,27 +851,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.experiments.notify_queue()
 
     def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
-        """Wake attached Watchdog in-process; mirror to `watchdog_wake_queue.jsonl` only without a local Watchdog."""
+        """Enqueue a durable Watchdog wake in `mailbox.sqlite3` and signal `watchdog_wake`."""
         super().request_watchdog_review(reason, urgent=urgent)
-        cleaned = " ".join(reason.split()).strip()
-        if not cleaned or self.storage_abandoned:
-            return
-        if not self.watchdog_sidecar_running:
-            queue_path = self.workflow_runtime_directory / "watchdog_wake_queue.jsonl"
-            row = {
-                "timestamp_utc": datetime.now(UTC).isoformat(timespec="seconds"),
-                "reason": cleaned,
-                "urgent": bool(urgent),
-                "session": self.session_directory.name,
-            }
-            encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
-            with suppress(OSError):
-                queue_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                with exclusive_file_lock(queue_path.with_suffix(".jsonl.lock")):
-                    fd = os.open(queue_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                    with os.fdopen(fd, "ab") as fh:
-                        fh.write(encoded)
-                        fh.flush()
 
     async def handle_approved_candidate_closeout(
         self,
@@ -1248,7 +1322,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "unbound_slot_steps": self.explorers.snapshot_unbound_slot_steps(),
                 "slot_feedbacks": self.explorers.snapshot_slot_feedbacks(),
                 "experiment_return_steps": self.explorers.snapshot_experiment_return_steps(),
-                "pending_checks": self.explorers.snapshot_pending_checks(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
                 "retired_records": retired_records,
                 "coordinator_settled_event_ids": list(self.coordinator_settled_event_ids),
@@ -1282,7 +1355,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         *,
         source_summary: str = "",
     ) -> None:
-        """Push resident `Coordinator` follow-up directions into `checkpoint.requested_directions` and wake slots."""
+        """Push resident `Coordinator` follow-up directions into `mailbox.sqlite3` and wake slots."""
         cleaned = [d.strip() for d in directions if d and d.strip()]
         if not cleaned:
             return
@@ -1292,8 +1365,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if s.active_item_id is None and s.suggested_direction
         }
         for direction in cleaned:
-            if direction not in claimed and direction not in self.checkpoint.requested_directions:
-                self.checkpoint.requested_directions.append(direction)
+            if direction not in claimed:
+                self.enqueue_requested_direction(direction)
         _ = source_summary
         self.explorers.wake_all()
 
@@ -1304,10 +1377,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.checkpoint,
             coordinator_role_name=CoordinatorAgent.role_name,
         )
-        if self.has_baseline_item():
-            with suppress(FileNotFoundError):
-                if self.exploration_pool.get(BASELINE_ID).status == "mature":
-                    self.checkpoint.baseline_settled = True
         self.sync_exploration_policy_from_revision()
         self.experiments.restore_from_checkpoint()
         self.explorers.restore_from_checkpoint()
@@ -1761,7 +1830,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         role_quotas: Mapping[str, int | Literal["unlimited"]],
         reason: str,
         invalidate_node_labels: Mapping[str, Sequence[str]] | None = None,
-    ) -> dict[str, object]:
+    ) -> WatchdogPoolRepairResult:
         """Apply verified whole-node or label-scoped invalidation, `mature` demotion, or quota repair."""
         affected_ids = tuple(
             dict.fromkeys(
@@ -1781,7 +1850,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             demote_mature_node_ids=demote_mature_node_ids,
             reason=reason,
         )
-        partially_invalidated: dict[str, list[str]] = {}
+        partially_invalidated: dict[str, tuple[str, ...]] = {}
         for raw_id, raw_labels in (invalidate_node_labels or {}).items():
             eid = raw_id.strip().lstrip("#")
             clean_labels = [lbl.strip() for lbl in raw_labels if str(lbl).strip()]
@@ -1796,7 +1865,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     invalidated_by="watchdogs/watchdog",
                 )
                 if affected_conds:
-                    partially_invalidated[eid] = affected_conds
+                    partially_invalidated[eid] = tuple(affected_conds)
         for eid in affected_ids:
             self.experiments.remove_from_queue(eid)
         if invalidated:
@@ -1827,21 +1896,21 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.request_report_refresh()
         all_mutated = [*invalidated, *demoted, *partially_invalidated]
         descendants = (
-            [
+            tuple(
                 f"#{d.exploration_id} ({d.status})"
                 for d in find_affected_descendants(self.exploration_pool.list(), all_mutated)
                 if d.exploration_id
-            ]
+            )
             if all_mutated
-            else []
+            else ()
         )
-        return {
-            "invalidated": invalidated,
-            "partially_invalidated": partially_invalidated,
-            "demoted": demoted,
-            "affected_descendants": descendants,
-            "updated_role_quotas": updated_quotas,
-        }
+        return WatchdogPoolRepairResult(
+            invalidated_node_ids=tuple(invalidated),
+            demoted_mature_node_ids=tuple(demoted),
+            partially_invalidated_node_labels=partially_invalidated,
+            affected_descendants=descendants,
+            updated_role_quotas=dict(updated_quotas),
+        )
 
     # ------------------------------------------------------------------
     # Public Custom Workflow SDK hooks (`docs/workflows.md`)

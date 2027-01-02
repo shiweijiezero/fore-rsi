@@ -1368,11 +1368,17 @@ class ExperimenterDriver:
         self.reconcile_quota_claims(cap)
         if (workspace_id := self.workflow.active_pool_workspace_id) is None:
             return scaled_up
+        from forersi.workflow_runtimes._supervision import RestartPolicy
+
         for idx in range(cap):
             slot = self._slot(idx)
             if slot.task is None or slot.task.done():
                 slot.task = self.workflow.spawn_pool_worker_task(
-                    self.run_experimenter_worker(idx, workspace_id)
+                    lambda slot_index=idx, ws_id=workspace_id: self.run_experimenter_worker(
+                        slot_index, ws_id
+                    ),
+                    name=f"experimenter:{idx}",
+                    policy=RestartPolicy.PERMANENT,
                 )
         return scaled_up
 
@@ -1404,7 +1410,7 @@ class ExperimenterDriver:
         env_ready = bool(ckpt.experimenter_env_ready)
         if not env_ready:
             pool_items = self.workflow.exploration_pool.list()
-            has_eval_history = bool(ckpt.baseline_settled) or any(
+            has_eval_history = self.workflow.has_settled_baseline() or any(
                 it.status == "experimenting"
                 or bool(it.experiment_results)
                 or bool(it.measurements)

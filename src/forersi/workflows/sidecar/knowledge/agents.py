@@ -26,10 +26,8 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
     prune_covered_directories,
-    read_json_object,
     remove_directory_tree,
     write_private_bytes,
-    write_private_json,
     write_private_text,
 )
 from forersi.utils.prompt_renderer import merge_prompts
@@ -118,7 +116,6 @@ from forersi.workflow_runtimes.workgroup import Workgroup
 KNOWLEDGE_WORKGROUP_NAME = "knowledge"
 LOCAL_OVERLAY_SNAPSHOT_PREFIX = "__local_overlay__/"
 KNOWLEDGE_OUTPUT_ENV_VAR = "FORERSI_KNOWLEDGE_OUTPUT"
-BATCH_REVIEW_STATE_FILENAME = "batch_review_state.json"
 BATCH_REVIEW_BASELINE_DIRNAME = "batch_review_baseline"
 DEFAULT_META_KNOWLEDGE_PACKAGE = "general"
 DEFAULT_META_KNOWLEDGE_SUBTOPIC = "research-and-learning"
@@ -154,6 +151,21 @@ class KnowledgeTaskSubmission(TaskSubmission):
     )
 
 
+class BatchReviewState(BaseModel):
+    """Typed crash/resume batch-review state folded directly into Knowledge's checkpoint."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    version: int = 1
+    target_knowledge_dir: str
+    paired_overlay_dir: str | None = None
+    stage: Literal["author_round_1", "review_1", "revise_round", "review_2"] = "author_round_1"
+    batch_added: list[str] = Field(default_factory=list)
+    batch_modified: list[str] = Field(default_factory=list)
+    batch_removed: list[str] = Field(default_factory=list)
+    review_1: dict[str, Any] | None = None
+
+
 class KnowledgeCheckpointBase(LeadCheckerCheckpoint):
     """Shared durable checkpoint fields for `live`, `distill`, and `survey` knowledge workflows."""
 
@@ -167,6 +179,7 @@ class KnowledgeCheckpointBase(LeadCheckerCheckpoint):
     last_turn_added: list[str] = Field(default_factory=list)
     last_turn_modified: list[str] = Field(default_factory=list)
     last_turn_removed: list[str] = Field(default_factory=list)
+    batch_review_state: BatchReviewState | None = None
 
 
 class KnowledgeTurnSubmission(BaseModel):
@@ -1529,14 +1542,15 @@ class KnowledgeWorkflowBase[
                 expanded_checks=expanded_checks,
             )
             if merged_msg and not steered_in_place:
-                existing = (self.checkpoint.pending_feedback or "").strip()
-                blocks = {blk.strip() for blk in existing.split("\n\n") if blk.strip()}
-                if merged_msg not in blocks:
-                    self.checkpoint.pending_feedback = (
-                        f"{existing}\n\n{merged_msg}".strip() if existing else merged_msg
-                    )
-            if "operator_steering" not in self.checkpoint.pending_wake_reasons:
-                self.checkpoint.pending_wake_reasons.append("operator_steering")
+                seat = self._lead_logical_seat()
+                self.mailbox.enqueue_message(
+                    seat,
+                    sender="global/coordinator",
+                    body=merged_msg,
+                    recipient=seat,
+                    coalesce_key="operator_steering",
+                )
+            self.enqueue_lead_wake_reason("operator_steering")
             self.save_checkpoint()
         self.notify_operator_interrupt()
 
@@ -1552,7 +1566,12 @@ class KnowledgeWorkflowBase[
     ) -> tuple[str, str | None]:
         agent.refresh_system_prompt()
         agent.sync_accessible_directories()
-        feedback = (self.checkpoint.pending_feedback or "").strip() or None
+        pending_steers = [
+            msg.body.strip()
+            for msg in self.mailbox.peek_pending(self._lead_logical_seat())
+            if msg.coalesce_key == "operator_steering" and msg.body.strip()
+        ]
+        feedback = "\n\n".join(pending_steers) if pending_steers else None
         rendered_body = self.render_role_prompt(
             template_name,
             {
@@ -1768,35 +1787,21 @@ class KnowledgeWorkflowBase[
             ):
                 refresh_hook()
 
-    def consume_pending_feedback_blocks(self, consumed_feedback: str | None) -> bool:
-        """Subtract `consumed_feedback` paragraph blocks in place without clobbering mid-turn steers."""
-        if not consumed_feedback or not self.checkpoint.pending_feedback:
-            return False
-        consumed_blocks = {blk.strip() for blk in consumed_feedback.split("\n\n") if blk.strip()}
-        if not consumed_blocks:
-            return False
-        remaining = [
-            blk.strip()
-            for blk in self.checkpoint.pending_feedback.strip().split("\n\n")
-            if blk.strip() and blk.strip() not in consumed_blocks
-        ]
-        next_feedback = "\n\n".join(remaining) or None
-        if next_feedback == self.checkpoint.pending_feedback:
-            return False
-        self.checkpoint.pending_feedback = next_feedback
-        return True
-
     async def _consume_feedback_and_bump_turn(
         self,
         consumed_feedback: str | None,
         turn_num: int,
     ) -> None:
+        _ = consumed_feedback
         async with self._steering_lock:
             self.checkpoint.curation_turn_number = max(
                 self.checkpoint.curation_turn_number,
                 turn_num,
             )
-            self.consume_pending_feedback_blocks(consumed_feedback)
+            self.mailbox.ack_pending_by_coalesce_key(
+                self._lead_logical_seat(),
+                "operator_steering",
+            )
             self.save_checkpoint()
 
     async def _close_checker_members(self) -> None:
@@ -2349,14 +2354,6 @@ class KnowledgeWorkflowBase[
                 )
         return dropped
 
-    def _batch_review_state_path(self) -> Path:
-        return (
-            self.session_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-            / BATCH_REVIEW_STATE_FILENAME
-        )
-
     def _batch_review_baseline_dir(self) -> Path:
         return (
             self.session_directory
@@ -2451,28 +2448,25 @@ class KnowledgeWorkflowBase[
         batch_removed: Sequence[str],
         review_1: BatchKnowledgeReviewSubmission | None = None,
     ) -> None:
-        write_private_json(
-            self._batch_review_state_path(),
-            {
-                "version": 1,
-                "target_knowledge_dir": str(target_kb_dir.expanduser().resolve()),
-                "paired_overlay_dir": (
-                    str(paired_overlay_dir.expanduser().resolve())
-                    if paired_overlay_dir is not None
-                    else None
-                ),
-                "stage": stage,
-                "batch_added": sorted(set(batch_added)),
-                "batch_modified": sorted(set(batch_modified)),
-                "batch_removed": sorted(set(batch_removed)),
-                "review_1": review_1.model_dump(mode="json") if review_1 is not None else None,
-            },
-            dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+        self.checkpoint.batch_review_state = BatchReviewState(
+            target_knowledge_dir=str(target_kb_dir.expanduser().resolve()),
+            paired_overlay_dir=(
+                str(paired_overlay_dir.expanduser().resolve())
+                if paired_overlay_dir is not None
+                else None
+            ),
+            stage=stage,
+            batch_added=sorted(set(batch_added)),
+            batch_modified=sorted(set(batch_modified)),
+            batch_removed=sorted(set(batch_removed)),
+            review_1=review_1.model_dump(mode="json") if review_1 is not None else None,
         )
+        self.save_checkpoint()
 
     def _clear_batch_review_state_sync(self) -> None:
-        with suppress(OSError):
-            self._batch_review_state_path().unlink(missing_ok=True)
+        if self.checkpoint.batch_review_state is not None:
+            self.checkpoint.batch_review_state = None
+            self.save_checkpoint()
         remove_directory_tree(self._batch_review_baseline_dir(), ignore_errors=True)
 
     @classmethod
@@ -2586,22 +2580,20 @@ class KnowledgeWorkflowBase[
             dict[str, bytes],
             BatchKnowledgeReviewSubmission | None,
         ]:
-            saved = read_json_object(self._batch_review_state_path())
+            saved_state = self.checkpoint.batch_review_state
             if (
-                isinstance(saved, Mapping)
-                and str(saved.get("target_knowledge_dir") or "") == resolved_target_str
-                and saved.get("stage") in ("author_round_1", "review_1", "revise_round", "review_2")
+                saved_state is not None
+                and saved_state.target_knowledge_dir == resolved_target_str
                 and self._batch_review_baseline_dir().is_dir()
             ):
-                stage: Literal["author_round_1", "review_1", "revise_round", "review_2"] = saved[
-                    "stage"
-                ]
+                stage = saved_state.stage
                 restored_baseline, restored_indexes = self._load_batch_baseline_sync()
                 restored_r1: BatchKnowledgeReviewSubmission | None = None
-                raw_r1 = saved.get("review_1")
-                if isinstance(raw_r1, Mapping):
+                if isinstance(saved_state.review_1, Mapping):
                     with suppress(ValidationError):
-                        restored_r1 = BatchKnowledgeReviewSubmission.model_validate(raw_r1)
+                        restored_r1 = BatchKnowledgeReviewSubmission.model_validate(
+                            saved_state.review_1
+                        )
                 if stage == "author_round_1":
                     # Hard-crash recovery: restore target tree cleanly to pre-run baseline while
                     # preserving custom `index.md` titles and lead lines.
@@ -2723,7 +2715,7 @@ class KnowledgeWorkflowBase[
                 and not (
                     self.shutting_down or self.stop_requested.is_set() or self.task.should_stop
                 )
-                and bool((self.checkpoint.pending_feedback or "").strip())
+                and self.has_pending_lead_wakeup()
             ):
                 steer_followups += 1
                 if await self.rotate_lead_if_needed(live_agent):

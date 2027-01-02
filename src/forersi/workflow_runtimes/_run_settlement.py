@@ -395,7 +395,6 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
             workflow.mailbox.ensure_initialized()
             workflow.mailbox.recover_inflight()
             workflow.mailbox.recover_claimed_commands()
-            workflow.mailbox.import_legacy_control_files_once()
 
     mailbox_watcher_stop = asyncio.Event()
     mailbox_watcher_task: asyncio.Task[None] | None = None

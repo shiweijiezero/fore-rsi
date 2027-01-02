@@ -30,7 +30,6 @@ __all__ = [
     "EXPLORERS_WORKGROUP_NAME",
     "EvaluationMode",
     "InboxNoticeCheckpoint",
-    "PendingCheckCheckpoint",
     "TaskDefaultWorkflowCheckpoint",
     "checkpoint_file_path",
     "load_checkpoint",
@@ -44,17 +43,6 @@ EXPERIMENTERS_WORKGROUP_NAME = "experimenters"
 type EvaluationMode = str
 
 
-class PendingCheckCheckpoint(BaseModel):
-    """Serializable in-flight `BLIND_CHECK` submission preserved across pause/resume."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    exploration_id: str
-    summary: str = ""
-    reusable_contributions: list[str] | None = None
-    submission_token: str = ""
-
-
 class TaskDefaultWorkflowCheckpoint(BaseModel):
     """Serializable orchestration checkpoint at `<session>/runtime/workflow/checkpoint.json`."""
 
@@ -63,13 +51,11 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     agent_name_counters: dict[str, int] = Field(default_factory=dict)
     coordinator_name: str | None = None
     baseline_owner_slot_index: int = 0
-    baseline_settled: bool = False
     study_rounds: int = 0
     network_reachability: str = ""
     max_inflight_syntheses_override: int | None = None
     min_non_merge_nodes_between_syntheses_override: int | None = None
     knowledge_curation_interval_override: int | None = None
-    requested_directions: list[str] = Field(default_factory=list)
     experimenter_env_ready: bool = False
     explorer_pool_agents: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
@@ -80,7 +66,6 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     prenode_settled_by_seat: dict[str, float] = Field(default_factory=dict)
     slot_feedbacks: dict[str, str] = Field(default_factory=dict)
     experiment_return_steps: dict[str, str] = Field(default_factory=dict)
-    pending_checks: dict[str, PendingCheckCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
     coordinator_settled_event_ids: list[str] = Field(default_factory=list)

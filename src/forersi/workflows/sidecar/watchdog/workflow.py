@@ -343,13 +343,16 @@ class SidecarWatchdogWorkflow(
                 previous_parent_rev is None
                 or not parent.same_task_requirements(previous_parent_rev, parent_revision)
             )
-            if (
-                not disabled_on_parent
-                and revision_bumped
-                and requirements_changed
-                and "task_revision_updated" not in self.checkpoint.pending_wake_reasons
-            ):
-                self.checkpoint.pending_wake_reasons.append("task_revision_updated")
+            if not disabled_on_parent and revision_bumped and requirements_changed:
+                from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_WATCHDOG
+
+                self.mailbox.enqueue_command(
+                    CONTROL_CHANNEL_WATCHDOG,
+                    "wake",
+                    source="sidecar-watchdog",
+                    payload={"reason": "task_revision_updated", "urgent": False},
+                    coalesce_key="wd_wake:task_revision_updated",
+                )
 
         exhaustion_changed = await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
         exhaustion_sig = (

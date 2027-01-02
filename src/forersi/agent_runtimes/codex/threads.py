@@ -320,7 +320,7 @@ def member_thread_id(workflow: Path, record: Path) -> str | None:
                 registered,
                 saved,
             )
-            with suppress(OSError, sqlite3.Error), open_thread_index() as index:
+            with suppress(OSError, sqlite3.Error), open_thread_index(write=True) as index:
                 index.execute(
                     "UPDATE codex_threads SET thread_id = ? WHERE workflow = ? AND member = ?",
                     (saved, str(workflow), record.name),

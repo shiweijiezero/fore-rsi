@@ -113,41 +113,15 @@ def write_operator_pause_state(
     *,
     pause_at_cost_usd: float | None,
 ) -> _bp.OperatorPauseState | None:
-    """Persist or clear the operator-only `--pause-after-cost` threshold under `<user_state_dir>`."""
+    """Delegate operator-only `--pause-after-cost` persistence exclusively to `budget_pacing.py`."""
     target = _parse_positive_usd(pause_at_cost_usd)
     if target is None:
-        existed = _bp.operator_pause_state_path(session_directory).is_file()
-        with suppress(OSError):
-            _bp.operator_pause_state_path(session_directory).unlink(missing_ok=True)
-        if existed:
+        if _bp.clear_operator_pause_state(session_directory):
             _enqueue_operator_pause_if_remote(session_directory)
         return None
-    existing = _bp.read_operator_pause_state(session_directory)
-    if (
-        existing is not None
-        and existing.active_target_cost_usd is not None
-        and math.isclose(existing.active_target_cost_usd, target, rel_tol=1e-6, abs_tol=1e-4)
-    ):
-        return existing
-    resolved = session_directory.resolve()
-    spent = (
-        _bp.resolve_effective_session_budget_and_usage(resolved).combined_usage.total.cost_usd
-        if resolved.is_dir()
-        else 0.0
-    )
-    if target > spent:
-        armed = _bp.arm_operator_pause_after_cost(
-            session_directory,
-            target - spent,
-            current_cost_usd=spent,
-        )
-    else:
-        armed = _bp.arm_operator_pause_after_cost(
-            session_directory,
-            target,
-            current_cost_usd=0.0,
-        )
-    _enqueue_operator_pause_if_remote(session_directory)
+    armed, changed = _bp.set_operator_pause_target_cost(session_directory, target)
+    if changed:
+        _enqueue_operator_pause_if_remote(session_directory)
     return armed
 
 

@@ -1058,7 +1058,7 @@ def _load_pruned_quota_ledger(
                     continue
             rec_mtime = entry.get("cred_mtime_ns")
             if (
-                entry.get("auth_expired") is True
+                (entry.get("auth_expired") is True or entry.get("account_forbidden") is True)
                 and isinstance(rec_mtime, int)
                 and not isinstance(rec_mtime, bool)
                 and profile_credential_mtime_ns(normalized, profile_id, home=home) > rec_mtime
@@ -2209,14 +2209,31 @@ def write_quota_state_payload(
     *,
     profiles_map: Mapping[str, Mapping[str, Mapping[str, object]]],
     burst_cooldowns: Mapping[str, Mapping[str, Mapping[str, object]]] = {},
+    model_incompatible: Mapping[str, Mapping[str, Mapping[str, object]]] | None = None,
     home: Path | None = None,
 ) -> None:
-    """Single-owner atomic writer for `quota_state.json`, preserving both `profiles` and `burst_cooldowns`."""
+    """Single-owner atomic writer for `quota_state.json`, preserving `profiles`, `burst_cooldowns`, and `model_incompatible`."""
     path = quota_state_path(normalized, home=home)
     clean_profiles = {p: dict(b) for p, b in profiles_map.items() if b}
     clean_bursts = {p: dict(b) for p, b in burst_cooldowns.items() if b}
+    if model_incompatible is None:
+        existing_raw = read_json_object(path)
+        existing_incompat = (
+            existing_raw.get("model_incompatible") if isinstance(existing_raw, Mapping) else None
+        )
+        clean_incompat = (
+            {
+                p: {mk: dict(entry) for mk, entry in b.items() if isinstance(entry, Mapping)}
+                for p, b in existing_incompat.items()
+                if isinstance(p, str) and isinstance(b, Mapping) and b
+            }
+            if isinstance(existing_incompat, Mapping)
+            else {}
+        )
+    else:
+        clean_incompat = {p: dict(b) for p, b in model_incompatible.items() if b}
     try:
-        if not clean_profiles and not clean_bursts:
+        if not clean_profiles and not clean_bursts and not clean_incompat:
             path.unlink(missing_ok=True)
         else:
             payload: dict[str, object] = {}
@@ -2224,6 +2241,8 @@ def write_quota_state_payload(
                 payload["profiles"] = clean_profiles
             if clean_bursts:
                 payload["burst_cooldowns"] = clean_bursts
+            if clean_incompat:
+                payload["model_incompatible"] = clean_incompat
             write_private_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     except OSError:
         pass
@@ -2263,6 +2282,16 @@ def _clear_raw_quota_entry(
             if isinstance(raw_bursts, Mapping)
             else {}
         )
+        raw_incompat = raw.get("model_incompatible")
+        incompat_map: dict[str, dict[str, dict[str, object]]] = (
+            {
+                pid: {mk: dict(entry) for mk, entry in bucket.items() if isinstance(entry, Mapping)}
+                for pid, bucket in raw_incompat.items()
+                if isinstance(pid, str) and isinstance(bucket, Mapping)
+            }
+            if isinstance(raw_incompat, Mapping)
+            else {}
+        )
         mutated = False
         if exact_key is None:
             if profile_id in profiles_map:
@@ -2270,6 +2299,9 @@ def _clear_raw_quota_entry(
                 mutated = True
             if profile_id in burst_map:
                 burst_map.pop(profile_id, None)
+                mutated = True
+            if profile_id in incompat_map:
+                incompat_map.pop(profile_id, None)
                 mutated = True
         else:
             bucket = profiles_map.get(profile_id)
@@ -2283,6 +2315,7 @@ def _clear_raw_quota_entry(
                 normalized,
                 profiles_map=profiles_map,
                 burst_cooldowns=burst_map,
+                model_incompatible=incompat_map,
                 home=home,
             )
 

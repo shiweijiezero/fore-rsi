@@ -54,6 +54,7 @@ from forersi.ui.tui.work_progress.session.subworkflows import parse_strict_int a
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
+    format_node_status_badge,
     format_seconds,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
@@ -71,6 +72,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     resolve_session_knowledge_directory,
 )
 from forersi.workflow_runtimes.mailbox import mailbox_db_path
+from forersi.workflow_runtimes.monitoring.activity_log import read_activity_records
 from forersi.workflow_runtimes.monitoring.session_snapshot import resolve_cache_subdirs
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 
@@ -832,7 +834,7 @@ class SidecarGraphPollCache:
                         q.extend(ai.parent_exploration_ids)
             return tuple(out)
 
-        vnodes, cnt, pend = [], {"mature": 0, "reference": 0, "rejected": 0}, []
+        vnodes, cnt, pend = [], {"mature": 0, "reference": 0, "rejected": 0, "terminated": 0}, []
         for it in revs:
             eid = it.exploration_id
             assert eid is not None
@@ -850,7 +852,10 @@ class SidecarGraphPollCache:
                 cnt[v] += 1
             else:
                 v = "rejected"
-                cnt[v] += 1
+                if it.status == "retired" and (it.branch_stop_reason or "").strip():
+                    cnt["terminated"] += 1
+                else:
+                    cnt["rejected"] += 1
             c_ag = (
                 lc[0]
                 if lc
@@ -901,14 +906,27 @@ class SidecarGraphPollCache:
                 )
             )
 
-        mat_n, ref_n, rj = cnt["mature"], cnt["reference"], cnt["rejected"]
-        settled = mat_n + ref_n + rj
+        mat_n, ref_n, rj, term_n = (
+            cnt["mature"],
+            cnt["reference"],
+            cnt["rejected"],
+            cnt["terminated"],
+        )
+        settled = mat_n + ref_n + rj + term_n
         if pend:
             pt = ", ".join(f"#{p}" for p in pend[:3])
             q_st = _bi(zh, f"在审 {pt}  已裁决 {settled}", f"In review {pt}  {settled} settled")
         elif settled or att:
-            q_st = _bi(zh, f"成熟 {mat_n}  参考 {ref_n}", f"{mat_n} mature  {ref_n} ref") + (
-                _bi(zh, f"  未采纳 {rj}", f"  {rj} retired") if rj else ""
+            ret_lbl = format_node_status_badge("retired", None, is_zh=zh)
+            term_lbl = format_node_status_badge("retired", "stopped", is_zh=zh)
+            q_st = (
+                _bi(zh, f"成熟 {mat_n}  参考 {ref_n}", f"{mat_n} mature  {ref_n} ref")
+                + (_bi(zh, f"  {ret_lbl} {rj}", f"  {rj} {ret_lbl.lower()}") if rj else "")
+                + (
+                    _bi(zh, f"  {term_lbl} {term_n}", f"  {term_n} {term_lbl.lower()}")
+                    if term_n
+                    else ""
+                )
             )
         else:
             q_st = _bi(
@@ -1366,28 +1384,41 @@ def _md_list(path: Path) -> list[str]:
 
 
 def _checker_durs(cdir: Path) -> tuple[dict[str, tuple[str, str, float]], dict[str, int]]:
-    path = cdir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "review_durations.jsonl"
-    by_it, cnts = {}, defaultdict(int)
-    if not path.is_file():
-        return by_it, cnts
-    with suppress(OSError, UnicodeError):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if s := line.strip():
-                with suppress(ValueError, TypeError):
-                    row = _as_map(json.loads(s))
-                    chk = (
-                        split_member_reference(str(row.get("checker") or ""))[1]
-                        or str(row.get("checker") or "").strip()
-                    )
-                    mdl, el, cs = (
-                        clean_model_label(str(row.get("model") or "")),
-                        float(row.get("elapsed_seconds") or 0.0),
-                        _list(row, "candidates"),
-                    )
-                    if chk:
-                        cnts[chk] += max(1, len(cs) or 1)
-                    for cid in _strs(cs):
-                        by_it[cid] = (chk, mdl, el / len(cs))
+    """Read structured Checker (`blind_check` + `spot_check`) durations directly from `activity.jsonl`."""
+    by_it: dict[str, tuple[str, str, float]] = {}
+    cnts: dict[str, int] = defaultdict(int)
+    resolved = cdir.resolve()
+    parent_dir = resolve_enclosing_parent_session_dir(resolved)
+    activity_dirs = (
+        (parent_dir, resolved)
+        if (parent_dir is not None and parent_dir != resolved)
+        else (resolved,)
+    )
+    seen_records: set[tuple[str, str, str, tuple[str, ...], float, float]] = set()
+    for target_dir in activity_dirs:
+        for rec in read_activity_records(target_dir):
+            if rec.kind != "reviewing" and rec.role.lower() != "checker":
+                continue
+            dedup_key = (
+                rec.workgroup,
+                rec.agent,
+                rec.step,
+                rec.node_ids,
+                rec.start_seconds,
+                rec.end_seconds,
+            )
+            if dedup_key in seen_records:
+                continue
+            seen_records.add(dedup_key)
+            dur = max(0.0, rec.end_seconds - rec.start_seconds) + max(0.0, rec.pre_clock_seconds)
+            chk = split_member_reference(rec.agent)[1] or rec.agent.strip()
+            cids = [cid.strip().lstrip("#") for cid in rec.node_ids if cid and cid.strip()]
+            if chk:
+                cnts[chk] += max(1, len(cids) or 1)
+            if cids and dur > 0.0:
+                per_item = dur / len(cids)
+                for cid in cids:
+                    by_it[cid] = (chk, "", per_item)
     return by_it, cnts
 
 
@@ -1426,6 +1457,7 @@ def companion_sidecar_stat_signature(session_directory: Path) -> tuple[object, .
     sigs: list[object] = [
         file_stat_signature(session_directory / KNOWLEDGE_DIR_NAME / INDEX_FILENAME),
         file_stat_signature(session_directory / "watchdog" / "published.json"),
+        file_stat_signature(session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "activity.jsonl"),
     ]
     for sd, _ in subs:
         rt = sd / WorkflowConfig.RUNTIME_DIR_NAME
@@ -1434,7 +1466,7 @@ def companion_sidecar_stat_signature(session_directory: Path) -> tuple[object, .
                 sd.name,
                 file_stat_signature(rt / "agent_states.json"),
                 file_stat_signature(rt / "workflow" / "checkpoint.json"),
-                file_stat_signature(rt / "workflow" / "review_durations.jsonl"),
+                file_stat_signature(rt / "activity.jsonl"),
             )
         )
     return tuple(sigs)

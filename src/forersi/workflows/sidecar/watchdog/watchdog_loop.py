@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import sqlite3
 import time
 from collections.abc import Sequence
@@ -22,7 +21,6 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
-    exclusive_file_lock,
     safe_expanduser,
     write_private_text,
 )
@@ -67,7 +65,6 @@ from forersi.workflow_runtimes.monitoring.session_snapshot import (
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.state_graph import (
-    format_direct_speaker_note,
     strip_self_speaker_prefix,
 )
 from forersi.workflow_runtimes.types import WorkflowState
@@ -77,7 +74,6 @@ from .checkpoint import (
     DEFAULT_PATROL_INTERVAL_SECONDS,
     MAX_PATROL_INTERVAL_SECONDS,
     MIN_PATROL_INTERVAL_SECONDS,
-    SidecarWatchdogCheckpoint,
     WatchdogActionKind,
     format_watchdog_self_telemetry,
 )
@@ -93,7 +89,6 @@ __all__ = [
     "run_watchdog_loop",
 ]
 
-_WATCHDOG_WAKE_QUEUE_FILENAME = "watchdog_wake_queue.jsonl"
 _OPENING_POLL_SECONDS = 3.0
 _INNER_WAKE_POLL_SECONDS = 5.0
 _WATCHDOG_REFLECTION_INTERVAL = 5
@@ -112,66 +107,55 @@ def _is_session_process_running(rec: object) -> bool:
 
 
 def _requeue_non_scheduled_wake_reasons(
-    checkpoint: SidecarWatchdogCheckpoint,
+    workflow: SidecarWatchdogWorkflow,
     wake_reasons: Sequence[str],
 ) -> None:
-    """Preserve non-scheduled wake reasons across transient retries or model failovers."""
+    """Re-enqueue non-scheduled wake reasons into `mailbox.sqlite3` across transient retries."""
+    from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_WATCHDOG
+
     for reason in wake_reasons:
-        if (
-            reason
-            and reason != "scheduled_patrol"
-            and reason not in checkpoint.pending_wake_reasons
-        ):
-            checkpoint.pending_wake_reasons.append(reason)
+        cleaned = reason.strip()
+        if cleaned and cleaned != "scheduled_patrol":
+            workflow.mailbox.enqueue_command(
+                CONTROL_CHANNEL_WATCHDOG,
+                "wake",
+                source="sidecar-watchdog",
+                payload={"reason": cleaned, "urgent": False},
+                coalesce_key=f"wd_wake:{cleaned[:120]}",
+            )
 
 
-def _consume_watchdog_wake_queue(
+def _consume_watchdog_mailbox_wakes(
     session_dir: Path,
     *,
     prefix: str = "",
 ) -> list[str]:
-    """Atomically drain `<session>/runtime/workflow/watchdog_wake_queue.jsonl` for cross-process wakes."""
-    queue_path = (
-        session_dir
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / _WATCHDOG_WAKE_QUEUE_FILENAME
+    """Atomically drain Watchdog wake commands from `<session>/runtime/mailbox.sqlite3`."""
+    from forersi.workflow_runtimes.mailbox import (
+        CONTROL_CHANNEL_WATCHDOG,
+        SessionMailbox,
+        mailbox_db_path,
     )
-    if not queue_path.is_file():
-        return []
-    raw_lines: list[str] = []
-    try:
-        with exclusive_file_lock(queue_path.with_suffix(".jsonl.lock")):
-            if not queue_path.is_file():
-                return []
-            raw_lines = queue_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            with suppress(OSError):
-                queue_path.unlink(missing_ok=True)
-    except OSError:
+
+    if not mailbox_db_path(session_dir).is_file():
         return []
     reasons: list[str] = []
-    for raw_line in raw_lines:
-        stripped = raw_line.strip()
-        if not stripped:
-            continue
-        reason_text = ""
-        try:
-            parsed = json.loads(stripped)
-            if isinstance(parsed, dict):
-                reason_text = str(parsed.get("reason") or "").strip()
-            elif isinstance(parsed, str):
-                reason_text = parsed.strip()
-        except json.JSONDecodeError:
-            reason_text = stripped
-        if not reason_text:
-            continue
-        formatted = (
-            f"{prefix}{reason_text}"
-            if (prefix and not reason_text.startswith(prefix))
-            else reason_text
-        )
-        if formatted not in reasons:
-            reasons.append(formatted)
+    mb = SessionMailbox(session_dir)
+    try:
+        with mb.lease_control_commands(CONTROL_CHANNEL_WATCHDOG, kinds=("wake",)) as cmds:
+            for cmd in cmds:
+                raw_reason = str(cmd.payload.get("reason") or "").strip()
+                if not raw_reason:
+                    continue
+                formatted = (
+                    f"{prefix}{raw_reason}"
+                    if (prefix and not raw_reason.startswith(prefix))
+                    else raw_reason
+                )
+                if formatted not in reasons:
+                    reasons.append(formatted)
+    finally:
+        mb.close()
     return reasons
 
 
@@ -336,34 +320,33 @@ async def _wait_for_watchdog_patrol(
             ckpt.fault_backoff_until_epoch = None
 
         workflow.operator_interrupt.clear()
-        reasons: list[str] = list(ckpt.pending_wake_reasons)
-        ckpt.pending_wake_reasons.clear()
-        if ckpt.pending_feedback and "operator_steering" not in reasons:
-            reasons.append("operator_steering")
+        reasons: list[str] = []
+        if parent is not None:
+            parent.watchdog_wake.clear()
+        for mb_reason in await asyncio.to_thread(
+            _consume_watchdog_mailbox_wakes,
+            workflow.session_directory,
+        ):
+            if mb_reason not in reasons:
+                reasons.append(mb_reason)
         if (
             await asyncio.to_thread(workflow.mailbox.has_pending, "watchdogs/watchdog-1")
             and "team_message_received" not in reasons
         ):
             reasons.append("team_message_received")
-        if parent is not None:
-            if callable(consume_fn := getattr(parent, "consume_watchdog_wake_reasons", None)):
-                reasons.extend(consume_fn())
-            if callable(consume_urgent := getattr(parent, "consume_watchdog_urgent_reasons", None)):
-                for urgent_reason in consume_urgent():
-                    if urgent_reason not in reasons:
-                        reasons.append(urgent_reason)
 
         inner_dir_for_baseline = workflow.resolve_managed_inner_session_dir(target_dir)
         if parent is not None:
-            for queue_reason in await asyncio.to_thread(
-                _consume_watchdog_wake_queue,
-                target_dir,
-            ):
-                if queue_reason not in reasons:
-                    reasons.append(queue_reason)
+            if target_dir.resolve() != workflow.session_directory.resolve():
+                for queue_reason in await asyncio.to_thread(
+                    _consume_watchdog_mailbox_wakes,
+                    target_dir,
+                ):
+                    if queue_reason not in reasons:
+                        reasons.append(queue_reason)
             if inner_dir_for_baseline is not None and inner_dir_for_baseline.is_dir():
                 inner_wake_reasons = await asyncio.to_thread(
-                    _consume_watchdog_wake_queue,
+                    _consume_watchdog_mailbox_wakes,
                     inner_dir_for_baseline,
                     prefix="inner:",
                 )
@@ -502,13 +485,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 target_dir,
                 workspace_id=workspace_id,
             )
-            dispatched_feedback = workflow.checkpoint.pending_feedback
-            if dispatched_feedback:
-                watchdog.add_to_inbox(
-                    format_direct_speaker_note("coordinator", dispatched_feedback),
-                    sender="coordinator",
-                    coalesce_key="operator_steering",
-                )
 
             inner_target_dir = workflow.resolve_managed_inner_session_dir(target_dir)
             watchdog.sync_accessible_directories()
@@ -614,7 +590,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     quota_error,
                     required_roles=(WatchdogAgent,),
                 ):
-                    _requeue_non_scheduled_wake_reasons(workflow.checkpoint, wake_reasons)
+                    _requeue_non_scheduled_wake_reasons(workflow, wake_reasons)
                     continue
                 raise
             except AgentTurnError as turn_err:
@@ -627,7 +603,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 await isolate_local_worker_fault(watchdog, reason=f"watchdog_review: {turn_err}")
                 if standalone_one_shot:
                     raise
-                _requeue_non_scheduled_wake_reasons(workflow.checkpoint, wake_reasons)
+                _requeue_non_scheduled_wake_reasons(workflow, wake_reasons)
                 cooldown_until = time.time() + 120.0
                 workflow.checkpoint.next_check_at_epoch = cooldown_until
                 workflow.checkpoint.fault_backoff_until_epoch = cooldown_until
@@ -645,7 +621,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 ):
                     if watchdog.agent_name in watchdog.workgroup.agents:
                         await watchdog.workgroup.discard_member(watchdog)
-                    _requeue_non_scheduled_wake_reasons(workflow.checkpoint, wake_reasons)
+                    _requeue_non_scheduled_wake_reasons(workflow, wake_reasons)
                     rapid_retry_streak += 1
                     await _sleep_until_signal(
                         workflow,
@@ -698,8 +674,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             ckpt.next_check_at_epoch = now_wall + float(next_interval)
             ckpt.fault_backoff_until_epoch = None
             ckpt.last_summary = decision.summary.strip()[:240]
-            if dispatched_feedback and ckpt.pending_feedback == dispatched_feedback:
-                ckpt.pending_feedback = None
             ckpt.record_checkin(
                 review_number=rev_num,
                 wall_epoch=now_wall,
@@ -733,7 +707,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 rev_num,
                 exc,
             )
-            _requeue_non_scheduled_wake_reasons(workflow.checkpoint, wake_reasons)
+            _requeue_non_scheduled_wake_reasons(workflow, wake_reasons)
             cooldown_until = time.time() + 60.0
             workflow.checkpoint.next_check_at_epoch = cooldown_until
             workflow.checkpoint.fault_backoff_until_epoch = cooldown_until
@@ -910,6 +884,8 @@ async def _apply_watchdog_decision(
             effective_partial: dict[str, list[str]] = {}
             rollback_notes: list[str] = []
             if callable(repair_hook):
+                from forersi.workflow_runtimes.types import WatchdogPoolRepairResult
+
                 repair_res = await repair_hook(
                     invalidate_node_ids=outer_whole_ids,
                     demote_mature_node_ids=(),
@@ -917,19 +893,31 @@ async def _apply_watchdog_decision(
                     reason=reason_text,
                     invalidate_node_labels=outer_label_map,
                 )
-                if isinstance(repair_res, dict):
-                    raw_inv = repair_res.get("invalidated_node_ids")
-                    if isinstance(raw_inv, list):
+                if isinstance(repair_res, WatchdogPoolRepairResult):
+                    effective_whole = list(repair_res.invalidated_node_ids)
+                    effective_partial = {
+                        k: list(v)
+                        for k, v in repair_res.partially_invalidated_node_labels.items()
+                        if v
+                    }
+                    rollback_notes = list(repair_res.rollback_notes)
+                elif isinstance(repair_res, dict):
+                    raw_inv = repair_res.get("invalidated_node_ids") or repair_res.get(
+                        "invalidated"
+                    )
+                    if isinstance(raw_inv, (list, tuple)):
                         effective_whole = [str(nid) for nid in raw_inv if str(nid)]
-                    raw_part = repair_res.get("partially_invalidated")
+                    raw_part = repair_res.get(
+                        "partially_invalidated_node_labels"
+                    ) or repair_res.get("partially_invalidated")
                     if isinstance(raw_part, dict):
                         effective_partial = {
                             str(k): [str(x) for x in v]
                             for k, v in raw_part.items()
-                            if isinstance(v, list) and v
+                            if isinstance(v, (list, tuple)) and v
                         }
                     raw_rb = repair_res.get("rollback_notes")
-                    if isinstance(raw_rb, list):
+                    if isinstance(raw_rb, (list, tuple)):
                         rollback_notes = [str(n) for n in raw_rb if str(n).strip()]
             elif outer_pool is not None:
                 for nid in outer_whole_ids:
@@ -1147,7 +1135,9 @@ async def _apply_watchdog_decision(
                     role_quotas=outer_quotas,
                     reason=quota_reason,
                 )
-                if isinstance(repair_res, dict) and isinstance(
+                if isinstance(repair_res, WatchdogPoolRepairResult):
+                    updated_outer = dict(repair_res.updated_role_quotas)
+                elif isinstance(repair_res, dict) and isinstance(
                     repair_res.get("updated_role_quotas"), dict
                 ):
                     updated_outer = dict(repair_res["updated_role_quotas"])
@@ -1426,26 +1416,12 @@ def _enqueue_cross_process_watchdog_action(inner_dir: Path, payload: dict[str, o
 async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
     """Atomically claim and execute outer `Watchdog` actions from `mailbox.sqlite3`."""
     total_delivered = 0
-    claim_token, commands = parent.mailbox.claim_commands(
-        CONTROL_CHANNEL_WATCHDOG_INNER,
-        limit=64,
-    )
-    if not commands:
-        return 0
-    processed_ids: list[int] = []
-    try:
+    with parent.mailbox.lease_control_commands(
+        CONTROL_CHANNEL_WATCHDOG_INNER, limit=64
+    ) as commands:
         for idx, cmd in enumerate(commands, start=1):
             if await _execute_cross_process_watchdog_action(parent, cmd.payload, idx=idx):
                 total_delivered += 1
-            processed_ids.append(cmd.command_id)
-    except BaseException:
-        if processed_ids:
-            parent.mailbox.ack_commands(command_ids=processed_ids)
-        unprocessed_ids = [c.command_id for c in commands if c.command_id not in processed_ids]
-        if unprocessed_ids:
-            parent.mailbox.nack_commands(command_ids=unprocessed_ids)
-        raise
-    parent.mailbox.ack_commands(claim_token=claim_token)
     return total_delivered
 
 

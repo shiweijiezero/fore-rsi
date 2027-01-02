@@ -38,13 +38,16 @@ from forersi.agent_runtimes.account_profiles import (
     extract_quota_reset_timestamp,
     has_explicit_env_credentials,
     infer_enclosing_session_dir,
+    is_account_forbidden_fault,
     is_burst_rate_limit_fault,
+    is_model_incompatible_fault,
     is_non_oauth_auth_mode,
     is_non_oauth_session_auth,
     list_session_enabled_profiles,
     parse_burst_retry_delay_seconds,
     probe_session_api_key_pool,
     record_profile_burst_cooldown,
+    record_profile_model_incompatible,
     record_profile_quota_exhausted,
     resolve_member_session_oauth_profile_id,
     resolve_quota_exhaustion_key,
@@ -3406,6 +3409,8 @@ class AgentRuntime(ABC):
                             tried_profiles.discard(current_profile)
                             pending_next_profile = current_profile
                             continue
+                    is_model_incompat = is_model_incompatible_fault(detail)
+                    is_account_forbidden = is_account_forbidden_fault(detail)
                     is_quota_fault, is_auth_fault = classify_profile_quota_or_auth_fault(detail)
                     session_snap = describe_session_auth(
                         harness_key, inferred_session, default_model=model
@@ -3414,7 +3419,13 @@ class AgentRuntime(ABC):
                         session_snap.mode == CredentialMode.API_KEY
                         and API_KEY_FORBIDDEN_RE.search(detail)
                     )
-                    if is_quota_fault or is_auth_fault or is_api_key_forbidden:
+                    if (
+                        is_quota_fault
+                        or is_auth_fault
+                        or is_api_key_forbidden
+                        or is_model_incompat
+                        or is_account_forbidden
+                    ):
                         if (
                             session_snap.mode == CredentialMode.API_KEY
                             and (
@@ -3454,36 +3465,54 @@ class AgentRuntime(ABC):
                                 if prior_usage is not None and prior_usage.model
                                 else (resolved_model or model)
                             )
-                            await asyncio.to_thread(
-                                record_profile_quota_exhausted,
-                                harness_key,
-                                current_profile,
-                                model=None if is_auth_fault else model,
-                                runtime_model=None if is_auth_fault else live_model,
-                                reason=detail,
-                                resets_at=(
-                                    None
-                                    if is_auth_fault
-                                    else extract_quota_reset_timestamp(detail, now=now)
-                                ),
-                                auth_expired=is_auth_fault,
-                                now=now,
-                            )
-                            if is_auth_fault:
-                                auth_expired_records.append((current_profile, now))
+                            if is_model_incompat:
+                                await asyncio.to_thread(
+                                    record_profile_model_incompatible,
+                                    harness_key,
+                                    current_profile,
+                                    live_model or model,
+                                    reason=detail,
+                                    now=now,
+                                )
                                 target_model = live_model or model
                             else:
-                                exhausted_key = resolve_quota_exhaustion_key(
+                                await asyncio.to_thread(
+                                    record_profile_quota_exhausted,
                                     harness_key,
-                                    model,
-                                    runtime_model=live_model,
+                                    current_profile,
+                                    model=None
+                                    if (is_auth_fault or is_account_forbidden)
+                                    else model,
+                                    runtime_model=None
+                                    if (is_auth_fault or is_account_forbidden)
+                                    else live_model,
                                     reason=detail,
+                                    resets_at=(
+                                        None
+                                        if (is_auth_fault or is_account_forbidden)
+                                        else extract_quota_reset_timestamp(detail, now=now)
+                                    ),
+                                    auth_expired=is_auth_fault,
+                                    account_forbidden=is_account_forbidden,
+                                    now=now,
                                 )
-                                target_model = (
-                                    live_model
-                                    or model
-                                    or (exhausted_key if exhausted_key != "*" else None)
-                                )
+                                if is_auth_fault or is_account_forbidden:
+                                    if is_auth_fault:
+                                        auth_expired_records.append((current_profile, now))
+                                    target_model = live_model or model
+                                else:
+                                    exhausted_key = resolve_quota_exhaustion_key(
+                                        harness_key,
+                                        model,
+                                        runtime_model=live_model,
+                                        reason=detail,
+                                        profile_id=current_profile,
+                                    )
+                                    target_model = (
+                                        live_model
+                                        or model
+                                        or (exhausted_key if exhausted_key != "*" else None)
+                                    )
                             next_profile = (
                                 await asyncio.to_thread(
                                     select_ephemeral_session_oauth_profile,
