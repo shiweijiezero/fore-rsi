@@ -4,27 +4,8 @@ use std::time::Instant;
 use std::time::Duration;
 
 use super::{App, MIN_RENDER_INTERVAL};
-fn retain_detached_process_after_wait(
-    pid: u32,
-    result: std::io::Result<Option<std::process::ExitStatus>>,
-) -> bool {
-    match result {
-        Ok(None) => true,
-        Ok(Some(_)) => false,
-        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => true,
-        Err(err) => {
-            tracing::warn!(pid, err = %err, "failed to reap detached process");
-            false
-        }
-    }
-}
 
 impl App {
-    pub(crate) fn reap_finished_detached_processes(&mut self) {
-        self.detached_process_children
-            .retain_mut(|child| retain_detached_process_after_wait(child.id(), child.try_wait()));
-    }
-
     pub(crate) fn shutdown_terminal_runtime(&mut self, terminal_id: crate::terminal::TerminalId) {
         if let Some(runtime) = self.terminal_runtimes.remove(&terminal_id) {
             runtime.shutdown_in_background();
@@ -105,11 +86,10 @@ impl App {
         }
     }
 
-    pub(crate) fn next_headless_loop_deadline_with_git_refresh(
+    pub(crate) fn next_headless_loop_deadline(
         &self,
         now: Instant,
         needs_render: bool,
-        include_git_refresh: bool,
     ) -> Option<Instant> {
         let render_deadline = if needs_render {
             self.last_render_at
@@ -124,15 +104,10 @@ impl App {
             self.toast_deadline,
             self.state.next_pending_agent_notification_deadline(),
             self.state.next_managed_agent_deadline(),
-            include_git_refresh
-                .then(|| self.git_refresh_deadline())
-                .flatten(),
-            self.restored_worktree_validation_retry_at,
             self.agent_metadata_deadline,
             self.pending_agent_resume_deadline,
             self.pending_host_appearance_deadline,
             self.session_save_deadline,
-            self.next_tab_bar_status_deadline(),
             render_deadline,
         ]
         .into_iter()
@@ -192,13 +167,6 @@ mod tests {
 
         assert!(!app.can_render_now(foreground_echo));
         assert!(app.can_present_now(foreground_echo));
-    }
-
-    #[test]
-    fn interrupted_detached_process_wait_keeps_child_for_retry() {
-        let interrupted = std::io::Error::new(std::io::ErrorKind::Interrupted, "test interrupt");
-
-        assert!(retain_detached_process_after_wait(42, Err(interrupted)));
     }
 
     fn test_app_with_pane() -> (super::super::App, crate::layout::PaneId) {

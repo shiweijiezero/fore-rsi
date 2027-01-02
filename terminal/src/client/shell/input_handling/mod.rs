@@ -342,15 +342,13 @@ impl ClientShellState {
                             ClientPaneInputEvent::TextCommit(text),
                             &mut outcome,
                         );
-                    } else if !self.popup_pending {
-                        if self.insert_overlay_text(&text) {
-                            outcome.repaint = true;
-                        } else if self.overlay.is_none() && self.mode == ClientShellMode::Terminal {
-                            self.push_focused_pane_event(
-                                ClientPaneInputEvent::TextCommit(text),
-                                &mut outcome,
-                            );
-                        }
+                    } else if self.insert_overlay_text(&text) {
+                        outcome.repaint = true;
+                    } else if self.overlay.is_none() && self.mode == ClientShellMode::Terminal {
+                        self.push_focused_pane_event(
+                            ClientPaneInputEvent::TextCommit(text),
+                            &mut outcome,
+                        );
                     }
                 }
                 RawInputEvent::Paste(text) => {
@@ -364,15 +362,13 @@ impl ClientShellState {
                             ClientPaneInputEvent::Paste(text),
                             &mut outcome,
                         );
-                    } else if !self.popup_pending {
-                        if self.insert_overlay_text(&text) {
-                            outcome.repaint = true;
-                        } else if self.overlay.is_none() && self.mode == ClientShellMode::Terminal {
-                            self.push_focused_pane_event(
-                                ClientPaneInputEvent::Paste(text),
-                                &mut outcome,
-                            );
-                        }
+                    } else if self.insert_overlay_text(&text) {
+                        outcome.repaint = true;
+                    } else if self.overlay.is_none() && self.mode == ClientShellMode::Terminal {
+                        self.push_focused_pane_event(
+                            ClientPaneInputEvent::Paste(text),
+                            &mut outcome,
+                        );
                     }
                 }
                 RawInputEvent::Mouse(mouse) => self.handle_mouse(mouse, &mut outcome),
@@ -580,7 +576,7 @@ impl ClientShellState {
         match plan {
             crate::input::RepeatPlan::Forwarded(target) => {
                 let pane_blocked_by_popup = matches!(&target, ClientInputTarget::Pane(_))
-                    && (self.popup_pending || self.popup_terminal_id.is_some());
+                    && self.popup_terminal_id.is_some();
                 if !pane_blocked_by_popup {
                     self.push_pane_key(target, key, outcome);
                 }
@@ -614,8 +610,7 @@ impl ClientShellState {
     }
 
     pub(super) fn modal_paste_target_active(&self) -> bool {
-        if self.popup_pending
-            || self.popup_input_target().is_some()
+        if self.popup_input_target().is_some()
             || (self.overlay.is_none()
                 && self.mode == ClientShellMode::Navigate
                 && self.workspace_preview_action_blocked())
@@ -672,9 +667,6 @@ impl ClientShellState {
         }
         if let Some(target) = self.popup_input_target() {
             return Some(target);
-        }
-        if self.popup_pending {
-            return None;
         }
         if self.overlay.is_some() {
             self.route_overlay_key(key, outcome);
@@ -951,14 +943,6 @@ impl ClientShellState {
         })
         .map(KeybindMatch::Action)
         .or_else(|| {
-            crate::input::resolve_custom_command(
-                &self.config.keybinds.keybinds,
-                key,
-                KeybindDispatch::Prefix,
-            )
-            .map(KeybindMatch::Command)
-        })
-        .or_else(|| {
             crate::input::resolve_indexed_action(
                 &self.config.keybinds.keybinds,
                 key,
@@ -1118,7 +1102,6 @@ impl ClientShellState {
                 ClientInputTarget::Popup(terminal_id) => Some(terminal_id),
                 ClientInputTarget::Pane(_) => None,
             }),
-            popup_pending: self.popup_pending,
             retained_selection: self
                 .selection
                 .as_ref()
@@ -1150,7 +1133,7 @@ impl ClientShellState {
                 terminal_id,
             ));
         }
-        if self.popup_pending || self.overlay.is_some() || self.mode != ClientShellMode::Terminal {
+        if self.overlay.is_some() || self.mode != ClientShellMode::Terminal {
             return None;
         }
         self.focused_pane_id()

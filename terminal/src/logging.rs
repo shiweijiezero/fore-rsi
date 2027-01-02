@@ -2,12 +2,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tracing_subscriber::fmt::writer::MakeWriter;
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const DEFAULT_RETAINED_LOG_FILES: usize = 0;
+const ROTATE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 pub(crate) fn init_file_logging(file_name: &str) {
     let Ok(make_writer) = RotatingFileMakeWriter::new(
@@ -361,6 +363,7 @@ impl RotatingFileMakeWriter {
             file: None,
             current_size: 0,
             disabled: false,
+            rotate_retry_after: None,
         };
         state.open_current_file()?;
         Ok(Self {
@@ -391,9 +394,16 @@ impl Write for RotatingFileGuard {
         if state.disabled {
             return Ok(buf.len());
         }
-        if state.rotate_if_needed(buf.len() as u64).is_err() {
-            state.disabled = true;
-            return Ok(buf.len());
+        if let Err(err) = state.rotate_if_needed(buf.len() as u64) {
+            if is_transient_log_error(&err) {
+                state.rotate_retry_after = Some(Instant::now() + ROTATE_RETRY_BACKOFF);
+                if state.file.is_none() && state.open_current_file().is_err() {
+                    return Ok(buf.len());
+                }
+            } else {
+                state.disabled = true;
+                return Ok(buf.len());
+            }
         }
         if let Some(file) = state.file.as_mut() {
             match file.write(buf) {
@@ -401,6 +411,7 @@ impl Write for RotatingFileGuard {
                     state.current_size = state.current_size.saturating_add(written as u64);
                     Ok(written)
                 }
+                Err(err) if is_transient_log_error(&err) => Ok(buf.len()),
                 Err(_) => {
                     state.disabled = true;
                     Ok(buf.len())
@@ -438,6 +449,21 @@ struct RotatingFileState {
     file: Option<File>,
     current_size: u64,
     disabled: bool,
+    rotate_retry_after: Option<Instant>,
+}
+
+fn is_transient_log_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(32 | 33)) {
+        return true;
+    }
+    false
 }
 
 impl RotatingFileState {
@@ -448,8 +474,26 @@ impl RotatingFileState {
         if self.max_bytes == 0 || self.current_size.saturating_add(incoming_len) <= self.max_bytes {
             return Ok(());
         }
+        if self
+            .rotate_retry_after
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return Ok(());
+        }
+        if let Ok(meta) = fs::metadata(&self.path) {
+            if meta.len().saturating_add(incoming_len) <= self.max_bytes {
+                // Another process already truncated or rotated the shared log file.
+                self.current_size = meta.len();
+                self.rotate_retry_after = None;
+                return self.open_current_file();
+            }
+        }
         self.rotate_files()?;
-        self.open_current_file()
+        self.rotate_retry_after = None;
+        if self.file.is_none() {
+            self.open_current_file()?;
+        }
+        Ok(())
     }
 
     fn open_current_file(&mut self) -> io::Result<()> {
@@ -463,10 +507,12 @@ impl RotatingFileState {
     }
 
     fn rotate_files(&mut self) -> io::Result<()> {
-        self.file.take();
         if self.retained_files == 0 {
-            match fs::remove_file(&self.path) {
-                Ok(()) => {}
+            // Truncate in place via a separate write handle instead of unlinking or
+            // calling `set_len(0)` on the `.append(true)` handle (Windows strips
+            // `FILE_WRITE_DATA` from append-only handles, causing `PermissionDenied`).
+            match OpenOptions::new().write(true).open(&self.path) {
+                Ok(file) => file.set_len(0)?,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
             }
@@ -474,6 +520,7 @@ impl RotatingFileState {
             return Ok(());
         }
 
+        self.file.take();
         let oldest = rotated_log_path(&self.path, self.retained_files);
         match fs::remove_file(&oldest) {
             Ok(()) => {}
@@ -552,6 +599,7 @@ mod tests {
             file: None,
             current_size: 0,
             disabled: false,
+            rotate_retry_after: None,
         };
         state.rotate_files().unwrap();
 

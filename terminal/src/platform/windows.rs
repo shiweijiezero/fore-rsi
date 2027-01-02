@@ -14,13 +14,10 @@ use std::{
 };
 
 mod clipboard_image;
-mod notifications;
-mod power;
-pub(crate) use notifications::{
-    foreground_desktop_notification_host, maybe_activate_desktop_notification,
-    show_actionable_desktop_notification, show_desktop_notification,
-};
-pub(crate) use power::monitor_host_power;
+
+pub fn show_desktop_notification(_title: &str, _body: Option<&str>) -> std::io::Result<bool> {
+    Ok(false)
+}
 
 static ALLOW_UNELEVATED_CLIENTS: OnceLock<bool> = OnceLock::new();
 
@@ -488,9 +485,8 @@ use windows_sys::{
             Diagnostics::{
                 Debug::ReadProcessMemory,
                 ToolHelp::{
-                    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First,
-                    Thread32Next, PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD,
-                    THREADENTRY32,
+                    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+                    TH32CS_SNAPPROCESS,
                 },
             },
             JobObjects::{
@@ -506,12 +502,11 @@ use windows_sys::{
             Ole::{CF_DIB, CF_DIBV5, CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT},
             Threading::{
                 CreateProcessW, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes,
-                IsWow64Process2, OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
-                TerminateProcess, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-                CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, PROCESS_BASIC_INFORMATION,
-                PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-                PROCESS_SET_QUOTA, PROCESS_TERMINATE, PROCESS_VM_READ, STARTUPINFOW,
-                THREAD_SUSPEND_RESUME,
+                IsWow64Process2, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+                CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
+                DETACHED_PROCESS, PROCESS_BASIC_INFORMATION, PROCESS_INFORMATION,
+                PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+                PROCESS_TERMINATE, PROCESS_VM_READ, STARTUPINFOW,
             },
         },
         UI::{
@@ -871,31 +866,6 @@ pub(crate) fn hostname() -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-pub(crate) fn local_datetime() -> Option<time::PrimitiveDateTime> {
-    let mut timestamp: libc::time_t = 0;
-    if unsafe { libc::time(&mut timestamp) } == -1 {
-        return None;
-    }
-    let mut local: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_s(&mut local, &timestamp) } != 0 {
-        return None;
-    }
-    let month = time::Month::try_from(u8::try_from(local.tm_mon + 1).ok()?).ok()?;
-    let date = time::Date::from_calendar_date(
-        local.tm_year + 1900,
-        month,
-        u8::try_from(local.tm_mday).ok()?,
-    )
-    .ok()?;
-    let time = time::Time::from_hms(
-        u8::try_from(local.tm_hour).ok()?,
-        u8::try_from(local.tm_min).ok()?,
-        u8::try_from(local.tm_sec).ok()?,
-    )
-    .ok()?;
-    Some(time::PrimitiveDateTime::new(date, time))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WindowsProcessCommand {
     creation_time: Option<u64>,
@@ -989,12 +959,6 @@ fn next_pane_runtime_marker() -> String {
     format!("{:x}-{timestamp:x}-{counter:x}", std::process::id())
 }
 
-fn raw_command_shell(comspec: Option<std::ffi::OsString>) -> std::ffi::OsString {
-    comspec
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into())
-}
-
 pub(crate) fn interactive_shell_command(argv: &[String], shell_name: &str) -> Option<String> {
     let shell_name = shell_name.to_ascii_lowercase();
     let powershell = shell_name.contains("powershell") || shell_name.contains("pwsh");
@@ -1041,213 +1005,6 @@ fn cmd_encoded_powershell_command(script: &str) -> String {
         .collect::<Vec<_>>();
     let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
     format!("powershell.exe -NoLogo -NoProfile -EncodedCommand {encoded}")
-}
-
-pub(crate) fn detached_custom_command_process_platform(command: &str) -> std::process::Command {
-    detached_custom_command_process_with_comspec(command, std::env::var_os("ComSpec"))
-}
-
-pub(crate) fn status_commands_supported() -> bool {
-    true
-}
-
-pub(crate) fn configure_status_command(process: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt;
-
-    // The process must not run before it is assigned to the kill-on-close job.
-    process.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-}
-
-pub(crate) struct StatusCommandGuard {
-    job: usize,
-}
-
-impl StatusCommandGuard {
-    pub(crate) fn new(child: &tokio::process::Child) -> std::io::Result<Self> {
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let limits_size = match u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()) {
-            Ok(size) => size,
-            Err(_) => {
-                unsafe {
-                    CloseHandle(job);
-                }
-                return Err(std::io::Error::other("job limits size exceeds u32"));
-            }
-        };
-        if unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                std::ptr::from_ref(&limits).cast(),
-                limits_size,
-            )
-        } == 0
-        {
-            let error = std::io::Error::last_os_error();
-            unsafe {
-                CloseHandle(job);
-            }
-            return Err(error);
-        }
-
-        let Some(process) = child.raw_handle() else {
-            unsafe {
-                CloseHandle(job);
-            }
-            return Err(std::io::Error::other(
-                "status command has no process handle",
-            ));
-        };
-        if unsafe { AssignProcessToJobObject(job, process.cast()) } == 0 {
-            let error = std::io::Error::last_os_error();
-            unsafe {
-                CloseHandle(job);
-            }
-            return Err(error);
-        }
-        if let Err(error) = resume_suspended_process(child.id()) {
-            unsafe {
-                CloseHandle(job);
-            }
-            return Err(error);
-        }
-
-        Ok(Self { job: job as usize })
-    }
-}
-
-fn resume_suspended_process(process_id: Option<u32>) -> std::io::Result<()> {
-    let process_id =
-        process_id.ok_or_else(|| std::io::Error::other("status command has no process id"))?;
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    let result = (|| {
-        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-        entry.dwSize = u32::try_from(size_of::<THREADENTRY32>())
-            .map_err(|_| std::io::Error::other("thread entry size exceeds u32"))?;
-        if unsafe { Thread32First(snapshot, &mut entry) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-
-        loop {
-            if entry.th32OwnerProcessID == process_id {
-                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-                if thread.is_null() {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let resume_result = unsafe { ResumeThread(thread) };
-                let resume_error = (resume_result == u32::MAX).then(std::io::Error::last_os_error);
-                unsafe {
-                    CloseHandle(thread);
-                }
-                if let Some(error) = resume_error {
-                    return Err(error);
-                }
-                return Ok(());
-            }
-            if unsafe { Thread32Next(snapshot, &mut entry) } == 0 {
-                return Err(std::io::Error::other(
-                    "status command primary thread was not found",
-                ));
-            }
-        }
-    })();
-
-    unsafe {
-        CloseHandle(snapshot);
-    }
-    result
-}
-
-impl StatusCommandGuard {
-    pub(crate) fn terminate(&mut self) {
-        if self.job != 0 {
-            // KILL_ON_JOB_CLOSE terminates the shell and every descendant still in
-            // the job, including on task cancellation and config reload.
-            unsafe {
-                CloseHandle(self.job as HANDLE);
-            }
-            self.job = 0;
-        }
-    }
-}
-
-impl Drop for StatusCommandGuard {
-    fn drop(&mut self) {
-        self.terminate();
-    }
-}
-
-fn detached_custom_command_process_with_comspec(
-    command: &str,
-    comspec: Option<std::ffi::OsString>,
-) -> std::process::Command {
-    use std::os::windows::process::CommandExt;
-
-    let mut process = std::process::Command::new(raw_command_shell(comspec));
-    process.arg("/d").arg("/c").raw_arg(command);
-    process
-}
-
-pub(crate) fn pane_custom_command_pty_builder_platform(
-    command: &str,
-) -> portable_pty::CommandBuilder {
-    pane_custom_command_pty_builder_with_comspec(command, std::env::var_os("ComSpec"))
-}
-
-fn pane_custom_command_pty_builder_with_comspec(
-    command: &str,
-    comspec: Option<std::ffi::OsString>,
-) -> portable_pty::CommandBuilder {
-    let mut builder = portable_pty::CommandBuilder::new(raw_command_shell(comspec));
-    builder.arg("/d");
-    builder.arg("/c");
-    builder.raw_arg(command);
-    builder
-}
-
-pub(crate) fn scrollback_editor_argv(path: &std::path::Path) -> std::io::Result<Vec<String>> {
-    let editor = std::env::var("VISUAL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            std::env::var("EDITOR")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        });
-    scrollback_editor_argv_with_env(path, editor.as_deref())
-}
-
-fn scrollback_editor_argv_with_env(
-    path: &std::path::Path,
-    editor: Option<&str>,
-) -> std::io::Result<Vec<String>> {
-    let mut argv = match editor.filter(|value| !value.trim().is_empty()) {
-        Some(editor) => command_line_to_argv(editor).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("failed to parse editor command {editor:?}"),
-            )
-        })?,
-        None => vec!["notepad.exe".to_string()],
-    };
-    if argv.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "editor command must not be empty",
-        ));
-    }
-    argv.push(path.display().to_string());
-    Ok(argv)
 }
 
 pub(crate) fn configure_background_command_platform(command: &mut std::process::Command) {
@@ -1365,15 +1122,21 @@ fn windows_command_line(command: &std::process::Command) -> std::io::Result<Stri
 
 fn effective_command_environment(command: &std::process::Command) -> std::io::Result<Vec<String>> {
     let mut environment = std::env::vars_os()
-        .map(|(key, value)| {
-            Ok((
-                unicode_windows_value(&key, "inherited environment variable name")?,
-                unicode_windows_value(&value, "inherited environment variable value")?,
-            ))
+        .filter_map(|(key, value)| {
+            let key = unicode_windows_value(&key, "inherited environment variable name").ok()?;
+            let value =
+                unicode_windows_value(&value, "inherited environment variable value").ok()?;
+            (!key.is_empty()).then_some((key, value))
         })
-        .collect::<std::io::Result<Vec<(String, String)>>>()?;
+        .collect::<Vec<(String, String)>>();
     for (key, value) in command.get_envs() {
         let key = unicode_windows_value(key, "environment variable name")?;
+        if key.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "environment variable name must not be empty",
+            ));
+        }
         environment.retain(|(inherited, _)| windows_environment_key_cmp(inherited, &key).is_ne());
         if let Some(value) = value {
             environment.push((
@@ -1410,19 +1173,30 @@ fn windows_environment_key_cmp(left: &str, right: &str) -> Ordering {
 }
 
 fn unicode_windows_value(value: &OsStr, label: &str) -> std::io::Result<String> {
-    value.to_str().map(str::to_owned).ok_or_else(|| {
+    let text = value.to_str().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{label} is not valid Unicode"),
         )
-    })
+    })?;
+    if text.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{label} contains an interior NUL character"),
+        ));
+    }
+    Ok(text.to_owned())
 }
 
 fn current_process_is_in_job() -> std::io::Result<bool> {
     let mut in_job = 0;
     // SAFETY: `in_job` is a valid writable BOOL for the duration of the call.
     if unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job) } == 0 {
-        return Err(std::io::Error::last_os_error());
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            return Ok(false);
+        }
+        return Err(err);
     }
     Ok(in_job != 0)
 }
@@ -1444,7 +1218,11 @@ fn current_job_kills_processes_on_close() -> std::io::Result<bool> {
         )
     } == 0
     {
-        return Err(std::io::Error::last_os_error());
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            return Ok(false);
+        }
+        return Err(err);
     }
     Ok(limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0)
 }
@@ -2410,7 +2188,9 @@ fn read_process_command_line(process: HANDLE) -> Option<String> {
         return None;
     }
 
-    // `required` is already at least a UNICODE_STRING sized buffer.
+    if (required as usize) < size_of::<UNICODE_STRING>() {
+        return None;
+    }
     let mut buffer = vec![0_u8; required as usize];
     let mut succeeded = false;
     for _ in 0..2 {
@@ -2433,14 +2213,20 @@ fn read_process_command_line(process: HANDLE) -> Option<String> {
             || status == STATUS_BUFFER_TOO_SMALL
             || status == STATUS_INFO_LENGTH_MISMATCH;
         if grew {
+            if (required as usize) < size_of::<UNICODE_STRING>() {
+                return None;
+            }
             buffer = vec![0_u8; required as usize];
             continue;
         }
-        if status < 0 {
+        if status != STATUS_SUCCESS as NTSTATUS {
             return None;
         }
         succeeded = true;
         break;
+    }
+    if !succeeded || buffer.len() < size_of::<UNICODE_STRING>() {
+        return None;
     }
 
     if !succeeded || buffer.len() < size_of::<UNICODE_STRING>() {
@@ -4015,97 +3801,11 @@ mod tests {
             );
         }
 
-        let command = format!(
-            r#""{}" windows_background_and_server_daemon_commands_do_not_have_consoles"#,
-            test_exe.display()
-        );
-        let status = crate::platform::detached_custom_command_process(&command)
-            .env(CONSOLE_TEST_CHILD_ENV, "detached custom command descendant")
-            .env(CONSOLE_TEST_PARENT_PID_ENV, &parent_pid)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("spawn detached custom command test child");
-        assert!(
-            status.success(),
-            "detached custom command descendant opened or inherited a console"
-        );
-
         if allocated_console {
             unsafe {
                 FreeConsole();
             }
         }
-    }
-
-    fn argv_strings(argv: &[std::ffi::OsString]) -> Vec<String> {
-        argv.iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect()
-    }
-
-    #[test]
-    fn pane_custom_command_uses_cmd() {
-        let builder = super::pane_custom_command_pty_builder_with_comspec(
-            "echo hello",
-            Some(r"C:\Windows\System32\cmd.exe".into()),
-        );
-
-        assert_eq!(
-            argv_strings(builder.get_argv()),
-            [r"C:\Windows\System32\cmd.exe", "/d", "/c"]
-        );
-    }
-
-    #[test]
-    fn detached_custom_command_uses_cmd() {
-        let expected_shell = std::env::var_os("ComSpec")
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into())
-            .to_string_lossy()
-            .into_owned();
-
-        let process = super::detached_custom_command_process_platform("echo hello");
-
-        assert_eq!(process.get_program().to_string_lossy(), expected_shell);
-        assert_eq!(
-            process
-                .get_args()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect::<Vec<_>>(),
-            ["/d", "/c", "echo hello"]
-        );
-    }
-
-    #[test]
-    fn custom_command_falls_back_when_comspec_is_empty() {
-        let builder =
-            super::pane_custom_command_pty_builder_with_comspec("echo hello", Some("".into()));
-
-        assert_eq!(
-            argv_strings(builder.get_argv()),
-            [r"C:\Windows\System32\cmd.exe", "/d", "/c"]
-        );
-    }
-
-    #[test]
-    fn detached_custom_command_preserves_quoted_command_tail() {
-        let path = std::env::temp_dir().join(format!(
-            "herdr-raw-command-quotes-{}.txt",
-            std::process::id()
-        ));
-        let command = format!(r#"echo "hi" > "{}""#, path.display());
-
-        let status = super::detached_custom_command_process_platform(&command)
-            .status()
-            .expect("spawn raw command");
-
-        assert!(status.success(), "{status:?}");
-        let content = std::fs::read_to_string(&path).expect("read command output");
-        let _ = std::fs::remove_file(&path);
-        assert!(content.contains(r#""hi""#), "{content:?}");
-        assert!(!content.contains(r#"\"hi\""#), "{content:?}");
     }
 
     #[test]
@@ -5234,31 +4934,6 @@ mod tests {
 
         assert_eq!(job.process_group_id, 10);
         assert_eq!(job.processes[0].name, "powershell.exe");
-    }
-
-    #[test]
-    fn scrollback_editor_argv_uses_editor_env_and_appends_path() {
-        let path = std::path::Path::new(r"C:\Users\User\AppData\Local\Temp\herdr scrollback.txt");
-        let argv = super::scrollback_editor_argv_with_env(
-            path,
-            Some(r#""C:\Program Files\Microsoft VS Code\Code.exe" --wait"#),
-        )
-        .unwrap();
-
-        assert_eq!(argv[0], r"C:\Program Files\Microsoft VS Code\Code.exe");
-        assert_eq!(argv[1], "--wait");
-        assert_eq!(argv[2], path.display().to_string());
-    }
-
-    #[test]
-    fn scrollback_editor_argv_falls_back_to_notepad() {
-        let path = std::path::Path::new(r"C:\Temp\herdr-scrollback.txt");
-        let argv = super::scrollback_editor_argv_with_env(path, None).unwrap();
-
-        assert_eq!(
-            argv,
-            vec!["notepad.exe".to_string(), path.display().to_string()]
-        );
     }
 
     fn test_entry(

@@ -73,16 +73,10 @@ pub(in crate::server) fn snapshot_with_completions(
                 number: workspace.number,
                 label: workspace.label,
                 custom_label: state.custom_name.is_some(),
-                branch: state.branch(),
-                git_ahead_behind: state.git_ahead_behind(),
+                branch: None,
+                git_ahead_behind: None,
                 tokens,
-                worktree: workspace
-                    .worktree
-                    .map(|worktree| protocol::ClientShellWorktree {
-                        key: worktree.repo_key,
-                        label: worktree.repo_name,
-                        is_linked_worktree: worktree.is_linked_worktree,
-                    }),
+                worktree: None,
                 agent_status: workspace.agent_status,
             }
         })
@@ -179,47 +173,9 @@ pub(in crate::server) fn snapshot_with_completions(
         })
         .collect();
 
-    let agent_view_label = app
-        .state
-        .agent_view_override
-        .as_ref()
-        .map(|view| view.label.clone().unwrap_or_else(|| "filtered".to_owned()));
     let agent_order = crate::ui::agent_panel_entries_from(&app.state, &app.terminal_runtimes)
         .into_iter()
         .filter_map(|entry| app.public_pane_id(entry.ws_idx, entry.pane_id))
-        .collect();
-
-    let zoomed = focused_tab_id
-        .as_deref()
-        .and_then(|tab_id| app.parse_tab_id(tab_id))
-        .and_then(|(workspace_index, tab_index)| {
-            app.state
-                .workspaces
-                .get(workspace_index)?
-                .tabs
-                .get(tab_index)
-        })
-        .is_some_and(|tab| tab.zoomed);
-    let tab_bar_right = app
-        .state
-        .tab_bar_right
-        .iter()
-        .filter_map(|segment| match segment {
-            crate::app::state::TabBarStatusSegment::Zoom if zoomed => {
-                Some(protocol::ClientShellTabStatusSegment {
-                    text: "ZOOM".to_owned(),
-                    accent: true,
-                })
-            }
-            crate::app::state::TabBarStatusSegment::Text(Some(text)) if !text.is_empty() => {
-                Some(protocol::ClientShellTabStatusSegment {
-                    text: text.clone(),
-                    accent: false,
-                })
-            }
-            crate::app::state::TabBarStatusSegment::Zoom
-            | crate::app::state::TabBarStatusSegment::Text(_) => None,
-        })
         .collect();
 
     let shell = protocol::ClientShellSnapshot {
@@ -231,15 +187,15 @@ pub(in crate::server) fn snapshot_with_completions(
         focused_workspace_id,
         focused_tab_id,
         focused_pane_id,
-        tab_bar_right,
-        tab_bar_right_separator: app.state.tab_bar_right_separator.clone(),
-        agent_view_label,
+        tab_bar_right: Vec::new(),
+        tab_bar_right_separator: String::new(),
+        agent_view_label: None,
         agent_order,
         workspaces,
         tabs,
         panes,
         agents,
-        commands: app.client_shell_command_manifest(),
+        commands: Vec::new(),
         fore_rsi_sidebar: app.state.fore_rsi_sidebar.clone(),
     };
     (shell, completions)
@@ -266,7 +222,6 @@ pub(in crate::server) fn render_pane_surface(
     target: Option<crate::ui::TabSurfaceTarget>,
     area: Rect,
     resize_panes: bool,
-    show_popup: bool,
     cell_size: crate::kitty_graphics::HostCellSize,
     graphics_delivery: &crate::kitty_graphics::surface::DeliveryCache,
     client_id: u64,
@@ -296,22 +251,6 @@ pub(in crate::server) fn render_pane_surface(
             }
         }
     }
-    let popup_revision_before = if show_popup {
-        app.state
-            .popup_pane
-            .as_ref()
-            .and_then(|popup| app.terminal_runtimes.get(&popup.terminal_id))
-            .map(|runtime| {
-                let (synchronized, epoch) = runtime.synchronized_output_state();
-                if synchronized {
-                    return Err(SurfaceRenderDeferred::Synchronized);
-                }
-                Ok(epoch)
-            })
-            .transpose()?
-    } else {
-        None
-    };
     let (buffer, cursor, hyperlinks, layout) =
         crate::server::render_stream::render_tab_surface_virtual(
             &app.state,
@@ -451,9 +390,7 @@ pub(in crate::server) fn render_pane_surface(
             })
         })
         .collect();
-    let popup = show_popup
-        .then(|| render_popup_surface(app, area, resize_panes, cell_size))
-        .flatten();
+    let popup = None;
     let (graphics, next_graphics_delivery, graphics_sources) =
         crate::server::client_io::shell_graphics::collect(
             app,
@@ -482,22 +419,6 @@ pub(in crate::server) fn render_pane_surface(
             }
         }
     }
-    if let Some(before) = popup_revision_before {
-        if let Some(runtime) = app
-            .state
-            .popup_pane
-            .as_ref()
-            .and_then(|popup| app.terminal_runtimes.get(&popup.terminal_id))
-        {
-            let (synchronized, after_epoch) = runtime.synchronized_output_state();
-            if synchronized {
-                return Err(SurfaceRenderDeferred::Synchronized);
-            }
-            if after_epoch != before {
-                return Err(SurfaceRenderDeferred::Changed);
-            }
-        }
-    }
     Ok(RenderedPaneSurface {
         frame: FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, cursor, &hyperlinks),
         panes,
@@ -507,82 +428,6 @@ pub(in crate::server) fn render_pane_surface(
         graphics_delivery: next_graphics_delivery,
         graphics_sources,
     })
-}
-
-fn render_popup_surface(
-    app: &app::App,
-    area: Rect,
-    resize_runtime: bool,
-    cell_size: crate::kitty_graphics::HostCellSize,
-) -> Option<Box<protocol::ClientShellPopupSurface>> {
-    let popup = app.state.popup_pane.as_ref()?;
-    let geometry = if resize_runtime {
-        resize_popup_runtime(app, area, cell_size)?
-    } else {
-        crate::popup_size::resolve_popup_geometry(popup.width, popup.height, area)?
-    };
-    let runtime = app.terminal_runtimes.get(&popup.terminal_id)?;
-    let content_area = Rect::new(0, 0, geometry.inner.width, geometry.inner.height);
-    let (buffer, cursor) =
-        crate::server::render_stream::render_terminal_virtual(runtime, content_area);
-    let hyperlinks = runtime.visible_hyperlinks(content_area);
-    let title = app
-        .state
-        .terminals
-        .get(&popup.terminal_id)
-        .and_then(|terminal| terminal.manual_label.clone())
-        .unwrap_or_else(|| "popup".to_owned());
-    let (pixel_width, pixel_height) = if cell_size.is_known() {
-        (
-            u32::from(content_area.width) * cell_size.width_px,
-            u32::from(content_area.height) * cell_size.height_px,
-        )
-    } else {
-        (0, 0)
-    };
-    Some(Box::new(protocol::ClientShellPopupSurface {
-        terminal_id: popup.terminal_id.to_string(),
-        title,
-        width: popup.width.map(client_popup_size),
-        height: popup.height.map(client_popup_size),
-        frame: FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, cursor, &hyperlinks),
-        mouse_reporting: runtime.mouse_reporting_enabled(),
-        sgr_pixel_mouse: runtime.sgr_pixel_mouse_enabled(),
-        pixel_width,
-        pixel_height,
-    }))
-}
-
-pub(in crate::server) fn resize_popup_runtime(
-    app: &app::App,
-    area: Rect,
-    cell_size: crate::kitty_graphics::HostCellSize,
-) -> Option<crate::popup_size::PopupResolvedGeometry> {
-    let popup = app.state.popup_pane.as_ref()?;
-    let geometry = crate::popup_size::resolve_popup_geometry(popup.width, popup.height, area)?;
-    let runtime = app.terminal_runtimes.get(&popup.terminal_id)?;
-    if !app
-        .state
-        .direct_attach_resize_locks
-        .contains(&popup.terminal_id)
-    {
-        runtime.resize(
-            geometry.inner.height,
-            geometry.inner.width,
-            cell_size.width_px,
-            cell_size.height_px,
-        );
-    }
-    Some(geometry)
-}
-
-fn client_popup_size(size: crate::popup_size::PopupSize) -> protocol::ClientShellPopupSize {
-    match size {
-        crate::popup_size::PopupSize::Cells(cells) => protocol::ClientShellPopupSize::Cells(cells),
-        crate::popup_size::PopupSize::Percent(percent) => {
-            protocol::ClientShellPopupSize::Percent(percent)
-        }
-    }
 }
 
 fn split_hit_rect(

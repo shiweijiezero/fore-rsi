@@ -9,6 +9,7 @@ const FORE_RSI_STOP_ARM_TIMEOUT: std::time::Duration = std::time::Duration::from
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClientShellKeybindingSource {
     Local,
+    #[cfg_attr(not(test), allow(dead_code))]
     RemoteLocal,
     Endpoint,
 }
@@ -25,8 +26,6 @@ pub(crate) struct ClientShellConfig {
     pub(super) mobile_width_threshold: u16,
     pub(super) tab_bar_position: TabBarPositionConfig,
     pub(super) hide_tab_bar_when_single_tab: bool,
-    pub(super) spaces: SpacesSidebarConfig,
-    pub(super) agents: crate::config::AgentsSidebarConfig,
     pub(super) agent_panel_sort: crate::config::AgentPanelSortConfig,
     pub(super) status_indicators: crate::config::StatusIndicatorStyle,
     pub(super) sound_enabled: bool,
@@ -498,7 +497,6 @@ impl ClientShellOverlay {
 #[derive(Debug)]
 pub(super) enum PendingEndpointKind {
     Generic,
-    PopupCommand,
     ReloadConfig,
     SelectionCopy,
     PaneScroll {
@@ -580,17 +578,7 @@ pub(crate) enum ClientShellNotificationEffect {
     System {
         title: String,
         body: Option<String>,
-        #[cfg(windows)]
-        target: Option<ClientSystemNotificationTarget>,
     },
-}
-
-#[cfg(windows)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ClientSystemNotificationTarget {
-    pub(crate) endpoint_id: ClientEndpointId,
-    pub(crate) boot_id: String,
-    pub(crate) pane_id: String,
 }
 
 pub(super) struct ClientPendingNotification {
@@ -618,7 +606,6 @@ pub(super) struct ClientInputContext {
     pub(super) mode: ClientShellMode,
     pub(super) overlay: Option<ClientShellOverlayKind>,
     pub(super) popup_terminal_id: Option<String>,
-    pub(super) popup_pending: bool,
     pub(super) retained_selection: bool,
 }
 
@@ -799,8 +786,6 @@ pub(crate) struct ClientShellState {
     pub(super) copy_feedback_deadline: Option<std::time::Instant>,
     pub(super) host_mouse_pixels: Option<crate::input::mouse::HostPixels>,
     pub(super) input_leases: ClientInputLeases,
-    pub(super) popup_pending: bool,
-    pub(super) popup_pending_deadline: Option<std::time::Instant>,
     pub(super) next_request_id: u64,
     pub(super) pending_requests: HashMap<String, PendingEndpointRequest>,
     pub(super) pending_notifications: Vec<ClientPendingNotification>,
@@ -948,8 +933,6 @@ impl ClientShellState {
             copy_feedback_deadline: None,
             host_mouse_pixels: None,
             input_leases: ClientInputLeases::default(),
-            popup_pending: false,
-            popup_pending_deadline: None,
             next_request_id: 1,
             pending_requests: HashMap::new(),
             pending_notifications: Vec::new(),
@@ -1177,8 +1160,6 @@ impl ClientShellState {
         self.pane_scroll_in_flight.clear();
         self.pane_scroll_queued.clear();
         self.pane_scroll_targets.clear();
-        self.popup_pending = false;
-        self.popup_pending_deadline = None;
         self.endpoint_notice_seen.clear();
         self.visible_endpoint_notice = None;
         self.endpoint_error = None;
@@ -1560,10 +1541,6 @@ impl ClientShellState {
             self.endpoint_error = None;
             self.endpoint_error_deadline = None;
         }
-        if next_popup.is_some() {
-            self.popup_pending = false;
-            self.popup_pending_deadline = None;
-        }
         let selection_pane = match &self.word_selection_gesture {
             Some(gesture) => Some(&gesture.pane_id),
             None => self.selection.as_ref().map(|selection| &selection.pane_id),
@@ -1660,16 +1637,6 @@ impl ClientShellState {
         self.invalidate_link_hover();
         self.resume_mobile_switcher_if_ready();
         self.reconcile_input_source();
-    }
-
-    pub(crate) fn tick_popup_pending(&mut self, now: std::time::Instant) {
-        if self
-            .popup_pending_deadline
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.popup_pending = false;
-            self.popup_pending_deadline = None;
-        }
     }
 
     pub(crate) fn show_copy_feedback(&mut self, now: std::time::Instant) -> bool {

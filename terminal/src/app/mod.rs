@@ -14,10 +14,7 @@ pub(crate) use api::helpers::limit_snapshot_lines;
 pub(crate) use api::test_support::exiting_test_command;
 mod config_reload;
 mod creation;
-mod custom_commands;
-mod git_refresh;
 mod ids;
-mod popup;
 mod runtime;
 mod session;
 pub mod state;
@@ -46,20 +43,8 @@ pub use state::{AppState, Mode, ToastKind, ViewState};
 pub(crate) const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(16);
 pub(crate) const APP_EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const APP_EVENT_DRAIN_LIMIT: usize = 64;
-#[cfg(test)]
-const GIT_REMOTE_STATUS_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
 const PENDING_AGENT_RESUME_THEME_WAIT: Duration = Duration::from_millis(750);
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
-
-/// Saved focus, zoom, and temporary-file state for an active overlay pane.
-#[derive(Debug, Clone)]
-pub(crate) struct OverlayPaneState {
-    ws_idx: usize,
-    tab_idx: usize,
-    previous_focus: crate::layout::PaneId,
-    previous_zoomed: bool,
-    temp_files: Vec<std::path::PathBuf>,
-}
 
 /// Startup and persistence policy controlling workspace creation, snapshot restore, and background checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +53,6 @@ pub(crate) struct AppPolicy {
     pub(crate) auto_shell_workspace: bool,
     pub(crate) restore_session: bool,
     pub(crate) persist_session: bool,
-    pub(crate) background_updates: bool,
 }
 
 impl AppPolicy {
@@ -76,7 +60,6 @@ impl AppPolicy {
         auto_shell_workspace: crate::build_info::FORERSI_VERSION.is_none(),
         restore_session: true,
         persist_session: true,
-        background_updates: true,
     };
 
     #[cfg(test)]
@@ -84,7 +67,6 @@ impl AppPolicy {
         auto_shell_workspace: true,
         restore_session: false,
         persist_session: false,
-        background_updates: false,
     };
 }
 
@@ -106,20 +88,6 @@ pub struct App {
     pub(crate) config_diagnostic_deadline: Option<Instant>,
     pub(crate) toast_deadline: Option<Instant>,
     pub(crate) last_api_notification_at: Option<Instant>,
-    #[cfg(test)]
-    pub(crate) last_git_remote_status_refresh: Instant,
-    #[cfg(test)]
-    pub(crate) git_refresh_in_flight: bool,
-    #[cfg(test)]
-    pub(crate) git_refresh_due_after_in_flight: bool,
-    pub(crate) git_identity_refresh_requested: bool,
-    /// A refresh worker failed to start; retry it even without a client.
-    pub(crate) git_refresh_spawn_retry_pending: bool,
-    pub(crate) pending_restored_worktree_spaces:
-        Vec<(String, crate::workspace::WorktreeSpaceMembership)>,
-    pub(crate) restored_worktree_validation_retry_at: Option<Instant>,
-    #[cfg(test)]
-    pub(crate) git_status_cache: HashMap<std::path::PathBuf, crate::workspace::GitStatusCacheEntry>,
     pub(crate) pending_expected_runtime_exits: HashMap<crate::layout::PaneId, usize>,
     pub(crate) loaded_host_cursor: crate::config::HostCursorModeConfig,
     pub(crate) agent_metadata_deadline: Option<Instant>,
@@ -133,11 +101,6 @@ pub struct App {
     session_writer: Arc<std::sync::Mutex<crate::persist::SessionWriter>>,
     pane_exit_checkpoint_pending: bool,
     server_hangup_probe: fn() -> bool,
-    pub(crate) detached_process_children: Vec<std::process::Child>,
-    tab_bar_status_generation: u64,
-    tab_bar_datetimes: Vec<titles::tab_bar_status::TabBarDatetimeRuntime>,
-    tab_bar_commands: Vec<titles::tab_bar_status::TabBarCommandRuntime>,
-    next_tab_bar_datetime_refresh: Option<Instant>,
     /// Parsed `ui.window_title` plus the hostname resolved when it was applied.
     window_title_template: Option<(crate::config::WindowTitleTemplate, String)>,
     pub(crate) persist_pane_history: bool,
@@ -148,10 +111,8 @@ pub struct App {
     pub render_notify: Arc<Notify>,
     pub(crate) render_dirty: Arc<crate::ui::render_signal::RenderSignal>,
     pub(crate) full_redraw_pending: bool,
-    pub(crate) overlay_panes: HashMap<crate::layout::PaneId, OverlayPaneState>,
     pub(crate) config_reloaded_from_disk: bool,
     client_shell_keybindings_profile: Option<String>,
-    endpoint_commands: custom_commands::EndpointCommandRegistry,
 }
 
 impl App {
@@ -284,10 +245,7 @@ impl App {
             prefix_keys,
             headless_size: config.headless_size(),
             agent_panel_sort,
-            agent_view_override: None,
             fore_rsi_sidebar: None,
-            sidebar_agents: config.ui.sidebar.agents.clone(),
-            sidebar_spaces: config.ui.sidebar.spaces.clone(),
             next_agent_state_change_seq: 0,
             confirm_close: config.ui.confirm_close,
             pane_borders: config.ui.pane_borders,
@@ -295,8 +253,6 @@ impl App {
             pane_scrollbars: config.ui.pane_scrollbars,
             pane_gaps: config.ui.pane_gaps,
             show_agent_labels_on_pane_borders: config.ui.show_agent_labels_on_pane_borders,
-            tab_bar_right: Vec::new(),
-            tab_bar_right_separator: String::new(),
             reveal_hidden_cursor_for_cjk_ime: config.experimental.reveal_hidden_cursor_for_cjk_ime,
             cjk_ime_agent_filter_configured: !config.experimental.cjk_ime_agents.is_empty(),
             cjk_ime_agents: config_reload::parse_cjk_ime_agents(
@@ -317,7 +273,6 @@ impl App {
             host_terminal_appearance: None,
             host_terminal_appearance_explicit: false,
             agent_manifest_summaries,
-            popup_pane: None,
             host_terminal_theme: crate::host_term::theme::TerminalTheme::default(),
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
             session_dirty: false,
@@ -333,8 +288,6 @@ impl App {
                 .and_then(|ws| ws.focused_pane_id().map(|pane_id| (idx, pane_id)))
         });
         let client_shell_keybindings_profile = config.local_keybindings_profile_toml().ok();
-        let endpoint_commands =
-            custom_commands::EndpointCommandRegistry::new(&state.keybinds.custom_commands);
 
         let mut app = Self {
             config_diagnostic_deadline: None,
@@ -349,18 +302,6 @@ impl App {
             terminal_runtimes: restored_terminal_runtimes,
             event_tx,
             event_rx,
-            #[cfg(test)]
-            last_git_remote_status_refresh: Instant::now() - GIT_REMOTE_STATUS_REFRESH_INTERVAL,
-            #[cfg(test)]
-            git_refresh_in_flight: false,
-            #[cfg(test)]
-            git_refresh_due_after_in_flight: false,
-            git_identity_refresh_requested: false,
-            git_refresh_spawn_retry_pending: false,
-            pending_restored_worktree_spaces: Vec::new(),
-            restored_worktree_validation_retry_at: None,
-            #[cfg(test)]
-            git_status_cache: HashMap::new(),
             pending_expected_runtime_exits: HashMap::new(),
             loaded_host_cursor: config.ui.host_cursor,
             agent_metadata_deadline: None,
@@ -380,11 +321,6 @@ impl App {
             // Real SIGHUP evidence is process-global; tests opt in per App.
             #[cfg(test)]
             server_hangup_probe: || false,
-            detached_process_children: Vec::new(),
-            tab_bar_status_generation: 0,
-            tab_bar_datetimes: Vec::new(),
-            tab_bar_commands: Vec::new(),
-            next_tab_bar_datetime_refresh: None,
             window_title_template: None,
             persist_pane_history: config.experimental.pane_history,
             last_render_at: None,
@@ -396,15 +332,15 @@ impl App {
             render_notify,
             render_dirty,
             full_redraw_pending: false,
-            overlay_panes: HashMap::new(),
             config_reloaded_from_disk: false,
             client_shell_keybindings_profile,
-            endpoint_commands,
         };
-        app.configure_tab_bar_status(&config.ui.tab_bar_right, &config.ui.tab_bar_right_separator);
         app.configure_window_title(&config.ui.window_title);
-        app.refresh_restored_workspace_git_metadata();
         Ok(app)
+    }
+
+    pub(crate) fn client_shell_keybindings_profile(&self) -> Option<&str> {
+        self.client_shell_keybindings_profile.as_deref()
     }
 
     pub(crate) fn ensure_default_workspace(&mut self) -> bool {

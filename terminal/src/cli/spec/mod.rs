@@ -2,8 +2,6 @@ use std::io::Write;
 
 use clap::{Arg, ArgAction, Command};
 
-mod completion;
-
 pub(super) fn command() -> Command {
     let command = Command::new("herdr")
         .about("built-in terminal workspace manager for ForeRSI")
@@ -19,7 +17,6 @@ pub(super) fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Print version and exit"),
         )
-        .subcommand(completion::command())
         .subcommand(status_command())
         .subcommand(config_command())
         .subcommand(server_command())
@@ -361,26 +358,6 @@ mod tests {
     }
 
     #[test]
-    fn spec_includes_completion_alias_and_shells() {
-        let cmd = super::command();
-        let completion = command_path(&cmd, &["completion"]);
-        assert!(completion
-            .get_all_aliases()
-            .any(|alias| alias == "completions"));
-        let shells = completion
-            .get_arguments()
-            .find(|arg| arg.get_id() == "shell")
-            .unwrap()
-            .get_value_parser()
-            .possible_values()
-            .unwrap()
-            .map(|value| value.get_name().to_string())
-            .collect::<Vec<_>>();
-        assert!(shells.contains(&"zsh".to_string()));
-        assert!(shells.contains(&"fish".to_string()));
-    }
-
-    #[test]
     fn spec_marks_runtime_required_options_as_required() {
         for (path, options) in [
             (&["workspace", "report-metadata"][..], &["source"][..]),
@@ -555,21 +532,5 @@ mod tests {
             ),
             "pane send-text is missing its next-step hint: {pane_send_text}"
         );
-    }
-
-    #[test]
-    fn completion_generation_succeeds_for_every_supported_shell() {
-        for shell in [
-            clap_complete::Shell::Bash,
-            clap_complete::Shell::Elvish,
-            clap_complete::Shell::Fish,
-            clap_complete::Shell::PowerShell,
-            clap_complete::Shell::Zsh,
-        ] {
-            let mut cmd = super::command();
-            let mut output = Vec::new();
-            clap_complete::generate(shell, &mut cmd, "herdr", &mut output);
-            assert!(!output.is_empty(), "empty {shell:?} completion output");
-        }
     }
 }

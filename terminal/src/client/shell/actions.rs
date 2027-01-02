@@ -53,9 +53,6 @@ impl ClientShellState {
                         action,
                         crate::input::KeybindAction::NewWorkspace
                             | crate::input::KeybindAction::RenameWorkspace
-                            | crate::input::KeybindAction::NewWorktree
-                            | crate::input::KeybindAction::OpenWorktree
-                            | crate::input::KeybindAction::RemoveWorktree
                             | crate::input::KeybindAction::NewTab
                             | crate::input::KeybindAction::RenameTab
                             | crate::input::KeybindAction::MoveTabPrevious
@@ -91,14 +88,6 @@ impl ClientShellState {
                             .into(),
                     );
                     outcome.repaint = true;
-                    return;
-                }
-                if matches!(
-                    action,
-                    crate::input::KeybindAction::NewWorktree
-                        | crate::input::KeybindAction::OpenWorktree
-                        | crate::input::KeybindAction::RemoveWorktree
-                ) {
                     return;
                 }
                 if action == crate::input::KeybindAction::OpenNavigator {
@@ -235,62 +224,6 @@ impl ClientShellState {
                     return;
                 }
                 outcome.actions.push(ClientShellAction::Keybind(action));
-            }
-            crate::input::KeybindMatch::Command(command) => {
-                let action = command.action.into();
-                let resolved_labels = command.bindings.labels();
-                let command_id = self.snapshot.as_deref().and_then(|snapshot| {
-                    if let Some(candidate) = snapshot.commands.iter().find(|candidate| {
-                        candidate.command_id == command.command && candidate.action == action
-                    }) {
-                        return Some(candidate.command_id.clone());
-                    }
-                    let mut candidates = snapshot.commands.iter().filter(|candidate| {
-                        candidate.action == action
-                            && !resolved_labels.is_empty()
-                            && resolved_labels
-                                .iter()
-                                .all(|label| candidate.binding_labels.contains(label))
-                    });
-                    let candidate = candidates.next()?;
-                    candidates
-                        .next()
-                        .is_none()
-                        .then(|| candidate.command_id.clone())
-                });
-                let Some(command_id) = command_id else {
-                    self.set_endpoint_error(
-                        "custom command is not available on this endpoint; reload configuration",
-                    );
-                    outcome.repaint = true;
-                    return;
-                };
-                let Some(snapshot) = self.snapshot.as_deref() else {
-                    return;
-                };
-                let params = crate::api::types::CommandInvokeParams {
-                    command_id,
-                    workspace_id: snapshot.focused_workspace_id.clone(),
-                    tab_id: snapshot.focused_tab_id.clone(),
-                    pane_id: snapshot.focused_pane_id.clone(),
-                    selection: None,
-                };
-                if action == crate::protocol::ClientShellCommandAction::Popup {
-                    self.popup_pending = true;
-                    self.popup_pending_deadline = None;
-                    if !self.push_endpoint_method_with_kind(
-                        crate::api::types::Method::CommandInvoke(params),
-                        PendingEndpointKind::PopupCommand,
-                        outcome,
-                    ) {
-                        self.popup_pending = false;
-                    }
-                } else {
-                    self.push_endpoint_method(
-                        crate::api::types::Method::CommandInvoke(params),
-                        outcome,
-                    );
-                }
             }
         }
     }
@@ -605,20 +538,6 @@ impl ClientShellState {
         match pending.kind {
             PendingEndpointKind::Generic => {}
             PendingEndpointKind::PaneLinkResolve { .. } => unreachable!("handled above"),
-            PendingEndpointKind::PopupCommand => {
-                return match result {
-                    Ok(_) => {
-                        self.popup_pending_deadline =
-                            Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
-                        (false, Vec::new())
-                    }
-                    Err(_) => {
-                        self.popup_pending = false;
-                        self.popup_pending_deadline = None;
-                        (true, Vec::new())
-                    }
-                };
-            }
             PendingEndpointKind::PaneScroll { pane_id, serial } => {
                 let mut outcome = ClientShellInput::default();
                 let repaint = self.complete_pane_scroll(pane_id, serial, result, &mut outcome);
@@ -1092,9 +1011,6 @@ impl ClientShellState {
                 mode: PaneZoomMode::Toggle,
             })),
             KeybindAction::ClearPane => Some(Method::PaneClear(PaneTarget {
-                pane_id: focused_pane?,
-            })),
-            KeybindAction::EditScrollback => Some(Method::PaneEditScrollback(PaneTarget {
                 pane_id: focused_pane?,
             })),
             KeybindAction::ResizePaneLeft

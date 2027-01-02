@@ -1,55 +1,11 @@
 use super::*;
 use crate::client::endpoint::ClientEndpointId;
 
-fn pending_popup() -> (ClientShellState, Vec<ClientShellAction>) {
-    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
-    let binding = crate::config::CustomCommandKeybind {
-        bindings: crate::config::ActionKeybinds::prefix("t"),
-        label: "prefix+t".into(),
-        command: "popup-command".into(),
-        action: crate::config::CustomCommandAction::Popup,
-        description: None,
-        width: None,
-        height: None,
-    };
-    let mut projection = snapshot();
-    projection
-        .commands
-        .push(crate::protocol::ClientShellCommand {
-            command_id: "cmd_popup".into(),
-            binding_label: binding.label.clone(),
-            binding_labels: binding.bindings.labels(),
-            action: crate::protocol::ClientShellCommandAction::Popup,
-            description: None,
-        });
-    state.set_snapshot(Box::new(projection));
-    state.set_pane_surface(surface());
-    let mut outcome = ClientShellInput::default();
-    state.record_binding(crate::input::KeybindMatch::Command(binding), &mut outcome);
-    assert!(state.popup_pending);
-    (state, outcome.actions)
-}
-
 fn request_id(actions: &[ClientShellAction]) -> &str {
     let [ClientShellAction::Endpoint { request, .. }] = actions else {
         panic!("expected one endpoint request");
     };
     &request.id
-}
-
-#[test]
-fn cancelling_popup_request_unblocks_input_and_ignores_late_success() {
-    let (mut state, actions) = pending_popup();
-    let id = request_id(&actions);
-    assert!(state.cancel_endpoint_request(id));
-    assert!(!state.popup_pending);
-    assert!(state.pending_requests.is_empty());
-    assert!(state
-        .handle_endpoint_result("boot-1", id, Ok(crate::api::types::ResponseResult::Ok {}))
-        .1
-        .is_empty());
-    assert!(!state.popup_pending);
-    assert!(!state.handle_input_bytes(b"x").requests.is_empty());
 }
 
 struct TestTransport {
@@ -107,7 +63,10 @@ fn stale_queued_request_is_cancelled_without_blocking_the_current_generation() {
     use crate::client::endpoint::{EndpointNegotiation, EndpointRegistry};
     use crate::client::host::endpoint_commands::EndpointCommands;
 
-    let (mut state, actions) = pending_popup();
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    let actions = state.focus_endpoint_target(ClientEndpointFocusTarget::Workspace("ws_1".into()));
     let stale_id = request_id(&actions).to_owned();
     let current = state.focus_endpoint_target(ClientEndpointFocusTarget::Workspace("ws_1".into()));
     let current_id = request_id(&current).to_owned();
@@ -133,7 +92,6 @@ fn stale_queued_request_is_cancelled_without_blocking_the_current_generation() {
     let cancelled = commands.send_next(&ClientEndpointId::Local, &mut endpoints);
     assert_eq!(cancelled, vec![stale_id.clone()]);
     state.cancel_endpoint_request(&stale_id);
-    assert!(!state.popup_pending);
     assert!(!commands.accepts_response(&ClientEndpointId::Local, 1, "boot-1", &stale_id));
     assert!(commands.accepts_response(&ClientEndpointId::Local, 2, "boot-1", &current_id));
     assert!(state.pending_requests.contains_key(&current_id));
@@ -211,15 +169,4 @@ fn cancelled_link_activation_does_not_replay_mouse_input() {
     );
     assert!(actions.is_empty());
     assert!(state.url_click_consumes_until_up);
-}
-
-#[test]
-fn another_machine_disconnect_does_not_cancel_active_popup() {
-    let (mut state, _) = pending_popup();
-    let remote = ClientEndpointId::Ssh(
-        crate::client::endpoint::ProfileId::parse("0123456789abcdef0123456789abcdef").unwrap(),
-    );
-    state.mark_endpoint_disconnected(&remote);
-    assert!(state.popup_pending);
-    assert_eq!(state.pending_requests.len(), 1);
 }

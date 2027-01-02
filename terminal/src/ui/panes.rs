@@ -22,7 +22,6 @@ use super::widgets::panel_contrast_fg;
 use crate::app::state::Palette;
 use crate::app::AppState;
 use crate::layout::{PaneId, PaneInfo};
-use crate::popup_size::resolve_popup_geometry;
 use crate::terminal::{TerminalRuntime, TerminalRuntimeRegistry};
 
 pub(crate) fn pane_is_scrolled_back(rt: &TerminalRuntime) -> bool {
@@ -78,8 +77,6 @@ pub(crate) enum NewPanePlacement {
         direction: Direction,
         ratio: f32,
     },
-    /// A pane split off and immediately zoomed over its tab.
-    ZoomedOverlay,
     /// An existing pane in workspace `ws_idx` getting a new terminal.
     Existing { ws_idx: usize, pane: PaneId },
 }
@@ -119,7 +116,6 @@ pub(crate) fn new_pane_terminal_size(
                 Some(laid_out(panes, index))
             })
             .unwrap_or_else(alone),
-        NewPanePlacement::ZoomedOverlay => pane_inner_rect(area, zoomed_pane_borders(app, true)),
         NewPanePlacement::Split {
             ws_idx,
             target,
@@ -1803,37 +1799,6 @@ fn apply_ansi_sgr(mut style: Style, params: &str) -> Style {
         idx += 1;
     }
     style
-}
-
-pub(crate) fn popup_pane_rects(app: &AppState, area: Rect) -> Option<(Rect, Rect)> {
-    let popup = app.popup_pane.as_ref()?;
-    resolve_popup_geometry(popup.width, popup.height, area)
-        .map(|geometry| (geometry.outer, geometry.inner))
-}
-
-pub(super) fn resize_popup_pane(
-    app: &AppState,
-    terminal_runtimes: &TerminalRuntimeRegistry,
-    area: Rect,
-    cell_size: crate::kitty_graphics::HostCellSize,
-) {
-    let Some(popup) = app.popup_pane.as_ref() else {
-        return;
-    };
-    let Some((_outer, inner)) = popup_pane_rects(app, area) else {
-        return;
-    };
-    if app.direct_attach_resize_locks.contains(&popup.terminal_id) {
-        return;
-    }
-    if let Some(rt) = terminal_runtimes.get(&popup.terminal_id) {
-        rt.resize(
-            inner.height,
-            inner.width,
-            cell_size.width_px,
-            cell_size.height_px,
-        );
-    }
 }
 
 #[derive(Clone, Copy, Default)]

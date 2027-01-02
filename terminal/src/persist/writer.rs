@@ -549,13 +549,46 @@ mod tests {
     #[test]
     fn repeated_failed_saves_do_not_replace_a_completed_recovery_copy() {
         let mut writer = writer(true);
-        std::fs::write(&writer.path, b"original").unwrap();
-        let temporary = writer.path.with_extension("json.tmp");
-        std::fs::create_dir(&temporary).unwrap();
-        writer.save(&snapshot(), None);
-        writer.save(&snapshot(), None);
-        assert_eq!(std::fs::read(&writer.path).unwrap(), b"original");
-        std::fs::remove_dir(&temporary).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let parent = writer.path.parent().unwrap();
+            let real = parent.join("session-real.json");
+            std::fs::write(&real, b"original").unwrap();
+            let mut prev = real.clone();
+            let mut links = Vec::new();
+            for i in 0..17 {
+                let link = parent.join(format!("session-link-{i}.json"));
+                symlink(&prev, &link).unwrap();
+                links.push(link.clone());
+                prev = link;
+            }
+            symlink(&prev, &writer.path).unwrap();
+            writer.save(&snapshot(), None);
+            writer.save(&snapshot(), None);
+            assert_eq!(std::fs::read(&writer.path).unwrap(), b"original");
+            std::fs::remove_file(&writer.path).unwrap();
+            for link in links {
+                std::fs::remove_file(link).unwrap();
+            }
+            std::fs::rename(&real, &writer.path).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            std::fs::write(&writer.path, b"original").unwrap();
+            let locked = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+                .open(&writer.path)
+                .unwrap();
+            writer.save(&snapshot(), None);
+            writer.save(&snapshot(), None);
+            assert_eq!(std::fs::read(&writer.path).unwrap(), b"original");
+            drop(locked);
+        }
         writer.save(&snapshot(), None);
         assert_eq!(backups(&writer), vec![b"original".to_vec()]);
         std::fs::remove_dir_all(writer.path.parent().unwrap()).unwrap();

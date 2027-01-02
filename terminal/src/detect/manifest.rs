@@ -654,34 +654,34 @@ fn load_manifest_uncached(agent: Agent) -> Option<LoadedManifest> {
         Ok(manifest) if manifest_matches_agent(&manifest, agent) => {
             match loaded_manifest(manifest, ManifestSource::Override(path.clone()), None) {
                 Ok(loaded) => Some(loaded),
-                Err(err) => {
-                    let mut loaded = bundled_loaded_manifest(agent, bundled, None);
-                    loaded.warning = Some(format!(
+                Err(err) => Some(bundled_loaded_manifest(
+                    agent,
+                    bundled,
+                    Some(format!(
                         "ignored override {} because it could not be compiled: {err}",
                         path.display()
-                    ));
-                    Some(loaded)
-                }
+                    )),
+                )),
             }
         }
-        Ok(manifest) => {
-            let mut loaded = bundled_loaded_manifest(agent, bundled, None);
-            loaded.warning = Some(format!(
+        Ok(manifest) => Some(bundled_loaded_manifest(
+            agent,
+            bundled,
+            Some(format!(
                 "ignored override {} because manifest id {} does not match {}",
                 path.display(),
                 manifest.id,
                 agent_label(agent)
-            ));
-            Some(loaded)
-        }
-        Err(err) => {
-            let mut loaded = bundled_loaded_manifest(agent, bundled, None);
-            loaded.warning = Some(format!(
+            )),
+        )),
+        Err(err) => Some(bundled_loaded_manifest(
+            agent,
+            bundled,
+            Some(format!(
                 "ignored override {} because it could not be loaded: {err}",
                 path.display()
-            ));
-            Some(loaded)
-        }
+            )),
+        )),
     }
 }
 

@@ -55,8 +55,6 @@ pub struct WorkspaceSnapshot {
     #[serde(default)]
     pub custom_name: Option<String>,
     pub identity_cwd: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree_space: Option<crate::workspace::WorktreeSpaceMembership>,
     #[serde(default)]
     pub public_pane_numbers: HashMap<u32, usize>,
     #[serde(default)]
@@ -68,19 +66,6 @@ pub struct WorkspaceSnapshot {
     pub tabs: Vec<TabSnapshot>,
     #[serde(default)]
     pub active_tab: usize,
-}
-
-#[derive(Deserialize)]
-struct LegacyWorkspaceSnapshot {
-    #[serde(default)]
-    custom_name: Option<String>,
-    layout: LayoutSnapshot,
-    panes: HashMap<u32, PaneSnapshot>,
-    zoomed: bool,
-    #[serde(default)]
-    focused: Option<u32>,
-    #[serde(default)]
-    root_pane: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -160,113 +145,6 @@ pub enum DirectionSnapshot {
     Vertical,
 }
 
-impl From<LegacyWorkspaceSnapshot> for WorkspaceSnapshot {
-    fn from(snap: LegacyWorkspaceSnapshot) -> Self {
-        let identity_cwd = legacy_identity_cwd(&snap);
-        let tab = TabSnapshot {
-            custom_name: None,
-            layout: snap.layout,
-            panes: snap.panes,
-            zoomed: snap.zoomed,
-            focused: snap.focused,
-            root_pane: snap.root_pane,
-        };
-
-        Self {
-            id: None,
-            custom_name: snap.custom_name,
-            identity_cwd,
-            worktree_space: None,
-            public_pane_numbers: HashMap::new(),
-            next_public_pane_number: 0,
-            public_tab_numbers: Vec::new(),
-            next_public_tab_number: 0,
-            tabs: vec![tab],
-            active_tab: 0,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct RawSessionSnapshot {
-    #[serde(default)]
-    version: u32,
-    #[serde(default)]
-    workspaces: Vec<serde_json::Value>,
-    #[serde(default)]
-    active: Option<usize>,
-    #[serde(default)]
-    selected: usize,
-    #[serde(default)]
-    sidebar_width: Option<u16>,
-    #[serde(default)]
-    sidebar_section_split: Option<f32>,
-    #[serde(default)]
-    collapsed_space_keys: std::collections::HashSet<String>,
-}
-
-fn migrate_snapshot(raw: RawSessionSnapshot) -> Result<SessionSnapshot, String> {
-    Ok(SessionSnapshot {
-        version: raw.version,
-        workspaces: raw
-            .workspaces
-            .into_iter()
-            .map(migrate_workspace)
-            .collect::<Result<Vec<_>, _>>()?,
-        active: raw.active,
-        selected: raw.selected,
-        sidebar_width: raw.sidebar_width,
-        sidebar_section_split: raw.sidebar_section_split,
-        collapsed_space_keys: raw.collapsed_space_keys,
-    })
-}
-
-fn migrate_workspace(raw: serde_json::Value) -> Result<WorkspaceSnapshot, String> {
-    if raw.get("identity_cwd").is_some() {
-        return serde_json::from_value(raw).map_err(|e| e.to_string());
-    }
-
-    if raw.get("layout").is_some() {
-        let legacy =
-            serde_json::from_value::<LegacyWorkspaceSnapshot>(raw).map_err(|e| e.to_string())?;
-        return Ok(legacy.into());
-    }
-
-    Err("workspace snapshot is neither current nor legacy format".to_string())
-}
-
-fn legacy_identity_cwd(snap: &LegacyWorkspaceSnapshot) -> PathBuf {
-    let root_pane = snap
-        .root_pane
-        .or_else(|| first_pane_id_in_layout(&snap.layout));
-
-    root_pane
-        .and_then(|pane_id| snap.panes.get(&pane_id))
-        .map(|pane| pane.cwd.clone())
-        .or_else(|| {
-            first_pane_id_in_layout(&snap.layout)
-                .and_then(|pane_id| snap.panes.get(&pane_id))
-                .map(|pane| pane.cwd.clone())
-        })
-        .or_else(|| {
-            snap.panes
-                .keys()
-                .min()
-                .and_then(|pane_id| snap.panes.get(pane_id))
-                .map(|pane| pane.cwd.clone())
-        })
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| "/".into()))
-}
-
-fn first_pane_id_in_layout(layout: &LayoutSnapshot) -> Option<u32> {
-    match layout {
-        LayoutSnapshot::Pane(id) => Some(*id),
-        LayoutSnapshot::Split { first, second, .. } => {
-            first_pane_id_in_layout(first).or_else(|| first_pane_id_in_layout(second))
-        }
-    }
-}
-
 /// Capture the current app state into a serializable snapshot.
 pub fn capture(
     workspaces: &[Workspace],
@@ -314,7 +192,6 @@ fn capture_workspace(
         id: Some(ws.id.clone()),
         custom_name: ws.custom_name.clone(),
         identity_cwd,
-        worktree_space: ws.worktree_space.clone(),
         public_pane_numbers: ws
             .public_pane_numbers
             .iter()
@@ -498,14 +375,14 @@ pub(super) fn capture_node(node: &Node) -> LayoutSnapshot {
 }
 
 pub(super) fn parse_snapshot(content: &str) -> Result<SessionSnapshot, String> {
-    let raw = serde_json::from_str::<RawSessionSnapshot>(content).map_err(|e| e.to_string())?;
-    if raw.version > SNAPSHOT_VERSION {
+    let snapshot = serde_json::from_str::<SessionSnapshot>(content).map_err(|e| e.to_string())?;
+    if snapshot.version > SNAPSHOT_VERSION {
         return Err(format!(
             "snapshot version {} is newer than supported {}",
-            raw.version, SNAPSHOT_VERSION
+            snapshot.version, SNAPSHOT_VERSION
         ));
     }
-    migrate_snapshot(raw)
+    Ok(snapshot)
 }
 
 pub(super) fn parse_history_snapshot(content: &str) -> Result<SessionHistorySnapshot, String> {
@@ -549,9 +426,6 @@ mod tests {
             }
             "current-herdr-dev" => {
                 include_str!("../../tests/fixtures/session/current-herdr-dev-session.json")
-            }
-            "legacy-pre-tabs-v2" => {
-                include_str!("../../tests/fixtures/session/legacy-pre-tabs-v2.json")
             }
             other => panic!("unknown session fixture: {other}"),
         }
@@ -747,7 +621,6 @@ mod tests {
                 id: Some("wproj".to_string()),
                 custom_name: Some("pi-mono".to_string()),
                 identity_cwd: PathBuf::from("/home/can/Projects/herdr"),
-                worktree_space: None,
                 public_pane_numbers: HashMap::from([(0, 1), (1, 2)]),
                 next_public_pane_number: 3,
                 public_tab_numbers: vec![1],
@@ -879,23 +752,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_workspace_snapshot_migrates_to_single_tab() {
-        let snap = parse_snapshot(session_fixture("legacy-pre-tabs-v2")).unwrap();
-        let ws = &snap.workspaces[0];
-
-        assert_eq!(snap.version, 2);
-        assert_eq!(snap.workspaces.len(), 1);
-        assert_eq!(ws.custom_name.as_deref(), Some("legacy"));
-        assert_eq!(ws.identity_cwd, PathBuf::from("/tmp/pion"));
-        assert_eq!(ws.active_tab, 0);
-        assert_eq!(ws.tabs.len(), 1);
-        assert_eq!(ws.tabs[0].focused, Some(1));
-        assert_eq!(ws.tabs[0].root_pane, Some(0));
-        assert_eq!(ws.tabs[0].panes[&0].cwd, PathBuf::from("/tmp/pion"));
-        assert_eq!(ws.tabs[0].panes[&1].cwd, PathBuf::from("/tmp/herdr"));
-    }
-
-    #[test]
     fn capture_contract_tracks_workspace_order_active_and_selected() {
         let mut state = state_with_workspaces(&["a", "b", "c"]);
         state.active = Some(1);
@@ -954,25 +810,6 @@ mod tests {
         assert_eq!(snapshot.sidebar_width, None);
         assert_eq!(snapshot.sidebar_section_split, None);
         assert!(snapshot.collapsed_space_keys.is_empty());
-    }
-
-    #[test]
-    fn capture_contract_tracks_worktree_space_membership() {
-        let mut state = state_with_workspaces(&["main"]);
-        state.workspaces[0].worktree_space = Some(crate::workspace::WorktreeSpaceMembership {
-            key: "repo-key".into(),
-            label: "herdr".into(),
-            repo_root: PathBuf::from("/repo/herdr"),
-            checkout_path: PathBuf::from("/repo/herdr/worktree-a"),
-            is_linked_worktree: true,
-        });
-
-        let snapshot = capture_from_state(&state);
-
-        assert_eq!(
-            snapshot.workspaces[0].worktree_space,
-            state.workspaces[0].worktree_space
-        );
     }
 
     #[test]
@@ -1452,7 +1289,6 @@ mod tests {
                 id: Some("test-ws".to_string()),
                 custom_name: Some("fallback test".to_string()),
                 identity_cwd: PathBuf::from("/tmp"),
-                worktree_space: None,
                 public_pane_numbers: HashMap::new(),
                 next_public_pane_number: 0,
                 public_tab_numbers: Vec::new(),

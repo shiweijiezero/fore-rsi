@@ -222,15 +222,6 @@ pub(super) fn apply_client_pane_input_events(
     Ok(keyboard_forwarded)
 }
 
-pub(super) fn apply_client_popup_input_events(
-    runtime: &crate::terminal::TerminalRuntime,
-    events: &[ClientPaneInputEvent],
-) -> Result<bool, String> {
-    let mut keyboard_forwarded = false;
-    apply_client_terminal_input_events(runtime, events, false, &mut keyboard_forwarded)?;
-    Ok(keyboard_forwarded)
-}
-
 pub(super) fn apply_client_terminal_input_events(
     runtime: &crate::terminal::TerminalRuntime,
     events: &[ClientPaneInputEvent],

@@ -27,7 +27,6 @@ pub(crate) type RenderTarget = (
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ClientShellInputTarget {
     Pane(String),
-    Popup(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -180,8 +179,6 @@ pub(crate) struct ClientConnection {
     /// Last coherent shell replacement sent to this client.
     pub(crate) shell_snapshot: Option<crate::protocol::ClientShellSnapshot>,
     pub(crate) shell_agent_completions: Option<crate::protocol::endpoint::EndpointAgentCompletions>,
-    /// View policy paired with the last coherent shell replacement.
-    pub(crate) shell_agent_view: Option<crate::api::types::AgentViewSetParams>,
     /// Monotonic shell replacement revision for this connection.
     pub(crate) shell_projection_revision: u64,
     /// Whether this shell is waiting for one ordered endpoint command response.
@@ -245,7 +242,6 @@ impl ClientConnection {
             shell_location: None,
             shell_snapshot: None,
             shell_agent_completions: None,
-            shell_agent_view: None,
             shell_projection_revision: 0,
             shell_endpoint_command_in_flight: false,
             shell_uses_endpoint_keybindings: false,

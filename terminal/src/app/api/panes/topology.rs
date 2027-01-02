@@ -38,7 +38,6 @@ pub(super) struct PaneMoveRecoveryContext {
     pub(super) previous_workspace_id: String,
     pub(super) previous_workspace_label: Option<String>,
     pub(super) previous_tab_label: Option<String>,
-    pub(super) previous_worktree_space: Option<crate::workspace::WorktreeSpaceMembership>,
     pub(super) identity_cwd: std::path::PathBuf,
 }
 
@@ -592,7 +591,6 @@ impl App {
             previous_tab_label: self.state.workspaces[source_ws_idx].tabs[source_tab_idx]
                 .custom_name
                 .clone(),
-            previous_worktree_space: self.state.workspaces[source_ws_idx].worktree_space.clone(),
             identity_cwd: self.state.workspaces[source_ws_idx].identity_cwd.clone(),
         };
 
@@ -1000,7 +998,6 @@ impl App {
                 self.render_dirty.clone(),
             );
             workspace.id = context.previous_workspace_id;
-            workspace.worktree_space = context.previous_worktree_space;
             let insert_idx = context.source_ws_idx.min(self.state.workspaces.len());
             if let Some(active) = self.state.active {
                 if active >= insert_idx {

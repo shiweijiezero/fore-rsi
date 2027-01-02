@@ -952,29 +952,6 @@ pub enum ClientShellCommandAction {
     Unknown,
 }
 
-impl From<crate::config::CustomCommandAction> for ClientShellCommandAction {
-    fn from(action: crate::config::CustomCommandAction) -> Self {
-        match action {
-            crate::config::CustomCommandAction::Shell => Self::Shell,
-            crate::config::CustomCommandAction::Pane => Self::Pane,
-            crate::config::CustomCommandAction::Popup => Self::Popup,
-        }
-    }
-}
-
-impl TryFrom<ClientShellCommandAction> for crate::config::CustomCommandAction {
-    type Error = ();
-
-    fn try_from(action: ClientShellCommandAction) -> Result<Self, Self::Error> {
-        match action {
-            ClientShellCommandAction::Shell => Ok(Self::Shell),
-            ClientShellCommandAction::Pane => Ok(Self::Pane),
-            ClientShellCommandAction::Popup => Ok(Self::Popup),
-            ClientShellCommandAction::Unknown => Err(()),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientShellCommand {
     pub command_id: String,

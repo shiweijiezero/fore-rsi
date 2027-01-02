@@ -21,7 +21,6 @@ macro_rules! println {
 
 pub(crate) mod agent;
 mod api;
-mod completion;
 pub(crate) mod notification;
 pub(crate) mod pane;
 pub(crate) mod projection;
@@ -104,7 +103,6 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
         }
         "api" => api::run_api_command(&args[2..])?,
         "status" => status::run_status_command(&args[2..])?,
-        "completion" | "completions" => completion::run_completion_command(&args[2..])?,
         "config" => run_config_command(&args[2..])?,
         "workspace" => workspace::run_workspace_command(&args[2..])?,
         "tab" => tab::run_tab_command(&args[2..])?,

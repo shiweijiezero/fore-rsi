@@ -247,6 +247,7 @@ impl TileLayout {
             self.prev_focus = None;
             true
         } else {
+            self.root = Node::Pane(target);
             false
         }
     }
@@ -263,6 +264,7 @@ impl TileLayout {
         let placeholder = PaneId::from_raw(0);
         let old = std::mem::replace(&mut self.root, Node::Pane(placeholder));
         let Some(new_root) = remove_pane(old, id) else {
+            self.root = Node::Pane(id);
             return false;
         };
         self.root = new_root;
@@ -294,7 +296,7 @@ impl TileLayout {
 
     /// Set the ratio of a split node at the given path.
     pub fn set_ratio_at(&mut self, path: &[bool], ratio: f32) -> bool {
-        set_ratio_at(&mut self.root, path, ratio.clamp(0.1, 0.9))
+        set_ratio_at(&mut self.root, path, valid_split_ratio(ratio))
     }
 
     /// Adjust the nearest split in the given direction for the focused pane.

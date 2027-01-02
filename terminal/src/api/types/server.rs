@@ -8,12 +8,6 @@ pub struct PingParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServerSshAgentRegisterParams {
-    /// Absolute remote-host agent socket. Registration lasts until this API connection closes.
-    pub socket_path: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerCapabilities {
     #[serde(default)]
     pub detached_server_daemon: bool,
@@ -26,7 +20,4 @@ pub struct ServerCapabilities {
     /// Whether this server supports endpoint health probes.
     #[serde(default)]
     pub health_check: bool,
-    /// Supports connection-scoped `server.ssh_agent.register` on the local JSON API.
-    #[serde(default)]
-    pub ssh_agent_registration: bool,
 }

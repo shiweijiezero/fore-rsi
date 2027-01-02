@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::{custom_commands, state, theme_sync::theme_runtime_config, App};
+use super::{state, theme_sync::theme_runtime_config, App};
 use crate::config::{Config, ConfigReloadReport, ConfigReloadStatus};
 
 impl App {
@@ -37,8 +37,6 @@ impl App {
                 }
             }
         };
-        self.endpoint_commands =
-            custom_commands::EndpointCommandRegistry::new(&self.state.keybinds.custom_commands);
         self.sync_toast_deadline(previous_toast);
         report
     }
@@ -86,9 +84,6 @@ impl App {
                 diagnostics.push(format!("{diagnostic}; keeping previous [ui] settings"));
             } else {
                 diagnostics.extend(config.ui.sound.diagnostics());
-                diagnostics.extend(crate::config::tab_bar_right_diagnostics(
-                    &config.ui.tab_bar_right,
-                ));
                 diagnostics.extend(crate::config::window_title_diagnostics(
                     &config.ui.window_title,
                 ));
@@ -101,15 +96,9 @@ impl App {
                 self.state.pane_gaps = config.ui.pane_gaps;
                 self.state.show_agent_labels_on_pane_borders =
                     config.ui.show_agent_labels_on_pane_borders;
-                self.configure_tab_bar_status(
-                    &config.ui.tab_bar_right,
-                    &config.ui.tab_bar_right_separator,
-                );
                 self.configure_window_title(&config.ui.window_title);
                 self.state.agent_panel_sort =
                     agent_panel_sort_from_config(config.ui.agent_panel_sort);
-                self.state.sidebar_agents = config.ui.sidebar.agents.clone();
-                self.state.sidebar_spaces = config.ui.sidebar.spaces.clone();
                 self.state.sound = config.ui.sound.clone();
                 self.state.toast_config = config.ui.toast.clone();
             }

@@ -76,7 +76,7 @@ pub(crate) fn keybind_help_groups(
     keybinds: &Keybinds,
     prefixes: &[crate::config::KeyCombo],
 ) -> Vec<KeybindHelpGroup> {
-    let mut groups = vec![
+    vec![
         (
             "global",
             vec![
@@ -127,12 +127,6 @@ pub(crate) fn keybind_help_groups(
                 ),
                 entry(binding_label(&keybinds.goto), "session navigator"),
                 entry(binding_label(&keybinds.new_workspace), "new workspace"),
-                entry(binding_label(&keybinds.new_worktree), "new worktree"),
-                entry(binding_label(&keybinds.open_worktree), "open worktree"),
-                entry(
-                    binding_label(&keybinds.remove_worktree),
-                    "delete worktree checkout",
-                ),
                 entry(
                     binding_label(&keybinds.rename_workspace),
                     "rename workspace",
@@ -170,7 +164,6 @@ pub(crate) fn keybind_help_groups(
                 ),
                 entry(binding_label(&keybinds.close_pane), "close pane"),
                 entry(binding_label(&keybinds.rename_pane), "rename pane"),
-                entry(binding_label(&keybinds.edit_scrollback), "edit scrollback"),
                 entry(binding_label(&keybinds.clear_pane), "clear pane"),
                 entry(binding_label(&keybinds.copy_mode), "copy mode"),
                 entry(binding_label(&keybinds.zoom), "zoom pane"),
@@ -204,28 +197,7 @@ pub(crate) fn keybind_help_groups(
                 entry(binding_label(&keybinds.last_pane), "last pane"),
             ],
         ),
-    ];
-
-    if !keybinds.custom_commands.is_empty() {
-        groups.push((
-            "custom",
-            keybinds
-                .custom_commands
-                .iter()
-                .map(|binding| {
-                    (
-                        binding.label.clone(),
-                        binding
-                            .description
-                            .clone()
-                            .map(Cow::Owned)
-                            .unwrap_or(Cow::Borrowed("custom command")),
-                    )
-                })
-                .collect(),
-        ));
-    }
-    groups
+    ]
 }
 
 pub(crate) fn filter_keybind_help_groups(

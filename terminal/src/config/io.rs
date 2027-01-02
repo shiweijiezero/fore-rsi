@@ -404,14 +404,6 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
     );
     load_live_section(
         table,
-        "update",
-        "update config",
-        &mut diagnostics,
-        &mut invalid_sections,
-        |section| config.update = section,
-    );
-    load_live_section(
-        table,
         "ui",
         "ui config",
         &mut diagnostics,
@@ -428,27 +420,11 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
     );
     load_live_section(
         table,
-        "worktrees",
-        "worktree config",
-        &mut diagnostics,
-        &mut invalid_sections,
-        |section| config.worktrees = section,
-    );
-    load_live_section(
-        table,
         "experimental",
         "experimental config",
         &mut diagnostics,
         &mut invalid_sections,
         |section| config.experimental = section,
-    );
-    load_live_section(
-        table,
-        "remote",
-        "remote config",
-        &mut diagnostics,
-        &mut invalid_sections,
-        |section| config.remote = section,
     );
 
     diagnostics.extend(config.theme.diagnostics());
@@ -1030,11 +1006,6 @@ scrollback_lines = 42
 fullscreen = "prefix+z"
 new_tabb = "prefix+t"
 
-[[keys.command]]
-key = "prefix+g"
-command = "git status"
-descrption = "status"
-
 [ui]
 mouse_capture = false
 mouse_captur = true
@@ -1044,9 +1015,6 @@ mouse_captur = true
 [ui.toast]
 enabled = true
 delivry = "system"
-
-[ui.sidebar.agents.rows_by_agent]
-claude = [["terminal_title"]]
 "##,
         )
         .unwrap();
@@ -1056,7 +1024,6 @@ claude = [["terminal_title"]]
             vec![
                 "unknown config key plugin; ignoring key",
                 "unknown config key theme.custom.accentt; ignoring key",
-                "unknown config key keys.command.0.descrption; ignoring key",
                 "unknown config key keys.new_tabb; ignoring key",
                 "unknown config key ui.\"foo.?.bar\"; ignoring key",
                 "unknown config key ui.\"foo.bar\"; ignoring key",

@@ -4,17 +4,8 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use crate::detect::AgentState;
-use crate::layout::{PaneId, PaneInfo};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PopupPaneState {
-    pub pane_id: PaneId,
-    pub terminal_id: crate::terminal::TerminalId,
-    pub width: Option<crate::popup_size::PopupSize>,
-    pub height: Option<crate::popup_size::PopupSize>,
-}
-
 use crate::host_term::theme::{HostAppearance, TerminalTheme};
+use crate::layout::{PaneId, PaneInfo};
 use crate::workspace::Workspace;
 
 // ---------------------------------------------------------------------------
@@ -767,12 +758,6 @@ pub(crate) struct PaneFocusTarget {
 
 /// All application state — pure data, no channels or async runtime.
 /// Testable without PTYs or a tokio runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TabBarStatusSegment {
-    Zoom,
-    Text(Option<String>),
-}
-
 pub struct AppState {
     pub terminals:
         std::collections::HashMap<crate::terminal::TerminalId, crate::terminal::TerminalState>,
@@ -803,12 +788,8 @@ pub struct AppState {
     /// Virtual terminal size (columns, rows) used when no client is attached.
     pub(crate) headless_size: (u16, u16),
     pub agent_panel_sort: AgentPanelSort,
-    /// Transient session-wide projection override for the built-in Agents view.
-    pub agent_view_override: Option<crate::api::types::AgentViewSetParams>,
     /// Python-authored ForeRSI sidebar domain view model pushed over `herdr.sock`.
     pub fore_rsi_sidebar: Option<crate::protocol::ForeRsiSidebarModel>,
-    pub sidebar_agents: crate::config::AgentsSidebarConfig,
-    pub sidebar_spaces: crate::config::SpacesSidebarConfig,
     pub next_agent_state_change_seq: u64,
     pub confirm_close: bool,
     pub pane_borders: crate::config::PaneBordersConfig,
@@ -816,8 +797,6 @@ pub struct AppState {
     pub pane_scrollbars: bool,
     pub pane_gaps: bool,
     pub show_agent_labels_on_pane_borders: bool,
-    pub tab_bar_right: Vec<TabBarStatusSegment>,
-    pub tab_bar_right_separator: String,
     /// Expose the focused pane's cursor anchor to the outer terminal even when
     /// the pane requested `?25l`. See `[experimental] reveal_hidden_cursor_for_cjk_ime`.
     pub reveal_hidden_cursor_for_cjk_ime: bool,
@@ -847,8 +826,6 @@ pub struct AppState {
     pub host_terminal_appearance_explicit: bool,
     /// Cached detection manifest summaries.
     pub agent_manifest_summaries: Vec<crate::detect::manifest::AgentManifestSummary>,
-    /// Session-modal terminal popup. This is intentionally outside workspace layouts.
-    pub(crate) popup_pane: Option<PopupPaneState>,
     /// Resolved host terminal default colors for theming embedded panes.
     pub host_terminal_theme: TerminalTheme,
     /// Last known foreground host terminal cell size in pixels.
@@ -952,27 +929,6 @@ impl AppState {
             tab.layout.pane_ids().contains(&pane_id)
         }
     }
-
-    pub fn is_active_pane(
-        &self,
-        ws_idx: usize,
-        tab_idx: usize,
-        pane_id: crate::layout::PaneId,
-    ) -> bool {
-        let Some(active_ws_idx) = self.active else {
-            return false;
-        };
-        if ws_idx != active_ws_idx {
-            return false;
-        }
-        let Some(ws) = self.workspaces.get(ws_idx) else {
-            return false;
-        };
-        if tab_idx != ws.active_tab_index() {
-            return false;
-        }
-        ws.active_tab().map(|tab| tab.layout.focused()) == Some(pane_id)
-    }
 }
 
 #[cfg(test)]
@@ -1022,10 +978,7 @@ impl AppState {
                 crate::config::DEFAULT_HEADLESS_ROWS,
             ),
             agent_panel_sort: AgentPanelSort::Spaces,
-            agent_view_override: None,
             fore_rsi_sidebar: None,
-            sidebar_agents: crate::config::AgentsSidebarConfig::default(),
-            sidebar_spaces: crate::config::SpacesSidebarConfig::default(),
             next_agent_state_change_seq: 0,
             confirm_close: true,
             pane_borders: crate::config::PaneBordersConfig::Auto,
@@ -1033,8 +986,6 @@ impl AppState {
             pane_scrollbars: true,
             pane_gaps: false,
             show_agent_labels_on_pane_borders: false,
-            tab_bar_right: Vec::new(),
-            tab_bar_right_separator: " ".into(),
             reveal_hidden_cursor_for_cjk_ime: false,
             cjk_ime_agent_filter_configured: false,
             cjk_ime_agents: Vec::new(),
@@ -1063,7 +1014,6 @@ impl AppState {
             host_terminal_appearance: None,
             host_terminal_appearance_explicit: false,
             agent_manifest_summaries: Vec::new(),
-            popup_pane: None,
             host_terminal_theme: TerminalTheme::default(),
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
             session_dirty: false,
@@ -1229,19 +1179,6 @@ impl AppState {
                 &notification.workspace_id,
                 notification.pane_id,
                 "pending agent notification",
-            );
-        }
-        if let Some(popup) = &self.popup_pane {
-            assert!(
-                self.terminals.contains_key(&popup.terminal_id),
-                "popup {:?} references missing terminal {}",
-                popup.pane_id,
-                popup.terminal_id
-            );
-            assert!(
-                !attached_terminal_ids.contains(&popup.terminal_id),
-                "popup terminal {} must not be attached to a tiled pane",
-                popup.terminal_id
             );
         }
     }

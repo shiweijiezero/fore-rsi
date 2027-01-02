@@ -135,10 +135,7 @@ impl ClientShellState {
             .iter()
             .map(|row| row.agent.rows.len().max(1).min(u16::MAX as usize) as u16)
             .collect::<Vec<_>>();
-        let mut gaps = vec![self.config.agents.row_gap; rows.len()];
-        if let Some(last) = gaps.last_mut() {
-            *last = 0;
-        }
+        let gaps = vec![0u16; rows.len()];
         self.agent_scroll = crate::client::shell::scroll::list_scroll_start_to_reveal(
             &heights,
             &gaps,

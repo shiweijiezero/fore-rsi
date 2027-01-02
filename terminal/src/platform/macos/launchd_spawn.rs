@@ -213,6 +213,9 @@ fn job_plist(
     }
     plist.push_str("</array>\n<key>EnvironmentVariables</key>\n<dict>\n");
     for (key, value) in resolved_environment(command) {
+        if key == OsStr::new(DETACH_ENV) {
+            continue;
+        }
         push_key(&mut plist, &key)?;
         push_string(&mut plist, &value)?;
     }

@@ -46,15 +46,19 @@ impl ConfigEdit<'_> {
     }
 }
 
-pub(crate) fn update_file_at(
+fn update_file_at(
     path: &std::path::Path,
     description: &str,
     update: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to create config directory: {error}"))?;
-    }
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_CONFIG_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("failed to create config directory: {error}"))?;
     let content = match super::io::read_optional_config(path) {
         Ok(Some(content)) => content,
         Ok(None) => String::new(),
@@ -65,7 +69,43 @@ pub(crate) fn update_file_at(
         }
     };
     let updated = update(&content)?;
-    std::fs::write(path, updated).map_err(|error| format!("failed to save {description}: {error}"))
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.toml");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let mut created = None;
+    for _ in 0..16 {
+        let seq = NEXT_CONFIG_TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{nanos}.{seq}.tmp"));
+        match crate::platform::create_config_temporary(&candidate, false) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("failed to save {description}: {error}")),
+        }
+    }
+    let Some((tmp_path, mut tmp_file)) = created else {
+        return Err(format!(
+            "failed to save {description}: could not allocate temporary config file"
+        ));
+    };
+    let write_result = tmp_file
+        .write_all(updated.as_bytes())
+        .and_then(|()| tmp_file.sync_all());
+    drop(tmp_file);
+    if let Err(error) = write_result.and_then(|()| crate::platform::replace_file(&tmp_path, path)) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to save {description}: {error}"));
+    }
+    let _ = crate::platform::sync_parent_directory(parent);
+    Ok(())
 }
 
 pub(crate) fn write_edit(edit: ConfigEdit<'_>) -> Result<(), String> {

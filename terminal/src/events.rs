@@ -7,8 +7,6 @@ use std::time::Instant;
 
 use crate::detect::{Agent, AgentState};
 use crate::layout::PaneId;
-#[cfg(test)]
-use crate::workspace::{GitStatusCacheEntry, WorkspaceGitStatus};
 
 /// An event from a background task to the main loop.
 #[derive(Debug)]
@@ -108,23 +106,5 @@ pub enum AppEvent {
     TerminalCwdReported {
         pane_id: PaneId,
         cwd: std::path::PathBuf,
-    },
-    /// Background git status refresh completed for workspaces.
-    #[cfg(test)]
-    GitStatusRefreshed {
-        results: Vec<WorkspaceGitStatus>,
-        cache_updates: Vec<(std::path::PathBuf, GitStatusCacheEntry)>,
-    },
-    /// Background validation of a saved membership after session restore.
-    RestoredWorktreeSpaceChecked {
-        workspace_id: String,
-        expected: crate::workspace::WorktreeSpaceMembership,
-        valid: bool,
-    },
-    /// A configured tab bar status command finished.
-    TabBarCommandFinished {
-        generation: u64,
-        segment_index: usize,
-        result: Result<Option<String>, String>,
     },
 }

@@ -94,7 +94,11 @@ fn print_full_status(json: bool) -> std::io::Result<i32> {
     println!("  version: {}", crate::build_info::version());
     println!(
         "  channel: {}",
-        crate::config::Config::load().config.update.channel.as_str()
+        if crate::build_info::is_preview() {
+            "preview"
+        } else {
+            "stable"
+        }
     );
     println!("  protocol: {}", crate::protocol::PROTOCOL_VERSION);
     println!(
@@ -127,7 +131,11 @@ fn print_client_status(json: bool) -> std::io::Result<()> {
     println!("version: {}", crate::build_info::version());
     println!(
         "channel: {}",
-        crate::config::Config::load().config.update.channel.as_str()
+        if crate::build_info::is_preview() {
+            "preview"
+        } else {
+            "stable"
+        }
     );
     println!("protocol: {}", crate::protocol::PROTOCOL_VERSION);
     println!(
@@ -249,13 +257,16 @@ struct ServerCapabilitiesJson {
     endpoint_protocol_generation: Option<u32>,
     surface_interest: bool,
     health_check: bool,
-    ssh_agent_registration: bool,
 }
 
 fn client_status_json() -> ClientStatusJson {
     ClientStatusJson {
         version: crate::build_info::version(),
-        channel: crate::config::Config::load().config.update.channel.as_str(),
+        channel: if crate::build_info::is_preview() {
+            "preview"
+        } else {
+            "stable"
+        },
         protocol: crate::protocol::PROTOCOL_VERSION,
         endpoint_protocol_generation: crate::protocol::endpoint::ENDPOINT_PROTOCOL_GENERATION,
         endpoint_capabilities: vec![
@@ -286,7 +297,6 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
                     endpoint_protocol_generation: capabilities.endpoint_protocol_generation,
                     surface_interest: capabilities.surface_interest,
                     health_check: capabilities.health_check,
-                    ssh_agent_registration: capabilities.ssh_agent_registration,
                 }),
             compatible: protocol.map(|value| value == crate::protocol::PROTOCOL_VERSION),
             endpoint_compatible: capabilities.as_ref().and_then(|capabilities| {
@@ -370,16 +380,8 @@ mod tests {
                 endpoint_protocol_generation: endpoint_generation,
                 surface_interest: true,
                 health_check: true,
-                ssh_agent_registration: false,
             }),
         }
-    }
-
-    #[test]
-    fn status_exposes_ssh_agent_registration() {
-        let server = running_server(Some("test"), None);
-        let value = serde_json::to_value(server_status_json(&server)).unwrap();
-        assert_eq!(value["capabilities"]["ssh_agent_registration"], false);
     }
 
     #[test]

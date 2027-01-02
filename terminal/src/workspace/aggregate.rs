@@ -9,19 +9,18 @@ use super::{Tab, Workspace};
 /// Detail info for a single pane, used by the agent detail panel.
 pub struct PaneDetail {
     pub pane_id: PaneId,
+    #[cfg(test)]
     pub tab_idx: usize,
-    pub agent_kind_label: Option<String>,
     pub state: AgentState,
     pub seen: bool,
     pub last_agent_state_change_seq: Option<u64>,
-    pub tokens: HashMap<String, String>,
 }
 
 impl Tab {
     fn pane_details(
         &self,
         terminals: &HashMap<TerminalId, TerminalState>,
-        tab_idx: usize,
+        #[cfg(test)] tab_idx: usize,
     ) -> Vec<PaneDetail> {
         self.layout
             .pane_ids()
@@ -29,18 +28,17 @@ impl Tab {
             .filter_map(|id| {
                 let pane = self.panes.get(id)?;
                 let terminal = terminals.get(&pane.attached_terminal_id)?;
-                let agent_kind_label = terminal.effective_agent_label().map(str::to_string);
+                let agent_kind_label = terminal.effective_agent_label();
                 if terminal.agent_name.is_none() && agent_kind_label.is_none() {
                     return None;
                 }
                 Some(PaneDetail {
                     pane_id: *id,
+                    #[cfg(test)]
                     tab_idx,
-                    agent_kind_label,
                     state: terminal.state,
                     seen: pane.seen,
                     last_agent_state_change_seq: terminal.last_agent_state_change_seq,
-                    tokens: terminal.metadata_tokens.values(),
                 })
             })
             .collect()
@@ -75,11 +73,21 @@ impl Workspace {
     }
 
     pub fn pane_details(&self, terminals: &HashMap<TerminalId, TerminalState>) -> Vec<PaneDetail> {
-        self.tabs
-            .iter()
-            .enumerate()
-            .flat_map(|(tab_idx, tab)| tab.pane_details(terminals, tab_idx))
-            .collect()
+        #[cfg(test)]
+        {
+            self.tabs
+                .iter()
+                .enumerate()
+                .flat_map(|(tab_idx, tab)| tab.pane_details(terminals, tab_idx))
+                .collect()
+        }
+        #[cfg(not(test))]
+        {
+            self.tabs
+                .iter()
+                .flat_map(|tab| tab.pane_details(terminals))
+                .collect()
+        }
     }
 }
 

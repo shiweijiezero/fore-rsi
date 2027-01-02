@@ -124,8 +124,6 @@ impl ClientShellConfig {
             mobile_width_threshold: config.ui.mobile_width_threshold,
             tab_bar_position: config.ui.tab_bar_position,
             hide_tab_bar_when_single_tab: config.ui.hide_tab_bar_when_single_tab,
-            spaces: config.ui.sidebar.spaces.clone(),
-            agents: config.ui.sidebar.agents.clone(),
             agent_panel_sort: config.ui.agent_panel_sort,
             status_indicators: config.ui.status_indicators,
             sound_enabled: config.ui.sound.enabled,
@@ -170,7 +168,6 @@ impl ClientShellConfig {
 
     pub(crate) fn with_keybinding_source(mut self, source: ClientShellKeybindingSource) -> Self {
         self.keybinding_source = source;
-        self.keybinds.keybinds.custom_commands.clear();
         self
     }
 
@@ -203,76 +200,24 @@ impl ClientShellConfig {
     pub(super) fn apply_snapshot_keybindings(
         &mut self,
         profile: Option<&str>,
-        commands: &[crate::protocol::ClientShellCommand],
+        _commands: &[crate::protocol::ClientShellCommand],
     ) -> Result<(), String> {
-        let mut keybinds = match self.keybinding_source {
+        let keybinds = match self.keybinding_source {
             ClientShellKeybindingSource::Endpoint => crate::config::keybindings_from_profile_toml(
                 profile.ok_or("endpoint did not publish its keybindings")?,
             )?,
             ClientShellKeybindingSource::RemoteLocal => return Ok(()),
             ClientShellKeybindingSource::Local => {
-                let mut config = crate::config::Config {
+                let config = crate::config::Config {
                     keys: self.local_keys.clone(),
                     ..Default::default()
                 };
-                config.keys.command = commands
-                    .iter()
-                    .filter_map(|command| {
-                        let action_type = match command.action {
-                            crate::protocol::ClientShellCommandAction::Shell => {
-                                crate::config::CommandKeybindType::Shell
-                            }
-                            crate::protocol::ClientShellCommandAction::Pane => {
-                                crate::config::CommandKeybindType::Pane
-                            }
-                            crate::protocol::ClientShellCommandAction::Popup => {
-                                crate::config::CommandKeybindType::Popup
-                            }
-                            crate::protocol::ClientShellCommandAction::Unknown => return None,
-                        };
-                        Some(crate::config::CommandKeybindConfig {
-                            key: if command.binding_labels.len() == 1 {
-                                crate::config::BindingConfig::One(command.binding_labels[0].clone())
-                            } else {
-                                crate::config::BindingConfig::Many(command.binding_labels.clone())
-                            },
-                            // The client never executes this field; preserve the opaque endpoint ID
-                            // through the shared config collision resolver.
-                            command: command.command_id.clone(),
-                            action_type,
-                            description: command.description.clone(),
-                            width: None,
-                            height: None,
-                        })
-                    })
-                    .collect();
                 config
                     .live_keybinds_with_diagnostics()
                     .map(|(keybinds, _diagnostics)| keybinds)
                     .map_err(|diagnostics| diagnostics.join("; "))?
             }
         };
-        if self.keybinding_source == ClientShellKeybindingSource::Endpoint {
-            for command in commands {
-                let Ok(action) = command.action.try_into() else {
-                    continue;
-                };
-                keybinds
-                    .keybinds
-                    .custom_commands
-                    .push(crate::config::CustomCommandKeybind {
-                        bindings: crate::config::ActionKeybinds::from_labels(
-                            &command.binding_labels,
-                        )?,
-                        label: command.binding_label.clone(),
-                        command: command.command_id.clone(),
-                        action,
-                        description: command.description.clone(),
-                        width: None,
-                        height: None,
-                    });
-            }
-        }
         self.keybinds = keybinds;
         Ok(())
     }
@@ -291,11 +236,8 @@ impl ClientShellConfig {
             && self.keybinding_source != ClientShellKeybindingSource::Endpoint
         {
             match config.live_keybinds_with_diagnostics() {
-                Ok((mut keybinds, keybind_diagnostics)) => {
+                Ok((keybinds, keybind_diagnostics)) => {
                     self.local_keys = config.keys.clone();
-                    if self.keybinding_source == ClientShellKeybindingSource::RemoteLocal {
-                        keybinds.keybinds.custom_commands.clear();
-                    }
                     self.keybinds = keybinds;
                     diagnostics.extend(keybind_diagnostics);
                 }
@@ -320,8 +262,6 @@ impl ClientShellConfig {
                 self.mobile_width_threshold = ui.mobile_width_threshold;
                 self.tab_bar_position = ui.tab_bar_position;
                 self.hide_tab_bar_when_single_tab = ui.hide_tab_bar_when_single_tab;
-                self.spaces = ui.sidebar.spaces.clone();
-                self.agents = ui.sidebar.agents.clone();
                 self.agent_panel_sort = ui.agent_panel_sort;
                 self.status_indicators = ui.status_indicators;
                 self.sound_enabled = ui.sound.enabled;
@@ -462,7 +402,6 @@ mod tests {
         next.ui.tab_bar_position = TabBarPositionConfig::Bottom;
         next.ui.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
         next.ui.status_indicators = crate::config::StatusIndicatorStyle::Symbols;
-        next.ui.sidebar.agents = toml::from_str("rows = [[{ token = 'machine', rules = [{ equals = 'Local', bold = true }] }]]\nrow_gap = 2").unwrap();
         next.keys.prefix = crate::config::BindingConfig::one("ctrl+a");
 
         let diagnostics = shell.apply_live_config(&next, &[], &[]);
@@ -478,21 +417,12 @@ mod tests {
             shell.status_indicators,
             crate::config::StatusIndicatorStyle::Symbols
         );
-        assert_eq!(shell.agents.row_gap, 2);
-        assert_eq!(
-            shell.agents.rows[0][0]
-                .style_for_value("Local")
-                .unwrap()
-                .bold,
-            Some(true)
-        );
-        let previous = shell.agents.clone();
         shell.apply_live_config(
             &Config::default(),
             &[],
             &["ui".to_owned(), "keys".to_owned()],
         );
-        assert_eq!(shell.agents, previous);
+        assert_eq!(shell.sidebar_width, 31);
         assert_eq!(
             shell.keybinds.prefix,
             vec![(KeyCode::Char('a'), KeyModifiers::CONTROL)]

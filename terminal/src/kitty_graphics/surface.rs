@@ -10,9 +10,7 @@ use super::{
     clipped_placement, collect_visible_placements, encode_graphics_output, HostCellSize,
     HostGraphicsCache, HostPlacement, HostSourceKey, ImageSignature,
 };
-use crate::ghostty::{
-    KittyImageDescriptor, KittyImageFormat, KittyImagePlacement, KittyPlacementRenderInfo,
-};
+use crate::ghostty::{KittyImageFormat, KittyImagePlacement, KittyPlacementRenderInfo};
 use crate::layout::PaneId;
 use crate::protocol::{
     SurfaceGraphicsAsset, SurfaceGraphicsAssetKey, SurfaceGraphicsFormat, SurfaceGraphicsPlacement,
@@ -69,6 +67,7 @@ impl Occlusion {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn start_popup(&mut self, rect: Rect) {
         self.cover(rect);
         self.popup_start = self.regions.len();
@@ -647,7 +646,7 @@ pub(crate) fn host_image_id(scope: &str, key: &SurfaceGraphicsAssetKey) -> u32 {
 pub(crate) fn collect_scene(
     app: &crate::app::App,
     surface: crate::ui::TabSurfaceView<'_>,
-    popup_content_size: Option<(u16, u16)>,
+    _popup_content_size: Option<(u16, u16)>,
     cell_size: HostCellSize,
     delivered: &DeliveryCache,
     _client_id: u64,
@@ -669,17 +668,6 @@ pub(crate) fn collect_scene(
                 targets.insert(pane.id, SurfaceGraphicsTarget::Pane { pane_id: public_id });
             }
         }
-    }
-    let popup_target = app.state.popup_pane.as_ref().map(|popup| {
-        (
-            popup.pane_id,
-            SurfaceGraphicsTarget::Popup {
-                terminal_id: popup.terminal_id.to_string(),
-            },
-        )
-    });
-    if let Some((pane_id, target)) = popup_target.as_ref() {
-        targets.insert(*pane_id, target.clone());
     }
 
     // Reconstruct the small source-signature index expected by the collector.
@@ -711,50 +699,13 @@ pub(crate) fn collect_scene(
             } => {}
         }
     }
-    let mut host_placements = collect_visible_placements(
+    let host_placements = collect_visible_placements(
         &app.state,
         &app.terminal_runtimes,
         surface,
         cell_size,
         &delivered_terminal_images,
     );
-
-    if let (Some(popup), Some((width, height)), Some((_, target))) = (
-        app.state.popup_pane.as_ref(),
-        popup_content_size,
-        popup_target.as_ref(),
-    ) {
-        if let Some(runtime) = app.terminal_runtimes.get(&popup.terminal_id) {
-            let mut requested = HashSet::new();
-            for placement in runtime.kitty_image_placements_with_data_filter(|descriptor| {
-                let key = asset_key_from_descriptor(
-                    SurfaceGraphicsSource::Terminal {
-                        target: target.clone(),
-                        image_id: descriptor.image_id,
-                    },
-                    descriptor,
-                );
-                !descriptor.source_file && !delivered.assets.contains(&key) && requested.insert(key)
-            }) {
-                host_placements.push(HostPlacement {
-                    raw_data: None,
-                    pane_id: popup.pane_id,
-                    host_image_id: None,
-                    area: Rect::new(0, 0, width, height),
-                    cell_size,
-                    source_key: HostSourceKey::Terminal {
-                        pane_id: popup.pane_id,
-                        image_id: placement.image_id,
-                    },
-                    placement,
-                    scrollback_offset: runtime
-                        .scroll_metrics()
-                        .map(|metrics| metrics.offset_from_bottom as u32)
-                        .unwrap_or(0),
-                });
-            }
-        }
-    }
 
     let mut placements = Vec::new();
     let mut asset_data = HashMap::<SurfaceGraphicsAssetKey, Vec<u8>>::new();
@@ -962,24 +913,6 @@ fn image_signature_from_asset(key: &SurfaceGraphicsAssetKey) -> ImageSignature {
         format_code: format_code(key.format),
         data_len: usize::try_from(key.data_len).unwrap_or(usize::MAX),
         data_fingerprint: key.data_fingerprint,
-    }
-}
-
-fn asset_key_from_descriptor(
-    source: SurfaceGraphicsSource,
-    descriptor: KittyImageDescriptor,
-) -> SurfaceGraphicsAssetKey {
-    SurfaceGraphicsAssetKey {
-        source,
-        image_width: descriptor.image_width,
-        image_height: descriptor.image_height,
-        format: match descriptor.format {
-            KittyImageFormat::Rgb => SurfaceGraphicsFormat::Rgb,
-            KittyImageFormat::Rgba => SurfaceGraphicsFormat::Rgba,
-            KittyImageFormat::Png => SurfaceGraphicsFormat::Png,
-        },
-        data_len: descriptor.data_len as u64,
-        data_fingerprint: descriptor.data_fingerprint,
     }
 }
 

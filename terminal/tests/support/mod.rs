@@ -26,6 +26,10 @@ const CLIENT_MESSAGE_CLIENT_SHELL_PANE_INPUT: u32 = 13;
 const CLIENT_MESSAGE_CLIENT_SHELL_FOCUS: u32 = 18;
 const CLIENT_MESSAGE_ENDPOINT_CONTROL: u32 = 20;
 
+pub fn app_dir_name() -> &'static str {
+    "forersi"
+}
+
 pub fn isolate_herdr_test_process(command: &mut CommandBuilder) {
     command.env_remove("HERDR_STARTUP_CWD");
     command.env_remove("HERDR_SESSION");
@@ -89,7 +93,7 @@ pub fn unregister_runtime_dir(path: &Path) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn herdr_server_pids_for_runtime_dir(runtime_dir: &Path) -> std::io::Result<Vec<u32>> {
     let mut pids = Vec::new();
     for pid in iter_worktree_server_pids()? {
@@ -679,6 +683,7 @@ fn terminate_servers_for_runtime_dirs(runtime_dirs: &HashSet<PathBuf>) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn iter_worktree_server_pids() -> std::io::Result<Vec<u32>> {
     let own_pid = std::process::id();
     let mut pids = Vec::new();
@@ -708,6 +713,144 @@ fn iter_worktree_server_pids() -> std::io::Result<Vec<u32>> {
     Ok(pids)
 }
 
+#[cfg(target_os = "macos")]
+fn iter_worktree_server_pids() -> std::io::Result<Vec<u32>> {
+    let own_pid = std::process::id();
+    let mut pids = Vec::new();
+
+    for pid in macos_all_pids() {
+        if pid == own_pid {
+            continue;
+        }
+        if is_test_herdr_server_process(pid) {
+            pids.push(pid);
+        }
+    }
+
+    Ok(pids)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_all_pids() -> Vec<u32> {
+    let initial_count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let mut capacity = if initial_count > 0 {
+        initial_count as usize + 128
+    } else {
+        4096
+    };
+
+    for _ in 0..8 {
+        let mut pids = vec![0 as libc::pid_t; capacity];
+        let count = unsafe {
+            libc::proc_listallpids(
+                pids.as_mut_ptr() as *mut libc::c_void,
+                (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+            )
+        };
+        if count <= 0 {
+            return Vec::new();
+        }
+
+        let count = count as usize;
+        if count < capacity {
+            return pids
+                .into_iter()
+                .take(count)
+                .filter_map(|pid| u32::try_from(pid).ok().filter(|pid| *pid > 0))
+                .collect();
+        }
+        capacity = capacity.saturating_mul(2);
+    }
+
+    Vec::new()
+}
+
+#[cfg(target_os = "macos")]
+struct MacosProcArgs {
+    exec_path: PathBuf,
+    argv: Vec<String>,
+    envp: Vec<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn macos_proc_args(pid: u32) -> Option<MacosProcArgs> {
+    let buf = unsafe {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        let mut size: libc::size_t = 0;
+        let ret = libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        );
+        if ret != 0 || size < 4 {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        let ret = libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        );
+        if ret != 0 || size < 4 {
+            return None;
+        }
+        buf.truncate(size);
+        buf
+    };
+
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc < 0 {
+        return None;
+    }
+    let rest = &buf[4..];
+    let exec_end = rest.iter().position(|&b| b == 0)?;
+    let exec_str = std::str::from_utf8(&rest[..exec_end]).ok()?;
+    let exec_path = fs::canonicalize(exec_str).unwrap_or_else(|_| PathBuf::from(exec_str));
+
+    let mut pos = exec_end;
+    while pos < rest.len() && rest[pos] == 0 {
+        pos += 1;
+    }
+
+    let mut argv = Vec::with_capacity(argc as usize);
+    for _ in 0..argc {
+        if pos >= rest.len() {
+            break;
+        }
+        let end = rest[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(rest.len(), |offset| pos + offset);
+        argv.push(String::from_utf8_lossy(&rest[pos..end]).into_owned());
+        pos = end.saturating_add(1);
+    }
+
+    let mut envp = Vec::new();
+    while pos < rest.len() {
+        let end = rest[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(rest.len(), |offset| pos + offset);
+        if end > pos {
+            envp.push(String::from_utf8_lossy(&rest[pos..end]).into_owned());
+        }
+        pos = end.saturating_add(1);
+    }
+
+    Some(MacosProcArgs {
+        exec_path,
+        argv,
+        envp,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 fn is_test_herdr_server_process(pid: u32) -> bool {
     let Some(exe_path) = proc_link_target(pid, "exe") else {
         return false;
@@ -724,10 +867,20 @@ fn is_test_herdr_server_process(pid: u32) -> bool {
     cmdline.iter().any(|arg| arg == "server")
 }
 
+#[cfg(target_os = "macos")]
+fn is_test_herdr_server_process(pid: u32) -> bool {
+    let Some(info) = macos_proc_args(pid) else {
+        return false;
+    };
+    is_test_herdr_binary(&info.exec_path) && info.argv.iter().any(|arg| arg == "server")
+}
+
+#[cfg(not(target_os = "macos"))]
 fn proc_link_target(pid: u32, link: &str) -> Option<PathBuf> {
     fs::read_link(format!("/proc/{pid}/{link}")).ok()
 }
 
+#[cfg(not(target_os = "macos"))]
 fn read_cmdline(pid: u32) -> std::io::Result<Vec<String>> {
     let cmdline = fs::read(format!("/proc/{pid}/cmdline"))?;
     Ok(cmdline
@@ -737,6 +890,7 @@ fn read_cmdline(pid: u32) -> std::io::Result<Vec<String>> {
         .collect())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn process_runtime_dir(pid: u32) -> std::io::Result<Option<PathBuf>> {
     let environ = fs::read(format!("/proc/{pid}/environ"))?;
 
@@ -757,6 +911,23 @@ fn process_runtime_dir(pid: u32) -> std::io::Result<Option<PathBuf>> {
         }
     }
 
+    Ok(socket_path.and_then(|path| path.parent().map(Path::to_path_buf)))
+}
+
+#[cfg(target_os = "macos")]
+fn process_runtime_dir(pid: u32) -> std::io::Result<Option<PathBuf>> {
+    let Some(info) = macos_proc_args(pid) else {
+        return Ok(None);
+    };
+    let mut socket_path: Option<PathBuf> = None;
+    for kv in info.envp {
+        if let Some(value) = kv.strip_prefix("XDG_RUNTIME_DIR=") {
+            return Ok(Some(PathBuf::from(value)));
+        }
+        if let Some(value) = kv.strip_prefix("HERDR_SOCKET_PATH=") {
+            socket_path = Some(PathBuf::from(value));
+        }
+    }
     Ok(socket_path.and_then(|path| path.parent().map(Path::to_path_buf)))
 }
 

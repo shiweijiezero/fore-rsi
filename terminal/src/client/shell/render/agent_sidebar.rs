@@ -1,10 +1,8 @@
-use std::collections::HashMap;
-
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Modifier, Style},
-    text::Line,
+    text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
 
@@ -14,7 +12,7 @@ pub(in crate::client::shell) struct AgentRow {
     pub(in crate::client::shell) pane_id: String,
     pub(in crate::client::shell) status: crate::api::types::AgentStatus,
     pub(in crate::client::shell) focused: bool,
-    pub(in crate::client::shell) rows: Vec<Vec<crate::ui::ResolvedToken>>,
+    pub(in crate::client::shell) rows: Vec<String>,
 }
 
 pub(in crate::client::shell) fn ordered_agent_pane_ids(
@@ -152,17 +150,7 @@ pub(in crate::client::shell) fn render_agent_list<T>(
         .iter()
         .map(|row| row_lines(row).max(1).min(u16::MAX as usize) as u16)
         .collect::<Vec<_>>();
-    let gaps = rows
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            if index + 1 < rows.len() {
-                config.agents.row_gap
-            } else {
-                0
-            }
-        })
-        .collect::<Vec<_>>();
+    let gaps = vec![0u16; rows.len()];
     let metrics = crate::client::shell::scroll::list_scroll_metrics(
         &row_heights,
         &gaps,
@@ -184,13 +172,7 @@ pub(in crate::client::shell) fn render_agent_list<T>(
         }
         let rect = Rect::new(body.x, y, content_width, height);
         render_row(buffer, rect, row, hits);
-        y = y
-            .saturating_add(height)
-            .saturating_add(if index + 1 < rows.len() {
-                config.agents.row_gap
-            } else {
-                0
-            });
+        y = y.saturating_add(height);
     }
 
     if show_scrollbar {
@@ -208,7 +190,7 @@ pub(in crate::client::shell) fn render_agent_list<T>(
 pub(in crate::client::shell) fn agent_row(
     snapshot: &ClientShellSnapshot,
     pane_id: &str,
-    config: &ClientShellConfig,
+    _config: &ClientShellConfig,
     machine: Option<&str>,
 ) -> Option<AgentRow> {
     let agent = snapshot
@@ -220,10 +202,6 @@ pub(in crate::client::shell) fn agent_row(
         .iter()
         .find(|workspace| workspace.workspace_id == agent.workspace_id)?;
     let tab = snapshot.tabs.iter().find(|tab| tab.tab_id == agent.tab_id);
-    let pane = snapshot
-        .panes
-        .iter()
-        .find(|pane| pane.pane_id == agent.pane_id);
     let tab_count = snapshot
         .tabs
         .iter()
@@ -238,38 +216,20 @@ pub(in crate::client::shell) fn agent_row(
         .or(agent.name.as_deref())
         .or(agent.agent.as_deref())
         .or(agent.title.as_deref());
-    let labels = agent
-        .state_labels
-        .iter()
-        .cloned()
-        .collect::<HashMap<_, _>>();
-    let tokens = agent.tokens.iter().cloned().collect::<HashMap<_, _>>();
-    let state_text = labels
-        .get(status_text(agent.agent_status))
-        .map(String::as_str)
-        .unwrap_or_else(|| sidebar_status_text(agent.agent_status));
-    let canonical_agent = agent
-        .agent
-        .as_deref()
-        .and_then(crate::detect::parse_agent_label);
-    let rows = crate::ui::sidebar_agent_rows(
-        &config.agents,
-        crate::ui::AgentTokenContext {
-            machine,
-            workspace: &workspace.label,
-            tab: tab_label,
-            pane: agent
-                .title
-                .as_deref()
-                .or_else(|| pane.and_then(|pane| pane.label.as_deref())),
-            agent_label,
-            terminal_title: agent.terminal_title.as_deref(),
-            terminal_title_stripped: agent.terminal_title_stripped.as_deref(),
-            canonical_agent,
-            tokens: &tokens,
-        },
-        state_text,
-    );
+    let mut header_parts = Vec::new();
+    if let Some(machine) = machine.filter(|m| !m.is_empty()) {
+        header_parts.push(machine);
+    }
+    if !workspace.label.is_empty() {
+        header_parts.push(workspace.label.as_str());
+    }
+    if let Some(tab) = tab_label.filter(|t| !t.is_empty()) {
+        header_parts.push(tab);
+    }
+    let mut rows = vec![header_parts.join(" · ")];
+    if let Some(label) = agent_label.filter(|l| !l.is_empty()) {
+        rows.push(label.to_owned());
+    }
     Some(AgentRow {
         pane_id: agent.pane_id.clone(),
         status: agent.agent_status,
@@ -299,33 +259,34 @@ pub(in crate::client::shell) fn render_agent_row(
             .fg(palette.subtext0)
             .add_modifier(Modifier::BOLD)
     };
-    let status_style = Style::default().fg(status_color(row.status, palette));
     let secondary = Style::default().fg(palette.overlay0);
-    let icon = (
-        status_icon(row.status, config.status_indicators),
-        Style::default().fg(status_color(row.status, palette)),
-    );
+    let icon = status_icon(row.status, config.status_indicators);
+    let icon_style = Style::default().fg(status_color(row.status, palette));
+    let icon_width = display_width(icon);
     let rows = if row.rows.is_empty() {
-        vec![vec![crate::ui::ResolvedToken {
-            kind: crate::ui::ResolvedTokenKind::StateIcon,
-            style: Default::default(),
-        }]]
+        vec![String::new()]
     } else {
         row.rows.clone()
     };
-    for (index, tokens) in rows.iter().take(rect.height as usize).enumerate() {
+    for (index, line_text) in rows.iter().take(rect.height as usize).enumerate() {
         let indent = if index == 0 { 1 } else { 3 };
-        let mut spans = vec![ratatui::text::Span::raw(" ".repeat(indent))];
-        spans.extend(crate::ui::resolved_token_spans(
-            tokens,
-            icon,
-            status_style,
-            name_style,
-            secondary,
-            secondary,
-            palette,
-            rect.width.saturating_sub(indent as u16) as usize,
-        ));
+        let max_width = rect.width.saturating_sub(indent as u16) as usize;
+        let mut spans = vec![Span::raw(" ".repeat(indent))];
+        if index == 0 {
+            spans.push(Span::styled(icon.to_owned(), icon_style));
+            if !line_text.is_empty() {
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(
+                    crate::ui::truncate_end(line_text, max_width.saturating_sub(icon_width + 1)),
+                    name_style,
+                ));
+            }
+        } else {
+            spans.push(Span::styled(
+                crate::ui::truncate_end(line_text, max_width),
+                secondary,
+            ));
+        }
         Paragraph::new(Line::from(spans)).style(row_style).render(
             Rect::new(rect.x, rect.y + index as u16, rect.width, 1),
             buffer,
@@ -343,14 +304,4 @@ fn put_text(buffer: &mut Buffer, x: u16, y: u16, width: u16, text: &str, style: 
 
 fn display_width(text: &str) -> usize {
     unicode_width::UnicodeWidthStr::width(text)
-}
-
-fn sidebar_status_text(status: crate::api::types::AgentStatus) -> &'static str {
-    use crate::api::types::AgentStatus;
-    match status {
-        AgentStatus::Blocked => "blocked",
-        AgentStatus::Done => "done",
-        AgentStatus::Working => "working",
-        AgentStatus::Idle | AgentStatus::Unknown => "idle",
-    }
 }

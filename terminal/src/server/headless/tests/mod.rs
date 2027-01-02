@@ -43,16 +43,6 @@ fn client_shell_snapshot(
     client_shell_projection(receiver).0
 }
 
-fn client_agent_view_projection(
-    message: ServerMessage,
-) -> crate::protocol::endpoint::EndpointAgentViewProjection {
-    let ServerMessage::EndpointControl { kind, data } = message else {
-        panic!("expected client agent view projection");
-    };
-    assert_eq!(kind, crate::protocol::endpoint::AGENT_VIEW_PROJECTION_KIND);
-    serde_json::from_str(&data).expect("decode client agent view projection")
-}
-
 fn test_headless_server() -> HeadlessServer {
     test_headless_server_with_event_hub(api::EventHub::default())
 }
@@ -114,7 +104,6 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         next_client_id: 1,
         foreground_client_id: None,
         tab_geometry_controllers: HashMap::new(),
-        popup_owner_tab_id: None,
         client_shell_boot_id: "test-boot".into(),
         sent_window_title: None,
         api_window_title: None,
@@ -193,9 +182,6 @@ async fn headless_api_reads_latest_title_without_spinner_event_flooding() {
     server.app.state.active = Some(0);
     server.app.state.selected = 0;
     server.app.state.mode = crate::app::Mode::Terminal;
-    server.app.state.sidebar_agents.rows = vec![vec![
-        crate::config::AgentSidebarToken::TerminalTitleStripped,
-    ]];
     let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
     let terminal_id = server.app.state.workspaces[0].tabs[0].panes[&pane_id]
         .attached_terminal_id
@@ -485,10 +471,7 @@ async fn focused_terminal_title_syncs_without_requesting_a_sidebar_render() {
         .terminal_runtimes
         .insert(terminal_id.clone(), runtime);
 
-    assert_eq!(
-        server.sync_terminal_title_sources(&HashSet::from([pane_id])),
-        (false, true)
-    );
+    assert!(server.sync_terminal_title_sources(&HashSet::from([pane_id])));
     assert_eq!(
         next_window_title(&control_rx),
         Some(Some("building".to_string()))
@@ -500,10 +483,7 @@ async fn focused_terminal_title_syncs_without_requesting_a_sidebar_render() {
         .get(&terminal_id)
         .expect("runtime")
         .test_process_pty_bytes("\x1b]0;⠙ building\x07".as_bytes());
-    assert_eq!(
-        server.sync_terminal_title_sources(&HashSet::from([pane_id])),
-        (false, true)
-    );
+    assert!(server.sync_terminal_title_sources(&HashSet::from([pane_id])));
     assert!(no_window_title(&control_rx));
 
     shutdown_test_runtimes(&mut server);
@@ -679,20 +659,12 @@ async fn promoted_client_window_title_uses_its_own_view() {
         .app
         .terminal_runtimes
         .insert(survivor_terminal, runtime);
-    assert!(
-        server
-            .sync_terminal_title_sources(&HashSet::from([survivor_pane]))
-            .1
-    );
+    assert!(server.sync_terminal_title_sources(&HashSet::from([survivor_pane])));
     assert_eq!(
         next_window_title(&survivor_control),
         Some(Some("survivor/survivor-tab/client-pane/UPDATED OSC".into()))
     );
-    assert!(
-        !server
-            .sync_terminal_title_sources(&HashSet::from([disconnected_pane]))
-            .1
-    );
+    assert!(!server.sync_terminal_title_sources(&HashSet::from([disconnected_pane])));
     assert!(no_window_title(&survivor_control));
 
     shutdown_test_runtimes(&mut server);
@@ -921,89 +893,6 @@ fn terminal_client_endpoint_request_error_removes_client() {
         })
     );
     assert!(!server.clients.contains_key(&client_id));
-}
-
-#[tokio::test]
-async fn client_shell_pairs_agent_view_set_replacement_and_clear_with_snapshots() {
-    use crate::api::types::{
-        AgentViewBuiltinField, AgentViewField, AgentViewFilter, AgentViewSetParams, AgentViewValue,
-    };
-
-    let mut server = test_headless_server();
-    let (writer, control_rx, _render_rx) = test_client_writer();
-    assert!(
-        server.handle_server_event(ServerEvent::ClientShellConnected {
-            surface_reuse: false,
-            surface_delta: false,
-            surface_scroll: false,
-            client_id: 77,
-            surface_cols: 80,
-            surface_rows: 23,
-            cell_width_px: 0,
-            cell_height_px: 0,
-            pixel_mouse: false,
-            direct_graphics: false,
-            endpoint_keybindings: false,
-            mouse_capture: false,
-            surface_active: false,
-            writer,
-        })
-    );
-    let initial = client_shell_snapshot(&control_rx);
-
-    let mut view = AgentViewSetParams {
-        source: "example.views".into(),
-        label: Some("focus".into()),
-        filter: Some(AgentViewFilter::Eq {
-            field: AgentViewField::Builtin(AgentViewBuiltinField::Status),
-            value: AgentViewValue::String("working".into()),
-        }),
-        sort: Vec::new(),
-    };
-    server.app.state.agent_view_override = Some(view.clone());
-    server.render_and_stream();
-    let set = client_agent_view_projection(read_server_message(
-        control_rx.recv().expect("set projection"),
-    ));
-    let set_snapshot = client_shell_snapshot(&control_rx);
-    assert!(set.revision > initial.revision);
-    assert_eq!(set.revision, set_snapshot.revision);
-    assert_eq!(
-        set.view.map(serde_json::from_value).transpose().unwrap(),
-        Some(view.clone())
-    );
-
-    view.filter = Some(AgentViewFilter::Eq {
-        field: AgentViewField::Builtin(AgentViewBuiltinField::Status),
-        value: AgentViewValue::String("blocked".into()),
-    });
-    server.app.state.agent_view_override = Some(view.clone());
-    server.render_and_stream();
-    let replacement = client_agent_view_projection(read_server_message(
-        control_rx.recv().expect("replacement projection"),
-    ));
-    let replacement_snapshot = client_shell_snapshot(&control_rx);
-    assert!(replacement.revision > set.revision);
-    assert_eq!(replacement.revision, replacement_snapshot.revision);
-    assert_eq!(
-        replacement
-            .view
-            .map(serde_json::from_value)
-            .transpose()
-            .unwrap(),
-        Some(view)
-    );
-
-    server.app.state.agent_view_override = None;
-    server.render_and_stream();
-    let cleared = client_agent_view_projection(read_server_message(
-        control_rx.recv().expect("clear projection"),
-    ));
-    let cleared_snapshot = client_shell_snapshot(&control_rx);
-    assert!(cleared.revision > replacement.revision);
-    assert_eq!(cleared.revision, cleared_snapshot.revision);
-    assert!(cleared.view.is_none());
-    assert!(cleared_snapshot.agent_view_label.is_none());
 }
 
 #[tokio::test]
@@ -1332,42 +1221,6 @@ async fn sibling_retained_output_waits_for_synchronized_pane_to_finish() {
         "{text}"
     );
     assert!(!text.contains("PARTIAL"));
-    shutdown_test_runtimes(&mut server);
-}
-
-#[tokio::test]
-async fn popup_synchronized_output_waits_for_complete_frame() {
-    let mut server = test_headless_server();
-    install_shared_view_test_runtime(&mut server);
-    let popup_runtime =
-        crate::terminal::TerminalRuntime::test_with_screen_bytes(40, 12, b"POPUP_BASE");
-    let (_, popup_id) = server.app.install_test_popup_runtime(popup_runtime);
-    server.popup_owner_tab_id = server.app.public_tab_id(0, 0);
-    let (_control, render) = connect_matching_test_shell(&mut server, 7);
-    server.render_and_stream();
-    assert!(recv_pane_surface(&render, "popup baseline").popup.is_some());
-
-    server
-        .app
-        .terminal_runtimes
-        .get(&popup_id)
-        .unwrap()
-        .test_process_pty_bytes(b"\x1b[?2026h\rPOPUP_PARTIAL");
-    server.render_and_stream();
-    assert!(render.try_recv().is_err(), "partial popup was published");
-
-    server
-        .app
-        .terminal_runtimes
-        .get(&popup_id)
-        .unwrap()
-        .test_process_pty_bytes(b"\rPOPUP_COMPLETE\x1b[?2026l");
-    server.render_and_stream();
-    let after = recv_pane_surface(&render, "complete popup");
-    assert!(after
-        .popup
-        .as_ref()
-        .is_some_and(|popup| frame_text(&popup.frame).contains("POPUP_COMPLETE")));
     shutdown_test_runtimes(&mut server);
 }
 
@@ -2820,347 +2673,6 @@ async fn client_shell_hidden_pane_rejects_presses_but_accepts_releases() {
 }
 
 #[tokio::test]
-async fn client_shell_streams_and_targets_popup_terminal_content() {
-    let mut server = test_headless_server();
-    let mut pane_input = install_focused_test_runtime(&mut server, b"base-pane");
-    let (popup_runtime, mut popup_input) =
-        crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
-            40,
-            12,
-            0,
-            b"POPUP_SHELL_LIVE\x1b_Ga=T,f=32,t=d,i=9,p=4,s=1,v=1,c=1,r=1,q=2;/wAA/w==\x1b\\",
-            4,
-        );
-    let (_, popup_terminal_id) = server.app.install_test_popup_runtime(popup_runtime);
-
-    let (writer, control_rx, render_rx) = test_client_writer();
-    assert!(
-        server.handle_server_event(ServerEvent::ClientShellConnected {
-            surface_reuse: false,
-            surface_delta: false,
-            surface_scroll: false,
-            client_id: 12,
-            surface_cols: 80,
-            surface_rows: 23,
-            cell_width_px: 10,
-            cell_height_px: 20,
-            pixel_mouse: false,
-            direct_graphics: false,
-            endpoint_keybindings: false,
-            mouse_capture: false,
-            surface_active: true,
-            writer,
-        })
-    );
-    let _snapshot = client_shell_snapshot(&control_rx);
-
-    server.render_and_stream();
-    let ServerMessage::PaneSurface(surface) =
-        read_server_message(render_rx.recv().expect("popup surface"))
-    else {
-        panic!("expected pane surface");
-    };
-    let popup = surface.popup.as_deref().expect("popup terminal surface");
-    assert_eq!(popup.terminal_id, popup_terminal_id.as_str());
-    assert!(frame_text(&popup.frame).contains("POPUP_SHELL_LIVE"));
-    assert_eq!((popup.frame.width, popup.frame.height), (37, 9));
-    assert!(popup.frame.cursor.is_some());
-    assert_eq!(surface.graphics.assets.len(), 1);
-    assert_eq!(surface.graphics.placements.len(), 1);
-    assert!(matches!(
-        surface.graphics.placements[0].asset.source,
-        crate::protocol::SurfaceGraphicsSource::Terminal {
-            target: crate::protocol::SurfaceGraphicsTarget::Popup { .. },
-            image_id: 9,
-        }
-    ));
-
-    assert!(
-        !server.handle_server_event(ServerEvent::ClientShellPaneInput {
-            client_id: 12,
-            pane_id: server.app.session_snapshot().focused_pane_id.unwrap(),
-            events: vec![crate::protocol::ClientPaneInputEvent::TextCommit(
-                "must-not-leak".into(),
-            )],
-        })
-    );
-    assert!(pane_input.try_recv().is_err());
-
-    assert!(server.handle_server_event(ServerEvent::ClientShellResize {
-        client_id: 12,
-        surface_cols: 60,
-        surface_rows: 15,
-        cell_width_px: 0,
-        cell_height_px: 0,
-        pixel_mouse: false,
-    }));
-    assert_eq!(
-        server
-            .app
-            .terminal_runtimes
-            .get(&popup_terminal_id)
-            .expect("popup runtime")
-            .current_size(),
-        (5, 27)
-    );
-
-    assert!(
-        !server.handle_server_event(ServerEvent::ClientShellPopupInput {
-            client_id: 12,
-            terminal_id: popup_terminal_id.to_string(),
-            events: vec![crate::protocol::ClientPaneInputEvent::TextCommit(
-                "typed".into()
-            )],
-        })
-    );
-    assert_eq!(
-        popup_input.try_recv().expect("popup input"),
-        Bytes::from_static(b"typed")
-    );
-    assert!(server.paste_client_clipboard_image_path(
-        12,
-        crate::protocol::ClientClipboardImageTarget::Popup(popup_terminal_id.to_string()),
-        "/tmp/popup-image.png".into(),
-    ));
-    assert_eq!(
-        popup_input.try_recv().expect("popup clipboard image path"),
-        Bytes::from_static(b"/tmp/popup-image.png")
-    );
-    assert!(!server.paste_client_clipboard_image_path(
-        12,
-        crate::protocol::ClientClipboardImageTarget::Popup("stale-popup".into()),
-        "/tmp/wrong-popup.png".into(),
-    ));
-    assert!(popup_input.try_recv().is_err());
-
-    assert!(
-        !server.handle_server_event(ServerEvent::ClientShellPopupInput {
-            client_id: 12,
-            terminal_id: "stale-popup".into(),
-            events: vec![crate::protocol::ClientPaneInputEvent::TextCommit(
-                "wrong".into()
-            )],
-        })
-    );
-    assert!(popup_input.try_recv().is_err());
-
-    assert!(server.app.close_popup_pane());
-    server.render_and_stream();
-    let ServerMessage::PaneSurface(surface) =
-        read_server_message(render_rx.recv().expect("popup close surface"))
-    else {
-        panic!("expected pane surface after popup close");
-    };
-    assert!(surface.popup.is_none());
-    shutdown_test_runtimes(&mut server);
-}
-
-#[tokio::test]
-async fn terminal_popup_is_visible_and_modal_only_on_its_owning_tab() {
-    let mut server = test_headless_server();
-    let mut workspace = crate::workspace::Workspace::test_new("tab-popup");
-    let first_pane = workspace.tabs[0].root_pane;
-    let second_tab = workspace.test_add_tab(Some("second"));
-    let second_pane = workspace.tabs[second_tab].root_pane;
-    workspace.insert_test_runtime(
-        first_pane,
-        crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 23, b"FIRST"),
-    );
-    let (second_runtime, mut second_input) =
-        crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
-            80, 23, 0, b"SECOND", 4,
-        );
-    workspace.insert_test_runtime(second_pane, second_runtime);
-    server.app.state.workspaces = vec![workspace];
-    server.app.state.active = Some(0);
-    server.app.state.selected = 0;
-    server.app.state.mode = crate::app::Mode::Terminal;
-    let first_tab_id = server.app.public_tab_id(0, 0).unwrap();
-    let second_tab_id = server.app.public_tab_id(0, second_tab).unwrap();
-    let second_pane_id = server.app.public_pane_id(0, second_pane).unwrap();
-
-    let (first_control, first_render) = connect_matching_test_shell(&mut server, 31);
-    let (second_control, second_render) = connect_matching_test_shell(&mut server, 32);
-    let _ = first_control.recv().expect("first snapshot");
-    let _ = second_control.recv().expect("second snapshot");
-    assert!(server.focus_shell_client_on_tab(32, &second_tab_id));
-    assert!(server.claim_shell_tab_geometry(32, false));
-
-    let (popup_runtime, mut popup_input) =
-        crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
-            40,
-            12,
-            0,
-            b"POPUP\x1b[>3u",
-            4,
-        );
-    let (_, popup_terminal_id) = server.app.install_test_popup_runtime(popup_runtime);
-    server.popup_owner_tab_id = Some(first_tab_id);
-    assert!(server.apply_shell_tab_geometry(31, false));
-    let popup_size = server
-        .app
-        .terminal_runtimes
-        .get(&popup_terminal_id)
-        .unwrap()
-        .current_size();
-    connect_pending_terminal_client(&mut server, 33);
-    assert!(
-        server.handle_server_event(ServerEvent::ClientAttachTerminal {
-            client_id: 33,
-            terminal_id: popup_terminal_id.to_string(),
-            takeover: false,
-        })
-    );
-    assert_ne!(
-        server
-            .app
-            .terminal_runtimes
-            .get(&popup_terminal_id)
-            .unwrap()
-            .current_size(),
-        popup_size
-    );
-    assert!(server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 33 }));
-    assert_eq!(
-        server
-            .app
-            .terminal_runtimes
-            .get(&popup_terminal_id)
-            .unwrap()
-            .current_size(),
-        popup_size
-    );
-    server.render_and_stream();
-    assert!(recv_pane_surface(&first_render, "popup owner surface")
-        .popup
-        .is_some());
-    assert!(recv_pane_surface(&second_render, "other tab surface")
-        .popup
-        .is_none());
-
-    server.handle_server_event(ServerEvent::ClientShellPaneInput {
-        client_id: 32,
-        pane_id: second_pane_id,
-        events: vec![crate::protocol::ClientPaneInputEvent::TextCommit(
-            "typed".into(),
-        )],
-    });
-    assert_eq!(
-        second_input.try_recv().expect("other tab input"),
-        Bytes::from_static(b"typed")
-    );
-
-    let popup_key = |kind| crate::protocol::ClientPaneInputEvent::Key {
-        code: crate::protocol::ClientKeyCode::Char('x'),
-        modifiers: 0,
-        kind,
-        repeat_count: 1,
-        shifted_codepoint: None,
-        generated_text: (kind == crate::protocol::ClientKeyKind::Press).then(|| "x".into()),
-        tracks_release: true,
-        physical_key_id: Some(0x2d),
-        windows_record: None,
-    };
-    server.handle_server_event(ServerEvent::ClientShellPopupInput {
-        client_id: 31,
-        terminal_id: popup_terminal_id.to_string(),
-        events: vec![popup_key(crate::protocol::ClientKeyKind::Press)],
-    });
-    assert!(
-        !tokio::time::timeout(Duration::from_secs(1), popup_input.recv())
-            .await
-            .expect("popup press timed out")
-            .expect("popup press")
-            .is_empty()
-    );
-    assert!(server.focus_shell_client_on_tab(31, &second_tab_id));
-    server.handle_server_event(ServerEvent::ClientShellPopupInput {
-        client_id: 31,
-        terminal_id: popup_terminal_id.to_string(),
-        events: vec![popup_key(crate::protocol::ClientKeyKind::Release)],
-    });
-    assert!(
-        !tokio::time::timeout(Duration::from_secs(1), popup_input.recv())
-            .await
-            .expect("popup release timed out")
-            .expect("popup release after navigation")
-            .is_empty()
-    );
-
-    assert!(
-        !server.handle_server_event(ServerEvent::ClientShellPopupInput {
-            client_id: 32,
-            terminal_id: popup_terminal_id.to_string(),
-            events: vec![crate::protocol::ClientPaneInputEvent::TextCommit(
-                "wrong".into()
-            )],
-        })
-    );
-    assert!(popup_input.try_recv().is_err());
-
-    shutdown_test_runtimes(&mut server);
-}
-
-#[tokio::test]
-async fn client_shell_release_under_popup_renders_when_it_resets_scrollback() {
-    let mut server = test_headless_server();
-    let mut workspace = crate::workspace::Workspace::test_new("popup-release-scroll");
-    let pane_id = workspace.tabs[0].root_pane;
-    let (runtime, mut input_rx) =
-        crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
-            80,
-            2,
-            10_000,
-            b"one\r\ntwo\r\nthree\r\n\x1b[>3u",
-            4,
-        );
-    runtime.scroll_up(1);
-    assert!(runtime
-        .scroll_metrics()
-        .is_some_and(|metrics| metrics.offset_from_bottom > 0));
-    workspace.insert_test_runtime(pane_id, runtime);
-    server.app.state.workspaces = vec![workspace];
-    server.app.state.active = Some(0);
-    server.app.state.selected = 0;
-    let public_pane_id = server.app.public_pane_id(0, pane_id).unwrap();
-    let popup_runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(20, 5, b"");
-    server.app.install_test_popup_runtime(popup_runtime);
-    server.clients.insert(
-        11,
-        ClientConnection::new_with_mode(
-            ClientConnectionMode::ClientShell,
-            (80, 24),
-            crate::kitty_graphics::HostCellSize::default(),
-            1,
-            RenderEncoding::SemanticFrame,
-            None,
-        ),
-    );
-    server.foreground_client_id = Some(11);
-
-    let render_impact =
-        server.handle_server_event_with_render_impact(ServerEvent::ClientShellPaneInput {
-            client_id: 11,
-            pane_id: public_pane_id,
-            events: vec![crate::protocol::ClientPaneInputEvent::Key {
-                code: crate::protocol::ClientKeyCode::Char('x'),
-                modifiers: 0,
-                kind: crate::protocol::ClientKeyKind::Release,
-                repeat_count: 1,
-                shifted_codepoint: None,
-                generated_text: None,
-                tracks_release: true,
-                physical_key_id: Some(0x2d),
-                windows_record: None,
-            }],
-        });
-
-    assert_eq!(render_impact, RenderImpact::Full);
-    assert!(!input_rx.recv().await.expect("encoded release").is_empty());
-    shutdown_test_runtimes(&mut server);
-}
-
-#[tokio::test]
 async fn client_shell_text_input_renders_only_when_resetting_scrollback() {
     let mut server = test_headless_server();
     let mut workspace = crate::workspace::Workspace::test_new("scrolled-input");
@@ -3380,10 +2892,7 @@ async fn client_shell_split_echo_bypasses_cadence_with_bounded_visible_burst() {
     server.app.render_dirty.request_pty(pane_id);
     assert!(!server.can_render_interactive(busy));
     assert!(!server.app.can_render_now(busy));
-    let next_render = server
-        .app
-        .next_headless_loop_deadline_with_git_refresh(busy, true, false)
-        .unwrap();
+    let next_render = server.app.next_headless_loop_deadline(busy, true).unwrap();
     assert!(server.app.can_render_now(next_render));
 
     let next_epoch = start + Duration::from_millis(17);
@@ -3725,7 +3234,7 @@ fn pending_host_appearance_is_released_by_headless_deadline() {
     assert!(
         server
             .app
-            .next_headless_loop_deadline_with_git_refresh(Instant::now(), false, false)
+            .next_headless_loop_deadline(Instant::now(), false)
             .unwrap()
             <= deadline
     );
@@ -4486,61 +3995,6 @@ fn terminal_attach_rejects_later_observe_and_clears_ownership() {
             .direct_attach_resize_locks
             .contains(&terminal_id));
     });
-}
-
-#[test]
-fn unchanged_git_refresh_does_not_request_headless_render() {
-    let mut server = test_headless_server();
-    server.app.git_refresh_in_flight = true;
-    let mut workspace = crate::workspace::Workspace::test_new("one");
-    let workspace_id = workspace.id.clone();
-    let cwd = workspace.identity_cwd.clone();
-    workspace.cached_auto_label = "cached".into();
-    workspace.cached_git_status_key = cwd.clone();
-    workspace.cached_git_branch = None;
-    server.app.state.workspaces.push(workspace);
-
-    let changed = server.handle_internal_event_with_forwarding(AppEvent::GitStatusRefreshed {
-        results: vec![crate::workspace::WorkspaceGitStatus {
-            workspace_id,
-            resolved_identity_cwd: cwd.clone(),
-            status_cache_key: cwd,
-            demand: crate::workspace::GitStatusRefreshDemand::ALL,
-            auto_label: "cached".into(),
-            branch: None,
-            ahead_behind: None,
-            space: None,
-        }],
-        cache_updates: Vec::new(),
-    });
-
-    assert!(!changed);
-    assert!(!server.app.git_refresh_in_flight);
-}
-
-#[test]
-fn changed_git_refresh_requests_headless_render() {
-    let mut server = test_headless_server();
-    let workspace = crate::workspace::Workspace::test_new("one");
-    let workspace_id = workspace.id.clone();
-    let cwd = workspace.identity_cwd.clone();
-    server.app.state.workspaces.push(workspace);
-
-    let changed = server.handle_internal_event_with_forwarding(AppEvent::GitStatusRefreshed {
-        results: vec![crate::workspace::WorkspaceGitStatus {
-            workspace_id,
-            resolved_identity_cwd: cwd.clone(),
-            status_cache_key: cwd,
-            demand: crate::workspace::GitStatusRefreshDemand::ALL,
-            auto_label: "one".into(),
-            branch: Some("changed".into()),
-            ahead_behind: None,
-            space: None,
-        }],
-        cache_updates: Vec::new(),
-    });
-
-    assert!(changed);
 }
 
 #[tokio::test]
@@ -5450,32 +4904,6 @@ fn client_page_keys_forward_when_modified_or_owned_by_application() {
         .expect("application PageUp");
         assert_eq!(
             input_rx.try_recv().expect("forwarded application PageUp"),
-            Bytes::from_static(b"\x1b[5~")
-        );
-        assert_eq!(
-            runtime
-                .scroll_metrics()
-                .expect("scroll metrics")
-                .offset_from_bottom,
-            0
-        );
-    });
-}
-
-#[test]
-fn client_popup_plain_page_key_remains_popup_input() {
-    with_terminal_attach_runtime(b"", 0, |runtime, input_rx| {
-        apply_client_popup_input_events(
-            runtime,
-            &[client_page_key(
-                crate::protocol::ClientKeyCode::PageUp,
-                crossterm::event::KeyModifiers::empty(),
-                crate::protocol::ClientKeyKind::Press,
-            )],
-        )
-        .expect("popup PageUp");
-        assert_eq!(
-            input_rx.try_recv().expect("forwarded popup PageUp"),
             Bytes::from_static(b"\x1b[5~")
         );
         assert_eq!(

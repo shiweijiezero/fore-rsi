@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 pub mod agents;
-pub mod commands;
 pub mod common;
 pub mod events;
 pub(crate) mod operations;
@@ -13,7 +12,6 @@ pub mod tabs;
 pub mod workspaces;
 
 pub use agents::*;
-pub use commands::*;
 pub use common::*;
 pub use events::*;
 pub use panes::*;
@@ -40,11 +38,9 @@ operations::define_operations! {
     Ping(PingParams) => "ping", false, false;
     ServerStop(EmptyParams) => "server.stop", false, false;
     ServerReloadConfig(EmptyParams) => "server.reload_config", true, true;
-    ServerSshAgentRegister(ServerSshAgentRegisterParams) => "server.ssh_agent.register", false, false;
     ServerAgentManifests(EmptyParams) => "server.agent_manifests", false, false;
     ServerReloadAgentManifests(EmptyParams) => "server.reload_agent_manifests", true, false;
     NotificationShow(NotificationShowParams) => "notification.show", true, false;
-    CommandInvoke(CommandInvokeParams) => "command.invoke", true, true;
     ClientWindowTitleSet(ClientWindowTitleSetParams) => "client.window_title.set", false, false;
     ClientWindowTitleClear(EmptyParams) => "client.window_title.clear", false, false;
     ClientShellSurfaceSet(ClientShellSurfaceSetParams) => "client_shell.surface.set", false, true;
@@ -71,8 +67,6 @@ operations::define_operations! {
     AgentExplain(AgentTarget) => "agent.explain", false, false;
     AgentSendKeys(AgentSendKeysParams) => "agent.send_keys", true, false;
     AgentRename(AgentRenameParams) => "agent.rename", true, false;
-    AgentViewSet(AgentViewSetParams) => "agent.view.set", true, false;
-    AgentViewClear(AgentViewClearParams) => "agent.view.clear", true, false;
     AgentFocus(AgentTarget) => "agent.focus", true, false;
     AgentStart(AgentStartParams) => "agent.start", true, false;
     AgentPrompt(AgentPromptParams) => "agent.prompt", true, false;
@@ -92,7 +86,6 @@ operations::define_operations! {
     PaneResize(PaneResizeParams) => "pane.resize", true, true;
     PaneScroll(PaneScrollParams) => "pane.scroll", true, true;
     PaneClear(PaneTarget) => "pane.clear", true, true;
-    PaneEditScrollback(PaneTarget) => "pane.edit_scrollback", true, true;
     PaneSelectionRead(PaneSelectionReadParams) => "pane.selection.read", false, true;
     PaneCopyMotion(PaneCopyMotionParams) => "pane.copy_motion", false, true;
     PaneCopySearch(PaneCopySearchParams) => "pane.copy_search", false, true;
@@ -114,7 +107,6 @@ operations::define_operations! {
     PaneClearAgentAuthority(PaneClearAgentAuthorityParams) => "pane.clear_agent_authority", true, false;
     PaneReleaseAgent(PaneReleaseAgentParams) => "pane.release_agent", true, false;
     PaneClose(PaneTarget) => "pane.close", true, true;
-    PopupClose(EmptyParams) => "popup.close", true, false;
     EventsSubscribe(EventsSubscribeParams) => "events.subscribe", false, false;
     EventsWait(EventsWaitParams) => "events.wait", false, false;
     PaneWaitForOutput(PaneWaitForOutputParams) => "pane.wait_for_output", false, false;

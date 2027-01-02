@@ -38,14 +38,18 @@ pub(crate) fn copy_feedback_rect(
             area.x + area.width.saturating_sub(width)
         }
     };
+    let max_y = area.y.saturating_add(area.height.saturating_sub(height));
     let y = match position {
         ToastClipboardPosition::TopLeft
         | ToastClipboardPosition::TopCenter
-        | ToastClipboardPosition::TopRight => area.y + offset_rows.min(area.height),
+        | ToastClipboardPosition::TopRight => area.y.saturating_add(offset_rows).min(max_y),
         ToastClipboardPosition::BottomLeft
         | ToastClipboardPosition::BottomCenter
         | ToastClipboardPosition::BottomRight => {
-            area.y + area.height.saturating_sub(height + offset_rows)
+            area.y
+                + area
+                    .height
+                    .saturating_sub(height.saturating_add(offset_rows))
         }
     };
     Rect::new(x, y, width, height)
@@ -111,7 +115,9 @@ pub(crate) fn render_config_diagnostic_buffer(
         .enumerate()
     {
         let text = format!(" {line} ");
-        let width = (text.len() as u16).min(area.width);
+        let width = u16::try_from(unicode_width::UnicodeWidthStr::width(text.as_str()))
+            .unwrap_or(u16::MAX)
+            .min(area.width);
         let diagnostic_area = Rect::new(
             area.x + area.width.saturating_sub(width),
             area.y + row as u16,

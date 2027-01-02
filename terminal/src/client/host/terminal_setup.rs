@@ -52,6 +52,7 @@ pub(in crate::client) fn setup_terminal_with_capabilities(
         host_escape_disambiguation_active: false,
         host_kitty_graphics_supported: false,
         host_sgr_pixel_mouse: None,
+        host_capability_probe_timed_out: false,
         buffered_host_input: Vec::new(),
         reset_keyboard_enhancements: false,
         reset_modify_other_keys: false,
@@ -126,6 +127,7 @@ pub(in crate::client) fn setup_terminal_with_capabilities(
     terminal_guard.host_escape_disambiguation_active = host_probe.escape_disambiguation;
     terminal_guard.host_kitty_graphics_supported = host_probe.kitty_graphics;
     terminal_guard.host_sgr_pixel_mouse = host_probe.sgr_pixel_mouse;
+    terminal_guard.host_capability_probe_timed_out = host_probe.capability_probe_timed_out;
     terminal_guard.buffered_host_input = buffered_host_input;
     Ok(terminal_guard)
 }
@@ -141,6 +143,7 @@ pub(in crate::client) struct TerminalGuard {
     host_escape_disambiguation_active: bool,
     host_kitty_graphics_supported: bool,
     host_sgr_pixel_mouse: Option<bool>,
+    host_capability_probe_timed_out: bool,
     buffered_host_input: Vec<u8>,
     reset_keyboard_enhancements: bool,
     reset_modify_other_keys: bool,
@@ -155,6 +158,8 @@ pub(in crate::client) struct TerminalGuard {
 
 #[cfg(not(windows))]
 const HOST_CAPABILITY_QUERY_TIMEOUT: Duration = Duration::from_millis(80);
+#[cfg(not(windows))]
+const SSH_HOST_CAPABILITY_QUERY_TIMEOUT: Duration = Duration::from_millis(280);
 #[cfg(not(windows))]
 const MAX_BUFFERED_HOST_INPUT: usize = 64 * 1024;
 
@@ -174,6 +179,7 @@ pub(in crate::client) struct HostTerminalProbe {
     pub(in crate::client) kitty_graphics: bool,
     /// None when the host did not answer; exact pixel input stays disabled.
     pub(in crate::client) sgr_pixel_mouse: Option<bool>,
+    pub(in crate::client) capability_probe_timed_out: bool,
 }
 
 #[cfg(not(windows))]
@@ -225,7 +231,12 @@ fn query_host_capabilities(query_keyboard: bool) -> (HostTerminalProbe, Vec<u8>)
     // Bypass StdinLock's shared buffer so poll and read observe the same bytes.
     let stdin = io::stdin();
     let stdin_fd = stdin.as_raw_fd();
-    let deadline = Instant::now() + HOST_CAPABILITY_QUERY_TIMEOUT;
+    let timeout = if is_ssh_session() {
+        SSH_HOST_CAPABILITY_QUERY_TIMEOUT
+    } else {
+        HOST_CAPABILITY_QUERY_TIMEOUT
+    };
+    let deadline = Instant::now() + timeout;
     let mut responses = HostKeyboardProbeResponses::default();
     while !responses.primary_device_attributes && buffered_input.len() < MAX_BUFFERED_HOST_INPUT {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -281,6 +292,7 @@ fn host_terminal_probe(responses: &HostKeyboardProbeResponses) -> HostTerminalPr
         kitty_graphics: responses.primary_device_attributes
             && responses.kitty_graphics == Some(true),
         sgr_pixel_mouse,
+        capability_probe_timed_out: !responses.primary_device_attributes,
     }
 }
 
@@ -900,6 +912,10 @@ impl TerminalGuard {
         self.host_sgr_pixel_mouse
     }
 
+    pub(in crate::client) fn host_capability_probe_timed_out(&self) -> bool {
+        self.host_capability_probe_timed_out
+    }
+
     pub(in crate::client) fn take_buffered_host_input(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.buffered_host_input)
     }
@@ -1063,6 +1079,7 @@ mod tests {
             host_escape_disambiguation_active: kitty_confirmed,
             host_kitty_graphics_supported: kitty_confirmed,
             host_sgr_pixel_mouse: None,
+            host_capability_probe_timed_out: false,
             buffered_host_input: Vec::new(),
             reset_keyboard_enhancements: client_protocols,
             reset_modify_other_keys: modify_other_keys_sequence.is_some(),

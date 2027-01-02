@@ -88,12 +88,6 @@ pub struct EffectiveStateChange {
     pub presentation: EffectivePresentation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct TerminalTitleChange {
-    pub(crate) raw_changed: bool,
-    pub(crate) stripped_changed: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TerminalStateMutation {
     pub effective_state_change: Option<EffectiveStateChange>,
@@ -936,9 +930,9 @@ impl TerminalState {
             .and_then(super::stripped_terminal_title)
     }
 
-    pub(crate) fn set_terminal_title(&mut self, title: Option<String>) -> TerminalTitleChange {
+    pub(crate) fn set_terminal_title(&mut self, title: Option<String>) -> bool {
         if self.terminal_title == title {
-            return TerminalTitleChange::default();
+            return false;
         }
         let previous_stripped = self.terminal_title_stripped();
         self.terminal_title = title;
@@ -946,10 +940,7 @@ impl TerminalState {
         if stripped_changed {
             self.revision = self.revision.wrapping_add(1);
         }
-        TerminalTitleChange {
-            raw_changed: true,
-            stripped_changed,
-        }
+        stripped_changed
     }
 
     pub fn with_launch_argv(mut self, argv: Vec<String>) -> Self {
