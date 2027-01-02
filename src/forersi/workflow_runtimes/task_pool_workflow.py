@@ -1582,6 +1582,9 @@ class TaskPoolWorkflow(BaseWorkflow):
             await drain_tasks_uncancelled(coord_tasks, cancel=True)
         self._budget_check_dirty = False
         self._budget_check_latest_usage = None
+        if self._budget_check_task is not None and not self._budget_check_task.done():
+            await drain_tasks_uncancelled((self._budget_check_task,), cancel=True)
+        self._budget_check_task = None
         self._workspace_reclaim_dirty = False
         if self._workspace_reclaim_task is not None and not self._workspace_reclaim_task.done():
             await drain_tasks_uncancelled((self._workspace_reclaim_task,), cancel=False)
@@ -1964,7 +1967,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self._budget_check_latest_usage = summary
         self._budget_check_dirty = True
         try:
-            asyncio.get_running_loop()
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             self._budget_check_dirty = False
             eff = resolve_effective_session_budget_and_usage(
@@ -1978,9 +1981,11 @@ class TaskPoolWorkflow(BaseWorkflow):
                 combined_cost_usd=eff.combined_usage.total.cost_usd,
             )
             return
+        self._event_loop = loop
         if self._budget_check_task is None or self._budget_check_task.done():
-            self._budget_check_task = self.subflow_tasks.create_task(
-                self._drain_coupled_budget_and_pause_checks()
+            self._budget_check_task = loop.create_task(
+                self._drain_coupled_budget_and_pause_checks(),
+                name="coupled-budget-pause-check",
             )
 
     async def _drain_coupled_budget_and_pause_checks(self) -> None:

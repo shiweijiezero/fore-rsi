@@ -1345,6 +1345,8 @@ async def delegate_subagent(
     )
 
     def _read_effective_budget_and_pause() -> tuple[Any, Any]:
+        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
         eff_snap = resolve_effective_session_budget_and_usage(
             budget_session_root,
             own_usage=budget_workflow.usage_ledger.cached_summary,
@@ -1356,10 +1358,18 @@ async def delegate_subagent(
                 eff_snap.authoritative_session_directory,
                 eff_snap.outer_session_directory,
             ):
-                if extra_dir is not None:
-                    resolved_extra = extra_dir.resolve()
-                    if resolved_extra not in pause_dirs:
-                        pause_dirs.append(resolved_extra)
+                if extra_dir is None:
+                    continue
+                resolved_extra = extra_dir.resolve()
+                if resolved_extra in pause_dirs:
+                    continue
+                outer_rec = WorkflowRunner.read_workflow_session(resolved_extra)
+                if (
+                    outer_rec is not None
+                    and str(outer_rec.get("state") or "").strip().lower()
+                    == WorkflowState.RUNNING.value
+                ):
+                    pause_dirs.append(resolved_extra)
         matched_pause = None
         for pause_dir in pause_dirs:
             cand = read_operator_pause_state(pause_dir)

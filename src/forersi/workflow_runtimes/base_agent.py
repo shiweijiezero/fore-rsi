@@ -2344,6 +2344,7 @@ class BaseAgent:
             async with asyncio.timeout(self.PREEMPT_SUBAGENT_CANCEL_TIMEOUT_SECONDS):
                 await self.cancel_active_ephemeral_subagents()
         rt = self.agent_runtime
+        did_abort = False
         if not rt.closed:
             was_live_entry = bool(
                 (rt.is_entry_pane or rt.operator_chat_owned) and rt.workspace_id and not rt.closed
@@ -2352,9 +2353,11 @@ class BaseAgent:
                 if not rt.closed and (
                     rt.turn_active or rt.has_pending_prompt or self.state == AgentState.RUNNING
                 ):
+                    self.release_inflight_mailbox_claims()
                     try:
                         with suppress(*TURN_RUNTIME_EXCEPTIONS):
                             await rt.abort_and_archive_turn()
+                        did_abort = True
                     finally:
                         with suppress(OSError, ValueError, sqlite3.Error):
                             await self.base_workflow.record_member_turn_usage_async(
@@ -2367,7 +2370,13 @@ class BaseAgent:
                         self.clear_prompt_observation_state()
                 else:
                     self._release_aborted_turn_permit()
-            if was_live_entry and rt.is_entry_pane and rt.workspace_id and not rt.closed:
+            if (
+                did_abort
+                and was_live_entry
+                and rt.is_entry_pane
+                and rt.workspace_id
+                and not rt.closed
+            ):
                 with suppress(*TURN_RUNTIME_EXCEPTIONS):
                     async with rt.lifecycle:
                         await rt.rebind_live_entry_pane(focus=False)
@@ -2484,9 +2493,11 @@ class BaseAgent:
                     and self.state not in (AgentState.FAILED, AgentState.RETIRED)
                     and not self.agent_runtime.closed
                 )
-                self.mailbox.nack_messages(claim_token=claim_token, notify=can_queue)
                 if can_queue and queue_if_idle:
+                    self.mailbox.nack_messages(claim_token=claim_token)
                     self.on_inbox_message(sender=sender if isinstance(sender, BaseAgent) else None)
+                else:
+                    self.mailbox.delete_claimed_messages(claim_token)
                 with suppress(OSError, ValueError, sqlite3.Error):
                     await self.base_workflow.record_member_turn_usage_async(
                         self,
@@ -3206,8 +3217,9 @@ class BaseAgent:
         *,
         expected: ExpectedToolCalls | None = None,
     ) -> None:
-        """Disarm active step tools, NACK any unconsumed preempt claims, flush usage, and clear step."""
+        """Disarm active step tools, NACK any unconsumed claims, flush usage, and clear step."""
         self._nack_pending_preempt_steers(generation=active_generation)
+        self._nack_active_mailbox_claims()
         if (
             expected is not None
             and (calls := self.active_step_calls) is not None

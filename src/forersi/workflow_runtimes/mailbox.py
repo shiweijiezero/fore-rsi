@@ -794,7 +794,6 @@ class SessionMailbox:
         token = claim_token or uuid.uuid4().hex
         if not clean_seat or max_messages <= 0:
             return (token, [])
-        now = time.time()
         with self._lock:
             conn = self._connect_locked()
             assert conn is not None
@@ -823,10 +822,10 @@ class SessionMailbox:
                 conn.execute(
                     f"""
                     UPDATE messages
-                    SET status = 'in_flight', claim_token = ?, updated_at = ?
+                    SET status = 'in_flight', claim_token = ?
                     WHERE id IN ({placeholders})
                     """,
-                    [token, now, *ids],
+                    [token, *ids],
                 )
                 claimed_rows = conn.execute(
                     f"""
@@ -952,14 +951,19 @@ class SessionMailbox:
                         ids,
                     ).fetchall()
 
-                latest_in_batch: dict[tuple[str, str], int] = {}
+                latest_in_batch: dict[tuple[str, str], tuple[float, int]] = {}
                 for r in target_rows:
                     ckey = str(r["coalesce_key"] or "").strip()
                     if ckey:
-                        latest_in_batch[(str(r["logical_seat"]), ckey)] = int(r["id"])
+                        key = (str(r["logical_seat"]), ckey)
+                        cand = (float(r["updated_at"]), int(r["id"]))
+                        prev = latest_in_batch.get(key)
+                        if prev is None or cand > prev:
+                            latest_in_batch[key] = cand
 
                 ack_ids: list[int] = []
                 requeue_ids: list[int] = []
+                requeue_keyed: list[tuple[int, str, str, float]] = []
                 seen_seats: set[str] = set()
                 for r in target_rows:
                     row_id = int(r["id"])
@@ -968,7 +972,7 @@ class SessionMailbox:
                     row_updated = float(r["updated_at"])
                     superseded = False
                     if ckey:
-                        if latest_in_batch.get((seat, ckey), row_id) > row_id:
+                        if latest_in_batch[(seat, ckey)] > (row_updated, row_id):
                             superseded = True
                         else:
                             newer = conn.execute(
@@ -985,6 +989,8 @@ class SessionMailbox:
                         ack_ids.append(row_id)
                     else:
                         requeue_ids.append(row_id)
+                        if ckey:
+                            requeue_keyed.append((row_id, seat, ckey, row_updated))
                         if seat not in seen_seats:
                             seen_seats.add(seat)
                             requeue_seats.append(seat)
@@ -994,20 +1000,31 @@ class SessionMailbox:
                     conn.execute(
                         f"""
                         UPDATE messages
-                        SET status = 'acked', acked_at = ?, updated_at = ?
+                        SET status = 'acked', acked_at = ?
                         WHERE id IN ({ph})
                         """,
-                        [now, now, *ack_ids],
+                        [now, *ack_ids],
+                    )
+                for row_id, seat, ckey, row_updated in requeue_keyed:
+                    conn.execute(
+                        """
+                        UPDATE messages
+                        SET status = 'acked', acked_at = ?
+                        WHERE logical_seat = ? AND coalesce_key = ?
+                          AND status = 'pending'
+                          AND id < ? AND updated_at <= ?
+                        """,
+                        (now, seat, ckey, row_id, row_updated),
                     )
                 if requeue_ids:
                     ph = ",".join("?" for _ in requeue_ids)
                     conn.execute(
                         f"""
                         UPDATE messages
-                        SET status = 'pending', claim_token = NULL, updated_at = ?
+                        SET status = 'pending', claim_token = NULL
                         WHERE id IN ({ph})
                         """,
-                        [now, *requeue_ids],
+                        requeue_ids,
                     )
                 count = len(requeue_ids)
                 conn.execute("COMMIT;")
