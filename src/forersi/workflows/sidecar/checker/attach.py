@@ -21,8 +21,10 @@ from loguru import logger
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.exploration_pool import SETTLED_EXPLORATION_STATUSES
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.handoffs.roster import (
     MAX_ON_DEMAND_PARALLEL_CHECKERS,
@@ -47,6 +49,7 @@ from forersi.workflow_runtimes.workspaces.provisioning import remove_provisioned
 from .checker import (
     REVIEW_HISTORY_DIR_NAME,
     CheckerAgent,
+    CheckerOutcome,
     ConclusionValidator,
     PublicationCandidateSpec,
     PublicationCheck,
@@ -55,10 +58,12 @@ from .checker import (
     TaskStopConfirmation,
     find_persisted_checker_verdict,
     is_verified_zero_code_diff_candidate,
+    load_prior_checker_verdicts,
+    notify_watchdog_review,
     provision_verification_workspace,
     verification_workspace_path,
 )
-from .workflow import SidecarCheckerWorkflow
+from .workflow import CheckerSeatPriority, SidecarCheckerWorkflow
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -74,6 +79,15 @@ __all__ = [
 
 ATTACHED_SIDECAR_NAME = "sidecar-checker"
 REVIEW_DURATIONS_FILENAME = "review_durations.jsonl"
+_PENDING_WATCHDOG_NOTES_FILENAME = "pending_watchdog_notes.jsonl"
+_NON_EXPLORING_AGENT_STATES: frozenset[AgentState] = frozenset(
+    {
+        AgentState.QUOTA_EXHAUSTED,
+        AgentState.PAUSED,
+        AgentState.FAILED,
+        AgentState.RETIRED,
+    }
+)
 
 
 class AttachedCheckerSidecar:
@@ -107,6 +121,7 @@ class AttachedCheckerSidecar:
         self._inflight_spot_checks: dict[str, asyncio.Task[None]] = {}
         self._spot_check_retry_after: dict[str, float] = {}
         self._spot_check_fault_streaks: dict[str, int] = {}
+        self._local_exploring_seconds: dict[str, float] = {}
         self._spot_check_wake = asyncio.Event()
         self.closing = False
         self._closing_event = asyncio.Event()
@@ -126,6 +141,59 @@ class AttachedCheckerSidecar:
         if to_cancel:
             await asyncio.gather(*to_cancel, return_exceptions=True)
 
+    def _pending_watchdog_notes_path(self) -> Path:
+        runtime_dir = (
+            self.subworkflow.workflow_runtime_directory
+            if self.subworkflow is not None
+            else (
+                subworkflows_directory(self.parent.session_directory)
+                / ATTACHED_SIDECAR_NAME
+                / WorkflowConfig.RUNTIME_DIR_NAME
+                / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            )
+        )
+        return runtime_dir / _PENDING_WATCHDOG_NOTES_FILENAME
+
+    async def _flush_pending_watchdog_notes(self, sub_wf: SidecarCheckerWorkflow) -> None:
+        """Drain buffered pre-startup Watchdog notes into the unified sidecar steering channel."""
+        notes_path = self._pending_watchdog_notes_path()
+        if not notes_path.is_file():
+            return
+
+        def _consume_notes() -> list[tuple[str, bool, str]]:
+            with exclusive_file_lock(notes_path.with_suffix(".lock")):
+                if not notes_path.is_file():
+                    return []
+                rows: list[tuple[str, bool, str]] = []
+                for line in notes_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    with suppress(ValueError):
+                        parsed = json.loads(stripped)
+                        if isinstance(parsed, dict):
+                            msg = str(parsed.get("message") or "").strip()
+                            if msg:
+                                rows.append(
+                                    (
+                                        msg,
+                                        bool(parsed.get("urgent")),
+                                        str(parsed.get("sender") or "watchdogs/watchdog-1"),
+                                    )
+                                )
+                with suppress(OSError):
+                    notes_path.unlink(missing_ok=True)
+                return rows
+
+        buffered = await asyncio.to_thread(_consume_notes)
+        for msg, is_urgent, note_sender in buffered:
+            await sub_wf.wake_lead_member(
+                "watchdog_guidance",
+                msg,
+                steer=is_urgent,
+                sender=note_sender,
+            )
+
     async def enqueue_watchdog_note(
         self,
         message: str,
@@ -133,9 +201,7 @@ class AttachedCheckerSidecar:
         urgent: bool = False,
         sender: str = "watchdogs/watchdog-1",
     ) -> bool:
-        """Deliver a Watchdog note immediately if running, or persist to `mailbox.sqlite3` until start."""
-        from forersi.workflow_runtimes.mailbox import MessageDelivery
-
+        """Deliver a Watchdog note immediately to running Checkers, or buffer durably until start."""
         cleaned = message.strip()
         if not cleaned:
             return False
@@ -148,13 +214,23 @@ class AttachedCheckerSidecar:
                 sender=sender,
             )
             return True
-        self.parent.mailbox.enqueue_message(
-            "checkers/checker-1",
-            sender=sender,
-            body=cleaned,
-            recipient="checkers/checker-1",
-            delivery=(MessageDelivery.PREEMPT_STEER if urgent else MessageDelivery.NEXT_STEP),
-        )
+        notes_path = self._pending_watchdog_notes_path()
+
+        def _append_note() -> None:
+            notes_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with exclusive_file_lock(notes_path.with_suffix(".lock")):
+                existing = (
+                    notes_path.read_text(encoding="utf-8", errors="replace")
+                    if notes_path.is_file()
+                    else ""
+                )
+                row = json.dumps(
+                    {"message": cleaned, "urgent": bool(urgent), "sender": sender},
+                    ensure_ascii=False,
+                )
+                write_private_text(notes_path, f"{existing}{row}\n")
+
+        await asyncio.to_thread(_append_note)
         return True
 
     def _is_stopping(self, *, allow_natural_completion: bool = False) -> bool:
@@ -231,12 +307,14 @@ class AttachedCheckerSidecar:
         # Only non-turn sidecar infrastructure failures reach here; wake Watchdog and propagate
         # the real infrastructure fault instead of fabricating a fake `revise` verdict.
         assert last_error is not None
-        notify_fn = getattr(self.parent, "request_watchdog_review", None)
-        if callable(notify_fn):
-            notify_fn(
-                f"Checker sidecar failed twice ({last_error}); surfacing infrastructure fault.",
-                urgent=True,
-            )
+        await asyncio.to_thread(
+            notify_watchdog_review,
+            self.parent.session_directory,
+            attached_parent=self.parent,
+            reason=f"Checker sidecar failed twice ({last_error}); surfacing infrastructure fault.",
+            urgent=True,
+            source=ATTACHED_SIDECAR_NAME,
+        )
         raise last_error
 
     def _review_history_directory(self) -> Path:
@@ -303,8 +381,18 @@ class AttachedCheckerSidecar:
         provisioned_dirs: list[Path] = []
         enriched_specs: list[PublicationCandidateSpec] = []
         pool = self.parent.exploration_pool
+        author_family = (
+            infer_model_family(
+                canonical_harness_name(author.agent_runtime.agent_config.harness),
+                author.agent_runtime.agent_config.model,
+            )
+            if author is not None
+            else None
+        )
+        history_dir = self._review_history_directory()
         try:
             spec_items: list[tuple[PublicationCandidateSpec, ExplorationItem, bool]] = []
+            has_prior_review = False
             for spec in specs:
                 item = pool.get(spec.exploration_id)
                 zero_diff = await asyncio.to_thread(
@@ -313,9 +401,69 @@ class AttachedCheckerSidecar:
                     item,
                     is_baseline=spec.is_baseline,
                 )
+                if spec.previous_checker_feedback or await asyncio.to_thread(
+                    load_prior_checker_verdicts,
+                    history_dir,
+                    spec.exploration_id,
+                ):
+                    has_prior_review = True
                 spec_items.append((spec, item, zero_diff))
 
+            review_priority = self._classify_publication_priority(
+                spec_items,
+                has_prior_review=has_prior_review,
+            )
+
+            short_circuited_check: PublicationCheck | None = None
+
             async def _run_with_deferred_provision(c: CheckerAgent) -> PublicationCheck:
+                nonlocal short_circuited_check
+                # Re-verify pool status AFTER acquiring the seat so items settled externally while
+                # waiting in the Checker queue short-circuit at 0 LLM tokens.
+                live_statuses: list[tuple[PublicationCandidateSpec, ExplorationItem | None]] = []
+                for spec, _, _ in spec_items:
+                    live_item: ExplorationItem | None = None
+                    with suppress(FileNotFoundError):
+                        live_item = pool.get(spec.exploration_id)
+                    live_statuses.append((spec, live_item))
+                if live_statuses and all(
+                    live_it is None or live_it.status != "pending_confirmation"
+                    for _, live_it in live_statuses
+                ):
+                    synthetic_verdicts: list[PublicationVerdict] = []
+                    for spec, live_it in live_statuses:
+                        live_status = live_it.status if live_it is not None else "retired"
+                        mapped_outcome: CheckerOutcome
+                        if live_status == "mature":
+                            mapped_outcome = "mature"
+                        elif live_status == "reference":
+                            mapped_outcome = "reference"
+                        elif live_status == "exploring":
+                            mapped_outcome = "revise"
+                        else:
+                            mapped_outcome = "retire"
+                        synthetic_verdicts.append(
+                            PublicationVerdict(
+                                exploration_item_id=spec.exploration_id,
+                                next_step="study",
+                                outcome=mapped_outcome,
+                                feedback=(
+                                    f"Skipped blind review for #{spec.exploration_id}: "
+                                    f"node status is already `{live_status}`."
+                                ),
+                                reason=(
+                                    f"Zero-token short-circuit: candidate #{spec.exploration_id} "
+                                    f"was already `{live_status}` before Checker review began."
+                                ),
+                            )
+                        )
+                    short_circuited_check = PublicationCheck(verdicts=synthetic_verdicts)
+                    logger.info(
+                        "Short-circuited stale Checker review for {} at 0 LLM tokens.",
+                        ", ".join(f"#{s.exploration_id}" for s in specs),
+                    )
+                    return short_circuited_check
+
                 if not enriched_specs:
                     prepared: list[PublicationCandidateSpec] = []
                     for spec, item, zero_diff in spec_items:
@@ -353,6 +501,11 @@ class AttachedCheckerSidecar:
                                 spec,
                                 verification_workspace=verify_ws,
                                 is_zero_code_diff=zero_diff,
+                                author_family=spec.author_family or author_family,
+                                reusable_contributions=(
+                                    spec.reusable_contributions
+                                    or tuple(item.reusable_contributions)
+                                ),
                             )
                         )
                     enriched_specs[:] = prepared
@@ -367,17 +520,19 @@ class AttachedCheckerSidecar:
                 queue_started_clock=queue_started_clock,
                 candidate_ids=tuple(s.exploration_id for s in specs),
                 is_baseline=any(s.is_baseline for s in specs),
+                priority=review_priority,
                 run_fn=_run_with_deferred_provision,
                 acquired_sink=acquired_sink,
                 sync_parent=False,
             )
-            self.record_review_duration(
-                checker,
-                enriched_specs,
-                check,
-                active_review_s,
-                queue_wait_seconds=queue_wait_s,
-            )
+            if short_circuited_check is None:
+                self.record_review_duration(
+                    checker,
+                    enriched_specs,
+                    check,
+                    active_review_s,
+                    queue_wait_seconds=queue_wait_s,
+                )
             resolved_model = (
                 checker.agent_runtime.model_selection()[0]
                 or checker.agent_runtime.agent_config.model
@@ -389,6 +544,31 @@ class AttachedCheckerSidecar:
                     await asyncio.shield(
                         asyncio.to_thread(remove_provisioned_workspace, verify_dir)
                     )
+
+    def _classify_publication_priority(
+        self,
+        spec_items: Sequence[tuple[PublicationCandidateSpec, ExplorationItem, bool]],
+        *,
+        has_prior_review: bool,
+    ) -> CheckerSeatPriority:
+        """Rank final review requests: `#0 > 0-diff/closeout/trunk win > resubmission > standard`."""
+        if any(s.is_baseline or s.exploration_id == BASELINE_ID for s, _, _ in spec_items):
+            return CheckerSeatPriority.BASELINE
+        if spec_items and all(zero_diff for _, _, zero_diff in spec_items):
+            return CheckerSeatPriority.FAST_OR_HIGH_VALUE
+        rev = self.parent.task.current_task
+        has_stop_conditions = bool(
+            rev is not None and rev.task_submission.constraints.stop_conditions
+        )
+        for _, item, _ in spec_items:
+            if item.has_clean_experiment_result():
+                if has_stop_conditions:
+                    return CheckerSeatPriority.FAST_OR_HIGH_VALUE
+                if item.measurements:
+                    return CheckerSeatPriority.FAST_OR_HIGH_VALUE
+        if has_prior_review:
+            return CheckerSeatPriority.RESUBMISSION
+        return CheckerSeatPriority.STANDARD
 
     async def _reset_faulted_sidecar(self, *, reason: str) -> bool:
         """Tear down a faulted `SidecarCheckerWorkflow` only when no sibling reviews are in flight."""
@@ -423,46 +603,53 @@ class AttachedCheckerSidecar:
             return True
 
     def _advance_spot_check_watermarks_after_review(self, check: PublicationCheck) -> None:
-        """Reset 30m spot-check watermarks on nodes just returned for `revise` (fresh window)."""
+        """Reset 30m spot-check watermarks on nodes just returned for `revise` (fresh pure-exploring window)."""
         sub_wf = self.subworkflow
         if sub_wf is None:
             return
-        pool = self.parent.exploration_pool
-        elapsed = self.parent.task.elapsed_seconds
         dirty = False
         for verdict in check.verdicts:
             eid = verdict.exploration_item_id.strip().lstrip("#")
             if not eid:
                 continue
             if verdict.outcome == "revise":
-                with suppress(FileNotFoundError):
-                    item = pool.get(eid)
-                    sub_wf.checkpoint.spot_check_watermarks[eid] = float(
-                        item.node_duration_seconds(elapsed) or 0
+                exploring_s = float(
+                    sub_wf.checkpoint.spot_check_exploring_seconds.get(
+                        eid,
+                        self._local_exploring_seconds.get(eid, 0.0),
                     )
-                    dirty = True
+                )
+                sub_wf.checkpoint.spot_check_watermarks[eid] = exploring_s
+                dirty = True
             else:
                 if sub_wf.checkpoint.spot_check_watermarks.pop(eid, None) is not None:
                     dirty = True
+                if sub_wf.checkpoint.spot_check_exploring_seconds.pop(eid, None) is not None:
+                    dirty = True
+                self._local_exploring_seconds.pop(eid, None)
         if dirty:
             sub_wf.save_checkpoint()
 
     def _effective_spot_check_interval_seconds(self) -> int:
-        """Return configured active-work seconds between per-node spot-checks (`0` disables)."""
+        """Return configured pure-exploring active seconds between per-node spot-checks (`0` disables)."""
         rev = self.parent.task.current_task
         if rev is None:
             return 1800
         return max(0, int(rev.task_submission.constraints.checker_spot_check_interval_seconds))
 
     async def run_spot_check_scheduler(self) -> None:
-        """Event-driven background loop triggering non-blocking per-node 30m Checker spot-checks."""
+        """Event-driven background loop accumulating pure `exploring` active time for 30m spot-checks."""
+        last_tick_elapsed: float | None = None
+        last_persist_mono = monotonic()
         while not self._is_stopping():
             interval_s = self._effective_spot_check_interval_seconds()
             if interval_s <= 0:
+                last_tick_elapsed = None
                 await self._sleep_spot_check(30.0)
                 continue
             rev = self.parent.task.current_task
             if rev is None:
+                last_tick_elapsed = None
                 await self._sleep_spot_check(10.0)
                 continue
             submission = build_checker_sidecar_submission(self.parent, rev)
@@ -471,33 +658,64 @@ class AttachedCheckerSidecar:
                 for alloc in submission.agent_team.roles.get(CheckerAgent.role_name, ())
             )
             if not checker_enabled:
+                last_tick_elapsed = None
                 await self._sleep_spot_check(30.0)
                 continue
 
             sub_wf = self.subworkflow
             watermarks = sub_wf.checkpoint.spot_check_watermarks if sub_wf is not None else {}
-            now_elapsed = self.parent.task.elapsed_seconds
+            if sub_wf is not None:
+                exploring_store = sub_wf.checkpoint.spot_check_exploring_seconds
+                for local_eid, local_val in list(self._local_exploring_seconds.items()):
+                    if local_val > exploring_store.get(local_eid, 0.0):
+                        exploring_store[local_eid] = local_val
+                self._local_exploring_seconds.clear()
+            else:
+                exploring_store = self._local_exploring_seconds
+
+            now_elapsed = float(self.parent.task.elapsed_seconds)
+            delta = (
+                max(0.0, now_elapsed - last_tick_elapsed) if last_tick_elapsed is not None else 0.0
+            )
+            last_tick_elapsed = now_elapsed
             now_mono = monotonic()
             items = await asyncio.to_thread(self.parent.exploration_pool.list)
             next_due_delta = float(interval_s)
             active_eids: set[str] = set()
+            store_mutated = False
             for item in items:
                 eid = (item.exploration_id or "").strip()
                 if not eid:
                     continue
-                if item.status not in ("exploring", "queued_for_experiment", "experimenting"):
+                if item.status in SETTLED_EXPLORATION_STATUSES:
+                    if exploring_store.pop(eid, None) is not None:
+                        store_mutated = True
+                    if (
+                        sub_wf is not None
+                        and sub_wf.checkpoint.spot_check_watermarks.pop(eid, None) is not None
+                    ):
+                        store_mutated = True
                     continue
                 active_eids.add(eid)
-                # Never spot-check nodes sleeping in Experimenter queues/runs.
-                if item.status != "exploring":
+                # Accumulate and trigger ONLY during pure active `exploring` (never queue/eval/pause/quota).
+                if item.status != "exploring" or eid in self._active_review_ids:
                     continue
-                if eid in self._active_review_ids or eid in self._inflight_spot_checks:
+                author_agent = self._resolve_active_explorer_for_node(eid)
+                if author_agent is not None and (
+                    author_agent.state in _NON_EXPLORING_AGENT_STATES
+                    or bool(getattr(author_agent.agent_runtime, "auth_required", False))
+                ):
+                    continue
+                if delta > 0.0:
+                    exploring_store[eid] = round(exploring_store.get(eid, 0.0) + delta, 3)
+                    store_mutated = True
+                if eid in self._inflight_spot_checks:
                     continue
                 retry_at = self._spot_check_retry_after.get(eid)
                 if retry_at is not None and now_mono < retry_at:
                     next_due_delta = min(next_due_delta, retry_at - now_mono)
                     continue
-                active_s = float(item.node_duration_seconds(now_elapsed) or 0)
+                active_s = float(exploring_store.get(eid, 0.0))
                 last_wm = float(watermarks.get(eid, 0.0))
                 due_in = (last_wm + float(interval_s)) - active_s
                 if due_in <= 0.0:
@@ -512,8 +730,11 @@ class AttachedCheckerSidecar:
                 if stale_eid not in active_eids:
                     self._spot_check_retry_after.pop(stale_eid, None)
                     self._spot_check_fault_streaks.pop(stale_eid, None)
+            if sub_wf is not None and store_mutated and (now_mono - last_persist_mono) >= 60.0:
+                sub_wf.save_checkpoint()
+                last_persist_mono = now_mono
 
-            sleep_for = max(5.0, min(60.0, next_due_delta))
+            sleep_for = max(5.0, min(15.0, next_due_delta))
             await self._sleep_spot_check(sleep_for)
 
     async def _sleep_spot_check(self, timeout: float) -> None:
@@ -584,9 +805,18 @@ class AttachedCheckerSidecar:
                     verdict,
                     checker_name=checker.get_full_name(),
                 )
-                sub_wf.checkpoint.spot_check_watermarks[exploration_id] = float(
-                    live_item.node_duration_seconds(self.parent.task.elapsed_seconds) or 0
+                exploring_s = float(
+                    sub_wf.checkpoint.spot_check_exploring_seconds.get(
+                        exploration_id,
+                        active_work_seconds,
+                    )
                 )
+                if retired_node:
+                    sub_wf.checkpoint.spot_check_watermarks.pop(exploration_id, None)
+                    sub_wf.checkpoint.spot_check_exploring_seconds.pop(exploration_id, None)
+                    self._local_exploring_seconds.pop(exploration_id, None)
+                else:
+                    sub_wf.checkpoint.spot_check_watermarks[exploration_id] = exploring_s
                 self._spot_check_retry_after.pop(exploration_id, None)
                 self._spot_check_fault_streaks.pop(exploration_id, None)
                 sub_wf.save_checkpoint()
@@ -631,6 +861,65 @@ class AttachedCheckerSidecar:
                 return slot.agent
         return None
 
+    async def _unbind_retired_explorer_slot(
+        self,
+        explorers: Any,
+        slot: Any,
+        *,
+        exploration_id: str,
+        notice: str,
+        checker_name: str,
+    ) -> None:
+        """Preempt a mid-turn Explorer and synchronously unbind `slot.active_item_id` with zero races."""
+        slot_agent = getattr(slot, "agent", None)
+        mid_turn = (
+            slot_agent is not None
+            and not slot_agent.agent_runtime.closed
+            and (
+                slot_agent.state == AgentState.RUNNING
+                or slot_agent.foreground_turn_lock.locked()
+                or bool(getattr(slot_agent.agent_runtime, "turn_active", False))
+            )
+        )
+        if mid_turn and slot_agent is not None:
+            await self.parent.deliver_agent_notice(
+                slot_agent,
+                notice,
+                sender=checker_name,
+                steer=True,
+                preempt=True,
+            )
+            # Synchronously unbind `slot.active_item_id` on the event loop so the preempted
+            # turn cannot continue operating on the retired node ID.
+            if getattr(slot, "active_item_id", None) == exploration_id:
+                release_fn = getattr(explorers, "_release_slot_if_active_item_settled", None)
+                if callable(release_fn):
+                    release_fn(slot, default_feedback=notice)
+                else:
+                    slot.active_item_id = None
+                    if hasattr(slot, "pending_check"):
+                        slot.pending_check = None
+                    if hasattr(slot, "feedback"):
+                        slot.feedback = notice
+            return
+
+        lock_fn = getattr(explorers, "_slot_lock", None)
+        release_fn = getattr(explorers, "_release_slot_if_active_item_settled", None)
+        if callable(lock_fn) and callable(release_fn):
+            async with lock_fn(slot.slot_index):
+                release_fn(slot, default_feedback=notice)
+        elif callable(release_fn):
+            release_fn(slot, default_feedback=notice)
+        elif getattr(slot, "active_item_id", None) == exploration_id:
+            slot.active_item_id = None
+        if slot_agent is not None and not slot_agent.agent_runtime.closed:
+            await self.parent.deliver_agent_notice(
+                slot_agent,
+                notice,
+                sender=checker_name,
+                steer=False,
+            )
+
     async def _apply_spot_check_verdict(
         self,
         exploration_id: str,
@@ -638,10 +927,10 @@ class AttachedCheckerSidecar:
         *,
         checker_name: str,
     ) -> bool:
-        """Apply the 3-choice spot-check verdict (`continue` | `message` | `retire_node`) with ZERO kick_and_respawn."""
-        if verdict.action == "continue":
+        """Apply the 3-choice spot-check verdict (`pass` | `revise` | `retire`) aligned with blind check."""
+        if verdict.action == "pass":
             return False
-        if verdict.action == "message":
+        if verdict.action == "revise":
             target_agent = self._resolve_active_explorer_for_node(exploration_id)
             if target_agent is not None and not target_agent.agent_runtime.closed:
                 await self.parent.deliver_agent_notice(
@@ -652,7 +941,7 @@ class AttachedCheckerSidecar:
                     preempt=verdict.urgent,
                 )
             return False
-        if verdict.action == "retire_node":
+        if verdict.action == "retire":
             if exploration_id == BASELINE_ID:
                 target_agent = self._resolve_active_explorer_for_node(exploration_id)
                 if target_agent is not None and not target_agent.agent_runtime.closed:
@@ -664,113 +953,98 @@ class AttachedCheckerSidecar:
                         preempt=True,
                     )
                 return False
+            notice = (
+                f"Node #{exploration_id} was retired by independent Checker spot-check: "
+                f"{verdict.reason}. Move on to a fresh direction."
+            )
+            retired = False
             retire_fn = getattr(self.parent, "retire_active_node", None)
             if callable(retire_fn):
-                return bool(
+                retired = bool(
                     await retire_fn(
                         exploration_id,
                         reason=verdict.reason,
                         sender=checker_name,
                     )
                 )
-            explorers = getattr(self.parent, "explorers", None)
-            driver_retire_fn = (
-                getattr(explorers, "retire_active_node", None) if explorers is not None else None
-            )
-            if callable(driver_retire_fn):
-                return bool(
-                    await driver_retire_fn(
-                        exploration_id,
-                        reason=verdict.reason,
-                        sender=checker_name,
-                    )
+            else:
+                explorers_drv = getattr(self.parent, "explorers", None)
+                driver_retire_fn = (
+                    getattr(explorers_drv, "retire_active_node", None)
+                    if explorers_drv is not None
+                    else None
                 )
-            retired = False
-            pool = self.parent.exploration_pool
-            with suppress(FileNotFoundError):
-                live_item = pool.get(exploration_id)
-                if live_item.status in ("exploring", "queued_for_experiment", "experimenting"):
-                    pool.update(
-                        exploration_id,
-                        status="retired",
-                        branch_stop_reason=f"Spot-check retirement ({checker_name}): {verdict.reason}",
-                        checker_conclusion=f"Spot-check retired: {verdict.reason}",
-                        checker_name=checker_name,
-                    )
-                    retired = True
-                    notify_exp = getattr(
-                        self.parent, "notify_experimenters_of_node_retirement", None
-                    )
-                    if callable(notify_exp):
-                        await notify_exp(
+                if callable(driver_retire_fn):
+                    retired = bool(
+                        await driver_retire_fn(
                             exploration_id,
                             reason=verdict.reason,
                             sender=checker_name,
                         )
-                    experiments = getattr(self.parent, "experiments", None)
-                    if experiments is not None:
-                        experiments.remove_from_queue(exploration_id)
-                    notice = (
-                        f"Node #{exploration_id} was retired by independent Checker spot-check: "
-                        f"{verdict.reason}. Move on to a fresh direction."
                     )
-                    explorers = getattr(self.parent, "explorers", None)
-                    matched_slots = [
-                        slot
-                        for slot in tuple(getattr(explorers, "slots", ()) or ())
-                        if getattr(slot, "active_item_id", None) == exploration_id
-                    ]
-                    if matched_slots and explorers is not None:
-                        for slot in matched_slots:
-                            slot_agent = getattr(slot, "agent", None)
-                            mid_turn = (
-                                slot_agent is not None
-                                and not slot_agent.agent_runtime.closed
-                                and (
-                                    slot_agent.state == AgentState.RUNNING
-                                    or slot_agent.foreground_turn_lock.locked()
-                                    or bool(getattr(slot_agent.agent_runtime, "turn_active", False))
-                                )
+                else:
+                    pool = self.parent.exploration_pool
+                    with suppress(FileNotFoundError):
+                        live_item = pool.get(exploration_id)
+                        if live_item.status in (
+                            "exploring",
+                            "queued_for_experiment",
+                            "experimenting",
+                        ):
+                            pool.update(
+                                exploration_id,
+                                status="retired",
+                                branch_stop_reason=(
+                                    f"Spot-check retirement ({checker_name}): {verdict.reason}"
+                                ),
+                                checker_conclusion=f"Spot-check retired: {verdict.reason}",
+                                checker_name=checker_name,
                             )
-                            if mid_turn:
-                                await self.parent.deliver_agent_notice(
-                                    slot_agent,
-                                    notice,
+                            retired = True
+                            notify_exp = getattr(
+                                self.parent, "notify_experimenters_of_node_retirement", None
+                            )
+                            if callable(notify_exp):
+                                await notify_exp(
+                                    exploration_id,
+                                    reason=verdict.reason,
                                     sender=checker_name,
-                                    steer=True,
-                                    preempt=True,
                                 )
-                            else:
-                                lock_fn = getattr(explorers, "_slot_lock", None)
-                                release_fn = getattr(
-                                    explorers, "_release_slot_if_active_item_settled", None
-                                )
-                                if callable(lock_fn) and callable(release_fn):
-                                    async with lock_fn(slot.slot_index):
-                                        release_fn(slot, default_feedback=notice)
-                                elif callable(release_fn):
-                                    release_fn(slot, default_feedback=notice)
-                                if slot_agent is not None and not slot_agent.agent_runtime.closed:
-                                    await self.parent.deliver_agent_notice(
-                                        slot_agent,
-                                        notice,
-                                        sender=checker_name,
-                                        steer=False,
-                                    )
-                        if callable(wake_fn := getattr(explorers, "wake_all", None)):
-                            wake_fn()
-                    else:
-                        target_agent = self._resolve_active_explorer_for_node(exploration_id)
-                        if target_agent is not None and not target_agent.agent_runtime.closed:
-                            await self.parent.deliver_agent_notice(
-                                target_agent,
-                                notice,
-                                sender=checker_name,
-                                steer=True,
-                                preempt=True,
-                            )
-                    self.parent.notify_knowledge_curation_progress()
-                    self.parent.request_report_refresh()
+                            experiments = getattr(self.parent, "experiments", None)
+                            if experiments is not None:
+                                experiments.remove_from_queue(exploration_id)
+                            self.parent.notify_knowledge_curation_progress()
+                            self.parent.request_report_refresh()
+
+            # Ensure `preempt=True` interruption and synchronous `slot.active_item_id` unbinding
+            # even when parent `retire_active_node` left a `mid_turn` slot bound.
+            explorers = getattr(self.parent, "explorers", None)
+            matched_slots = [
+                slot
+                for slot in tuple(getattr(explorers, "slots", ()) or ())
+                if getattr(slot, "active_item_id", None) == exploration_id
+            ]
+            if matched_slots and explorers is not None:
+                for slot in matched_slots:
+                    await self._unbind_retired_explorer_slot(
+                        explorers,
+                        slot,
+                        exploration_id=exploration_id,
+                        notice=notice,
+                        checker_name=checker_name,
+                    )
+                if callable(wake_fn := getattr(explorers, "wake_all", None)):
+                    wake_fn()
+            elif retired:
+                target_agent = self._resolve_active_explorer_for_node(exploration_id)
+                if target_agent is not None and not target_agent.agent_runtime.closed:
+                    await self.parent.deliver_agent_notice(
+                        target_agent,
+                        notice,
+                        sender=checker_name,
+                        steer=True,
+                        preempt=True,
+                    )
             return retired
         return False
 
@@ -933,6 +1207,7 @@ class AttachedCheckerSidecar:
             )
             self.synced_prompts_dirs = prompts_dirs
             await self.sync_with_parent(revision)
+            await self._flush_pending_watchdog_notes(started_subworkflow)
             return started_subworkflow
 
     async def sync_with_parent(self, revision: TaskRevision | None = None) -> None:
@@ -998,7 +1273,9 @@ class AttachedCheckerSidecar:
         author: BaseAgent | None = None,
         allow_natural_completion: bool = False,
         is_baseline: bool = False,
-        priority: Literal["baseline", "final", "spot_check"] | None = None,
+        priority: CheckerSeatPriority
+        | Literal["baseline", "fast", "resubmission", "final", "spot_check"]
+        | None = None,
         sync_parent: bool = True,
     ) -> CheckerAgent:
         """Lease a cross-family `CheckerAgent` from `SidecarCheckerWorkflow`'s single-owner pool."""
@@ -1045,6 +1322,9 @@ class AttachedCheckerSidecar:
         run_fn: Callable[[CheckerAgent], Any],
         allow_natural_completion: bool = False,
         is_baseline: bool = False,
+        priority: CheckerSeatPriority
+        | Literal["baseline", "fast", "resubmission", "final", "spot_check"]
+        | None = None,
         acquired_sink: list[CheckerAgent] | None = None,
         sync_parent: bool = True,
     ) -> tuple[CheckerAgent, T, float, float]:
@@ -1086,10 +1366,15 @@ class AttachedCheckerSidecar:
                 author=author,
                 allow_natural_completion=allow_natural_completion,
                 is_baseline=is_baseline,
+                priority=priority,
                 sync_parent=False,
             ),
             release_checker=self.release_checker,
-            retire_faulted_checker=lambda c, _reason: sub_wf.retire_faulted_checker_seat(c),
+            retire_faulted_checker=lambda c, reason: sub_wf.retire_faulted_checker_seat(
+                c,
+                allow_busy=True,
+                reason=reason,
+            ),
             on_acquired=_on_acquired,
             on_attempt_end=_on_attempt_end,
             after_quota_failover=sub_wf.record_active_checker_seats,

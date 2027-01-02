@@ -8,19 +8,19 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import subprocess
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage.saved_transcript import (
     collect_seat_lineage_transcripts,
@@ -30,7 +30,7 @@ from forersi.agent_runtimes.usage.transcript_heritage import materialize_transcr
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.workflow_runtimes.agent_scheduler import infer_model_family
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.coordinator_agent import (
     BaseCoordinatorAgent,
@@ -80,7 +80,7 @@ if TYPE_CHECKING:
 
 type CheckerNextStep = Literal["study", "work", "reflect"]
 type CheckerOutcome = Literal["mature", "reference", "retire", "revise"]
-type SpotCheckAction = Literal["continue", "message", "retire_node"]
+type SpotCheckAction = Literal["pass", "revise", "retire"]
 type ConclusionValidator = Callable[[ExplorationItem, CheckerOutcome, str], None]
 
 __all__ = [
@@ -90,6 +90,7 @@ __all__ = [
     "SPOT_CHECK_TURN_TIMEOUT_SECONDS",
     "TIMEOUT_DIAGNOSTICS_DIR_NAME",
     "UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS",
+    "WATCHDOG_WAKE_QUEUE_FILENAME",
     "CheckerAgent",
     "CheckerNextStep",
     "CheckerOutcome",
@@ -101,11 +102,13 @@ __all__ = [
     "SpotCheckAction",
     "SpotCheckVerdict",
     "TaskStopConfirmation",
+    "append_watchdog_wake_event",
     "extract_inspected_file_clues",
     "find_persisted_checker_verdict",
     "is_verified_zero_code_diff_candidate",
     "load_prior_checker_verdicts",
     "load_prior_spot_checks",
+    "notify_watchdog_review",
     "persist_checker_verdict",
     "persist_spot_check_verdict",
     "provision_verification_workspace",
@@ -118,9 +121,14 @@ CHECKER_SOFT_WRAPUP_RATIO = 0.75
 TIMEOUT_DIAGNOSTICS_DIR_NAME = "timeout_diagnostics"
 REVIEW_HISTORY_DIR_NAME = "review_history"
 SPOT_CHECKS_DIR_NAME = "spot_checks"
+WATCHDOG_WAKE_QUEUE_FILENAME = "watchdog_wake_queue.jsonl"
 _MAX_TIMEOUT_FILE_CLUES = 64
+_DERIVED_SUMMARY_BASENAMES: frozenset[str] = frozenset(
+    {"record.md", "exploration_map.md", "report.md"}
+)
 _VERDICT_APPEND_LOCK = threading.Lock()
 _SPOT_CHECK_APPEND_LOCK = threading.Lock()
+_WATCHDOG_WAKE_APPEND_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +142,8 @@ class PublicationCandidateSpec:
     previous_checker_feedback: tuple[str, ...] = ()
     submission_token: str = ""
     is_zero_code_diff: bool = False
+    author_family: str | None = None
+    reusable_contributions: tuple[str, ...] = ()
 
 
 class PublicationVerdict(BaseModel):
@@ -154,13 +164,25 @@ class PublicationVerdict(BaseModel):
         return value
 
     outcome: CheckerOutcome = Field(
-        description="'mature', 'reference', 'retire', or 'revise' (#0: mature/revise only; pre-commit: never mature).",
+        description="'mature', 'reference', 'retire', or 'revise' (#0: mature/revise only; 0-diff/pre-commit: never mature).",
     )
     feedback: RequiredText = Field(
         description="Actionable guidance for the Explorer (zero hidden holdout or `.private_eval` paths).",
     )
     reason: RequiredText = Field(
         description="Official node recap, causal evidence, and expectation reconciliation for `record.md` (zero `.private_eval` leakage).",
+    )
+    inspected_files: list[RequiredText] = Field(
+        default_factory=list,
+        description=(
+            "Primary workspace files, artifacts, or experiment logs read firsthand before deciding "
+            "(required non-empty for non-`0-diff` nodes; excludes derived summaries like `record.md` "
+            "or `exploration_map.md`)."
+        ),
+    )
+    verified_reusable_contributions: list[RequiredText] = Field(
+        default_factory=list,
+        description="Reusable assets declared by the Explorer or spotted firsthand that Checker confirmed on disk.",
     )
     falsified_landmark_labels: list[str] = Field(
         default_factory=list,
@@ -169,6 +191,10 @@ class PublicationVerdict(BaseModel):
     recalibration_targets: list[str] = Field(
         default_factory=list,
         description="Ancestor node IDs exposed as bug-inflated by a `fix bug` repair (wakes `Watchdog`).",
+    )
+    watchdog_escalation: str | None = Field(
+        default=None,
+        description="Optional urgent alert escalating a systemic anomaly, suspected cheating, or harness flaw to `Watchdog`.",
     )
 
     @property
@@ -202,15 +228,15 @@ class SpotCheckVerdict(BaseModel):
 
     action: SpotCheckAction = Field(
         description=(
-            "One of 3 actions: `'continue'` (work is healthy, do not interrupt), "
-            "`'message'` (deliver direct guidance to the node's Explorer; set `urgent=false` "
+            "One of 3 actions aligned with blind check: `'pass'` (healthy progress, silent pass), "
+            "`'revise'` (deliver direct factual guidance to the node's Explorer; set `urgent=false` "
             "for non-preemptive inbox delivery or `urgent=true` for immediate mid-turn steer), "
-            "or `'retire_node'` (retire a fatally broken, invalid, or unrecoverable branch)."
+            "or `'retire'` (retire a genuinely poor, dead-loop spinning, or cheating non-`#0` branch)."
         ),
     )
     urgent: bool = Field(
         default=False,
-        description="When `action='message'`, `true` sends an urgent mid-turn steer; `false` queues non-preemptively.",
+        description="When `action='revise'`, `true` sends an urgent mid-turn steer; `false` queues non-preemptively.",
     )
     inspected_paths: list[RequiredText] = Field(
         default_factory=list,
@@ -218,10 +244,14 @@ class SpotCheckVerdict(BaseModel):
     )
     message: str = Field(
         default="",
-        description="Direct plain-language note to the Explorer when `action='message'` (zero `.private_eval` leaks).",
+        description="Direct plain-language note to the Explorer when `action='revise'` (zero `.private_eval` leaks).",
     )
     reason: RequiredText = Field(
         description="Concise factual observation persisted to `spot_checks/node-<id>.jsonl` (zero `.private_eval` leaks).",
+    )
+    watchdog_escalation: str | None = Field(
+        default=None,
+        description="Optional urgent alert escalating a session-wide anomaly or cheating pattern to `Watchdog`.",
     )
 
 
@@ -311,6 +341,7 @@ class CheckerAgent(BaseAgent):
     """Fresh-context cross-family blind reviewer settling candidates into `mature`, `reference`, `retire`, or `revise`."""
 
     role_name = "Checker"
+    writable = False
     mounts_session_skills = False
     mounts_session_knowledge = False
     allows_team_messaging = False
@@ -339,12 +370,38 @@ class CheckerAgent(BaseAgent):
         self._review_lock = asyncio.Lock()
         self._active_publication_request: _PublicationReviewRequest | None = None
         self._active_spot_check_request: _SpotCheckRequest | None = None
-        tools = [
-            register_agent_tool(self.submit_publication_check),
-            register_agent_tool(self.submit_spot_check),
-        ]
-        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
+        self._active_tool_mode: Literal["publication", "spot_check"] = "publication"
+        pub_tool = register_agent_tool(self.submit_publication_check)
+        spot_tool = register_agent_tool(self.submit_spot_check)
+        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=[pub_tool])
+        self._publication_tool_observed = self.core_observed_tools[0]
+        self._spot_check_tool_observed = self.observe_tool_submission(spot_tool)
         self.refresh_system_prompt()
+
+    def _set_active_submission_tool(self, mode: Literal["publication", "spot_check"]) -> None:
+        """Mount exclusively `submit_publication_check` or `submit_spot_check` for the active turn mode."""
+        if self._active_tool_mode == mode:
+            return
+        old_name = (
+            "submit_publication_check"
+            if self._active_tool_mode == "publication"
+            else "submit_spot_check"
+        )
+        new_observed = (
+            self._publication_tool_observed
+            if mode == "publication"
+            else self._spot_check_tool_observed
+        )
+        server = self.agent_runtime.tool_mcp
+        with suppress(ToolError, KeyError, ValueError):
+            server.remove_tool(old_name)
+        server.add_tool(new_observed, structured_output=True)
+        self.core_observed_tools = (new_observed,)
+        self._active_tool_mode = mode
+        self._refresh_runtime_tool_tuple()
+        if not self.agent_runtime.dormant and not self.agent_runtime.is_entry_pane:
+            self.pending_tool_refresh = True
+        self.agent_runtime.refresh_agent_config()
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Expose candidate exploration ID(s) under blind review or spot-check in the active turn."""
@@ -360,12 +417,24 @@ class CheckerAgent(BaseAgent):
         elapsed_seconds: float,
         timeout_seconds: float,
     ) -> str | None:
-        """Compose a direct wrap-up notice near the hard blind-review wall-clock limit."""
-        if self._active_publication_request is None and step != self.publication_tools.step:
-            return None
+        """Compose a direct 75% wrap-up notice near the hard blind-review or spot-check wall-clock limit."""
         remaining = max(0, round(timeout_seconds - elapsed_seconds))
         elapsed_int = max(0, round(elapsed_seconds))
         timeout_int = max(1, round(timeout_seconds))
+        if self._active_spot_check_request is not None or step == self.spot_check_tools.step:
+            eid = (
+                self._active_spot_check_request.exploration_id
+                if self._active_spot_check_request is not None
+                else ""
+            )
+            target_clause = f" on #{eid}" if eid else ""
+            return (
+                f"You have ~{remaining}s left ({elapsed_int}s/{timeout_int}s used): "
+                f"wrap up new reads{target_clause} and call `submit_spot_check` now "
+                f"with your verified firsthand findings (`pass`, `revise`, or `retire`)."
+            )
+        if self._active_publication_request is None and step != self.publication_tools.step:
+            return None
         ids = (
             sorted(self._active_publication_request.specs)
             if self._active_publication_request
@@ -455,32 +524,28 @@ class CheckerAgent(BaseAgent):
         timeout_seconds: float,
         diagnostic_path: Path | None,
     ) -> None:
-        """Notify attached Watchdog once a Checker timeout diagnostic is persisted."""
+        """Persist and signal Watchdog once a Checker timeout diagnostic is recorded."""
         _ = timeout_seconds
         if diagnostic_path is None:
             return
-        attached_parent = self.workflow.attached_parent
-        notify_fn = (
-            getattr(attached_parent, "request_watchdog_review", None)
-            if attached_parent is not None
-            else None
-        )
-        if callable(notify_fn):
-            notify_fn(
+        notify_watchdog_review(
+            self.workflow.resolve_target_session_dir(),
+            attached_parent=self.workflow.attached_parent,
+            reason=(
                 f"Checker {self.get_full_name()} timed out on {step} after "
-                f"{round(elapsed_seconds)}s (diagnostic: {diagnostic_path}).",
-                urgent=True,
-            )
+                f"{round(elapsed_seconds)}s (diagnostic: {diagnostic_path})."
+            ),
+            urgent=True,
+            source=self.get_full_name(),
+        )
 
     async def _prepare_fresh_blind_conversation(self) -> None:
-        """Archive any prior transcript and guarantee a brand-new zero-history conversation."""
-        self.clear_pending_inbox(preserve_oversight=True)
+        """Archive any prior transcript and guarantee a brand-new zero-history conversation without dropping steers."""
         prior_id = str(self.agent_runtime.native_session_id() or "")
         await self.reset_conversation()
         current_id = str(self.agent_runtime.native_session_id() or "")
         if (prior_id and current_id == prior_id) or self.observed_call_count != 0:
             await self.reset_conversation()
-        self.clear_pending_inbox(preserve_oversight=True)
 
     def build_publication_verification_prompt(
         self,
@@ -717,11 +782,12 @@ class CheckerAgent(BaseAgent):
         """Run a fresh zero-context non-blocking mid-flight spot-check on one active node."""
         async with self._review_lock:
             target_dir = self.workflow.resolve_target_session_dir()
+            self._set_active_submission_tool("spot_check")
+            await self._prepare_fresh_blind_conversation()
             local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
                 self,
                 target_dir,
             )
-            await self._prepare_fresh_blind_conversation()
             self.refresh_spot_check_system_prompt(exploration_id=exploration_id)
             self.sync_accessible_directories()
             request = _SpotCheckRequest(exploration_id=exploration_id)
@@ -779,12 +845,14 @@ class CheckerAgent(BaseAgent):
         urgent: bool = False,
         message: str = "",
         inspected_paths: list[RequiredText] | None = None,
+        watchdog_escalation: str | None = None,
     ) -> dict[str, object]:
-        """Validate and persist a 3-choice mid-flight spot-check verdict into `spot_checks/`."""
+        """Validate and persist a 3-choice (`pass` | `revise` | `retire`) mid-flight spot-check verdict."""
         self.require_tool_submission("submit_spot_check")
         active_req = self._active_spot_check_request
         if active_req is None:
             raise ToolError("No active spot-check is bound on this Checker.")
+        cleaned_escalation = (watchdog_escalation or "").strip() or None
         try:
             verdict = SpotCheckVerdict(
                 action=action,
@@ -792,6 +860,7 @@ class CheckerAgent(BaseAgent):
                 inspected_paths=list(inspected_paths or ()),
                 message=message.strip(),
                 reason=reason.strip(),
+                watchdog_escalation=cleaned_escalation,
             )
         except ValidationError as error:
             raise ToolError(str(error)) from error
@@ -802,13 +871,13 @@ class CheckerAgent(BaseAgent):
                 raise ToolError(
                     f"Spot-check `{field_name}` must not reference `.private_eval` or private holdout paths."
                 )
-        if active_req.exploration_id == BASELINE_ID and verdict.action == "retire_node":
+        if active_req.exploration_id == BASELINE_ID and verdict.action == "retire":
             raise ToolError(
-                "Baseline #0 cannot be retired via `retire_node`; use `action='message'` "
+                "Baseline #0 cannot be retired via `retire`; use `action='revise'` "
                 "with `urgent=true` for critical `#0` defects."
             )
-        if verdict.action == "message" and not verdict.message:
-            raise ToolError("`action='message'` requires a non-empty plain-language `message`.")
+        if verdict.action == "revise" and not verdict.message:
+            raise ToolError("`action='revise'` requires a non-empty plain-language `message`.")
 
         spot_dir = self.workflow.workflow_runtime_directory / SPOT_CHECKS_DIR_NAME
         resolved_model = (
@@ -822,6 +891,15 @@ class CheckerAgent(BaseAgent):
             checker_name=self.get_full_name(),
             checker_model=resolved_model,
         )
+        if verdict.watchdog_escalation:
+            await asyncio.to_thread(
+                notify_watchdog_review,
+                self.workflow.resolve_target_session_dir(),
+                attached_parent=self.workflow.attached_parent,
+                reason=f"Spot-check #{active_req.exploration_id} escalation: {verdict.watchdog_escalation}",
+                urgent=True,
+                source=self.get_full_name(),
+            )
         active_req.verdict = verdict
         return {
             "accepted": True,
@@ -839,11 +917,12 @@ class CheckerAgent(BaseAgent):
         """Run a fresh zero-context blind check on one or more candidate submissions."""
         async with self._review_lock:
             target_dir = self.workflow.resolve_target_session_dir()
+            self._set_active_submission_tool("publication")
+            await self._prepare_fresh_blind_conversation()
             local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
                 self,
                 target_dir,
             )
-            await self._prepare_fresh_blind_conversation()
             primary_eid = specs[0].exploration_id if len(specs) == 1 else None
             self.refresh_system_prompt(exploration_id=primary_eid)
             self.sync_accessible_directories()
@@ -950,6 +1029,22 @@ class CheckerAgent(BaseAgent):
 
         target_dir = self.workflow.resolve_target_session_dir()
         pool = self.workflow.effective_target_pool() or ExplorationPool(target_dir, read_only=True)
+        has_non_zero_diff = any(
+            not (spec.is_zero_code_diff and not spec.is_baseline)
+            for spec in active_req.specs.values()
+        )
+        if has_non_zero_diff:
+            _, non_mcp_reads = await asyncio.to_thread(
+                _count_active_conversation_tool_calls,
+                self.agent_runtime.conversation_files(),
+            )
+            if non_mcp_reads <= 0:
+                raise ToolError(
+                    "Blind verification requires inspecting primary code, raw artifacts, or "
+                    "experiment logs firsthand before calling `submit_publication_check` "
+                    "(0 non-MCP tool reads observed in this review)."
+                )
+
         normalized_verdicts: list[PublicationVerdict] = []
         for cid, spec in active_req.specs.items():
             verdict = by_id[cid]
@@ -968,6 +1063,48 @@ class CheckerAgent(BaseAgent):
                     "Baseline #0 cannot settle as 'reference' or 'retire'; use outcome='mature' "
                     "once verified or outcome='revise' to send it back."
                 )
+            if spec.is_zero_code_diff and not spec.is_baseline and verdict.outcome == "mature":
+                raise ToolError(
+                    f"Candidate #{cid} has host-verified zero code diff against its base snapshot "
+                    "and cannot promote to `mature`; settle as `reference` (reusable assets only), "
+                    "`revise`, or `retire`."
+                )
+            if not (spec.is_zero_code_diff and not spec.is_baseline):
+                primary_inspected = [
+                    p.strip()
+                    for p in verdict.inspected_files
+                    if p and p.strip() and not _is_derived_summary_path(p)
+                ]
+                if not primary_inspected:
+                    raise ToolError(
+                        f"Candidate #{cid} requires at least one primary file path in "
+                        "`inspected_files` (workspace code, raw `artifacts/`, or experiment JSON "
+                        "logs — pure derived summaries like `record.md` or `exploration_map.md` "
+                        "do not count)."
+                    )
+                item_dir = pool.item_directory(cid)
+                item_for_paths = pool.get(cid)
+                search_roots = [
+                    root_p
+                    for root_p in (
+                        spec.verification_workspace,
+                        Path(item_for_paths.code_workspace_path)
+                        if item_for_paths.code_workspace_path
+                        else None,
+                        item_dir,
+                        target_dir,
+                    )
+                    if root_p is not None and root_p.is_dir()
+                ]
+                if not await asyncio.to_thread(
+                    _any_inspected_path_exists,
+                    primary_inspected,
+                    search_roots,
+                ):
+                    raise ToolError(
+                        f"Candidate #{cid} `inspected_files` must name at least one real file "
+                        f"present on disk (got {primary_inspected!r})."
+                    )
             if verdict.outcome in ("mature", "reference", "retire") and verdict.next_step not in (
                 "study",
                 "reflect",
@@ -998,7 +1135,19 @@ class CheckerAgent(BaseAgent):
                     )
                 except ValueError as error:
                     raise ToolError(str(error)) from error
-            normalized_verdicts.append(verdict.model_copy(update={"exploration_item_id": cid}))
+            cleaned_escalation = (
+                verdict.watchdog_escalation.strip()
+                if verdict.watchdog_escalation and verdict.watchdog_escalation.strip()
+                else None
+            )
+            normalized_verdicts.append(
+                verdict.model_copy(
+                    update={
+                        "exploration_item_id": cid,
+                        "watchdog_escalation": cleaned_escalation,
+                    }
+                )
+            )
 
         rev = (
             self.workflow.attached_parent.task.current_task
@@ -1020,24 +1169,60 @@ class CheckerAgent(BaseAgent):
 
         # Serialize final verdict persistence cleanly across parallel Checkers.
         history_dir = self.workflow.workflow_runtime_directory / REVIEW_HISTORY_DIR_NAME
+        resolved_model = (
+            self.agent_runtime.model_selection()[0] or self.agent_runtime.agent_config.model or ""
+        )
+        checker_harness = canonical_harness_name(self.agent_runtime.agent_config.harness)
+        checker_family = infer_model_family(checker_harness, resolved_model)
         async with self.workflow._verdict_commit_lock:
             for verdict in normalized_verdicts:
                 spec_for_verdict = active_req.specs.get(verdict.exploration_item_id)
+                author_family = (
+                    spec_for_verdict.author_family if spec_for_verdict is not None else None
+                )
                 await asyncio.to_thread(
                     persist_checker_verdict,
                     history_dir,
                     verdict,
                     checker_name=self.get_full_name(),
-                    checker_model=(
-                        self.agent_runtime.model_selection()[0]
-                        or self.agent_runtime.agent_config.model
-                        or ""
-                    ),
+                    checker_model=resolved_model,
+                    author_family=author_family,
+                    checker_family=checker_family,
                     submission_token=(
                         spec_for_verdict.submission_token if spec_for_verdict is not None else ""
                     ),
                     stop_confirmation=check.stop_confirmation,
                 )
+                if verdict.watchdog_escalation:
+                    await asyncio.to_thread(
+                        notify_watchdog_review,
+                        target_dir,
+                        attached_parent=self.workflow.attached_parent,
+                        reason=(
+                            f"Checker #{verdict.exploration_item_id} ({verdict.outcome}) "
+                            f"escalation: {verdict.watchdog_escalation}"
+                        ),
+                        urgent=True,
+                        source=self.get_full_name(),
+                    )
+                if verdict.recalibration_targets:
+                    targets_str = ", ".join(
+                        f"#{t.strip().lstrip('#')}"
+                        for t in verdict.recalibration_targets
+                        if t.strip().lstrip("#")
+                    )
+                    if targets_str:
+                        await asyncio.to_thread(
+                            notify_watchdog_review,
+                            target_dir,
+                            attached_parent=self.workflow.attached_parent,
+                            reason=(
+                                f"Checker #{verdict.exploration_item_id} ({verdict.outcome}) "
+                                f"flagged recalibration targets: {targets_str}"
+                            ),
+                            urgent=True,
+                            source=self.get_full_name(),
+                        )
 
             active_req.verdict = PublicationCheck(
                 verdicts=normalized_verdicts,
@@ -1048,6 +1233,105 @@ class CheckerAgent(BaseAgent):
             "count": len(normalized_verdicts),
             "next": "Verdict persisted; conclude immediately in one brief sentence.",
         }
+
+
+def _is_derived_summary_path(raw_path: str) -> bool:
+    """Return `True` when `raw_path` refers only to a derived summary file rather than primary evidence."""
+    cleaned = raw_path.strip().strip("`'\"")
+    if not cleaned:
+        return True
+    name = Path(cleaned).name.lower()
+    if name in _DERIVED_SUMMARY_BASENAMES:
+        return True
+    if name.startswith("candidate-") and name.endswith(".md"):
+        return True
+    return name.startswith("node-") and name.endswith("-prior.md")
+
+
+def _any_inspected_path_exists(
+    raw_paths: Sequence[str],
+    search_roots: Sequence[Path],
+) -> bool:
+    """Return `True` when at least one cited `inspected_files` path exists on disk."""
+    for raw in raw_paths:
+        cleaned = raw.strip().strip("`'\"")
+        if not cleaned:
+            continue
+        candidate = Path(cleaned).expanduser()
+        if candidate.is_absolute():
+            if candidate.exists():
+                return True
+            continue
+        for root in search_roots:
+            if (root / candidate).exists():
+                return True
+    return False
+
+
+def append_watchdog_wake_event(
+    target_session_directory: Path,
+    *,
+    reason: str,
+    urgent: bool = False,
+    source: str = "sidecar-checker",
+) -> Path | None:
+    """Atomically persist one wake signal into `<target>/runtime/workflow/watchdog_wake_queue.jsonl`."""
+    cleaned = reason.strip()
+    if not cleaned:
+        return None
+    queue_path = (
+        target_session_directory.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / WATCHDOG_WAKE_QUEUE_FILENAME
+    )
+    row = {
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "source": source.strip() or "sidecar-checker",
+        "urgent": bool(urgent),
+        "reason": cleaned,
+    }
+    encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        queue_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with _WATCHDOG_WAKE_APPEND_LOCK:
+            fd = os.open(queue_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, encoded)
+            finally:
+                os.close(fd)
+        return queue_path
+    except OSError as error:
+        logger.warning("Failed to append Watchdog wake event to {}: {}", queue_path, error)
+        return None
+
+
+def notify_watchdog_review(
+    target_session_directory: Path,
+    *,
+    attached_parent: Any | None = None,
+    reason: str,
+    urgent: bool = False,
+    source: str = "sidecar-checker",
+) -> Path | None:
+    """Persist a Watchdog wake event to `watchdog_wake_queue.jsonl` and trigger in-process parent wakeup."""
+    cleaned = reason.strip()
+    if not cleaned:
+        return None
+    queue_path = append_watchdog_wake_event(
+        target_session_directory,
+        reason=cleaned,
+        urgent=urgent,
+        source=source,
+    )
+    notify_fn = (
+        getattr(attached_parent, "request_watchdog_review", None)
+        if attached_parent is not None
+        else None
+    )
+    if callable(notify_fn):
+        notify_fn(cleaned, urgent=urgent)
+    return queue_path
 
 
 def is_verified_zero_code_diff_candidate(
@@ -1095,26 +1379,35 @@ def is_verified_zero_code_diff_candidate(
 
     cand_fp = compute_workspace_fingerprint(ws_path)
     if not anchor_ids:
-        if (ws_path / ".git").exists():
-            try:
-                rev_cnt = subprocess.run(
-                    ["git", "-C", str(ws_path), "rev-list", "--count", "HEAD"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=5.0,
-                    check=False,
-                    creationflags=BACKGROUND_PROCESS_FLAGS,
+        # Independent roots (`parent=[]`) are 0-diff ONLY when unpopulated (checked above),
+        # unchanged relative to an explicit `reused_from` source, or identical in fingerprint to `#0`.
+        reused_id = (item.reused_from or "").strip().lstrip("#")
+        if reused_id:
+            with suppress(FileNotFoundError, KeyError):
+                reused_item = pool.get(reused_id)
+                reused_ws = (
+                    Path(reused_item.code_workspace_path)
+                    if reused_item.code_workspace_path
+                    and is_populated_checkout_directory(reused_item.code_workspace_path)
+                    else None
+                )
+                reused_fp = (
+                    reused_item.verified_workspace_fingerprint
+                    or (compute_workspace_fingerprint(reused_ws) if reused_ws is not None else None)
+                    or reused_item.submitted_workspace_fingerprint
+                )
+                if cand_fp is not None and reused_fp is not None and cand_fp == reused_fp:
+                    return True
+                clean_reused_commit = resolve_clean_parent_git_commit(
+                    ws_path,
+                    baseline_workspace_path=reused_ws,
+                    baseline_fingerprint=reused_fp,
                 )
                 if (
-                    rev_cnt.returncode == 0
-                    and rev_cnt.stdout.strip() == "1"
-                    and is_git_workspace_zero_diff(ws_path, diff_ref="HEAD") is True
+                    clean_reused_commit is not None
+                    and is_git_workspace_zero_diff(ws_path, diff_ref=clean_reused_commit) is True
                 ):
                     return True
-            except (OSError, subprocess.SubprocessError):
-                pass
         with suppress(FileNotFoundError, KeyError):
             base_item = pool.get(BASELINE_ID)
             base_ws = (
@@ -1242,6 +1535,8 @@ def persist_spot_check_verdict(
             "message": verdict.message,
             "reason": verdict.reason,
         }
+        if verdict.watchdog_escalation:
+            row["watchdog_escalation"] = verdict.watchdog_escalation
         encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
@@ -1282,6 +1577,8 @@ def persist_checker_verdict(
     *,
     checker_name: str,
     checker_model: str = "",
+    author_family: str | None = None,
+    checker_family: str | None = None,
     submission_token: str = "",
     stop_confirmation: TaskStopConfirmation | None = None,
 ) -> Path:
@@ -1290,20 +1587,36 @@ def persist_checker_verdict(
     path = (history_dir / f"node-{_safe_node_token(verdict.exploration_item_id)}.jsonl").resolve()
     with _VERDICT_APPEND_LOCK:
         prior = load_prior_checker_verdicts(history_dir, verdict.exploration_item_id)
+        norm_author_family = (author_family or "").strip() or None
+        norm_checker_family = (checker_family or "").strip() or None
+        cross_family = (
+            norm_author_family != norm_checker_family
+            if (norm_author_family is not None and norm_checker_family is not None)
+            else None
+        )
         row: dict[str, object] = {
             "round": len(prior) + 1,
             "timestamp_utc": datetime.now(UTC).isoformat(),
             "checker": checker_name,
             "model": checker_model,
+            "author_family": norm_author_family,
+            "checker_family": norm_checker_family,
+            "cross_family": cross_family,
             "outcome": verdict.outcome,
             "next_step": verdict.next_step,
             "feedback": verdict.feedback,
             "reason": verdict.reason,
         }
+        if verdict.inspected_files:
+            row["inspected_files"] = list(verdict.inspected_files)
+        if verdict.verified_reusable_contributions:
+            row["verified_reusable_contributions"] = list(verdict.verified_reusable_contributions)
         if verdict.falsified_landmark_labels:
             row["falsified_landmark_labels"] = list(verdict.falsified_landmark_labels)
         if verdict.recalibration_targets:
             row["recalibration_targets"] = list(verdict.recalibration_targets)
+        if verdict.watchdog_escalation:
+            row["watchdog_escalation"] = verdict.watchdog_escalation
         if submission_token.strip():
             row["submission_token"] = submission_token.strip()
         if stop_confirmation is not None:
@@ -1330,8 +1643,11 @@ def find_persisted_checker_verdict(
         if str(row.get("submission_token") or "").strip() != cleaned_token:
             continue
         with suppress(ValidationError, TypeError, ValueError):
+            raw_inspected = row.get("inspected_files")
+            raw_reusable = row.get("verified_reusable_contributions")
             raw_falsified = row.get("falsified_landmark_labels")
             raw_recal = row.get("recalibration_targets")
+            raw_esc = row.get("watchdog_escalation")
             verdict = PublicationVerdict.model_validate(
                 {
                     "exploration_item_id": exploration_id,
@@ -1339,11 +1655,22 @@ def find_persisted_checker_verdict(
                     "outcome": row.get("outcome"),
                     "feedback": row.get("feedback"),
                     "reason": row.get("reason"),
+                    "inspected_files": (
+                        list(raw_inspected) if isinstance(raw_inspected, list) else []
+                    ),
+                    "verified_reusable_contributions": (
+                        list(raw_reusable) if isinstance(raw_reusable, list) else []
+                    ),
                     "falsified_landmark_labels": (
                         list(raw_falsified) if isinstance(raw_falsified, list) else []
                     ),
                     "recalibration_targets": (
                         list(raw_recal) if isinstance(raw_recal, list) else []
+                    ),
+                    "watchdog_escalation": (
+                        str(raw_esc).strip()
+                        if isinstance(raw_esc, str) and raw_esc.strip()
+                        else None
                     ),
                 }
             )
@@ -1469,6 +1796,21 @@ def _write_candidate_author_claim_file(
             sections.extend(["", "## Declared Target vs Achieved", *target_rows])
     if item.causal_notes.strip():
         sections.extend(["", "## Author Causal Notes", item.causal_notes.strip()])
+    declared_reusable = list(
+        dict.fromkeys(
+            entry.strip()
+            for entry in (*spec.reusable_contributions, *item.reusable_contributions)
+            if isinstance(entry, str) and entry.strip()
+        )
+    )
+    if declared_reusable:
+        sections.extend(
+            [
+                "",
+                "## Declared Reusable Contributions (Verify Firsthand & Confirm via `verified_reusable_contributions`)",
+                *(f"- {entry}" for entry in declared_reusable),
+            ]
+        )
     write_private_text(claim_path, "\n".join(sections).rstrip() + "\n")
     return claim_path
 

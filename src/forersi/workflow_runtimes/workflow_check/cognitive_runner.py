@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import dataclasses
-import re
 import shutil
 import time
 from collections.abc import Mapping, Sequence
@@ -25,11 +24,12 @@ from forersi.agent_runtimes.authentication import (
 )
 from forersi.agent_runtimes.usage.pricing import estimate_call_cost
 from forersi.config import CanonicalHarness, Config
-from forersi.utils.paths import agent_accessible_temp_dir
+from forersi.utils.paths import agent_accessible_temp_dir, prune_covered_directories
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.agent_scheduler import infer_model_family
 from forersi.workflow_runtimes.evaluation.report import resolve_existing_private_eval_directory
 
+from .hygiene import has_excluded_directory
 from .models import (
     WorkflowCheckBundle,
     WorkflowCognitiveCheckResult,
@@ -57,19 +57,6 @@ _REFERENCE_ARTIFACT_CANDIDATES: tuple[str, ...] = (
     "runtime/harnesses",
     "runtime/workflow/heritage",
 )
-_TASK_HARNESS_RE = re.compile(
-    r"(?:--harness\s+|harness\s*[:=]\s*`?|`)(pi|codex|claude|agy|antigravity)\b|\b(agy|antigravity)\b",
-    re.IGNORECASE,
-)
-
-
-def _collapse_nested_directories(directories: Sequence[Path]) -> tuple[Path, ...]:
-    resolved = list(dict.fromkeys(path.resolve() for path in directories if path.is_dir()))
-    return tuple(
-        candidate
-        for candidate in resolved
-        if not any(other != candidate and candidate.is_relative_to(other) for other in resolved)
-    )
 
 
 async def run_workflow_cognitive_check(
@@ -108,8 +95,8 @@ async def run_workflow_cognitive_check(
             path.expanduser().resolve() for path in reference_directories if path.is_dir()
         )
     )
-    source_roots = _collapse_nested_directories(
-        (*bundle.source_dirs, Path(__file__).resolve().parents[1])
+    source_roots = prune_covered_directories(
+        [d for d in (*bundle.source_dirs, Path(__file__).resolve().parents[1]) if d.is_dir()]
     )
     private_eval_dirs = tuple(
         private_eval
@@ -153,6 +140,8 @@ async def run_workflow_cognitive_check(
                 task_file=task_file,
                 reference_directories=resolved_references,
                 staged_source_files=staged_source_files,
+                skills=effective_config.workflow.skills or bundle.skills,
+                knowledge=effective_config.workflow.knowledge or bundle.knowledge,
             )
             try:
                 ephemeral_result = await runtime_cls.run_ephemeral_subagent_with_failover(
@@ -207,8 +196,10 @@ async def run_workflow_cognitive_check(
 
     raw_output = (ephemeral_result.output or "").strip()
     if budget_stopped:
-        budget_note = f"Stopped by budget cap (${cost_usd:.4f})."
-        output_text = f"{raw_output}\n\n{budget_note}" if raw_output else budget_note
+        budget_banner = (
+            f"> Budget cap reached (${cost_usd:.4f}); partial audit output preserved below."
+        )
+        output_text = f"{budget_banner}\n\n{raw_output}" if raw_output else budget_banner
     else:
         output_text = raw_output
     total_input_tokens = (
@@ -286,6 +277,8 @@ def build_source_walkthrough_prompt(
     task_file: Path | None = None,
     reference_directories: Sequence[Path] = (),
     staged_source_files: Mapping[Path, Path] | None = None,
+    skills: Sequence[str] = (),
+    knowledge: Sequence[str] = (),
 ) -> str:
     """Build a read-only walkthrough prompt pointing directly to real `.py` and `.j2` files."""
     runtime_root = Path(__file__).resolve().parents[1]
@@ -312,7 +305,7 @@ def build_source_walkthrough_prompt(
                     for source_dir in bundle.source_dirs
                     if source_dir.name not in ("prompts", "standards")
                     for file_path in sorted(source_dir.rglob("*.py"))
-                    if "__pycache__" not in file_path.parts
+                    if not has_excluded_directory(file_path, relative_to=source_dir)
                 ),
             )
         )
@@ -322,7 +315,7 @@ def build_source_walkthrough_prompt(
             file_path.resolve()
             for source_dir in bundle.source_dirs
             for file_path in sorted(source_dir.rglob("*.j2"))
-            if "__pycache__" not in file_path.parts
+            if not has_excluded_directory(file_path, relative_to=source_dir)
         )
     )
     graph_lines = [
@@ -344,7 +337,15 @@ def build_source_walkthrough_prompt(
         str(task_file.resolve()) if (task_file is not None and task_file.is_file()) else None
     )
     reference_sessions = [_discover_reference_session(ref_dir) for ref_dir in reference_directories]
-    return render_prompt_from_dirs(
+    effective_skills = tuple(
+        dict.fromkeys(str(item).strip() for item in (skills or bundle.skills) if str(item).strip())
+    )
+    effective_knowledge = tuple(
+        dict.fromkeys(
+            str(item).strip() for item in (knowledge or bundle.knowledge) if str(item).strip()
+        )
+    )
+    rendered = render_prompt_from_dirs(
         "workflow_check/walkthrough.j2",
         (_PROMPTS_DIR,),
         {
@@ -359,5 +360,19 @@ def build_source_walkthrough_prompt(
             "reference_sessions": reference_sessions,
             "graph_lines": graph_lines,
             "tool_lines": tool_lines,
+            "skills": list(effective_skills),
+            "knowledge": list(effective_knowledge),
         },
     ).strip()
+    mount_lines: list[str] = []
+    if effective_skills:
+        mount_lines.append(
+            "- Mounted `--skill`: " + ", ".join(f"`{skill}`" for skill in effective_skills)
+        )
+    if effective_knowledge:
+        mount_lines.append(
+            "- Mounted `--knowledge`: " + ", ".join(f"`{kb}`" for kb in effective_knowledge)
+        )
+    if mount_lines:
+        rendered = f"{rendered}\n\n## Mounted Skills & Knowledge\n" + "\n".join(mount_lines)
+    return rendered

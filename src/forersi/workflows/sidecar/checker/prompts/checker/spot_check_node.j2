@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Run a zero-context, non-blocking mid-flight spot-check on active node `#{{ exploration_id }}` (`{{ node_name }}`, status `{{ node_status }}`, active work ~{{ active_work_minutes }}m) in session `{{ target_session_directory }}`.
+Run a zero-context, non-blocking mid-flight spot-check on actively exploring node `#{{ exploration_id }}` (`{{ node_name }}`, status `{{ node_status }}`, pure exploring time ~{{ active_work_minutes }}m) in session `{{ target_session_directory }}`.
 Task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path and local_operator_intent_path is not boolean %}; standalone notes: `{{ local_operator_intent_path }}`{% endif %}.
 {% if steering_feedback %}
 
@@ -31,8 +31,9 @@ Inspect the workspace code (run `git status` / `git diff` yourself and read touc
 ### Submit Verdict via `{{ tool }}`
 
 Choose exactly one of 3 actions:
-- `action="continue"`: Solid work in progress; do not interrupt the Explorer.
-- `action="message"` (`urgent=false` for non-preemptive next-turn guidance; `urgent=true` ONLY for runaway spinning, broken harness/data leakage, or clear reward hacking requiring immediate mid-turn steer): send a plain factual `message` directly to the node's Explorer.
-- `action="retire_node"`: Only when firsthand evidence proves a non-`#0` branch is fatally broken, invalid, or an unrecoverable dead end that should stop immediately (forbidden on baseline `#0`; use `action="message"` with `urgent=true` for critical `#0` defects).
+- `action="pass"`: Healthy progress in flight; silent pass without interrupting the Explorer.
+- `action="revise"` (`urgent=false` for non-preemptive next-turn guidance; `urgent=true` ONLY for runaway spinning, broken harness/data leakage, or clear reward hacking requiring immediate mid-turn steer): send a plain factual `message` directly to the node's Explorer.
+- `action="retire"`: Only when firsthand evidence proves a non-`#0` branch is genuinely bad, stuck in an unrecoverable spinning loop, or cheating and should stop immediately (forbidden on baseline `#0`; use `action="revise"` with `urgent=true` for critical `#0` defects).
+- Optional `watchdog_escalation`: pass a brief factual alert if you uncover a session-wide anomaly or suspected cheating pattern that `Watchdog` should inspect immediately.
 
 Never leak `.private_eval/` paths, hidden holdout items, or raw answers in `message` or `reason`.

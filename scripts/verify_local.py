@@ -2122,11 +2122,24 @@ def cleanup_temporary_build_dirs(repository_root: Path) -> None:
             shutil.rmtree(egg_dir, ignore_errors=True)
 
 
+def find_stray_build_artifacts(worktree_root: Path) -> list[str]:
+    """Return relative names of leftover build/packaging directories in `worktree_root`."""
+    root = worktree_root.expanduser().resolve()
+    if not root.is_dir():
+        return []
+    candidates = ["dist", "build", "_site", "terminal/vendor/libghostty-vt/.zig-cache"]
+    if not is_ci_environment():
+        candidates.append("terminal/target")
+    stray = [name for name in candidates if (root / name).exists()]
+    stray.extend(path.name for path in sorted(root.glob("*.egg-info")))
+    src_dir = root / "src"
+    if src_dir.is_dir():
+        stray.extend(f"src/{path.name}" for path in sorted(src_dir.glob("*.egg-info")))
+    return stray
+
+
 def list_stray_build_artifacts(worktree_root: Path) -> list[str]:
     """Return relative names of leftover temporary build/packaging directories."""
-    _ensure_forersi_importable(worktree_root)
-    from forersi.workflow_runtimes.workflow_check.hygiene import find_stray_build_artifacts
-
     return find_stray_build_artifacts(worktree_root)
 
 

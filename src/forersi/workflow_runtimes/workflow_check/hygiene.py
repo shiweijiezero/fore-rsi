@@ -16,7 +16,6 @@ __all__ = [
     "EXCLUDED_WALK_DIRECTORIES",
     "WorkflowHygieneReport",
     "check_workflow_hygiene",
-    "find_stray_build_artifacts",
     "has_excluded_directory",
 ]
 
@@ -61,28 +60,13 @@ def has_excluded_directory(path: Path, *, relative_to: Path) -> bool:
     return any(part in EXCLUDED_WALK_DIRECTORIES for part in parts)
 
 
-def find_stray_build_artifacts(worktree_root: Path) -> list[str]:
-    """Return relative names of leftover build/packaging directories in `worktree_root`."""
-    root = worktree_root.expanduser().resolve()
-    if not root.is_dir():
-        return []
-    candidates = ["dist", "build", "_site", "terminal/vendor/libghostty-vt/.zig-cache"]
-    if not (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS") == "true"):
-        candidates.append("terminal/target")
-    stray = [name for name in candidates if (root / name).exists()]
-    stray.extend(path.name for path in sorted(root.glob("*.egg-info")))
-    src_dir = root / "src"
-    if src_dir.is_dir():
-        stray.extend(f"src/{path.name}" for path in sorted(src_dir.glob("*.egg-info")))
-    return stray
-
-
 def check_workflow_hygiene(
     root_directory: Path,
     *,
     target_paths: Sequence[str | Path] | None = None,
     expected_deleted_paths: Sequence[str | Path] = (),
     knowledge_source: Literal["builtin", "session"] = "builtin",
+    skip_template_dirs: Sequence[Path] = (),
 ) -> WorkflowHygieneReport:
     """Check orphan `__pycache__` dirs, deletions, knowledge trees, `.py`/`.j2` syntax, and `__all__`."""
     import jinja2
@@ -216,6 +200,9 @@ def check_workflow_hygiene(
                 )
                 violations.append(f"Invalid knowledge tree `{relative_kb}`: {error}")
 
+    resolved_skip_template_dirs = tuple(
+        dict.fromkeys(Path(d).expanduser().resolve() for d in skip_template_dirs)
+    )
     jinja_env = jinja2.Environment()
     inspected: list[str] = []
     for file_path in dict.fromkeys(source_files):
@@ -225,6 +212,10 @@ def check_workflow_hygiene(
             else str(file_path)
         )
         if "/vendor/" in f"/{relative_path}" or relative_path.startswith("terminal/vendor/"):
+            continue
+        if file_path.suffix == ".j2" and any(
+            file_path.is_relative_to(skip_dir) for skip_dir in resolved_skip_template_dirs
+        ):
             continue
         inspected.append(relative_path)
         try:

@@ -63,7 +63,6 @@ from forersi.workflow_runtimes.coordinator_agent import (
     record_operator_intent,
     resolve_coordinator_task_submission,
 )
-from forersi.workflow_runtimes.coordinator_loop import peek_coordinator_events
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -398,99 +397,31 @@ class LeadCheckerPoolWorkflow[
         evidence: str,
         summary: str,
     ) -> tuple[bool, str]:
-        """Request `VERIFY_CLOSEOUT` in-place inside `run_lead_subflow` without killing managed inner sessions."""
-        if not self.is_resident_coordinator_enabled() or self.coordinator is None:
-            if self.task.recorded_stop is None:
-                rev = self.task.current_task
-                self.task.record_stop(
-                    TaskStop(
-                        cause="condition",
-                        reason=stop_condition
-                        if stop_condition
-                        else "Workflow deliverable verified",
-                        revision_number=rev.revision_number if rev is not None else 1,
-                        evidence=evidence,
-                    )
-                )
-            return True, evidence
-
-        if self.checkpoint.pending_closeout_due:
-            if self.closeout_verdict_event.is_set() and self._last_closeout_verdict is not None:
-                verdict = self._last_closeout_verdict
-                self._last_closeout_verdict = None
-                self.closeout_verdict_event.clear()
-                return verdict
-            already_queued = bool(
-                await asyncio.to_thread(
-                    peek_coordinator_events,
-                    self.session_directory,
-                    kind="closeout_request",
+        """Finalize blind-Checker closeout immediately (`Coordinator.VERIFY_CLOSEOUT` removed)."""
+        _ = candidate_id
+        self.checkpoint.pending_closeout_due = False
+        self.checkpoint.pending_closeout_candidate_id = None
+        self.checkpoint.pending_closeout_stop_condition = None
+        self.checkpoint.pending_closeout_evidence = None
+        if self.task.recorded_stop is None:
+            rev = self.task.current_task
+            self.task.record_stop(
+                TaskStop(
+                    cause="condition",
+                    reason=stop_condition if stop_condition else "Workflow deliverable verified",
+                    revision_number=rev.revision_number if rev is not None else 1,
+                    evidence=evidence,
                 )
             )
-            # Re-check in-memory closeout state after the `to_thread` yield to eliminate TOCTOU races
-            # when `run_resident_coordinator_loop` settled or started `VERIFY_CLOSEOUT` concurrently.
-            if self.closeout_verdict_event.is_set() and self._last_closeout_verdict is not None:
-                verdict = self._last_closeout_verdict
-                self._last_closeout_verdict = None
-                self.closeout_verdict_event.clear()
-                return verdict
-            if not self.checkpoint.pending_closeout_due:
-                if self.task.recorded_stop is not None:
-                    return True, self.task.recorded_stop.reason
-                return False, "Pending closeout request was already settled."
-            already_in_flight = bool(getattr(self.coordinator, "verify_closeout_in_flight", False))
-            self.publish_agent_states()
-            if not already_in_flight and not already_queued:
-                self.emit_coordinator_event(
-                    kind="closeout_request",
-                    source=self.workflow_name,
-                    candidate_id=self.checkpoint.pending_closeout_candidate_id,
-                    coalesce_key="active_closeout",
-                    summary=summary,
-                )
-            else:
-                self.coordinator_wake_event.set()
-        else:
-            self.closeout_verdict_event.clear()
-            self._last_closeout_verdict = None
-            self.checkpoint.pending_closeout_candidate_id = candidate_id
-            self.checkpoint.pending_closeout_stop_condition = stop_condition
-            self.checkpoint.pending_closeout_evidence = evidence
-            self.checkpoint.pending_closeout_due = True
-            self.save_checkpoint()
-            self.publish_agent_states()
-            self.emit_coordinator_event(
-                kind="closeout_request",
-                source=self.workflow_name,
-                candidate_id=self.checkpoint.pending_closeout_candidate_id,
-                coalesce_key="active_closeout",
-                summary=summary,
+        if self.coordinator is not None:
+            self.coordinator.deliver_inbox_message(
+                f"Session reached blind-Checker closeout and stopped: {summary or evidence}",
+                sender="blind-checker",
+                coalesce_key="final_closeout_summary",
             )
-
-        verdict_wait = asyncio.create_task(self.closeout_verdict_event.wait())
-        stop_req_wait = asyncio.create_task(self.stop_requested.wait())
-        task_stop_wait = asyncio.create_task(self.task.wait_for_stop())
-        try:
-            await asyncio.wait(
-                {verdict_wait, stop_req_wait, task_stop_wait},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-        finally:
-            for waiter in (verdict_wait, stop_req_wait, task_stop_wait):
-                if not waiter.done():
-                    waiter.cancel()
-            await asyncio.gather(
-                verdict_wait, stop_req_wait, task_stop_wait, return_exceptions=True
-            )
-
-        if self._last_closeout_verdict is not None:
-            verdict = self._last_closeout_verdict
-            self._last_closeout_verdict = None
-            self.closeout_verdict_event.clear()
-            return verdict
-        if self.task.recorded_stop is not None:
-            return True, self.task.recorded_stop.reason
-        return False, "Closeout verification interrupted before verdict."
+        self.save_checkpoint()
+        self.publish_agent_states()
+        return True, evidence
 
     def extra_retire_cleanup(self) -> None:
         """Run optional workflow-specific state resets during `retire_active_candidates`."""
@@ -1557,8 +1488,8 @@ class LeadCheckerPoolWorkflow[
                     raise asyncio.CancelledError(
                         "Checker turn interrupted because session is stopping."
                     ) from None
-                transient_failures += 1
                 self.save_checkpoint()
+                is_wall_timeout = "timed out" in str(transient_error).lower()
                 if (
                     explicit_checker is None
                     and active_checker is not None
@@ -1568,6 +1499,23 @@ class LeadCheckerPoolWorkflow[
                         active_checker,
                         f"Closed/terminal Checker runtime on {active_checker.get_full_name()}: {transient_error}",
                     )
+                if is_wall_timeout:
+                    # Wall-clock timeout allows at most 1 clean blank-slate retry (never multiplicative).
+                    if explicit_checker is None and local_respawns < 1 and not _workflow_stopping():
+                        local_respawns += 1
+                        transient_failures = max_attempts
+                        if active_checker is not None:
+                            await _retire_checker(
+                                active_checker,
+                                f"Wall-clock timeout on {active_checker.get_full_name()}: {transient_error}",
+                            )
+                        logger.warning(
+                            "Checker timed out; retrying once cleanly on a fresh seat: {}",
+                            transient_error,
+                        )
+                        continue
+                    raise
+                transient_failures += 1
                 if transient_failures >= max_attempts:
                     verified = (
                         active_checker.ensure_model_verified_from_history()
@@ -1585,7 +1533,8 @@ class LeadCheckerPoolWorkflow[
                         )
                     ):
                         local_respawns += 1
-                        transient_failures = 0
+                        # Cap post-respawn retries to 1 clean attempt instead of resetting to 0.
+                        transient_failures = max_attempts - 1
                         if active_checker is not None:
                             await _retire_checker(
                                 active_checker,

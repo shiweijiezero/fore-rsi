@@ -32,3 +32,5 @@ class SidecarCheckerCheckpoint(LeadCheckerCheckpoint):
     operator_directives: list[str] = Field(default_factory=list)
     pending_batch_verdicts: dict[str, dict[str, Any]] = Field(default_factory=dict)
     spot_check_watermarks: dict[str, float] = Field(default_factory=dict)
+    spot_check_exploring_seconds: dict[str, float] = Field(default_factory=dict)
+    last_standalone_report_path: str | None = None
