@@ -28,9 +28,9 @@ forersi check --workflow task-default --task house-prices-cpu
 | Role | Responsibility |
 | --- | --- |
 | `Coordinator` | Entry role that parses goals and constraints into `operator_intent.md`, adjusts team size and budgets live, and relays user directions |
-| `Explorer` | Develops candidates in isolated Git checkouts and moves freely across study, reflection, `open_node` branching, coding, and waiting for results |
-| `Experimenter` | Owns `runtime/eval/workers/<seat>/`, runs evaluations and ablations with plain scripts, coordinates shared hardware with peers, and reports objective facts |
-| `Checker` | Reviews every promotion and retirement request blindly from raw code, logs, and artifacts before writing the official conclusion |
+| `Explorer` | Launches at full `t = 0` concurrency across a 3-step loop (`explore` <-> `reflect` + `blind_check`), opening nodes in-turn (`open_node`), implementing cleanly, leasing shared compute when needed, self-running evaluations, and recording objective facts via `submit_result` |
+| `ResourceManager` | Optional event-driven single-step role (`manage_resources` <-> `await_event`, omitted on pure local SWE/UI/research tasks) owning `<1s` hardware probes (`runtime/resources/catalog.json`), shared warm daemons, versioned `runtime/infra/`, `.private_eval/` aggregate wrappers, and contended lease arbitration |
+| `Checker` | Reviews every promotion and retirement request blindly from raw `artifacts/` and complete owning modules before writing the official conclusion (`next_step`: `explore` or `reflect`) |
 | `Watchdog` | Monitors all seats for stalled, drifted, or invalid work and intervenes early when real defects appear |
 | `Knowledge` | Runs asynchronously as `sidecar-knowledge-live` (`knowledge-1`) after `#0` finishes to curate session articles under `knowledge/` |
 
@@ -39,19 +39,17 @@ forersi check --workflow task-default --task house-prices-cpu
 | Area | Paths and contents |
 | --- | --- |
 | Task inputs | `--task` file or Coordinator chat goal, plus optional read-only `--reference` sessions |
-| Session briefs | `operator_intent.md`, `target_profile.md`, `reference_landmarks.json`, `report.md`, and `report_assets/` at the session root |
-| Exploration store | Isolated checkouts in `workspaces/<id>/` (legacy `<id>-<slug>/` compatible), summaries and `artifacts/` in `explorations/<id>/`, `explorations/exploration_map.md`, and `explorations/lineage.sqlite3` |
-| Evaluation and holdouts | Per-seat scripts and optional `cleanup.sh` in `runtime/eval/workers/<seat>/`; hidden holdout data stays isolated outside the session under `<output-dir>/.private_eval/<session>/` |
+| Session briefs | `operator_intent.md`, `reference_landmarks.json`, `report.md`, and `report_assets/` at the session root |
+| Exploration store | Isolated checkouts in `workspaces/<id>/`, summaries and `artifacts/` in `explorations/<id>/`, `explorations/exploration_map.md`, and `explorations/lineage.sqlite3` |
+| Shared resources & infra | Hardware catalog/leases in `runtime/resources/`, versioned shared tools in `runtime/infra/<name>_vN/`, profiling outputs in `runtime/profiling/`; raw private holdouts stay outside `<session>` under `<output-dir>/.private_eval/<session>/` |
 | Knowledge | Mounted package snapshots in `runtime/knowledge/` and session-curated structured Markdown cards (`TL;DR` + sections as needed, text-only or folder bundles) with recursive `index.md` files under `knowledge/` |
 
 ## Operating rules
 
-- Baseline bootstrap: When code already exists, `Experimenter` evaluates `#0` while explorers profile bottlenecks in parallel. When the repository starts empty, `Explorer-1` builds a minimal runnable `#0` first before sibling seats fan out.
-- Objective evaluation facts: `Experimenter` batches runs, tiers fast screens ahead of full sweeps, and submits `ExperimentResultRecord` facts via `submit_result(...)` without deciding promotion. New evaluation criteria add a fresh label paired with a `#0` baseline run.
-- Idle sleep and pause safety: `Experimenter` sleeps at zero token cost when idle and wakes on its own timers during long jobs to catch hangs early. Pausing pauses LLM seats without killing running experiments; only explicit `stop` runs `cleanup.sh` and reaps local process groups.
-- Immutability and nonlinear branching: Baseline `#0`, published checkouts, `--reference` sessions, and `SharedCache` stay read-only. Each eligible Explorer opens its `#N` and writable `workspaces/<N>/` directly via `open_node` from `STUDY` or `REFLECT` into `WORK`, pulls or merges code from any settled parent checkout, and updates parent metadata anytime before settlement with `set_parents`.
-- Blind settlement and direct feedback: Explorers message `knowledge/knowledge-1` directly when primary evidence disproves a card. Both promotions and retirements pass through blind `Checker` review, which routes the explorer to `STUDY`, `REFLECT`, or `WORK`.
-- Context rotation and live hot-switch: `Explorer` rotates cleanly onto a successor seat on `REFLECT` after 3 compactions, while other stateful roles rotate at 4 compactions rebounding to 55% context usage (forced at 5 compactions). Under `rsi-default`, updated prompts, hooks, and quotas swap live while in-flight nodes finish on their starting workflow.
+- `t = 0` full concurrency & virtual `start`: All authorized Explorer slots launch immediately in parallel alongside `ResourceManager` (when enabled). Slot 0 establishes `#0` while Slots `1..N` launch independent roots off virtual `start` (`parent_exploration_ids=[]`) without duplicating `#0`.
+- Zero-LLM-wait resource leases: When `ResourceManager` is active, Explorers acquire shared compute via `request_resource`/`release_resource`. The host `ResourceBroker` runs the `<1s` live probe script at `$0` LLM tokens (physical occupancy overrides internal leases, respecting external labmates), grants free units immediately with a `FORERSI_RESOURCE_LEASE` cookie, blocks contended `wait=True` requests at `$0` while waking `ResourceManager`, and reaps ONLY verified self-owned UID + cookie processes on release/exit.
+- Self-run objective reporting: Explorers call `submit_result` in-turn (`diagnostic` and `canonical`), strictly aligned to `#0` / `target_metrics` names, conditions, directions, and order. The host stamps `git write-tree` on every `submit_result` and checks exact fingerprint parity at `submit_for_check`.
+- Blind settlement and direct feedback: Explorers message `knowledge/knowledge-1` directly when primary evidence disproves a card. Promotions and retirements settle through blind `Checker` review, which routes the explorer to `explore` or `reflect`.
 
 ## Customization
 

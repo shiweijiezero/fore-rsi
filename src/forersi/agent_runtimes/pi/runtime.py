@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import time
+from collections import deque
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import replace
@@ -145,6 +146,8 @@ class PiAgentRuntime(AgentRuntime):
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job: WindowsProcessJob | None = None
         self._rpc_reader_task: asyncio.Task[None] | None = None
+        self._rpc_stderr_task: asyncio.Task[None] | None = None
+        self._rpc_stderr_lines: deque[str] = deque(maxlen=64)
         self._rpc_write_lock = asyncio.Lock()
         self._rpc_changed = asyncio.Condition()
         self._rpc_pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -495,11 +498,13 @@ class PiAgentRuntime(AgentRuntime):
             env=environment,
             stdin_mode=asyncio.subprocess.PIPE,
             stdout_mode=asyncio.subprocess.PIPE,
-            stderr_mode=asyncio.subprocess.DEVNULL,
+            stderr_mode=asyncio.subprocess.PIPE,
         )
         self.headless_process = process
         self.headless_job = job
         self._rpc_generation += 1
+        self._rpc_stderr_lines.clear()
+        self._rpc_stderr_task = asyncio.create_task(self._drain_rpc_stderr(process))
         self._rpc_reader_task = asyncio.create_task(self._read_rpc_events(process))
         try:
             state = await self._rpc_request("get_state", timeout=self.readiness_timeout_seconds)
@@ -516,6 +521,7 @@ class PiAgentRuntime(AgentRuntime):
     async def stop_headless_process(self) -> None:
         """Flush stdin, stop the RPC reader, and reap any running `pi --mode rpc` process tree."""
         reader, self._rpc_reader_task = self._rpc_reader_task, None
+        stderr_task, self._rpc_stderr_task = self._rpc_stderr_task, None
         process, self.headless_process = self.headless_process, None
         job, self.headless_job = self.headless_job, None
         self._rpc_eof = True
@@ -528,11 +534,12 @@ class PiAgentRuntime(AgentRuntime):
         elif job is not None:
             with suppress(OSError):
                 job.close()
-        if reader is not None:
-            if not reader.done():
-                reader.cancel()
-            with suppress(asyncio.CancelledError, OSError):
-                await reader
+        for task in (reader, stderr_task):
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                with suppress(asyncio.CancelledError, OSError):
+                    await task
         self._in_flight_tool_ids.clear()
         self._in_flight_subagent_tool_ids.clear()
         self.remote_compacting = False
@@ -1196,7 +1203,11 @@ class PiAgentRuntime(AgentRuntime):
                     return
                 if self._rpc_eof:
                     self.pending_settled_seq = None
-                    raise RuntimeError("Headless Pi RPC process exited before settling the turn.")
+                    detail = self._format_rpc_stderr_tail()
+                    suffix = f" stderr: {detail}" if detail else ""
+                    raise RuntimeError(
+                        f"Headless Pi RPC process exited before settling the turn.{suffix}"
+                    )
 
     async def interrupt_completed_turn(self, *, force: bool = False) -> None:
         """Settle an idle (or forced post-exit) Pi turn in place via native RPC `abort` or TUI `esc`."""
@@ -1453,6 +1464,24 @@ class PiAgentRuntime(AgentRuntime):
             raise RuntimeError(detail)
         return response.get("data")
 
+    async def _drain_rpc_stderr(self, process: asyncio.subprocess.Process) -> None:
+        """Drain `pi --mode rpc` stderr continuously into a bounded 64-line (~32 KiB) ring buffer."""
+        stderr = process.stderr
+        if stderr is None:
+            return
+        with suppress(OSError, asyncio.CancelledError):
+            while raw := await read_stream_line(stderr):
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line:
+                    self._rpc_stderr_lines.append(line[:512])
+
+    def _format_rpc_stderr_tail(self, *, max_lines: int = 6) -> str:
+        """Return the last few non-empty stderr lines captured from `pi --mode rpc`."""
+        if not self._rpc_stderr_lines:
+            return ""
+        tail = list(self._rpc_stderr_lines)[-max_lines:]
+        return " | ".join(tail)
+
     async def _read_rpc_events(self, process: asyncio.subprocess.Process) -> None:
         """Read NDJSON responses and `AgentSessionEvent` notifications from `pi --mode rpc` stdout."""
         stdout = process.stdout
@@ -1476,7 +1505,13 @@ class PiAgentRuntime(AgentRuntime):
                 self._in_flight_tool_ids.clear()
                 self._in_flight_subagent_tool_ids.clear()
                 self.remote_idle = True
-                self._fail_pending_rpc_futures("Headless Pi RPC process exited.")
+                stderr_tail = self._format_rpc_stderr_tail()
+                exit_detail = (
+                    f"Headless Pi RPC process exited (stderr: {stderr_tail})."
+                    if stderr_tail
+                    else "Headless Pi RPC process exited."
+                )
+                self._fail_pending_rpc_futures(exit_detail)
                 async with self._rpc_changed:
                     self._rpc_changed.notify_all()
 
@@ -1770,8 +1805,20 @@ class PiAgentRuntime(AgentRuntime):
                 env=environment,
                 stdin_mode=asyncio.subprocess.PIPE,
                 stdout_mode=asyncio.subprocess.PIPE,
-                stderr_mode=asyncio.subprocess.DEVNULL,
+                stderr_mode=asyncio.subprocess.PIPE,
             )
+            stderr_ring: deque[str] = deque(maxlen=64)
+
+            async def _drain_probe_stderr() -> None:
+                if process.stderr is None:
+                    return
+                with suppress(OSError, asyncio.CancelledError):
+                    while raw_err := await read_stream_line(process.stderr):
+                        text = raw_err.decode("utf-8", errors="replace").strip()
+                        if text:
+                            stderr_ring.append(text[:512])
+
+            stderr_task = asyncio.create_task(_drain_probe_stderr())
             try:
                 async with asyncio.timeout(probe_timeout):
                     if process.stdin is not None:
@@ -1815,6 +1862,10 @@ class PiAgentRuntime(AgentRuntime):
                             async with asyncio.timeout(0.5):
                                 await process.stdin.wait_closed()
                 finally:
+                    if not stderr_task.done():
+                        stderr_task.cancel()
+                    with suppress(asyncio.CancelledError, OSError):
+                        await stderr_task
                     if job is not None:
                         job.close()
             if clean_model is not None and not any(ch in clean_model for ch in ("*", "?", "[")):

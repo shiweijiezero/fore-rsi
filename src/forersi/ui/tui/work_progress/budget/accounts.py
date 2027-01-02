@@ -154,9 +154,12 @@ class HarnessAccountStatus:
 
 
 class SavedProfileButton(Button):
-    def __init__(self, profile: SavedAccountProfile, *, is_zh: bool = False) -> None:
+    def __init__(
+        self, profile: SavedAccountProfile, *, is_zh: bool = False, id: str | None = None
+    ) -> None:
         super().__init__(
             bracket_button_label(_bi(is_zh, "⇄ 切换", "⇄ Switch")),
+            id=id,
             classes="quick-btn",
             compact=True,
         )
@@ -164,16 +167,34 @@ class SavedProfileButton(Button):
 
 
 class SavedProfileDeleteButton(Button):
-    def __init__(self, profile: SavedAccountProfile) -> None:
-        super().__init__(Text("[×]"), classes="step-btn", compact=True)
+    def __init__(self, profile: SavedAccountProfile, *, id: str | None = None) -> None:
+        super().__init__(Text("[×]"), id=id, classes="step-btn", compact=True)
         self.profile = profile
 
 
 class SavedProfilePoolToggleButton(Button):
-    def __init__(self, profile: SavedAccountProfile, *, in_pool: bool, is_zh: bool = False) -> None:
+    def __init__(
+        self,
+        profile: SavedAccountProfile,
+        *,
+        in_pool: bool,
+        is_zh: bool = False,
+        id: str | None = None,
+    ) -> None:
         raw = _bi(is_zh, "✓ 并发池" if in_pool else "+ 入池", "✓ In pool" if in_pool else "+ Pool")
-        super().__init__(bracket_button_label(raw), classes="quick-btn", compact=True)
-        self.profile, self.in_pool = profile, in_pool
+        super().__init__(bracket_button_label(raw), id=id, classes="quick-btn", compact=True)
+        self.profile, self.in_pool, self._is_zh = profile, in_pool, is_zh
+
+    def sync_state(self, profile: SavedAccountProfile, *, in_pool: bool) -> None:
+        self.profile = profile
+        if in_pool != self.in_pool:
+            self.in_pool = in_pool
+            raw = _bi(
+                self._is_zh,
+                "✓ 并发池" if in_pool else "+ 入池",
+                "✓ In pool" if in_pool else "+ Pool",
+            )
+            self.label = bracket_button_label(raw)
 
 
 class DesktopAgyActionButton(Button):
@@ -204,30 +225,57 @@ class SeatAssignmentCycleButton(Button):
         profiles: Sequence[SavedAccountProfile],
         is_zh: bool,
         per_node_scope: bool = False,
+        id: str | None = None,
     ) -> None:
         super().__init__(
             bracket_button_label(_bi(is_zh, "⇄ 换号", "⇄ Account")),
+            id=id,
             classes="quick-btn",
             compact=True,
         )
         self.seat, self.per_node_scope = seat, per_node_scope
         self.next_profile_id = _next_profile_id(seat, profiles)
 
+    def sync_state(
+        self,
+        seat: SeatAccountBinding,
+        *,
+        profiles: Sequence[SavedAccountProfile],
+        per_node_scope: bool,
+    ) -> None:
+        self.seat = seat
+        self.per_node_scope = per_node_scope
+        self.next_profile_id = _next_profile_id(seat, profiles)
+
 
 class SeatAssignmentAutoButton(Button):
     def __init__(
-        self, seat: SeatAccountBinding, *, is_zh: bool, per_node_scope: bool = False
+        self,
+        seat: SeatAccountBinding,
+        *,
+        is_zh: bool,
+        per_node_scope: bool = False,
+        id: str | None = None,
     ) -> None:
         super().__init__(
-            bracket_button_label(_bi(is_zh, "自动", "Auto")), classes="quick-btn", compact=True
+            bracket_button_label(_bi(is_zh, "自动", "Auto")),
+            id=id,
+            classes="quick-btn",
+            compact=True,
         )
         self.seat, self.per_node_scope = seat, per_node_scope
 
+    def sync_state(self, seat: SeatAccountBinding, *, per_node_scope: bool) -> None:
+        self.seat = seat
+        self.per_node_scope = per_node_scope
+        self.display = seat.assignment_mode == "pinned"
+
 
 class SeatAssignmentResetAllButton(Button):
-    def __init__(self, harness: str, *, is_zh: bool, has_pins: bool) -> None:
+    def __init__(self, harness: str, *, is_zh: bool, has_pins: bool, id: str | None = None) -> None:
         super().__init__(
             bracket_button_label(_bi(is_zh, "全部恢复自动分流", "Reset all to Auto")),
+            id=id,
             classes="quick-btn",
             compact=True,
         )
@@ -392,24 +440,52 @@ class SavedProfileRow(Vertical):
         self._pi_providers: dict[str, tuple[str, ...]] = dict(pi_providers_by_profile or {})
         self.checking_profiles: set[str] = set()
         self._index_by_profile_id: dict[str, int] = {}
+        self._composed_structure_sig: object = None
         self._preloaded = initial_view is not None
         if initial_view is not None:
             self._apply_pool_view(initial_view)
         self.display = bool(self.display_profiles)
 
-    def _apply_pool_view(self, view: Any) -> bool:
+    def _structure_signature(self, ordered: Sequence[SavedAccountProfile]) -> tuple[object, ...]:
+        """Structural widget-tree signature; changes only when cards/rows must be added/removed."""
+        has_seats = bool(ordered) and (
+            self.session_directory is not None
+            and not self._api_key_mode
+            and bool(self.seat_bindings)
+        )
+        return (
+            tuple((p.profile_id, p.is_active) for p in ordered),
+            self._api_key_mode,
+            self.session_directory is not None,
+            tuple(
+                (s.node_label, s.session_scope_label, s.workgroup, s.base_agent)
+                for s in self.seat_bindings
+            )
+            if has_seats
+            else (),
+        )
+
+    def _apply_pool_view(self, view: Any) -> tuple[bool, bool]:
+        """Apply `view` and return `(pool_changed, any_visual_changed)`."""
         ne, na = set(view.enabled_profile_ids), view.auth_mode == "api_key"
         no = tuple(getattr(view, "ordered_profile_ids", ()) or ())
         ns = self._group_seats(view.seat_bindings)
+        quota_changed = False
         for pid, q in view.quotas_by_profile.items():
             if q is not None or pid not in self.quotas_by_profile:
+                if self.quotas_by_profile.get(pid) != q:
+                    quota_changed = True
                 self.quotas_by_profile[pid] = q
-        changed = (
+        pool_changed = (
             [(p.profile_id, p.is_active, p.label) for p in view.profiles]
             != [(p.profile_id, p.is_active, p.label) for p in self.profiles]
             or ne != self.enabled_profile_ids
             or no != self.ordered_profile_ids
             or na != self._api_key_mode
+        )
+        any_changed = (
+            pool_changed
+            or quota_changed
             or ns != self.seats_by_profile
             or view.seat_bindings != self.seat_bindings
             or view.node_labels != self.node_labels
@@ -422,7 +498,7 @@ class SavedProfileRow(Vertical):
         self.enabled_profile_ids, self._api_key_mode = ne, na
         self.ordered_profile_ids = no
         self.seat_bindings, self.seats_by_profile = view.seat_bindings, ns
-        return changed
+        return pool_changed, any_changed
 
     def on_mount(self) -> None:
         if not self._preloaded:
@@ -479,12 +555,7 @@ class SavedProfileRow(Vertical):
     def shows_pool_cards(self) -> bool:
         return len(self.display_profiles) >= 2
 
-    def compose(self) -> ComposeResult:
-        ordered = self.display_profiles
-        self._index_by_profile_id = {p.profile_id: i for i, p in enumerate(ordered)}
-        self.display = bool(ordered)
-        if not ordered:
-            return
+    def _render_pool_header_text(self) -> Text:
         tot, en = (
             len(self.profiles),
             len(self.enabled_profile_ids & {p.profile_id for p in self.profiles}),
@@ -495,8 +566,30 @@ class SavedProfileRow(Vertical):
             f"  会话并发账号池 · 节点 {nodes}（已启用 {en}/{tot}）",
             f"  Concurrent account pool · node {nodes} ({en}/{tot} enabled)",
         )
+        return Text(hdr, style="dim")
+
+    def _render_seat_header_text(self) -> Text:
+        dnodes = tuple(dict.fromkeys(s.node_label for s in self.seat_bindings if s.node_label))
+        shdr = _bi(
+            self.is_zh,
+            f"  多节点分席位账号与模型桶余量（{max(1, len(dnodes))} 节点 · {len(self.seat_bindings)} 席）",
+            f"  Per-node & per-seat account routing ({max(1, len(dnodes))} node(s) · {len(self.seat_bindings)} seats)",
+        )
+        return Text(shdr, style="dim")
+
+    def compose(self) -> ComposeResult:
+        ordered = self.display_profiles
+        self._index_by_profile_id = {p.profile_id: i for i, p in enumerate(ordered)}
+        self._composed_structure_sig = self._structure_signature(ordered)
+        self.display = bool(ordered)
+        if not ordered:
+            return
         with Horizontal(classes="backup-section-head"):
-            yield Static(Text(hdr, style="dim"), classes="backup-section-label")
+            yield Static(
+                self._render_pool_header_text(),
+                id=f"bkp-hdr-{self.harness}",
+                classes="backup-section-label",
+            )
         for idx, p in enumerate(ordered):
             with Vertical(classes="backup-profile-card"):
                 with Container(classes="backup-profile-head"):
@@ -511,11 +604,16 @@ class SavedProfileRow(Vertical):
                                 p,
                                 in_pool=(p.profile_id in self.enabled_profile_ids),
                                 is_zh=self.is_zh,
+                                id=f"bkp-pool-{self.harness}-{idx}",
                             )
                         if not p.is_active:
-                            yield SavedProfileButton(p, is_zh=self.is_zh)
+                            yield SavedProfileButton(
+                                p, is_zh=self.is_zh, id=f"bkp-switch-{self.harness}-{idx}"
+                            )
                             if p.profile_id != "default" and not self.remote_ssh:
-                                yield SavedProfileDeleteButton(p)
+                                yield SavedProfileDeleteButton(
+                                    p, id=f"bkp-del-{self.harness}-{idx}"
+                                )
                 yield Static(
                     self.render_profile_quota(p),
                     id=f"bkp-quota-{self.harness}-{idx}",
@@ -526,17 +624,17 @@ class SavedProfileRow(Vertical):
             return
         dnodes = tuple(dict.fromkeys(s.node_label for s in self.seat_bindings if s.node_label))
         multi_n = len(dnodes) > 1
-        shdr = _bi(
-            self.is_zh,
-            f"  多节点分席位账号与模型桶余量（{max(1, len(dnodes))} 节点 · {len(self.seat_bindings)} 席）",
-            f"  Per-node & per-seat account routing ({max(1, len(dnodes))} node(s) · {len(self.seat_bindings)} seats)",
-        )
         with Container(classes="seat-section-head"):
-            yield Static(Text(shdr, style="dim"), classes="seat-section-label")
+            yield Static(
+                self._render_seat_header_text(),
+                id=f"seat-hdr-{self.harness}",
+                classes="seat-section-label",
+            )
             yield SeatAssignmentResetAllButton(
                 self.harness,
                 is_zh=self.is_zh,
                 has_pins=any(s.assignment_mode == "pinned" for s in self.seat_bindings),
+                id=f"seat-reset-{self.harness}",
             )
         bc, peers = (
             Counter(s.base_agent for s in self.seat_bindings),
@@ -556,12 +654,20 @@ class SavedProfileRow(Vertical):
                 )
                 with Horizontal(classes="seat-assign-actions"):
                     yield SeatAssignmentCycleButton(
-                        seat, profiles=ordered, is_zh=self.is_zh, per_node_scope=multi_n
+                        seat,
+                        profiles=ordered,
+                        is_zh=self.is_zh,
+                        per_node_scope=multi_n,
+                        id=f"seat-cycle-{self.harness}-{si}",
                     )
-                    if seat.assignment_mode == "pinned":
-                        yield SeatAssignmentAutoButton(
-                            seat, is_zh=self.is_zh, per_node_scope=multi_n
-                        )
+                    auto_btn = SeatAssignmentAutoButton(
+                        seat,
+                        is_zh=self.is_zh,
+                        per_node_scope=multi_n,
+                        id=f"seat-auto-{self.harness}-{si}",
+                    )
+                    auto_btn.display = seat.assignment_mode == "pinned"
+                    yield auto_btn
 
     def render_profile_identity(self, profile: SavedAccountProfile) -> Text:
         line, in_p = (
@@ -778,23 +884,46 @@ class SavedProfileRow(Vertical):
             return False
         self._pi_providers.update(pmap)
         prev = self.profiles
-        changed = self._apply_pool_view(view)
+        pool_changed, any_changed = self._apply_pool_view(view)
         dchanged = desktop_matched_profile_id != self.desktop_matched_profile_id
         self.desktop_matched_profile_id = desktop_matched_profile_id
         with suppress(NoMatches, WrongType, ScreenStackError):
             self.screen.query_one(
                 f"#quota-{self.harness}", Static
             ).display = not self.shows_pool_cards
-        if changed:
+        ordered = self.display_profiles
+        next_struct = self._structure_signature(ordered)
+        if next_struct != self._composed_structure_sig:
             if not self.is_mounted:
                 return False
             await self.recompose()
             return True
-        if dchanged or view.profiles != prev:
-            for p in self.display_profiles:
-                self._refresh_card(p)
-            self._refresh_seats()
-        return False
+        if any_changed or dchanged or view.profiles != prev:
+            self._sync_in_place(ordered)
+        return pool_changed
+
+    def _sync_in_place(self, ordered: Sequence[SavedAccountProfile]) -> None:
+        """Update existing profile cards and seat rows in place without recomposing widgets."""
+        self.display = bool(ordered)
+        if not ordered:
+            return
+        with suppress(NoMatches, WrongType):
+            self.query_one(f"#bkp-hdr-{self.harness}", Static).update(
+                self._render_pool_header_text()
+            )
+        for idx, p in enumerate(ordered):
+            self._refresh_card(p)
+            with suppress(NoMatches, WrongType):
+                self.query_one(
+                    f"#bkp-pool-{self.harness}-{idx}", SavedProfilePoolToggleButton
+                ).sync_state(p, in_pool=(p.profile_id in self.enabled_profile_ids))
+            with suppress(NoMatches, WrongType):
+                self.query_one(f"#bkp-switch-{self.harness}-{idx}", SavedProfileButton).profile = p
+            with suppress(NoMatches, WrongType):
+                self.query_one(
+                    f"#bkp-del-{self.harness}-{idx}", SavedProfileDeleteButton
+                ).profile = p
+        self._refresh_seats(ordered)
 
     def _find_profile(self, pid: str) -> SavedAccountProfile | None:
         return next((p for p in self.profiles if p.profile_id == pid), None)
@@ -811,12 +940,23 @@ class SavedProfileRow(Vertical):
                 self.render_profile_quota(p)
             )
 
-    def _refresh_seats(self) -> None:
+    def _refresh_seats(self, ordered: Sequence[SavedAccountProfile] | None = None) -> None:
         if not self.seat_bindings:
             return
+        profs = list(self.display_profiles if ordered is None else ordered)
+        dnodes = tuple(dict.fromkeys(s.node_label for s in self.seat_bindings if s.node_label))
+        multi_n = len(dnodes) > 1
+        with suppress(NoMatches, WrongType):
+            self.query_one(f"#seat-hdr-{self.harness}", Static).update(
+                self._render_seat_header_text()
+            )
+        with suppress(NoMatches, WrongType):
+            self.query_one(
+                f"#seat-reset-{self.harness}", SeatAssignmentResetAllButton
+            ).disabled = not any(s.assignment_mode == "pinned" for s in self.seat_bindings)
         bc, peers = (
             Counter(s.base_agent for s in self.seat_bindings),
-            tuple(p.label for p in self.display_profiles),
+            tuple(p.label for p in profs),
         )
         for i, s in enumerate(self.seat_bindings):
             with suppress(NoMatches, WrongType):
@@ -827,6 +967,14 @@ class SavedProfileRow(Vertical):
                 self.query_one(f"#seat-target-{self.harness}-{i}", Static).update(
                     self.render_seat_target(s, peer_labels=peers)
                 )
+            with suppress(NoMatches, WrongType):
+                self.query_one(
+                    f"#seat-cycle-{self.harness}-{i}", SeatAssignmentCycleButton
+                ).sync_state(s, profiles=profs, per_node_scope=multi_n)
+            with suppress(NoMatches, WrongType):
+                self.query_one(
+                    f"#seat-auto-{self.harness}-{i}", SeatAssignmentAutoButton
+                ).sync_state(s, per_node_scope=multi_n)
 
 
 def bracket_button_label(raw_label: str) -> Text:

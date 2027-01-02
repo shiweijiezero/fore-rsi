@@ -74,11 +74,13 @@ from .profile_store import (
 from .quota_ledger import (
     HARNESS_QUOTA_FAMILY_SLUGS,
     AccountQuota,
+    all_profiles_model_incompatible,
     classify_harness_model_quota_family,
     currency_pool_matches_model,
     earliest_profile_quota_reset,
     format_compact_eta_seconds,
     has_depleted_model_bucket,
+    is_profile_model_incompatible,
     is_profile_quota_healthy,
     peek_cached_account_quota,
     quota_pool_matches_model,
@@ -122,17 +124,20 @@ _CANONICAL_ROLE_WORKGROUP: dict[str, tuple[str, str]] = {
     "coordinator": ("global", "coordinator"),
     "lead": ("global", "lead"),
     "explorer": ("explorers", "explorer"),
+    "resource-manager": ("resource_managers", "resource-manager"),
+    "resource_manager": ("resource_managers", "resource-manager"),
+    "resourcemanager": ("resource_managers", "resource-manager"),
     "experimenter": ("experimenters", "experimenter"),
     "checker": ("checkers", "checker"),
     "watchdog": ("watchdogs", "watchdog"),
     "knowledge": ("knowledge", "knowledge"),
     "supervisor": ("supervisors", "supervisor"),
-    "maintainer": ("maintainers", "maintainer"),
     "auditor": ("auditors", "auditor"),
 }
 _WORKGROUP_DISPLAY_ORDER = {
     "global": 0,
     "explorers": 10,
+    "resource_managers": 20,
     "experimenters": 20,
     "checkers": 30,
     "knowledge": 40,
@@ -147,6 +152,8 @@ class _OAuthPoolFamilyHealth(BaseModel):
     enabled_count: int = 0
     healthy_count: int = 0
     cooling_count: int = 0
+    incompatible_count: int = 0
+    all_profiles_model_incompatible: bool = False
     earliest_reset_eta: str | None = None
 
 
@@ -680,13 +687,23 @@ def summarize_session_oauth_pool_health(
     live_members: Sequence[Mapping[str, object]] | None = None,
     home: Path | None = None,
     now: float | None = None,
+    pool: SessionOAuthPoolSnapshot | None = None,
+    saved_profiles: Sequence[SavedAccountProfile] | None = None,
 ) -> _SessionOAuthPoolHealth:
     """Summarize enabled, healthy, and cooling OAuth account counts by active model family."""
     normalized = normalize_budget_harness_key(harness_key)
     base_now = time.time() if now is None else now
-    saved = list_account_profiles(normalized, home=home, now=base_now)
-    pool = describe_session_oauth_pool(normalized, session_directory, home=home, now=base_now)
-    enabled = pool.enabled_profiles
+    saved = (
+        tuple(saved_profiles)
+        if saved_profiles is not None
+        else list_account_profiles(normalized, home=home, now=base_now)
+    )
+    resolved_pool = (
+        pool
+        if pool is not None
+        else describe_session_oauth_pool(normalized, session_directory, home=home, now=base_now)
+    )
+    enabled = resolved_pool.enabled_profiles
     models = (
         tuple(active_models)
         if active_models is not None
@@ -727,13 +744,40 @@ def summarize_session_oauth_pool_health(
             if (reset and reset[1] > base_now)
             else None
         )
+        incompatible_count = sum(
+            1
+            for profile in enabled
+            if family_models
+            and all(
+                is_profile_model_incompatible(
+                    normalized, profile.profile_id, family_model, home=home, now=base_now
+                )
+                for family_model in family_models
+                if family_model
+            )
+            and any(bool(family_model) for family_model in family_models)
+        )
+        all_incompatible = bool(
+            enabled
+            and family_models
+            and all(
+                all_profiles_model_incompatible(
+                    normalized, enabled, model=family_model, home=home, now=base_now
+                )[0]
+                for family_model in family_models
+                if family_model
+            )
+            and any(bool(family_model) for family_model in family_models)
+        )
         family_health.append(
             _OAuthPoolFamilyHealth(
                 family=family,
                 enabled_count=len(enabled),
                 healthy_count=healthy_count,
-                cooling_count=len(enabled) - healthy_count,
-                earliest_reset_eta=eta,
+                cooling_count=max(0, len(enabled) - healthy_count - incompatible_count),
+                incompatible_count=incompatible_count,
+                all_profiles_model_incompatible=all_incompatible,
+                earliest_reset_eta=None if all_incompatible else eta,
             )
         )
 
@@ -1149,13 +1193,15 @@ def _collect_scope_raw_seats(
         live_profile_id: str | None = None,
         node_label: str = default_node,
     ) -> dict[str, Any]:
+        from forersi.agent_runtimes.usage.store import infer_role_name
+
         return {
             "rank": rank,
             "session_dir": session_dir,
             "workgroup": workgroup,
             "base_agent": base_agent,
             "active_agent": active_agent,
-            "role_name": role_name or base_agent.split("-", 1)[0].capitalize(),
+            "role_name": role_name or infer_role_name(base_agent, {}),
             "model": model,
             "state": state,
             "item_ids": item_ids,
@@ -1656,7 +1702,9 @@ def infer_paused_session_harnesses(
                 (
                     str(role_name)
                     for role_name in roles
-                    if parsed_member and str(role_name).lower() == parsed_member.lower()
+                    if parsed_member
+                    and str(role_name).lower()
+                    == parsed_member.lower().replace("-", "").replace("_", "")
                 ),
                 None,
             )

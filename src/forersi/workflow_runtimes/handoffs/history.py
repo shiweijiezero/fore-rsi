@@ -41,7 +41,6 @@ from forersi.agent_runtimes.usage.transcript_heritage import (
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
-from forersi.workflow_runtimes.handoffs.briefing import utf8_clip
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -217,10 +216,10 @@ def collect_agent_active_workspace_paths(agent: BaseAgent) -> tuple[Path, ...]:
                     ws = Path(item.code_workspace_path).expanduser().resolve()
                     if ws.is_dir() and ws not in found:
                         found.append(ws)
-    if agent.role_name == "Experimenter":
-        worker_dir = agent.seat_eval_worker_directory()
-        if worker_dir.is_dir() and worker_dir not in found:
-            found.append(worker_dir)
+    if agent.role_name == "ResourceManager":
+        res_dir = agent.seat_resources_directory()
+        if res_dir.is_dir() and res_dir not in found:
+            found.append(res_dir)
     return tuple(found)
 
 
@@ -268,7 +267,23 @@ def _render_raw_shift_directory_index(
         )
     rendered = "\n".join(lines).rstrip() + "\n"
     if len(rendered.encode("utf-8")) > MAX_LINEAGE_TOC_BYTES:
-        return utf8_clip(rendered, MAX_LINEAGE_TOC_BYTES - 2).rstrip() + "\n"
+        omitted_footer_budget = 96
+        kept_lines: list[str] = []
+        used_bytes = 0
+        omitted_count = 0
+        for idx, line in enumerate(lines):
+            line_bytes = len((line + "\n").encode("utf-8"))
+            if (
+                kept_lines
+                and used_bytes + line_bytes + omitted_footer_budget > MAX_LINEAGE_TOC_BYTES
+            ):
+                omitted_count = len(lines) - idx
+                break
+            kept_lines.append(line)
+            used_bytes += line_bytes
+        if omitted_count > 0:
+            kept_lines.append(f"- ({omitted_count} earlier shift line(s) omitted at line boundary)")
+        return "\n".join(kept_lines).rstrip() + "\n"
     return rendered
 
 

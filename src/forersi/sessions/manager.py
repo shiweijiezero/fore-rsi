@@ -38,6 +38,7 @@ from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
+    "DEFAULT_SESSION_STARTUP_TIMEOUT_SECONDS",
     "SessionLockedError",
     "bind_session_storage",
     "delete_session",
@@ -56,9 +57,10 @@ __all__ = [
 
 
 class SessionLockedError(RuntimeError):
-    """Raised when `session_startup` cannot acquire the non-blocking lock for a session."""
+    """Raised when `session_startup` cannot acquire the session lock before its timeout."""
 
 
+DEFAULT_SESSION_STARTUP_TIMEOUT_SECONDS = 5.0
 EXPECTED_SESSIONS_COLUMNS = frozenset({"session_name", "output_dir"})
 SQLITE_BUSY_TIMEOUT_MS = 30_000
 INITIALIZED_SESSION_INDEXES: set[Path] = set()
@@ -70,6 +72,11 @@ def _collect_local_sessions(
 ) -> tuple[dict[str, Path], dict[str, dict[str, object]]]:
     bindings = read_session_bindings()
     canonical_bindings = {k: resolve_project_path(v).resolve() for k, v in bindings.items()}
+    live_bindings = {
+        name: canonical_dir
+        for name, canonical_dir in canonical_bindings.items()
+        if WorkflowRunner.session_record_path(canonical_dir, name).is_file()
+    }
     canonical_default = resolve_project_path(output_dir).resolve()
     scan_dirs: dict[Path, Path] = {}
     for candidate in (output_dir, *bindings.values()):
@@ -78,7 +85,7 @@ def _collect_local_sessions(
     for canonical_dir, directory in scan_dirs.items():
         for session in WorkflowRunner.list_workflow_sessions(directory):
             name = str(session["session_name"])
-            if canonical_bindings.get(name, canonical_default) == canonical_dir:
+            if live_bindings.get(name, canonical_default) == canonical_dir:
                 workflows[name] = session
     return bindings, workflows
 
@@ -213,8 +220,12 @@ async def delete_session(name: str, output_dir: Path, *, honor_binding: bool = T
 
 
 @contextmanager
-def session_startup(name: str, *, timeout_seconds: float = 0.0) -> Generator[None]:
-    """Serialize startup, stop, and deletion operations for `name` via an OS file lock."""
+def session_startup(
+    name: str,
+    *,
+    timeout_seconds: float = DEFAULT_SESSION_STARTUP_TIMEOUT_SECONDS,
+) -> Generator[None]:
+    """Serialize startup, stop, and deletion operations for `name` via a bounded OS file lock."""
     WorkflowRunner.session_directory(Path(), name)
     lock_stem = (
         name

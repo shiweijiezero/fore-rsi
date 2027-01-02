@@ -20,7 +20,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | `--workflow` | 什么时候选它 | 启动后的行为 |
 | --- | --- | --- |
 | `task-default` | 软件工程、算法竞赛、表格建模与通用科研课题的单层直跑 | 直接运行探索、实验、独立 `Checker` 审查与 `Watchdog` 巡检循环，全部预算直接投入解题 |
-| `task-inference` | 针对固定模型、加速卡芯片与负载的大模型或深度学习推理优化单层直跑 | 先建立分阶段热点与 Roofline 画像（`target_profile.md` 与各席位 `runtime/eval/workers/<seat>/`），持久化编译缓存至 `<cache-dir>/workflows/task-inference/`，并自动挂载内置 `skills/inference/` 五项加速技能 |
+| `task-inference` | 针对固定模型、加速卡芯片与负载的大模型或深度学习推理优化单层直跑 | 先建立分阶段热点与 Roofline 画像（`runtime/resources/`、`runtime/infra/` 与 `runtime/profiling/`），持久化编译缓存至 `<cache-dir>/workflows/task-inference/`，并自动挂载内置 `skills/inference/` 五项加速技能 |
 | `rsi-default`（省略时默认） | 常规及数小时以上的无人值守任务，或基于 `--reference` 历史会话演进独立 `--workflow` 目录 | 无需额外的外层冷启动推理开销即可直接拉起预置好的内层 `task-default` 或 `task-inference` 会话（共享同一总预算），内层健康推进期外层保持 0 Token 静默休眠，仅在浮现流程摩擦或整波结算时唤醒演进工作流 |
 
 仓库自维护已迁至 `.agents/skills/forersi-maintain/SKILL.md` 技能；独立审查、会话体检修复、运行期轨迹入库、跨会话经验提炼与多源领域调研可分别调用 `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge-live`、`sidecar-knowledge-distill` 与 `sidecar-knowledge-survey`。
@@ -55,9 +55,9 @@ ForeRSI 会在真实内层任务运行中验证改版效果，并将通过审查
 1. 目标与公平边界：写清基线参考值、达标线与冲刺目标，同时注明不可妥协的硬约束及其保护目的（如 BF16 精度、上下文长度、留出集标签只读或生成质量一致）。
 2. 评测命令与指标优先级：给出把结果写进 `$ARTIFACTS_DIR` 的完整评测命令，写明快筛与正式评测的分层标准，以及多指标并存时的主判据。
 3. 硬件配额与远端机器连接方式：写明本机 CPU 或显卡限制，或说明本机 ForeRSI 如何通过 `rsync` 与免密 `ssh` 驱动远端常驻容器（写清 SSH 别名、容器名、权重与编译缓存路径、可用卡号与端口）。
-4. 团队并发与预算上限：给出各角色并发数与模型（通常 2 到 4 名 `Explorer`、每条独立队列 1 名 `Experimenter`、1 名跨家族 `Checker` 与 1 名 `Watchdog`）；共用实验队列时开启 `--elastic-slots`，并把停止指标与可选的时长或美元预算（默认无硬美元上限，按需通过 `--budget` 或任务书指定）分开写。
+4. 团队并发与预算上限：给出各角色并发数与模型（通常 2 到 4 名 `Explorer`、凡涉及共享算力/基准测试或隐藏留出集配 1 名 `ResourceManager`、1 名跨家族 `Checker` 与 1 名 `Watchdog`；纯本机 SWE/UI/研究任务可省略 `ResourceManager`）；按需开启 `--elastic-slots`，并把停止指标与可选的时长或美元预算（默认无硬美元上限，按需通过 `--budget` 或任务书指定）分开写。
 
-运行期间，`Experimenter` 在各自 `runtime/eval/workers/<seat>/` 目录下编排单跑或批跑，通过 `submit_result` 提交客观 `ExperimentResultRecord` 事实。带隐藏留出集的任务将原题、答案与逐题日志物理隔离在 `<output-dir>/.private_eval/<session>/`，仅 `Experimenter`、`Checker` 与 `Watchdog` 可见。
+运行期间，`Explorer` 通过宿主 `ResourceBroker` 在 `<1s / $0` 租用共享算力，亲自跑诊断与正式评测并在回合内通过 `submit_result` 写入客观 `ExperimentResultRecord` 事实；`ResourceManager` 维护 `<1s` 实时硬件探针目录（`runtime/resources/`）、版本化评测加速与剖析工具（`runtime/infra/<name>_vN/` -> `runtime/profiling/`）、共享热服务及争抢租约仲裁。带隐藏留出集的任务将原题、答案与逐题日志物理隔离在 `<output-dir>/.private_eval/<session>/`，仅 `ResourceManager`、`Checker` 与 `Watchdog` 可见，并通过 `runtime/infra/private_eval_vN/` 提供只出聚合分的封装脚本。
 
 本地 CPU 建模任务书示例：
 
@@ -77,7 +77,7 @@ ForeRSI 会在真实内层任务运行中验证改版效果，并将通过审查
 
 ## 团队分工
 - Explorer：1 名 claude (claude-opus-4-6, medium)，1 名 codex (gpt-5.4, medium)
-- Experimenter：1 名，codex (gpt-5.4, medium)
+- ResourceManager：1 名，codex (gpt-5.4, medium)
 - Checker：1 名，pi (deepseek-chat, medium)
 - Watchdog：1 名，codex (gpt-5.4-mini, low)
 
@@ -115,7 +115,7 @@ python eval.py --output-dir "$ARTIFACTS_DIR"
       `profile-stage-bottlenecks` 与 `replay-layer-in-seconds`
     - 2 名专项槽位 codex (gpt-5.4, medium)：分别聚焦 `kernel-and-attention`
       与 `scheduler-and-ipc`，挂载对应子系统技能
-- Experimenter：1 名 codex (gpt-5.4-mini, medium)，仅挂载
+- ResourceManager：1 名 codex (gpt-5.4-mini, medium)，仅挂载
   `cache-compile-and-warm-load`、`hot-reload-live-server` 与 `cluster-eval`
 - Checker：1 名 agy (gemini-4-neon, high)
 - Watchdog：1 名 codex (gpt-5.4-mini, low)
@@ -179,7 +179,7 @@ forersi resume --session serving-opt --skill ./new-trace-skill --detach
       与 `priv-kernel-diag`
     - 1 名 `scheduler-batching` 专项槽位：挂载 `profile-stage-bottlenecks`
       与 `priv-sched-trace`
-- Experimenter（1 槽位）：仅挂载 `cache-compile-and-warm-load`、
+- ResourceManager（1 槽位）：仅挂载 `cache-compile-and-warm-load`、
   `hot-reload-live-server` 与 `priv-cluster-runner`
 - Checker（1 槽位，跨家族模型）与 Watchdog（1 槽位）
 ```
@@ -320,7 +320,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 
 ### 多订阅账号按有序池瀑布消耗与并发溢出
 
-当前会话启用两个及以上已保存 OAuth 账号时，ForeRSI 按你指定的账号池顺序（`--account-pool`）依次消耗，并在同一账号池内按 `min(周重置时间, 会员到期日)` 瀑布排空单个账号直到达到 `--account-concurrency-cap`（默认每号 `25` 个加权席位，控制席位按 `0.25` 计权）后再溢出到下一个健康账号。租约保存在 `<session>/runtime/harnesses/<harness>/account_profiles.json`，同一基础席位（`explorer-1` 及其 `-2`、`-3` 继任成员）在连续对话期间保持固定，保护本地历史与云端提示词缓存。
+当前会话启用两个及以上已保存 OAuth 账号时，ForeRSI 按你指定的账号池顺序（`--account-pool`）依次消耗，并在同一账号池内按 `min(周重置时间, 会员到期日)` 瀑布排空单个账号直到达到 `--account-concurrency-cap`（默认每号 `64` 个加权席位，控制席位按 `0.25` 计权）后再溢出到下一个健康账号。租约保存在 `<session>/runtime/harnesses/<harness>/account_profiles.json`，同一基础席位（`explorer-1` 及其 `-2`、`-3` 继任成员）在连续对话期间保持固定，保护本地历史与云端提示词缓存。
 
 单个账号触发 `429` 额度耗尽时，系统只冷却对应模型家族配额桶（例如 Antigravity 的 Gemini 与第三方 Claude/OpenAI 桶独立冷却），并将受影响席位原地切到池内健康账号，保持原席位名与会话 ID 不变。短时每分钟突发 `429` 限流会记录短暂突发冷却并即时切换到健康兄弟账号，不会污染长周期额度耗尽状态。若整个账号的 OAuth 凭证过期，该账号下跨模型家族的全部席位会一并切到健康备用账号，重新登录后恢复。
 
@@ -335,7 +335,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 ```bash
 forersi --session multi-acct --harness agy \
   --account-pool agy:primary \
-  --account-concurrency-cap 25 \
+  --account-concurrency-cap 64 \
   --account-profile agy:explorers/explorer-1=alice@example.com \
   --account-profile codex:default,bob@example.com
 ```
@@ -364,7 +364,7 @@ forersi --session nightly-run
 
 连接面板后，先按 `Ctrl+B` 松开再按 `q`（或点击左下角 `[后台运行]` 按钮）即可关闭当前查看窗口并保持后台继续运行。在运行中的会话内连按两次 `Ctrl+C` 会安全停止所有成员并保存断点（等同于在 Shell 执行 `forersi stop --session nightly-run`）；浏览已暂停、待命或已结束的视图时按一次 `Ctrl+C` 即可退出。
 
-未开启 `--elastic-slots` 时，排队等待 `Experimenter` 跑评测的 `Explorer` 分支会占住原有槽位。在启动、`forersi resume` 或聊天窗开启 `--elastic-slots` 后，角色在前序分支被动等待下游评测或审查期间可扩展至最高 2 倍并发槽位，避免单条硬件队列卡住新探索。
+未开启 `--elastic-slots` 时，等待独立 `Checker` 盲审的 `Explorer` 分支会占住原有槽位。在启动、`forersi resume` 或聊天窗开启 `--elastic-slots` 后，角色在前序分支被动等待下游审查期间可扩展至最高 2 倍并发槽位，继续推进新探索。
 
 ### 暂停、追加预算与断点恢复
 
@@ -379,7 +379,7 @@ forersi --session nightly-run
 | `[去登录 / 换号]` | 登录态失效或单账号限流时，直接打开账号面板完成登录或切换备选账号 |
 | `[详情]`（或点击顶部告警文字） | 按需展开未截断的完整暂停或异常原因、日志尾部摘录、报错成员定位与一键复制面板 |
 
-点击 `[⏸ 暂停]`（或因预算、额度上限暂停）时，系统只停止新模型回合，不触发 `runtime/eval/workers/<seat>/cleanup.sh` 强杀健康的后台压测；恢复后 `Experimenter` 直接检查原进程与 `artifacts/`。执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点 `[■ 终止]` 则会立即终止本地与远端实验进程，释放加速卡。
+点击 `[⏸ 暂停]`（或因预算、额度上限暂停）时，系统只停止新模型回合，不触发 `ResourceManager` 的停机 `cleanup_script` 强杀健康的后台压测或热服务；恢复后直接基于实时硬件探针与 `artifacts/` 续接。执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点 `[■ 终止]` 则会执行受信任的 `cleanup_script` 并按本用户 UID + Cookie 精准清理会话租约与席位残留进程，释放加速卡。
 
 会话触达配置的活跃时长、美元（默认无硬美元上限，按需通过 `--budget` 指定）或 Token 预算上限暂停后，打开 `forersi --session nightly-run` 点击顶栏一键追加按钮（或按 `b` 修改上限）即可续跑。也可以在 `forersi resume` 传入 `--budget`、`--timeout`、`--drain-on-budget`（默认关闭，显式开启后触达预算上限时等待在途回合自然收尾再暂停）或对智能体不可见的 `--pause-after-cost`，或在聊天窗让 Coordinator 上调预算。
 
@@ -425,18 +425,18 @@ forersi resume --session /data/runs/sglang-round1
 
 - Watchdog 增量熔断与周期反思：运行平稳时按自调度巡检节奏零 Token 休眠，健康巡检留空 `summary` 保持静默免打扰。常规巡检核对原始代码差异、退出码、待测队列积压、算力空置下的干磨、预期对比测量轨迹，并周期性审视全局健康度（头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比），在发现偏航或异常时用客观事实纠偏并修正无效池记录。
 - 30 分钟纯 `exploring` 在途 `Checker` 抽检（`spot_check`）：当单个活跃分支累计纯 `exploring` 活跃时长达到 `checker_spot_check_interval_seconds`（默认 `1800` 秒即 30 分钟，设为 `0` 可关闭）时，触发一次非阻塞零上下文盲审抽检（给出 `pass`、`revise` 或 `retire` 结论，不改写未退役节点状态），既保护稳步推进的训练或深度开发，也能及早纠偏或止损空转搜索。
-- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 首次实测后运行首轮整理，随后仅在收到队友 / `Watchdog` / `Coordinator` 直达消息或累计每 `N=5` 个新正向（`mature`/`reference`）节点结算时按事件唤醒（零壁钟定时轮询）。`knowledge-1` 直接在 `<session>/knowledge/` 原地编辑卡片（以 `TL;DR` 开篇并按需跳过空节），校验符号链接、相对链接与 25 KB 单卡上限，原子重建各级 `index.md` 并同步 FTS5 索引，由 `Watchdog` 异步对照原始证据与卡片自身质量抽查卡片。
-- 非阻塞盲区拓荒：`#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后触发一次有界首轮拓荒，并在收到队友 / `Watchdog` / `Coordinator` 直接请求或累计正向结算里程碑时再次拓荒（与 `Explorer` 共享 `runtime/research/manifest.jsonl` 避免重复拉取；`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`）。
+- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 首次实测后运行首轮整理，随后仅在收到队友 / `Watchdog` / `Coordinator` 直达消息或累计每 `N=5` 个新正向（`mature`/`reference`）节点结算时按事件唤醒（零壁钟定时轮询）。`knowledge-1` 直接在 `<session>/knowledge/` 原地编辑卡片（以 `TL;DR` 开篇并按需跳过空节），校验符号链接、相对链接与 25 KB 单卡上限，并原子重建各级 `index.md`，由 `Watchdog` 异步对照原始证据与卡片自身质量抽查卡片。
+- 非阻塞盲区拓荒：`#0` 与 `reference_landmarks.json` 就绪后触发一次有界首轮拓荒，并在收到队友 / `Watchdog` / `Coordinator` 直接请求或累计正向结算里程碑时再次拓荒（先检查 `runtime/research/` 避免与 `Explorer` 重复拉取；`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`）。
 - 外部独立运行：可用 `sidecar-watchdog --reference` 体检任意会话，用 `sidecar-knowledge-distill` 提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文。
 
 <details>
-<summary>在暂停 Experimenter 时手动执行外部集群实验</summary>
+<summary>通过 Coordinator 录入人工在外部隔离集群运行的评测结果</summary>
 
-默认情况下，`Experimenter` 在各自的 `runtime/eval/workers/<seat>/` 目录运行评测，并通过 `submit_result` 写入不含晋升裁定的 `ExperimentResultRecord`，落库后立即唤醒对应的 `Explorer`。
+默认情况下，`Explorer` 亲自跑诊断与正式评测（启用 `ResourceManager` 时经宿主 `ResourceBroker` 租用共享算力），并通过 `submit_result` 写入不含晋升裁定的 `ExperimentResultRecord`。
 
-如果评测必须在外部隔离集群上由人工手动运行，可在在跑实验结束后把 Experimenter 并发数设为 0（按 `b` 调整或通知 Coordinator）。候选节点进入实验队列后，打开 `<output-dir>/<session>/explorations/<id>/record.md` 查看其工作区路径（`workspaces/<id>/`）与评测要求。
+如果评测必须在外部隔离集群上由人工手动运行，打开 `<output-dir>/<session>/explorations/<id>/record.md` 查看该节点的工作区路径（`workspaces/<id>/`）与评测要求。
 
-在外部集群跑完评测后，将原始日志与产物放进该节点的 `artifacts/` 目录，并在聊天窗把节点编号、运行标签（如 `"fast"` 或 `"full"`）、显式结果类型 `kind`（`"canonical"`、`"diagnostic"` 或 `"early_stopped"`）、带逐项 `direction`（`"higher"` 或 `"lower"`）与可选单位的核心数值指标、通过检查项、产物路径与耗时发给 Coordinator。Coordinator 会按与 `submit_result` 相同的结构调用 `relay_experiment_result` 落库，并立即唤醒对应的 `Explorer`。
+在外部集群跑完评测后，将原始日志与产物放进该节点的 `artifacts/` 目录，并在聊天窗把节点编号、运行标签（如 `"fast"` 或 `"full"`）、显式结果类型 `kind`（`"canonical"`、`"diagnostic"` 或 `"early_stopped"`）、带逐项 `direction`（`"higher"` 或 `"lower"`）与可选单位的核心数值指标、通过检查项、产物路径与耗时发给 Coordinator。Coordinator 会按与 `Explorer` `submit_result` 相同的校验与结构调用 `relay_experiment_result` 落库。
 
 </details>
 

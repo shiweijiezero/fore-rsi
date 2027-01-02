@@ -59,6 +59,7 @@ from forersi.agent_runtimes.account_profiles.quota_ledger import (
     persist_quota_snapshot,
     quota_pool_matches_model,
     read_fresh_quota_snapshot,
+    reconcile_profile_supported_models,
     should_probe_profile_quota,
 )
 from forersi.agent_runtimes.account_profiles.session_keys import is_offline_verification_sandbox
@@ -173,6 +174,7 @@ async def refresh_account(
     profile_id: str | None = None,
     root_session_directory: Path | None = None,
     requested: float = 0,
+    target_model: str | None = None,
     on_checking: Callable[[], None] | None = None,
 ) -> AccountQuota | None:
     """Check one signed-in account on demand under a per-account sharded lock."""
@@ -263,6 +265,7 @@ async def refresh_account(
                 return post_wait
         query_failed = False
         probe_started_at = time()
+        supported_models: list[str] = []
         try:
             if normalized == "pi":
                 readings = [
@@ -270,7 +273,9 @@ async def refresh_account(
                     for label, amount, unit in await query_pi_balances(credentials)
                 ]
             else:
-                readings = await _query_account_windows(normalized, profile_id=effective_profile_id)
+                readings, supported_models = await _query_account_windows_with_models(
+                    normalized, profile_id=effective_profile_id
+                )
         except Exception as error:
             logger.debug(
                 "Quota query for {} failed ({}: {})",
@@ -280,11 +285,21 @@ async def refresh_account(
             )
             query_failed = True
             readings = []
+            supported_models = []
         if (
             login_key
             != (await asyncio.to_thread(_quota_login, normalized, effective_profile_id))[0]
         ):
             return None
+        if not query_failed and supported_models:
+            await asyncio.to_thread(
+                reconcile_profile_supported_models,
+                normalized,
+                effective_profile_id,
+                supported_models,
+                target_models=(target_model,) if target_model else (),
+                now=probe_started_at,
+            )
         has_valid_readings = any(
             row.resets_at is None or row.resets_at > probe_started_at for row in readings
         )
@@ -406,11 +421,25 @@ async def ensure_session_pool_quotas_fresh(
                     normalized,
                     profile_id=profile.profile_id,
                     requested=requested_at,
+                    target_model=model,
                 )
             if result is not None and not _probe_cooldown_active(lock_key, explicit_refresh=True):
                 _record_probe_cooldown(lock_key, monotonic() + cooldown_seconds, is_failure=False)
 
-    await asyncio.gather(*(_probe_single(profile, index) for index, profile in enumerate(profiles)))
+    results = await asyncio.gather(
+        *(_probe_single(profile, index) for index, profile in enumerate(profiles)),
+        return_exceptions=True,
+    )
+    for profile, outcome in zip(profiles, results, strict=True):
+        if isinstance(outcome, asyncio.CancelledError):
+            raise outcome
+        if isinstance(outcome, Exception):
+            logger.debug(
+                "Session pool quota probe failed for {}:{} ({}); keeping sibling probes.",
+                normalized,
+                profile.profile_id,
+                outcome,
+            )
 
 
 def schedule_session_pool_quota_probe(
@@ -635,9 +664,92 @@ def _local_session(directory: Path, root_session_directory: Path | None = None) 
     )
 
 
+def _extract_supported_models_from_payload(harness: str, payload: dict[str, Any]) -> list[str]:
+    """Extract non-empty explicit model slugs from a successful (`rc == 0`) CLI quota payload."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: object) -> None:
+        if not isinstance(candidate, str):
+            return
+        cleaned = candidate.strip()
+        if not cleaned or cleaned in seen:
+            return
+        # Require at least one dash/dot or known model prefix so generic window labels like "5h"
+        # or "weekly" are never mistaken for model slugs.
+        low = cleaned.lower()
+        if any(
+            low.startswith(prefix)
+            for prefix in (
+                "gemini",
+                "claude",
+                "gpt",
+                "o1",
+                "o3",
+                "o4",
+                "codex",
+                "deepseek",
+                "kimi",
+                "qwen",
+            )
+        ):
+            seen.add(cleaned)
+            found.append(cleaned)
+
+    if harness == "antigravity" and payload.get("status") == "SUCCESS":
+        command = payload.get("command")
+        data = command.get("data") if isinstance(command, dict) else None
+        if isinstance(data, dict):
+            raw_models = data.get("models")
+            if isinstance(raw_models, list):
+                for item in raw_models:
+                    if isinstance(item, str):
+                        _add(item)
+                    elif isinstance(item, dict):
+                        _add(item.get("id") or item.get("model") or item.get("slug"))
+            raw_groups = data.get("groups")
+            if isinstance(raw_groups, list):
+                for group in raw_groups:
+                    if not isinstance(group, dict):
+                        continue
+                    group_models = group.get("models")
+                    if isinstance(group_models, list):
+                        for item in group_models:
+                            if isinstance(item, str):
+                                _add(item)
+                            elif isinstance(item, dict):
+                                _add(item.get("id") or item.get("model") or item.get("slug"))
+    elif harness == "codex":
+        raw_models = payload.get("models") or payload.get("supportedModels")
+        if isinstance(raw_models, list):
+            for item in raw_models:
+                if isinstance(item, str):
+                    _add(item)
+                elif isinstance(item, dict):
+                    _add(item.get("id") or item.get("slug") or item.get("model"))
+    elif harness == "claude":
+        report = payload.get("usage_report")
+        if isinstance(report, dict):
+            raw_models = report.get("models") or report.get("supported_models")
+            if isinstance(raw_models, list):
+                for item in raw_models:
+                    if isinstance(item, str):
+                        _add(item)
+                    elif isinstance(item, dict):
+                        _add(item.get("id") or item.get("slug") or item.get("model"))
+    return found
+
+
 async def _query_account_windows(
     harness: str, *, profile_id: str | None = None
 ) -> list[QuotaReading]:
+    windows, _ = await _query_account_windows_with_models(harness, profile_id=profile_id)
+    return windows
+
+
+async def _query_account_windows_with_models(
+    harness: str, *, profile_id: str | None = None
+) -> tuple[list[QuotaReading], list[str]]:
     if harness == "codex":
         from forersi.agent_runtimes.codex.app_server import CodexAppServer
         from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
@@ -660,7 +772,7 @@ async def _query_account_windows(
                 windows = parse_account_windows(harness, payload)
                 if not windows:
                     raise RuntimeError("Codex quota query returned empty rate-limit payload.")
-                return windows
+                return windows, _extract_supported_models_from_payload(harness, payload)
         finally:
             await server.close()
     if harness == "antigravity":
@@ -670,7 +782,7 @@ async def _query_account_windows(
         args: tuple[str, ...] = ("usage", "--json")
     elif harness == "claude":
         if not await asyncio.to_thread(account_key, "claude", profile_id=profile_id):
-            return []
+            return [], []
         executable = await asyncio.to_thread(find_claude_cli)
         args = (
             "-p",
@@ -684,7 +796,7 @@ async def _query_account_windows(
             *isolated_harness_cli_flags("claude"),
         )
     else:
-        return []
+        return [], []
     if executable is None:
         raise RuntimeError(f"{harness} CLI executable not found for quota probe.")
     env = await asyncio.to_thread(
@@ -698,7 +810,7 @@ async def _query_account_windows(
     if harness == "claude" and not await _claude_cli_supports_usage_probe(
         executable, cwd=home, env=env
     ):
-        return []
+        return [], []
     stdout, _, exit_code, timed_out = await run_headless_cli(
         [str(executable), *args],
         cwd=home,
@@ -711,6 +823,7 @@ async def _query_account_windows(
     if exit_code:
         raise RuntimeError(f"{harness} quota query exited with code {exit_code}.")
     saw_valid_envelope = False
+    supported_models: list[str] = []
     for line in stdout.splitlines() if harness == "claude" else [stdout]:
         with suppress(ValueError, RecursionError):
             if isinstance(payload := json.loads(line), dict):
@@ -718,11 +831,14 @@ async def _query_account_windows(
                     harness == "claude" and isinstance(payload.get("usage_report"), dict)
                 ):
                     saw_valid_envelope = True
+                    extracted = _extract_supported_models_from_payload(harness, payload)
+                    if extracted:
+                        supported_models = extracted
                 if windows := parse_account_windows(harness, payload):
-                    return windows
+                    return windows, supported_models
     if not saw_valid_envelope:
         raise RuntimeError(f"{harness} quota query returned unparseable or unsuccessful output.")
-    return []
+    return [], supported_models
 
 
 def _reset_timestamp(value: object) -> int | None:

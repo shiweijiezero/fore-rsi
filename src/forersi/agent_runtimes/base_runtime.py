@@ -38,13 +38,16 @@ from forersi.agent_runtimes.account_profiles import (
     extract_quota_reset_timestamp,
     has_explicit_env_credentials,
     infer_enclosing_session_dir,
+    is_account_forbidden_fault,
     is_burst_rate_limit_fault,
+    is_model_incompatible_fault,
     is_non_oauth_auth_mode,
     is_non_oauth_session_auth,
     list_session_enabled_profiles,
     parse_burst_retry_delay_seconds,
     probe_session_api_key_pool,
     record_profile_burst_cooldown,
+    record_profile_model_incompatible,
     record_profile_quota_exhausted,
     resolve_member_session_oauth_profile_id,
     resolve_quota_exhaustion_key,
@@ -1658,16 +1661,19 @@ class AgentRuntime(ABC):
         ).mode
 
     def member_session_key_overrides(self) -> dict[str, str | None]:
-        """Return environment and slot-home overrides enforcing this member's session auth and policy."""
+        """Return environment and slot-home overrides enforcing this member's session auth, seat cookie, and policy."""
         overrides = session_key_launch_overrides(
             self.harness_name,
             self.workflow_directory,
             entry=self.resolve_member_api_key_entry(),
             auth_mode=self.session_auth_mode(),
         )
+        merged: dict[str, str | None] = dict(overrides)
+        if self.agent_name:
+            merged["FORERSI_SEAT_COOKIE"] = f"{self.workflow_directory.name}:{self.agent_name}"
         if self.extra_env_overrides:
-            return {**overrides, **self.extra_env_overrides}
-        return overrides
+            merged.update(self.extra_env_overrides)
+        return merged
 
     async def _prepare_member_oauth_lease_and_quotas(self) -> None:
         """Schedule non-blocking quota probes and bind this member seat's OAuth lease off-loop.
@@ -2330,30 +2336,16 @@ class AgentRuntime(ABC):
                 else "through your CLI's native subagent tool"
             )
             read_only_clause = (
-                " Because this seat is read-only, subagents are restricted to read-only inspection."
-                if self.subagent_read_only
-                else ""
+                " and staying read-only on this read-only seat" if self.subagent_read_only else ""
             )
             policy = (
                 f"Subagent policy: Up to `max_subagents={limit}` concurrent subagents are "
-                f"available {tool_channel}. By default subagents inherit your current model and "
-                f"reasoning effort, and you may specify another authorized model or reasoning "
-                f"effort when a subtask warrants it.{read_only_clause} Use subagents freely "
-                f"whenever independent threads can progress in parallel or heavy exploration, "
-                f"source reading, log inspection, or verification would crowd your main context "
-                f"window. Never act as a megaphone for a subagent's report or proposed fix: treat "
-                f"every subagent finding, diagnosis, and recommendation strictly as an unverified "
-                f"raw lead. Before editing code, launching experiments, or reporting conclusions, "
-                f"verify firsthand in primary source code, raw artifacts, or direct measurements "
-                f"that the issue actually exists, then decide independently from first principles "
-                f"whether to subtract a whole block, refactor the single upstream owner, or reject "
-                f"the subagent's localized patch, magic constant, or over-engineering outright. "
-                f"Also avoid spawning a subagent for a tiny task you can finish directly in a "
-                f"couple of quick calls; letting concurrent subagents edit the same working tree "
-                f"or files; dispatching a subagent without enough context, task constraints, or "
-                f"exact workspace and knowledge coordinates so it works off-target; splitting "
-                f"tightly sequential work or jobs that share exclusive hardware state; and "
-                f"dumping huge raw logs back into the main context."
+                f"available {tool_channel}, inheriting your current model and reasoning effort by "
+                f"default{read_only_clause}. For heavy multi-file, log, repo, paper, or wiki "
+                f"sweeps, fan out 2-4 parallel read-only subagents that return concise findings "
+                f"with `file:line` coordinates, and verify key source code or artifacts firsthand "
+                f"before acting. Handle quick 1-3 file checks yourself, and never let concurrent "
+                f"subagents edit the same working tree."
             )
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 
@@ -3406,6 +3398,8 @@ class AgentRuntime(ABC):
                             tried_profiles.discard(current_profile)
                             pending_next_profile = current_profile
                             continue
+                    is_model_incompat = is_model_incompatible_fault(detail)
+                    is_account_forbidden = is_account_forbidden_fault(detail)
                     is_quota_fault, is_auth_fault = classify_profile_quota_or_auth_fault(detail)
                     session_snap = describe_session_auth(
                         harness_key, inferred_session, default_model=model
@@ -3414,7 +3408,13 @@ class AgentRuntime(ABC):
                         session_snap.mode == CredentialMode.API_KEY
                         and API_KEY_FORBIDDEN_RE.search(detail)
                     )
-                    if is_quota_fault or is_auth_fault or is_api_key_forbidden:
+                    if (
+                        is_quota_fault
+                        or is_auth_fault
+                        or is_api_key_forbidden
+                        or is_model_incompat
+                        or is_account_forbidden
+                    ):
                         if (
                             session_snap.mode == CredentialMode.API_KEY
                             and (
@@ -3454,36 +3454,54 @@ class AgentRuntime(ABC):
                                 if prior_usage is not None and prior_usage.model
                                 else (resolved_model or model)
                             )
-                            await asyncio.to_thread(
-                                record_profile_quota_exhausted,
-                                harness_key,
-                                current_profile,
-                                model=None if is_auth_fault else model,
-                                runtime_model=None if is_auth_fault else live_model,
-                                reason=detail,
-                                resets_at=(
-                                    None
-                                    if is_auth_fault
-                                    else extract_quota_reset_timestamp(detail, now=now)
-                                ),
-                                auth_expired=is_auth_fault,
-                                now=now,
-                            )
-                            if is_auth_fault:
-                                auth_expired_records.append((current_profile, now))
+                            if is_model_incompat:
+                                await asyncio.to_thread(
+                                    record_profile_model_incompatible,
+                                    harness_key,
+                                    current_profile,
+                                    live_model or model,
+                                    reason=detail,
+                                    now=now,
+                                )
                                 target_model = live_model or model
                             else:
-                                exhausted_key = resolve_quota_exhaustion_key(
+                                await asyncio.to_thread(
+                                    record_profile_quota_exhausted,
                                     harness_key,
-                                    model,
-                                    runtime_model=live_model,
+                                    current_profile,
+                                    model=None
+                                    if (is_auth_fault or is_account_forbidden)
+                                    else model,
+                                    runtime_model=None
+                                    if (is_auth_fault or is_account_forbidden)
+                                    else live_model,
                                     reason=detail,
+                                    resets_at=(
+                                        None
+                                        if (is_auth_fault or is_account_forbidden)
+                                        else extract_quota_reset_timestamp(detail, now=now)
+                                    ),
+                                    auth_expired=is_auth_fault,
+                                    account_forbidden=is_account_forbidden,
+                                    now=now,
                                 )
-                                target_model = (
-                                    live_model
-                                    or model
-                                    or (exhausted_key if exhausted_key != "*" else None)
-                                )
+                                if is_auth_fault or is_account_forbidden:
+                                    if is_auth_fault:
+                                        auth_expired_records.append((current_profile, now))
+                                    target_model = live_model or model
+                                else:
+                                    exhausted_key = resolve_quota_exhaustion_key(
+                                        harness_key,
+                                        model,
+                                        runtime_model=live_model,
+                                        reason=detail,
+                                        profile_id=current_profile,
+                                    )
+                                    target_model = (
+                                        live_model
+                                        or model
+                                        or (exhausted_key if exhausted_key != "*" else None)
+                                    )
                             next_profile = (
                                 await asyncio.to_thread(
                                     select_ephemeral_session_oauth_profile,

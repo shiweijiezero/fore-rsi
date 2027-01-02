@@ -21,7 +21,6 @@ from forersi.config import Config, WorkflowConfig, user_state_dir
 from forersi.sessions.git_repair import repair_relocated_git_workspaces
 from forersi.sessions.location import (
     HOST_LOCATION_MARKER_NAME,
-    PORTABLE_BASELINE_WORKSPACE_NAME,
     SESSION_CWDS_DIR_NAME,
     backup_sqlite_database,
     current_host_name,
@@ -61,7 +60,6 @@ __all__ = [
     "inspect_cli_session_target",
     "materialize_cli_session_target",
     "rebase_relocated_session_directory",
-    "resolve_cli_session_target",
 ]
 
 _TRANSIENT_RELOCATED_RUNTIME_NAMES = frozenset(
@@ -157,28 +155,6 @@ def materialize_cli_session_target(
                 )
             bind_session_storage(target.session_name, target.output_dir)
     return target.session_name, target.output_dir
-
-
-def resolve_cli_session_target(
-    raw_session: str | None,
-    output_dir: Path,
-    *,
-    cache_dir: Path | None = None,
-    explicit_output_dir: bool = False,
-    allow_new_directory: bool = False,
-    bind_storage: bool = True,
-    allow_bound_fallback: bool = False,
-) -> tuple[str, Path]:
-    """Resolve `--session` or `--reference` (`name | dir_path`) on disk."""
-    inspected = inspect_cli_session_target(
-        raw_session,
-        output_dir,
-        explicit_output_dir=explicit_output_dir,
-        allow_new_directory=allow_new_directory,
-        bind_storage=bind_storage,
-        allow_bound_fallback=allow_bound_fallback,
-    )
-    return materialize_cli_session_target(inspected, cache_dir=cache_dir)
 
 
 def rebase_relocated_session_directory(
@@ -337,20 +313,12 @@ def _rebase_relocated_session_directory_status(
         force=force or relocated,
         prior_parent_name=prior_name if name_changed else None,
     )
-    all_ok &= _rebase_lineage_workspaces(
-        session_root,
-        prefer_portable_baseline=relocated,
-    )
+    all_ok &= _rebase_lineage_workspaces(session_root)
     if not is_ssh:
-        has_portable_base = (
-            session_root / WorkflowConfig.WORKSPACES_DIR_NAME / PORTABLE_BASELINE_WORKSPACE_NAME
-        ).is_dir()
         all_ok &= repair_relocated_git_workspaces(
             session_root,
             cache_dir=eff_cache,
-            isolate_external_worktrees=(
-                force or name_changed or copied_from_existing or (relocated and has_portable_base)
-            ),
+            isolate_external_worktrees=(force or name_changed or copied_from_existing),
         )
         all_ok &= _reconcile_relocated_harness_storage(session_root)
         if relocated:
@@ -1224,11 +1192,7 @@ def _retarget_copied_parent_subworkflow_reference(
     return ok
 
 
-def _rebase_lineage_workspaces(
-    session_root: Path,
-    *,
-    prefer_portable_baseline: bool,
-) -> bool:
+def _rebase_lineage_workspaces(session_root: Path) -> bool:
     db_path = session_root / "explorations" / "lineage.sqlite3"
     if not db_path.is_file():
         return True
@@ -1254,8 +1218,6 @@ def _rebase_lineage_workspaces(
                     rebased = rebase_workspace_path_string(
                         str(raw_ws),
                         session_root,
-                        exploration_id=eid_str,
-                        prefer_portable_baseline=prefer_portable_baseline,
                     )
                     stored = to_session_relative_path(session_root, rebased) if rebased else rebased
                     if stored and stored != raw_ws:

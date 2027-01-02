@@ -431,7 +431,7 @@ def coalesce_inbox_messages(
 
 _DIRECT_SYSTEM_SENDERS = frozenset({"", "workflow", "system", "host"})
 _WATCHDOG_ROLE_PREFIXES = ("watchdog", "auditor")
-_OTHER_OVERSIGHT_ROLE_PREFIXES = ("coordinator", "supervisor", "checker", "maintainer")
+_OTHER_OVERSIGHT_ROLE_PREFIXES = ("coordinator", "supervisor", "checker")
 _DIRECT_OVERSIGHT_ROLE_PREFIXES = (*_WATCHDOG_ROLE_PREFIXES, *_OTHER_OVERSIGHT_ROLE_PREFIXES)
 _MACHINE_SHELL_PREFIX_RE = re.compile(
     r"^(?:"
@@ -489,8 +489,6 @@ def _human_sender_label(sender: str) -> str:
         or short_low.startswith("checker-")
     ):
         return "Checker"
-    if short_low == "maintainer" or short_low.startswith("maintainer-"):
-        return "Maintainer"
     return short
 
 
@@ -577,81 +575,25 @@ def format_direct_speaker_note(
 def format_bounded_inbox_notes(
     pending: Sequence[InboxMessage],
     *,
-    max_bytes: int,
+    max_bytes: int | None = None,
 ) -> str:
-    """Render `pending` inbox messages as attributed human notes within `max_bytes`."""
-    public_entries = [
-        (
-            str(entry["sender"]).strip() or "workflow",
-            str(entry["message"]).strip(),
-            inbox_message_priority(entry),
-        )
-        for entry in pending
-        if str(entry.get("message") or "").strip()
-    ]
-    if not public_entries:
-        return ""
+    """Render all claimed `pending` inbox messages completely in plain human-attributed prose.
 
-    def render_entries(items: Sequence[tuple[str, str, int]]) -> str:
-        rows: list[str] = []
-        for sender, msg, _ in items:
-            formatted = format_direct_speaker_note(sender, msg)
-            if formatted:
-                rows.append(formatted)
-        return "\n\n".join(rows)
-
-    full_text = render_entries(public_entries)
-    if len(full_text.encode("utf-8")) <= max_bytes:
-        return full_text
-
-    # Pack OPERATOR > WATCHDOG > OVERSIGHT > PEER first, preserving chronological order.
-    def render_with_omission(indices: Sequence[int]) -> str:
-        body = render_entries([public_entries[i] for i in indices])
-        omitted_n = len(public_entries) - len(indices)
-        if omitted_n > 0:
-            notice = f"(+{omitted_n} earlier inbox message(s) omitted)"
-            return f"{notice}\n\n{body}" if body else notice
-        return body
-
-    kept_indices: list[int] = []
-    for tier in (
-        int(MessagePriority.OPERATOR),
-        int(MessagePriority.WATCHDOG),
-        int(MessagePriority.OVERSIGHT),
-        int(MessagePriority.PEER),
-    ):
-        tier_indices = [idx for idx, (_, _, prio) in enumerate(public_entries) if prio == tier]
-        for idx in reversed(tier_indices):
-            trial = sorted([idx, *kept_indices])
-            if len(render_with_omission(trial).encode("utf-8")) <= max_bytes:
-                kept_indices = trial
-
-    if kept_indices:
-        return render_with_omission(kept_indices)
-
-    highest_tier = max(prio for _, _, prio in public_entries)
-    priority_entry = next(entry for entry in reversed(public_entries) if entry[2] == highest_tier)
-    newest_sender, newest_msg, newest_prio = priority_entry
-    omitted_others = max(0, len(public_entries) - 1)
-    omitted_prefix = (
-        f"(+{omitted_others} earlier inbox message(s) omitted)\n\n" if omitted_others > 0 else ""
-    )
-
-    def render_clipped(prefix_len: int) -> str:
-        clipped_msg = newest_msg[:prefix_len].rstrip() + "..."
-        return omitted_prefix + render_entries([(newest_sender, clipped_msg, newest_prio)])
-
-    lo, hi = 0, len(newest_msg)
-    best = render_clipped(0)
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        candidate_text = render_clipped(mid)
-        if len(candidate_text.encode("utf-8")) <= max_bytes:
-            best = candidate_text
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    return best
+    Byte-budget batching happens at SQLite claim time (`SessionMailbox.claim_pending(max_bytes=...)`),
+    so at least one complete message is always delivered and overflow messages remain `PENDING`
+    for the next turn with zero mid-body slicing and zero silently dropped messages.
+    """
+    _ = max_bytes
+    rows: list[str] = []
+    for entry in pending:
+        msg = str(entry.get("message") or "").strip()
+        if not msg:
+            continue
+        sender = str(entry.get("sender") or "").strip() or "workflow"
+        formatted = format_direct_speaker_note(sender, msg)
+        if formatted:
+            rows.append(formatted)
+    return "\n\n".join(rows)
 
 
 def build_step_retry_prompt(

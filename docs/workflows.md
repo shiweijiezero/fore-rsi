@@ -214,7 +214,7 @@ Write large artifacts or evaluation logs to disk and pass their path between wor
 
 At clean step boundaries, check `check_boundary_rotation_due(agent)` and retire onto a successor seat with `await retire_agent_onto_successor_seat(agent, reason=reason)` (imported from `forersi.workflow_runtimes.handoffs.briefing`). ForeRSI auto-compacts at 512,000 tokens and keeps conversations warm across initial compactions, never cutting mid-window on TTL expiry.
 
-`Explorer` rotates cleanly onto a `-2` or `-3` successor seat when entering `REFLECT` after 3 compactions. Other stateful roles (`Coordinator`, `Experimenter`, `Supervisor`, `Watchdog`, `Knowledge`) rotate at a clean boundary once 4 auto-compactions rebound to 55% context usage (forced at 5 compactions). Rotation is decoupled from candidate non-adoption, keeping active nodes, worktrees, and in-flight experiments bound to the logical seat.
+`Explorer` rotates cleanly onto a `-2` or `-3` successor seat when entering `REFLECT` after 3 compactions. Other stateful roles (`Coordinator`, `ResourceManager`, `Supervisor`, `Watchdog`, `Knowledge`) rotate at a clean boundary once 4 auto-compactions rebound to 55% context usage (forced at 5 compactions). Rotation is decoupled from candidate non-adoption, keeping active nodes, worktrees, and resource infrastructure bound to the logical seat.
 
 Anchor turns (Turn 1, boundary rotation, model-quota failover, and task updates) deliver a single deduplicated handoff block under 12 KB with stable prefix bytes. In-place credential switches and `preempt_steer` preserve the live session without re-injecting a Turn-1 handoff, and `Checker` reviews stay zero-context:
 
@@ -227,9 +227,9 @@ Anchor turns (Turn 1, boundary rotation, model-quota failover, and task updates)
 
 If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of building worker pools from scratch. Subclasses inherit the full exploration and evaluation runtime while letting you layer domain prompts, knowledge packages, and validation hooks:
 
-- Nonlinear 5-step `Explorer` StateGraph: Connects `STUDY`, `REFLECT`, `WORK`, `AWAIT_EXPERIMENT`, and `BLIND_CHECK`, allowing entry to `BLIND_CHECK` from `WORK`, `STUDY`, or `REFLECT` once a node is open. Branches open isolated checkouts directly from `STUDY`/`REFLECT` via `open_node` from any settled parent (`#0`, a frontier mature node, a historical node, a multi-parent merge, or a greenfield root) and reclaim checkouts after exporting `workspace.patch`.
+- 3-step `Explorer` StateGraph: Connects `EXPLORE`, `REFLECT`, and `BLIND_CHECK` with immediate `t = 0` full concurrency. Inside `EXPLORE`, branches open isolated checkouts in-turn via `open_node` from any settled parent (`#0`, a frontier mature node, a historical node, a multi-parent merge, or virtual `start` root `parent_exploration_ids=[]`) and reclaim checkouts after exporting `workspace.patch`.
 - Dual-engine primary research: Combines mounted `knowledge/` cards (single-file `<topic>/<slug>.md` or folder bundles `<topic>/<slug>/<slug>.md` with companions) with newly fetched external repos and papers in session-scoped `runtime/research/{repos,literature}` (falling back to `SharedCache` when offline pre-staged copies exist). Every role treats cards, skills, papers, vendor libraries, and prior records as conditioned hypotheses; whenever a settled node disproves a cited card, `sidecar-knowledge-live` wakes immediately to narrow, revise, or retire it in place.
-- First-principles modeling and clean rebuilds: Combines problem-structure modeling, architectural simplification from a clean parent or `#0`, cross-branch synthesis, and lock-free `STUDY` research. Inside `WORK`, explorers probe risky assumptions cheaply, queue experiments via `submit_experiment`, read raw logs and `artifacts/`, and route all acceptances or retirements through independent `Checker`.
+- First-principles modeling, self-run evaluation, and clean rebuilds: Combines active external primary research, domain-natural bottleneck analysis, clean modular code craft, and cross-branch synthesis. Inside `EXPLORE`, explorers lease shared hardware via `request_resource`/`release_resource` when `ResourceManager` is enabled, run diagnostics and canonical evaluations directly, record objective metrics in-turn via `submit_result`, and route all acceptances or retirements through independent `Checker`.
 - Single-source SQLite lineage: `ExplorationPool` renders a structured `record.md` under 8 KB directly from `lineage.sqlite3` and projects the whole-tree overview into `explorations/exploration_map.md`.
 
 ```python
@@ -262,45 +262,43 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             "kernel_cache_dir": str(self.shared_cache.root),
         }
 
-    def validate_exploration_submission(
+    def validate_conclusion_submission(
         self,
         item: ExplorationItem,
         *,
-        record_markdown: str | None = None,
-        experiment_spec: str | None,
-        evaluation_mode: str | None,
+        analysis_summary: str,
+        conclusion_markdown: str | None = None,
+        allow_drifted_retirement: bool = False,
     ) -> None:
-        super().validate_exploration_submission(
+        super().validate_conclusion_submission(
             item,
-            record_markdown=record_markdown,
-            experiment_spec=experiment_spec,
-            evaluation_mode=evaluation_mode,
+            analysis_summary=analysis_summary,
+            conclusion_markdown=conclusion_markdown,
+            allow_drifted_retirement=allow_drifted_retirement,
         )
-        if evaluation_mode == "full" and not (experiment_spec or "").strip():
+        if not allow_drifted_retirement and not (item.experiment_spec or "").strip():
             raise WorkflowValidationError(
                 "Specify concrete kernel benchmark conditions in `experiment_spec`."
             )
 ```
 
-Templates in `PACKAGE_DIR / "prompts"` override named blocks from `task-default` via `{% extends "task-default/explorer/work.j2" %}` (or `study.j2` / `reflect.j2`).
+Templates in `PACKAGE_DIR / "prompts"` override named blocks from `task-default` via `{% extends "task-default/explorer/explore.j2" %}` (or `reflect.j2` / `resource_manager/manage_resources.j2`).
 
-Built-in handoff blocks and hot indexes summarize frontier line-count deltas against `#0`, largest modified modules, evaluation turnaround ratios, and `TaskConstraints` cadence settings. They also surface expected gains over strongest parents, unabsorbed stepping stones, top unclosed bottlenecks, and verified dead-end triples.
+Live read-only SQLite search-shape summaries injected into Explorer and Watchdog turns report four objective portfolio facts: active mix (`roots_d1`, `trunk_deepening`, `reference_deepening`, `multi_parent`), per-lineage recent marginal return slopes alongside zero-child starved `reference` bases, recent multi-parent merge share and settlement win rate, and recent settlement efficiency. `explorations/exploration_map.md` stays focused on a single responsibility as the pure derived lineage tree and metrics index.
 
 ### Evaluation orchestration and stepping stones
 
-Each eligible `Explorer` slot opens a real `#N` and isolated numeric workspace `workspaces/<N>/` via `open_node` from `STUDY` or `REFLECT` (legacy `<N>-<slug>/` checkouts remain compatible) and enters `WORK` directly. Explorers copy or merge files from any settled parent directory under `workspaces/`, update parent metadata anytime before settlement via `set_parents(parent_exploration_ids=[...])` (metadata-only, no auto-cloning), run profiling or benchmarks via `submit_experiment`, and submit completed work or disproofs via `submit_for_check` for blind `Checker` settlement.
+Each `Explorer` slot launches immediately at `t = 0` in `EXPLORE`, opens a real `#N` and isolated numeric workspace `workspaces/<N>/` in-turn via `open_node` (Slot 0 establishing `#0` while sibling slots open independent roots off virtual `start`), copies or merges files from settled parents, updates parent metadata anytime before settlement via `set_parents(parent_exploration_ids=[...])`, records objective self-run measurements in-turn via `submit_result`, and submits completed work or disproofs via `submit_for_check` for blind `Checker` settlement.
 
-`Experimenter` seats own benchmark orchestration inside per-seat `runtime/eval/workers/<seat>/` workspaces (isolated writes, peer-readable, with direct peer messaging). Each seat reads the full queue with `list_experiment_queue()`, runs single jobs, concurrent batches, or tiered fast-then-full checks, schedules `schedule_checkin` self-checks during background runs, and sleeps at zero tokens when idle.
+When a task declares shared compute, benchmarks, or hidden holdouts, `ResourceManager` runs a single-step event-driven loop (`MANAGE_RESOURCES` <-> `AWAIT_EVENT`) maintaining `<session>/runtime/resources/catalog.json` with a `<1s` live hardware probe script, versioned shared tools in `runtime/infra/<name>_vN/`, profiling outputs in `runtime/profiling/`, shared warm daemons, and contended lease arbitration via `publish_resource_catalog`, `list_resource_leases`, `manage_resource_lease`, and `schedule_checkin`. Host `ResourceBroker` grants physically free units in `<1s / $0` with `FORERSI_RESOURCE_LEASE` cookie isolation and reaps only verified self-owned UID + cookie processes on release or exit.
 
-Every `submit_result(...)` call appends a verdict-free `ExperimentResultRecord` under a free-form `label` into `lineage.sqlite3` and wakes the owning `Explorer` immediately.
+For tasks with a blind holdout set, raw holdout items and per-item logs live outside `<session>` under `<output-dir>/.private_eval/<session>/` (`private_eval_dir`, visible only to `ResourceManager`, `Checker`, and `Watchdog`), while `ResourceManager` exposes an aggregate-only wrapper inside `runtime/infra/private_eval_vN/`.
 
-For tasks with a blind holdout set, per-item raw logs live outside `<session>` under `<output-dir>/.private_eval/<session>/` (`private_eval_dir`, visible only to `Experimenter`, `Checker`, and `Watchdog`), while aggregate metrics stay open to `Explorer`.
-
-Pausing a session (including `--pause-after-cost`) leaves running background experiments and warm services untouched; only explicit stop or deletion runs optional per-seat `cleanup.sh` scripts. Adopting global `mature` conditions requires aligned canonical evaluation and cross-family blind review.
+Pausing a session (including `--pause-after-cost`) leaves running background experiments and warm services untouched; only explicit stop or deletion runs `ResourceManager`'s optional stop-only `cleanup_script` and reaps session lease/seat cookies. Adopting global `mature` conditions requires aligned canonical evaluation and cross-family blind review.
 
 Stepping-stone assets, verified reusable kernels, profilers, and diagnostic tools, orthogonal sub-module wins on older parents, verified bug or eval-fidelity fixes, and clean higher-ceiling prototypes settle as `reference` nodes with their workspaces and `git_lineage` preserved intact (never folded by default) without overwriting the top canonical `mature` frontier. Pure negative-result disproof runs with no reusable code or tooling settle as `retire` with the disproof recorded cleanly in `reason`.
 
-Both `starting_anchors` and `explorations/exploration_map.md` surface unabsorbed `reference` nodes and orthogonal `mature` branches until a new trunk merges them.
+`explorations/exploration_map.md` indexes the full lineage tree, metric progress, and `mature`, `reference`, live in-flight, and retired nodes without arbitrary truncation, while live SQLite search-shape summaries highlight zero-child starved `reference` bases so Explorers can build on or combine them cleanly.
 
 Base submission hooks check parent anchors, released hardware resources, non-empty `artifacts/` on valid measurements, and workspace integrity before calling your overrides. Call `super()` first and raise `WorkflowValidationError` for same-turn retries; unexpected runtime exceptions roll back a live-switched workflow overlay to its previous verified snapshot in under 1 ms.
 

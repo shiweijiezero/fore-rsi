@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use interprocess::local_socket::traits::Listener as _;
 #[cfg(windows)]
 use interprocess::local_socket::traits::Stream as _;
@@ -3138,6 +3139,94 @@ impl HeadlessServer {
         let _ = msg.respond_to.send(response);
     }
 
+    pub(super) fn is_read_only_api_method(method: &api::types::Method) -> bool {
+        use api::types::Method;
+
+        match method {
+            Method::Ping(_)
+            | Method::ServerAgentManifests(_)
+            | Method::SessionSnapshot(_)
+            | Method::WorkspaceList(_)
+            | Method::WorkspaceGet(_)
+            | Method::TabList(_)
+            | Method::TabGet(_)
+            | Method::AgentList(_)
+            | Method::AgentGet(_)
+            | Method::AgentRead(_)
+            | Method::AgentExplain(_)
+            | Method::AgentWait(_)
+            | Method::PaneLayout(_)
+            | Method::PaneProcessInfo(_)
+            | Method::LayoutExport(_)
+            | Method::PaneNeighbor(_)
+            | Method::PaneEdges(_)
+            | Method::PaneSelectionRead(_)
+            | Method::PaneList(_)
+            | Method::PaneCurrent(_)
+            | Method::PaneGet(_)
+            | Method::PaneLinkResolve(_)
+            | Method::PaneRead(_)
+            | Method::EventsSubscribe(_)
+            | Method::EventsWait(_)
+            | Method::PaneWaitForOutput(_) => true,
+            Method::ServerStop(_)
+            | Method::ServerReloadConfig(_)
+            | Method::ServerReloadAgentManifests(_)
+            | Method::NotificationShow(_)
+            | Method::ClientWindowTitleSet(_)
+            | Method::ClientWindowTitleClear(_)
+            | Method::ClientShellSurfaceSet(_)
+            | Method::WorkspaceCreate(_)
+            | Method::WorkspaceFocus(_)
+            | Method::WorkspaceRename(_)
+            | Method::WorkspaceMove(_)
+            | Method::WorkspaceMoveBlock(_)
+            | Method::WorkspaceReportMetadata(_)
+            | Method::WorkspaceClose(_)
+            | Method::TabCreate(_)
+            | Method::TabFocus(_)
+            | Method::TabRename(_)
+            | Method::TabMove(_)
+            | Method::TabClose(_)
+            | Method::AgentSendKeys(_)
+            | Method::AgentRename(_)
+            | Method::AgentFocus(_)
+            | Method::AgentStart(_)
+            | Method::AgentPrompt(_)
+            | Method::PaneSplit(_)
+            | Method::PaneSwap(_)
+            | Method::PaneMove(_)
+            | Method::PaneZoom(_)
+            | Method::LayoutApply(_)
+            | Method::LayoutSetSplitRatio(_)
+            | Method::PaneFocusDirection(_)
+            | Method::PaneResize(_)
+            | Method::PaneScroll(_)
+            | Method::PaneClear(_)
+            | Method::PaneCopyMotion(_)
+            | Method::PaneCopySearch(_)
+            | Method::PaneFocus(_)
+            | Method::PaneInputSet(_)
+            | Method::PaneLinkActivate(_)
+            | Method::PaneRename(_)
+            | Method::PaneSendText(_)
+            | Method::PaneSendKeys(_)
+            | Method::PaneSendInput(_)
+            | Method::PaneReportAgent(_)
+            | Method::PaneReportAgentSession(_)
+            | Method::PaneReportMetadata(_)
+            | Method::PaneClearAgentAuthority(_)
+            | Method::PaneReleaseAgent(_)
+            | Method::PaneClose(_)
+            | Method::PaneEnsure(_)
+            | Method::PaneRemove(_)
+            | Method::SidebarModelSet(_)
+            | Method::SidebarModelClear(_)
+            | Method::PaneSetGraphicsOverlay(_)
+            | Method::ForersiCommand(_) => false,
+        }
+    }
+
     fn handle_api_request_with_shutdown_check_inner(
         &mut self,
         msg: api::ApiRequestMessage,
@@ -3185,22 +3274,103 @@ impl HeadlessServer {
             _ => {}
         }
 
+        let is_read_only = Self::is_read_only_api_method(&msg.request.method);
         let mut changed = metadata_expired | api::request_changes_ui(&msg.request);
-        let skip_default_workspace = skip_default_workspace_for_request
-            || matches!(&msg.request.method, api::types::Method::ServerStop(_));
-        changed |= self.drain_all_internal_events_with_forwarding();
+        let internal_events_changed = self.drain_all_internal_events_with_forwarding();
+        changed |= internal_events_changed;
         if self.host_shutdown_requested() {
             Self::reject_api_request_for_shutdown(msg);
             return changed;
         }
 
-        // Capture toast and effective pane states before the API call so we can
-        // forward resulting client-local notifications. API requests like
+        if is_read_only {
+            // Read-only queries cannot mutate toast, layout, or pane agent states,
+            // so skip full pane-state snapshots, layout recomputation, and post-RPC
+            // diff scans. Only refresh viewed panes if internal events just drained
+            // or initialize view geometry on first boot.
+            if internal_events_changed {
+                self.sync_viewed_pane_state();
+            }
+            let needs_pane_infos = matches!(
+                &msg.request.method,
+                api::types::Method::PaneSelectionRead(_) | api::types::Method::PaneLinkResolve(_)
+            );
+            if needs_pane_infos
+                || self.app.state.view.terminal_area.width == 0
+                || self.app.state.view.terminal_area.height == 0
+            {
+                self.sync_runtime_view_geometry();
+            }
+            if let Some(error) = self.agent_read_not_idle_error(&msg.request) {
+                let response = serde_json::to_string(&api::types::ErrorResponse {
+                    id: msg.request.id.clone(),
+                    error,
+                })
+                .unwrap_or_else(|_| "{}".to_owned());
+                let _ = msg.respond_to.send(response);
+                return changed;
+            }
+            let alt_screen_read_spec = self.alt_screen_read_spec(&msg.request);
+            if self.foreground_client_id.is_some_and(|client_id| {
+                self.clients
+                    .get(&client_id)
+                    .is_some_and(|client| matches!(client.mode, ClientConnectionMode::ClientShell))
+            }) {
+                self.app.state.view.terminal_area =
+                    Rect::new(0, 0, self.effective_size.0, self.effective_size.1);
+            }
+            let mut response = self
+                .app
+                .handle_api_request_after_internal_events_drained(msg.request);
+            if let Some(snapshot) = frozen_alt_screen_read {
+                if let Ok(mut success) =
+                    serde_json::from_str::<api::types::SuccessResponse>(&response)
+                {
+                    if let api::types::ResponseResult::PaneRead { read } = &mut success.result {
+                        read.text = snapshot.text;
+                        read.truncated = snapshot.truncated;
+                        if let Ok(serialized) = serde_json::to_string(&success) {
+                            response = serialized;
+                        }
+                    }
+                }
+            }
+            if let Some(spec) = alt_screen_read_spec {
+                if let Ok(success) = serde_json::from_str::<api::types::SuccessResponse>(&response)
+                {
+                    if let api::types::ResponseResult::PaneRead { read } = success.result {
+                        let pending = crate::server::alt_screen_read::PendingAltScreenRead::start(
+                            spec.terminal_id,
+                            success.id,
+                            msg.respond_to,
+                            response,
+                            read,
+                            spec.lines,
+                            spec.unwrap,
+                            spec.initial,
+                            spec.content_seq,
+                            Instant::now(),
+                        );
+                        self.pending_alt_screen_reads.push(pending);
+                        return changed;
+                    }
+                }
+            }
+            let _ = msg.respond_to.send(response);
+            return changed;
+        }
+
+        let skip_default_workspace = skip_default_workspace_for_request
+            || matches!(&msg.request.method, api::types::Method::ServerStop(_));
+
+        // Capture toast and effective pane states before mutating API calls so we
+        // can forward resulting client-local notifications. API requests like
         // pane.report_agent trigger handle_internal_event internally, which
         // bypasses drain_internal_events_with_forwarding. Headless mode disables
         // local sound playback, so sound notifications need to be forwarded here.
         let toast_before = self.app.state.toast.clone();
         let pane_states_before: Vec<(
+            usize,
             usize,
             crate::layout::PaneId,
             crate::detect::AgentState,
@@ -3213,11 +3383,12 @@ impl HeadlessServer {
                 .iter()
                 .enumerate()
                 .flat_map(|(ws_idx, ws)| {
-                    ws.tabs.iter().flat_map(move |tab| {
+                    ws.tabs.iter().enumerate().flat_map(move |(tab_idx, tab)| {
                         tab.panes.iter().filter_map(move |(&pane_id, pane)| {
                             terminals.get(&pane.attached_terminal_id).map(|terminal| {
                                 (
                                     ws_idx,
+                                    tab_idx,
                                     pane_id,
                                     terminal.state,
                                     terminal.effective_agent_label().map(str::to_string),
@@ -3230,16 +3401,6 @@ impl HeadlessServer {
         };
 
         self.sync_foreground_client_state();
-        if let Some(error) = self.agent_read_not_idle_error(&msg.request) {
-            let response = serde_json::to_string(&api::types::ErrorResponse {
-                id: msg.request.id.clone(),
-                error,
-            })
-            .unwrap_or_else(|_| "{}".to_owned());
-            let _ = msg.respond_to.send(response);
-            return changed;
-        }
-        let alt_screen_read_spec = self.alt_screen_read_spec(&msg.request);
         if matches!(
             &msg.request.method,
             api::types::Method::AgentPrompt(_) | api::types::Method::AgentSendKeys(_)
@@ -3257,7 +3418,7 @@ impl HeadlessServer {
             self.app.state.view.terminal_area =
                 Rect::new(0, 0, self.effective_size.0, self.effective_size.1);
         }
-        let mut response = if matches!(
+        let response = if matches!(
             &msg.request.method,
             api::types::Method::ServerReloadConfig(_)
         ) {
@@ -3283,38 +3444,6 @@ impl HeadlessServer {
             self.app
                 .handle_api_request_after_internal_events_drained(msg.request)
         };
-        if let Some(snapshot) = frozen_alt_screen_read {
-            if let Ok(mut success) = serde_json::from_str::<api::types::SuccessResponse>(&response)
-            {
-                if let api::types::ResponseResult::PaneRead { read } = &mut success.result {
-                    read.text = snapshot.text;
-                    read.truncated = snapshot.truncated;
-                    if let Ok(serialized) = serde_json::to_string(&success) {
-                        response = serialized;
-                    }
-                }
-            }
-        }
-        if let Some(spec) = alt_screen_read_spec {
-            if let Ok(success) = serde_json::from_str::<api::types::SuccessResponse>(&response) {
-                if let api::types::ResponseResult::PaneRead { read } = success.result {
-                    let pending = crate::server::alt_screen_read::PendingAltScreenRead::start(
-                        spec.terminal_id,
-                        success.id,
-                        msg.respond_to,
-                        response,
-                        read,
-                        spec.lines,
-                        spec.unwrap,
-                        spec.initial,
-                        spec.content_seq,
-                        Instant::now(),
-                    );
-                    self.pending_alt_screen_reads.push(pending);
-                    return changed;
-                }
-            }
-        }
         let _ = msg.respond_to.send(response);
 
         // Forward new toast state only when a client-local delivery mode is selected.
@@ -3345,13 +3474,13 @@ impl HeadlessServer {
         // Forward notifications for effective pane state changes that occurred
         // during the API request. Hook authority is already folded into
         // pane.state, so raw hook transitions must not produce separate sounds.
-        for (ws_idx, pane_id, prev_state, prev_agent_label) in &pane_states_before {
-            let pane_after = self
-                .app
-                .state
-                .workspaces
-                .get(*ws_idx)
-                .and_then(|ws| ws.tabs.iter().find_map(|tab| tab.panes.get(pane_id)));
+        for (ws_idx, tab_idx, pane_id, prev_state, prev_agent_label) in &pane_states_before {
+            let pane_after = self.app.state.workspaces.get(*ws_idx).and_then(|ws| {
+                ws.tabs
+                    .get(*tab_idx)
+                    .and_then(|tab| tab.panes.get(pane_id))
+                    .or_else(|| ws.tabs.iter().find_map(|tab| tab.panes.get(pane_id)))
+            });
 
             let Some(pane_after) = pane_after else {
                 continue;

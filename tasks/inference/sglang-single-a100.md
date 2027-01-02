@@ -27,7 +27,7 @@ Pre-install `agentx-harness==1.0.12` (or allow the evaluation block below to ins
 
 ## Agent team
 
-4 Explorers, up to 4 Experimenters, 1 cross-family Checker, and 1 Watchdog.
+4 Explorers, 1 ResourceManager, 1 cross-family Checker, and 1 Watchdog.
 
 ## Candidate server
 

@@ -38,17 +38,9 @@ TASK_STOP_FILENAME = "stop.json"
 TASK_STOP_LOCK_FILENAME = ".stop.json.lock"
 TASK_ELAPSED_FILENAME = "elapsed.json"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
-DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
-DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 2
 DEFAULT_KNOWLEDGE_CURATION_INTERVAL = 2
-CADENCE_CONSTRAINT_FIELDS: tuple[str, ...] = (
-    "max_inflight_syntheses",
-    "min_non_merge_nodes_between_syntheses",
-    "knowledge_curation_interval",
-)
+CADENCE_CONSTRAINT_FIELDS: tuple[str, ...] = ("knowledge_curation_interval",)
 CADENCE_DEFAULT_VALUES: Mapping[str, int] = {
-    "max_inflight_syntheses": DEFAULT_MAX_INFLIGHT_SYNTHESES,
-    "min_non_merge_nodes_between_syntheses": DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     "knowledge_curation_interval": DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
 }
 
@@ -77,8 +69,6 @@ __all__ = [
     "CADENCE_CONSTRAINT_FIELDS",
     "CADENCE_DEFAULT_VALUES",
     "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
-    "DEFAULT_MAX_INFLIGHT_SYNTHESES",
-    "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "REFERENCE_LANDMARKS_FILENAME",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
@@ -189,48 +179,10 @@ class TaskBudgets:
 
 @dataclass(frozen=True, slots=True)
 class ExplorationCadencePolicy:
-    """Resolved search-tree synthesis concurrency, merge spacing, and knowledge cadence."""
+    """Resolved live knowledge-curation cadence threshold."""
 
-    max_inflight_syntheses: int = DEFAULT_MAX_INFLIGHT_SYNTHESES
-    min_non_merge_nodes_between_syntheses: int = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
     knowledge_curation_interval: int = DEFAULT_KNOWLEDGE_CURATION_INTERVAL
     has_overrides: bool = False
-
-    def format_summary(self, *, is_zh: bool = False) -> str:
-        """Format active exploration cadence and knowledge thresholds."""
-        if is_zh:
-            merge_cap = (
-                "暂停多父合流"
-                if self.max_inflight_syntheses == 0
-                else f"在途多父合流上限 {self.max_inflight_syntheses}"
-            )
-            kb_cap = (
-                "场内知识整理暂停"
-                if self.knowledge_curation_interval == 0
-                else "场内知识整理开启（三路语义唤醒）"
-            )
-            source = "（运行时已动态调整）" if self.has_overrides else ""
-            return (
-                f"{merge_cap}，合流最小非合并间隔 "
-                f"{self.min_non_merge_nodes_between_syntheses}，"
-                f"{kb_cap}{source}"
-            )
-        merge_cap = (
-            "multi-parent merges paused"
-            if self.max_inflight_syntheses == 0
-            else f"max {self.max_inflight_syntheses} in-flight merges"
-        )
-        kb_cap = (
-            "live knowledge curation paused"
-            if self.knowledge_curation_interval == 0
-            else "live knowledge curation active (3-way semantic wakes)"
-        )
-        source = " (live override)" if self.has_overrides else ""
-        return (
-            f"{merge_cap}, min non-merge spacing "
-            f"{self.min_non_merge_nodes_between_syntheses}, "
-            f"{kb_cap}{source}"
-        )
 
 
 @dataclass(frozen=True)
@@ -748,13 +700,6 @@ def parse_task_budgets(payload: Mapping[str, object]) -> TaskBudgets:
     )
 
 
-def _coerce_non_negative_int(raw: object, *, minimum: int, default: int) -> int:
-    """Parse a strict JSON integer bounded below by `minimum`, falling back to `default`."""
-    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= minimum:
-        return int(raw)
-    return default
-
-
 def read_declared_knowledge_curation_interval(payload: Mapping[str, object] | None) -> int | None:
     """Return an explicitly configured `constraints.knowledge_curation_interval`, or `None` when omitted."""
     if not isinstance(payload, Mapping):
@@ -833,28 +778,13 @@ def parse_task_exploration_policy(
                 session_directory
             )
         )
-    sub = payload.get("task_submission", payload)
-    raw_constraints = sub.get("constraints") if isinstance(sub, Mapping) else None
-    constraints = raw_constraints if isinstance(raw_constraints, Mapping) else {}
     explicit_kb = read_declared_knowledge_curation_interval(payload)
     resolved_kb = (
         explicit_kb
         if explicit_kb is not None
         else resolve_default_knowledge_curation_interval(session_directory, payload=payload)
     )
-    return ExplorationCadencePolicy(
-        max_inflight_syntheses=_coerce_non_negative_int(
-            constraints.get("max_inflight_syntheses"),
-            minimum=0,
-            default=DEFAULT_MAX_INFLIGHT_SYNTHESES,
-        ),
-        min_non_merge_nodes_between_syntheses=_coerce_non_negative_int(
-            constraints.get("min_non_merge_nodes_between_syntheses"),
-            minimum=0,
-            default=DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
-        ),
-        knowledge_curation_interval=resolved_kb,
-    )
+    return ExplorationCadencePolicy(knowledge_curation_interval=resolved_kb)
 
 
 def read_latest_task_revision_with_number(
@@ -928,25 +858,13 @@ def resolve_exploration_cadence_policy(
             return int(raw_val)
         return None
 
-    ovr_max = _opt_int("max_inflight_syntheses_override", minimum=0)
-    ovr_gap = _opt_int("min_non_merge_nodes_between_syntheses_override", minimum=0)
     ovr_kb = _opt_int("knowledge_curation_interval_override", minimum=0)
-    if ovr_max is None and ovr_gap is None and ovr_kb is None:
+    if ovr_kb is None:
         return declared_now
 
-    eff_max = ovr_max if ovr_max is not None else declared_now.max_inflight_syntheses
-    eff_gap = ovr_gap if ovr_gap is not None else declared_now.min_non_merge_nodes_between_syntheses
-    eff_kb = ovr_kb if ovr_kb is not None else declared_now.knowledge_curation_interval
-    has_overrides = (
-        (ovr_max is not None and ovr_max != declared_now.max_inflight_syntheses)
-        or (ovr_gap is not None and ovr_gap != declared_now.min_non_merge_nodes_between_syntheses)
-        or (ovr_kb is not None and ovr_kb != declared_now.knowledge_curation_interval)
-    )
     return ExplorationCadencePolicy(
-        max_inflight_syntheses=eff_max,
-        min_non_merge_nodes_between_syntheses=eff_gap,
-        knowledge_curation_interval=eff_kb,
-        has_overrides=has_overrides,
+        knowledge_curation_interval=ovr_kb,
+        has_overrides=ovr_kb != declared_now.knowledge_curation_interval,
     )
 
 

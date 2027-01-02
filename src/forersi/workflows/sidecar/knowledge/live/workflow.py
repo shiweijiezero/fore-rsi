@@ -8,13 +8,12 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
-
-from pydantic import Field
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
@@ -34,10 +33,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 from forersi.workflow_runtimes.knowledge.research_corpus import (
     NATIVE_SEARCH_HARNESSES,
     NETWORK_REACHABILITY_ENV_VAR,
+    count_cached_corpus_entries,
     probe_network_reachability,
 )
 from forersi.workflow_runtimes.knowledge.session_briefs import (
-    TARGET_PROFILE_FILENAME,
     resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
@@ -56,11 +55,13 @@ from ..agents import (
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
 
 __all__ = [
+    "DEFAULT_KNOWLEDGE_CURATION_CADENCE_SECONDS",
     "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
     "LiveWakeEvaluation",
     "SidecarKnowledgeLiveCheckpoint",
     "SidecarKnowledgeLiveWorkflow",
     "count_positive_settled_nodes",
+    "count_research_corpus_entries",
     "count_settled_nodes",
     "evaluate_live_wake",
     "has_settled_baseline",
@@ -69,6 +70,8 @@ __all__ = [
     "resolve_last_positive_settled_count",
     "resolve_live_wake_reason",
 ]
+
+DEFAULT_KNOWLEDGE_CURATION_CADENCE_SECONDS = 1800.0
 
 _POSITIVE_SETTLED_STATUSES = ("mature", "reference")
 _ALL_SETTLED_STATUSES = ("mature", "reference", "retired")
@@ -109,12 +112,13 @@ class SidecarKnowledgeLiveCheckpoint(KnowledgeCheckpointBase):
     opening_pioneer_done: bool = False
     last_seen_settled_count: int = 0
     last_positive_settled_count: int | None = None
-    pending_focuses: list[str] = Field(default_factory=list)
+    last_seen_research_entries: int = 0
+    last_curation_completed_at_epoch: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class LiveWakeEvaluation:
-    """Pure event-driven settlement counters for `sidecar-knowledge-live` (zero wall-clock timers)."""
+    """Settlement, research-delta, and 30m auto-reset cadence evaluation for `sidecar-knowledge-live`."""
 
     settled_count: int
     positive_settled_count: int
@@ -123,6 +127,19 @@ class LiveWakeEvaluation:
     milestone_due: bool
     stall_due: bool = False
     first_positive_due: bool = False
+    research_entries_count: int = 0
+    research_entries_delta: int = 0
+    next_due_in_seconds: float | None = None
+
+
+def count_research_corpus_entries(target_session_dir: Path) -> int:
+    """Count non-hidden cached literature and repo entries under `<target>/runtime/research/`."""
+    research_dir = target_session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "research"
+    papers, repos = count_cached_corpus_entries(
+        literature_dir=research_dir / "literature",
+        repos_dir=research_dir / "repos",
+    )
+    return papers + repos
 
 
 def normalize_focus_note(raw_focus: str | None) -> str:
@@ -213,15 +230,25 @@ def evaluate_live_wake(
     last_positive_settled_count: int,
     opening_pioneer_done: bool,
     kb_interval: int | None = None,
+    last_curation_completed_at: float | None = None,
+    cadence_seconds: float = DEFAULT_KNOWLEDGE_CURATION_CADENCE_SECONDS,
+    research_entries_count: int = 0,
+    last_seen_research_entries: int = 0,
+    now_epoch: float | None = None,
 ) -> LiveWakeEvaluation:
-    """Evaluate pure event-driven wake readiness (zero wall-clock timers).
+    """Evaluate 30-minute auto-reset routine cadence + event-driven progress for `sidecar-knowledge-live`.
 
-    Wakes strictly on semantic triggers:
-      1. Direct message / focus notice (handled by caller), or
-      2. Empirical milestone: `#0` first real measurement (opening turn once, including reused
-         `--reference` baselines), then every `kb_interval` (default `5`; `0` disables count-based
-         wakes) new positive (`mature`/`reference`) settlements OR `kb_interval` new non-positive
-         (`retired`) settlements during a losing/stall streak.
+    Routine cadence rules:
+      - `kb_interval == 0`: routine wakes disabled (message/explicit-flush only).
+      - Once `#0` opening pass has run, routine passes wait until `cadence_seconds` (default 30m)
+        have elapsed since `last_curation_completed_at` — batching high-concurrency settlements
+        into one high-signal pass instead of churning every few minutes.
+      - Once `>= cadence_seconds` have elapsed, ANY new settled progress (`>= 1` settled node or
+        `>= 1` new `runtime/research/` corpus entry) triggers a routine pass immediately
+        (preventing starvation on slow tasks). If zero new progress arrived, stay asleep at $0.
+      - Event-driven wakes (`#0` opening pass, teammate/Watchdog 1-to-1 messages, Coordinator
+        `flush_knowledge_curation=true`) bypass the 30m timer and reset `last_curation_completed_at`
+        when their pass completes.
     """
     settled_items = _active_session_settled_items(items)
     settled_count = len(settled_items)
@@ -231,27 +258,34 @@ def evaluate_live_wake(
     settled_delta = max(0, settled_count - max(0, last_seen_settled_count))
     positive_delta = max(0, positive_settled_count - max(0, last_positive_settled_count))
     retired_delta = max(0, settled_delta - positive_delta)
+    research_delta = max(0, max(0, research_entries_count) - max(0, last_seen_research_entries))
 
     effective_interval = (
         DEFAULT_KNOWLEDGE_CURATION_INTERVAL if kb_interval is None else max(0, int(kb_interval))
     )
-    first_positive_due = (
-        effective_interval > 0
-        and opening_pioneer_done
-        and max(0, last_positive_settled_count) == 0
-        and positive_settled_count >= 1
-    )
-    positive_due = (
-        effective_interval > 0 and opening_pioneer_done and positive_delta >= effective_interval
-    )
-    stall_due = (
-        effective_interval > 0
-        and opening_pioneer_done
-        and not first_positive_due
-        and not positive_due
-        and retired_delta >= effective_interval
-    )
-    milestone_due = first_positive_due or positive_due or stall_due
+    has_new_progress = settled_delta >= 1 or research_delta >= 1
+    milestone_due = False
+    next_due_in_seconds: float | None = None
+    first_positive_due = False
+    stall_due = False
+
+    if effective_interval > 0 and opening_pioneer_done and has_new_progress:
+        now = time.time() if now_epoch is None else now_epoch
+        effective_cadence = max(0.0, float(cadence_seconds))
+        elapsed = (
+            max(0.0, now - last_curation_completed_at)
+            if last_curation_completed_at is not None
+            else effective_cadence
+        )
+        if elapsed >= effective_cadence:
+            milestone_due = True
+            first_positive_due = (
+                max(0, last_positive_settled_count) == 0 and positive_settled_count >= 1
+            )
+            stall_due = positive_delta == 0 and retired_delta >= 1
+        else:
+            next_due_in_seconds = max(1.0, effective_cadence - elapsed)
+
     return LiveWakeEvaluation(
         settled_count=settled_count,
         positive_settled_count=positive_settled_count,
@@ -260,6 +294,9 @@ def evaluate_live_wake(
         milestone_due=milestone_due,
         stall_due=stall_due,
         first_positive_due=first_positive_due,
+        research_entries_count=max(0, research_entries_count),
+        research_entries_delta=research_delta,
+        next_due_in_seconds=next_due_in_seconds,
     )
 
 
@@ -291,14 +328,16 @@ def resolve_live_wake_reason(
 class SidecarKnowledgeLiveWorkflow(
     KnowledgeWorkflowBase[SidecarKnowledgeLiveCheckpoint, KnowledgeAgent]
 ):
-    """Curate `<session>/knowledge/` asynchronously on pure events (message or `#0` / `N`-settlement milestone).
+    """Curate `<session>/knowledge/` asynchronously on a 30m auto-reset cadence with immediate event bypass.
 
     Non-blocking lifecycle:
         sleep at 0 tokens until:
-          (1) direct message from teammate / `Watchdog` / `Coordinator` / operator, OR
-          (2) `#0` first real measurement (opening turn once) or every `N` (default 5) new `mature`/`reference` settlements
-        --> inspect primary workspaces / `artifacts/` / transcripts / `runtime/research/manifest.jsonl`
-        --> edit target `knowledge/` directly (merge/rewrite/retire first), rebuild indexes & sync FTS5
+          (1) immediate event: `#0` opening pass, direct teammate / `Watchdog` / `Coordinator` / operator
+              message, or explicit flush (each resets the 30m timer upon completion), OR
+          (2) routine 30m cadence (`knowledge_curation_interval > 0`): once 30m have elapsed since the
+              last completed pass and `>= 1` new settled node or `runtime/research/` addition exists
+        --> inspect primary workspaces / `artifacts/` / transcripts / `runtime/research/`
+        --> edit target `knowledge/` directly (merge/rewrite/retire first) and rebuild `index.md` atomically
     """
 
     workflow_name = "sidecar-knowledge-live"
@@ -326,24 +365,56 @@ class SidecarKnowledgeLiveWorkflow(
             self.on_operator_interrupt()
 
     async def enqueue_focus(self, focus: str) -> bool:
-        """Persist an explicit colleague or Watchdog focus note atomically under `_steering_lock`."""
+        """Persist an explicit colleague or Watchdog focus note into `mailbox.sqlite3`."""
+        from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_KNOWLEDGE
+
         cleaned = normalize_focus_note(focus)
-        if not cleaned:
+        if not cleaned or self.storage_abandoned:
             return False
-        async with self._steering_lock:
-            if cleaned not in self.checkpoint.pending_focuses:
-                self.checkpoint.pending_focuses.append(cleaned)
-                self.save_checkpoint()
+        self.mailbox.enqueue_command(
+            CONTROL_CHANNEL_KNOWLEDGE,
+            "focus",
+            source=self.workflow_name,
+            payload={"focus": cleaned},
+            coalesce_key=f"kb_focus:{cleaned[:120]}",
+        )
         return True
+
+    def list_pending_focuses(self) -> list[str]:
+        """Return currently queued knowledge focus notes from `mailbox.sqlite3`."""
+        from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_KNOWLEDGE
+
+        if self.storage_abandoned:
+            return []
+        cmds = self.mailbox.peek_commands(CONTROL_CHANNEL_KNOWLEDGE, kinds=("focus",))
+        out: list[str] = []
+        for cmd in cmds:
+            foc = normalize_focus_note(str(cmd.payload.get("focus") or ""))
+            if foc and foc not in out:
+                out.append(foc)
+        return out
+
+    def ack_focuses(self, consumed_focuses: Sequence[str]) -> None:
+        """Acknowledge delivered knowledge focus notes in `mailbox.sqlite3`."""
+        from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_KNOWLEDGE
+
+        if not consumed_focuses or self.storage_abandoned:
+            return
+        consumed = {normalize_focus_note(f) for f in consumed_focuses if normalize_focus_note(f)}
+        if not consumed:
+            return
+        cmds = self.mailbox.peek_commands(CONTROL_CHANNEL_KNOWLEDGE, kinds=("focus",))
+        matched = [
+            cmd.command_id
+            for cmd in cmds
+            if normalize_focus_note(str(cmd.payload.get("focus") or "")) in consumed
+        ]
+        if matched:
+            self.mailbox.ack_commands(command_ids=matched)
 
     def has_pending_live_message(self) -> bool:
         """Return `True` whenever a substantive teammate, Watchdog, Coordinator, or operator message awaits."""
-        if (
-            self.checkpoint.pending_feedback
-            or self.checkpoint.pending_focuses
-            or self.checkpoint.pending_wake_reasons
-            or self.has_pending_lead_wakeup()
-        ):
+        if self.list_pending_focuses() or self.has_pending_lead_wakeup():
             return True
         seat_key = f"{self.lead_workgroup_name}/knowledge-1"
         pending = self.mailbox.peek_pending(seat_key)
@@ -417,12 +488,16 @@ class SidecarKnowledgeLiveWorkflow(
                 if raw_kb_interval is None
                 else max(0, int(raw_kb_interval))
             )
+            research_count = await asyncio.to_thread(count_research_corpus_entries, target_dir)
             wake_eval = evaluate_live_wake(
                 items,
                 last_seen_settled_count=self.checkpoint.last_seen_settled_count,
                 last_positive_settled_count=baseline_positive,
                 opening_pioneer_done=self.checkpoint.opening_pioneer_done,
                 kb_interval=kb_interval,
+                last_curation_completed_at=self.checkpoint.last_curation_completed_at_epoch,
+                research_entries_count=research_count,
+                last_seen_research_entries=self.checkpoint.last_seen_research_entries,
             )
             baseline_settled = has_settled_baseline(items)
             has_message = self.has_pending_live_message()
@@ -447,9 +522,10 @@ class SidecarKnowledgeLiveWorkflow(
                 await self.curate_live_turn(
                     workspace_id,
                     wake_reason=wake_reason,
-                    focuses=tuple(self.checkpoint.pending_focuses),
+                    focuses=tuple(self.list_pending_focuses()),
                     settled_count=wake_eval.settled_count,
                     positive_settled_count=wake_eval.positive_settled_count,
+                    research_entries_count=wake_eval.research_entries_count,
                     baseline_settled=baseline_settled,
                 )
                 if not target_live:
@@ -462,9 +538,10 @@ class SidecarKnowledgeLiveWorkflow(
                 await self.curate_live_turn(
                     workspace_id,
                     wake_reason="standalone_reference_pass",
-                    focuses=tuple(self.checkpoint.pending_focuses),
+                    focuses=tuple(self.list_pending_focuses()),
                     settled_count=wake_eval.settled_count,
                     positive_settled_count=wake_eval.positive_settled_count,
+                    research_entries_count=wake_eval.research_entries_count,
                     baseline_settled=baseline_settled,
                 )
                 return
@@ -486,6 +563,7 @@ class SidecarKnowledgeLiveWorkflow(
         focuses: Sequence[str] = (),
         settled_count: int = 0,
         positive_settled_count: int = 0,
+        research_entries_count: int | None = None,
         network_reachability: str | None = None,
         baseline_settled: bool | None = None,
     ) -> KnowledgeTurnOutcome:
@@ -528,7 +606,6 @@ class SidecarKnowledgeLiveWorkflow(
         agent = await self.ensure_lead_member(workspace_id)
         if await self.rotate_lead_if_needed(agent):
             agent = await self.ensure_lead_member(workspace_id)
-        consumed_wake_reasons = set(self.checkpoint.pending_wake_reasons)
 
         outcome = await self.execute_knowledge_turn(
             agent,
@@ -545,40 +622,35 @@ class SidecarKnowledgeLiveWorkflow(
                 "primary_node_lines": primary_lines,
                 "record_claim_lines": record_lines,
                 "active_teammates": teammates,
-                "target_profile_exists": resolve_session_brief_path(
-                    target_session, TARGET_PROFILE_FILENAME
-                ).is_file(),
             },
         )
 
         live_agent = (
             outcome.active_agent if isinstance(outcome.active_agent, KnowledgeAgent) else agent
         )
+        completed_research_count = (
+            research_entries_count
+            if research_entries_count is not None
+            else await asyncio.to_thread(count_research_corpus_entries, target_session)
+        )
         async with self._steering_lock:
-            self.checkpoint.pending_wake_reasons = [
-                r for r in self.checkpoint.pending_wake_reasons if r not in consumed_wake_reasons
-            ]
-            # Keep wakeup armed if a teammate/Watchdog message arrived in mailbox mid-turn.
-            if (
-                self.has_pending_lead_wakeup(live_agent)
-                and "team_message_received" not in self.checkpoint.pending_wake_reasons
-                and live_agent.has_pending_inbox()
-            ):
-                self.checkpoint.pending_wake_reasons.append("team_message_received")
+            self.drain_lead_wake_reasons()
+            if live_agent.has_pending_inbox():
+                self.enqueue_lead_wake_reason("team_message_received")
             if baseline_ready:
                 self.checkpoint.opening_pioneer_done = True
             self.checkpoint.last_seen_settled_count = settled_count
             self.checkpoint.last_positive_settled_count = positive_settled_count
+            self.checkpoint.last_seen_research_entries = max(
+                self.checkpoint.last_seen_research_entries,
+                completed_research_count,
+            )
+            self.checkpoint.last_curation_completed_at_epoch = time.time()
             self.checkpoint.last_turn_added = list(outcome.turn_diff.added)
             self.checkpoint.last_turn_modified = list(outcome.turn_diff.modified)
             self.checkpoint.last_turn_removed = list(outcome.turn_diff.removed)
             if clean_focuses:
-                consumed = set(clean_focuses)
-                self.checkpoint.pending_focuses = [
-                    foc
-                    for foc in self.checkpoint.pending_focuses
-                    if normalize_focus_note(foc) not in consumed
-                ]
+                self.ack_focuses(clean_focuses)
             self.save_checkpoint()
 
         await self.rotate_lead_if_needed(live_agent)

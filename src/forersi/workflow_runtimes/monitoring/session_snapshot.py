@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import re
 import sqlite3
 import subprocess
 import threading
@@ -69,6 +68,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import resolve_session_brief_path
 from forersi.workflow_runtimes.loader import read_active_workflow_state
+from forersi.workflow_runtimes.monitoring.activity_log import (
+    read_activity_records,
+    summarize_node_active_work_seconds,
+)
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 
 if TYPE_CHECKING:
@@ -88,7 +91,6 @@ __all__ = [
     "collect_target_accessible_directories",
     "compute_touched_file_line_deltas",
     "count_member_tool_calls",
-    "extract_dead_end_triples",
     "filter_non_report_primary_paths",
     "format_session_snapshot",
     "read_agent_state_rows",
@@ -183,6 +185,9 @@ class SessionSnapshot:
     checker_review_history_dir: Path | None
     session_knowledge_dir: Path | None
     watchdog_reports_count: int
+    resources_dir: Path | None = None
+    infra_dir: Path | None = None
+    profiling_dir: Path | None = None
     knowledge_card_count: int = 0
     recent_knowledge_changes: tuple[str, ...] = ()
     settled_node_p50_seconds: float = 0.0
@@ -366,6 +371,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
     )
     nodes: list[NodeSnapshot] = []
     baseline_settled = False
+    live_active_work = summarize_node_active_work_seconds(read_activity_records(resolved))
     for it in items:
         eid = (it.exploration_id or "").strip()
         if not eid:
@@ -397,7 +403,11 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         ):
             baseline_settled = True
         raw_dur = it.node_duration_seconds(current_elapsed_seconds=usage.active_seconds)
-        active_work_s = float(raw_dur) if raw_dur is not None else None
+        activity_dur = live_active_work.get(eid)
+        if activity_dur is not None and activity_dur > 0.0:
+            active_work_s: float | None = max(float(raw_dur or 0.0), float(activity_dur))
+        else:
+            active_work_s = float(raw_dur) if raw_dur is not None else None
         last_spot = ""
         spot_file = spot_checks_dir / f"node-{eid}.jsonl"
         if spot_file.is_file():
@@ -497,7 +507,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
             if cycle_start is None and (
                 role_str == "Explorer"
                 and state_str == "running"
-                and step_str.lower() in ("study", "reflect")
+                and step_str.lower() in ("explore", "study", "reflect")
                 and turn_ts is not None
             ):
                 cycle_start = turn_ts
@@ -524,6 +534,9 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         )
 
     runtime_dir = resolved / WorkflowConfig.RUNTIME_DIR_NAME
+    resources_dir = runtime_dir / "resources"
+    infra_dir = runtime_dir / "infra"
+    profiling_dir = runtime_dir / "profiling"
     eval_workers = runtime_dir / "eval" / "workers"
     private_eval = resolve_existing_private_eval_directory(resolved)
     checker_hist = (
@@ -560,6 +573,9 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         members=tuple(members),
         usage=usage,
         eval_workers_dir=eval_workers.resolve() if eval_workers.is_dir() else None,
+        resources_dir=resources_dir.resolve() if resources_dir.is_dir() else None,
+        infra_dir=infra_dir.resolve() if infra_dir.is_dir() else None,
+        profiling_dir=profiling_dir.resolve() if profiling_dir.is_dir() else None,
         private_eval_dir=private_eval,
         checker_review_history_dir=checker_hist.resolve() if checker_hist.is_dir() else None,
         session_knowledge_dir=kb_dir.resolve() if kb_dir.is_dir() else None,
@@ -940,8 +956,14 @@ def format_session_snapshot(
         lines.append(fam_line)
     if snapshot.pool_read_error:
         lines.append(f"SQLite pool warning: {_scrub(snapshot.pool_read_error)}")
+    if snapshot.resources_dir is not None:
+        lines.append(f"Resource catalog & leases directory: `{snapshot.resources_dir}`")
+    if snapshot.infra_dir is not None:
+        lines.append(f"Shared infra directory: `{snapshot.infra_dir}`")
+    if snapshot.profiling_dir is not None:
+        lines.append(f"Shared profiling directory: `{snapshot.profiling_dir}`")
     if snapshot.eval_workers_dir is not None:
-        lines.append(f"Eval workers directory: `{snapshot.eval_workers_dir}`")
+        lines.append(f"Legacy eval workers directory: `{snapshot.eval_workers_dir}`")
     if include_private_eval and snapshot.private_eval_dir is not None:
         lines.append(f"Private holdout eval directory (restricted): `{snapshot.private_eval_dir}`")
         node_private_bits: list[str] = []
@@ -960,7 +982,9 @@ def format_session_snapshot(
         snapshot.session_directory / "explorations" / "exploration_map.md"
     ).resolve()
     if exploration_map_path.is_file():
-        lines.append(f"Global exploration map (full DAG & slice table): `{exploration_map_path}`")
+        lines.append(
+            f"Global exploration map (full lineage tree & metrics index): `{exploration_map_path}`"
+        )
     landmarks_path = resolve_session_brief_path(
         snapshot.session_directory, REFERENCE_LANDMARKS_FILENAME
     ).resolve()
@@ -1166,6 +1190,7 @@ def write_workflow_telemetry_summary(
     summary_lines: Sequence[str],
     *,
     uses_experimenter: bool = False,
+    uses_resource_manager: bool = False,
 ) -> Path:
     """Write lightweight `<session>/runtime/workflow/telemetry_summary.json`."""
     out_dir = (
@@ -1177,6 +1202,7 @@ def write_workflow_telemetry_summary(
     target = out_dir / WORKFLOW_TELEMETRY_SUMMARY_FILENAME
     payload = {
         "uses_experimenter": bool(uses_experimenter),
+        "uses_resource_manager": bool(uses_resource_manager),
         "summary_lines": [str(line) for line in summary_lines if str(line).strip()],
     }
     write_private_text(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
@@ -1375,99 +1401,6 @@ def summarize_full_evaluation_durations(
     if not durations:
         return None, 0
     return float(median(durations)), len(durations)
-
-
-_DEAD_END_HEADING_RE = re.compile(r"^\s*#{1,6}\s*")
-_DEAD_END_LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+]|(?:\d+[.)]))\s+")
-_DEAD_END_BOILERPLATE_PREFIX_RE = re.compile(
-    r"^(?:"
-    r"spot-check\s+retired(?:\s*\([^)]*\))?"
-    r"|spot-check\s+retirement(?:\s*\([^)]*\))?"
-    r"|checker\s+(?:conclusion|verdict|summary|feedback)"
-    r"|verdict|outcome|conclusion|summary|reason|rationale|status"
-    r"|retire(?:d)?|reject(?:ed)?"
-    r"|结论|判定|总结|原因|抽检退役"
-    r")\s*[:：\-—.]\s*",
-    re.IGNORECASE,
-)
-
-
-def _strip_dead_end_boilerplate(line: str) -> str:
-    """Strip Markdown emphasis/bullets and boilerplate verdict prefixes from one line."""
-    cleaned = _DEAD_END_LIST_PREFIX_RE.sub("", line.strip())
-    cleaned = cleaned.replace("**", "").replace("__", "").strip()
-    while True:
-        updated = _DEAD_END_BOILERPLATE_PREFIX_RE.sub("", cleaned).strip()
-        if updated == cleaned:
-            break
-        cleaned = updated
-    return " ".join(cleaned.split())
-
-
-def _extract_clean_disproof_text(raw: str | None) -> str:
-    """Extract the first substantive physical disproof body line, skipping headings and boilerplate."""
-    if not raw or not raw.strip():
-        return ""
-    heading_fallback = ""
-    for raw_line in raw.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("```") or set(stripped) <= {"-", "=", "*", "_"}:
-            continue
-        if stripped.startswith("#"):
-            if not heading_fallback:
-                heading_body = _strip_dead_end_boilerplate(_DEAD_END_HEADING_RE.sub("", stripped))
-                if heading_body and heading_body.lower() not in {
-                    "verdict",
-                    "conclusion",
-                    "summary",
-                    "retire",
-                    "retired",
-                    "rejected",
-                    "rationale",
-                    "reason",
-                }:
-                    heading_fallback = heading_body
-            continue
-        body = _strip_dead_end_boilerplate(stripped)
-        if body:
-            return body
-    return heading_fallback
-
-
-def extract_dead_end_triples(
-    items: Sequence[ExplorationItem],
-    items_by_id: Mapping[str, ExplorationItem] | None = None,
-    *,
-    limit: int = 4,
-) -> list[str]:
-    """Return concise `(node, parent, stop_reason)` lines for recent retired/rejected nodes."""
-    lookup = items_by_id or {it.exploration_id: it for it in items if it.exploration_id}
-    out: list[str] = []
-    for it in reversed(items):
-        if it.status not in ("retired", "rejected") or it.exploration_id == BASELINE_ID:
-            continue
-        short_reason = (
-            _extract_clean_disproof_text(it.branch_stop_reason)
-            or _extract_clean_disproof_text(it.checker_conclusion)
-            or _extract_clean_disproof_text(it.causal_notes)
-            or it.status
-        )
-        clean_parent_ids = list(
-            dict.fromkeys(
-                cleaned
-                for raw_pid in it.parent_exploration_ids
-                if isinstance(raw_pid, str) and (cleaned := raw_pid.strip().lstrip("#"))
-            )
-        )
-        if clean_parent_ids:
-            known = [f"#{pid}" for pid in clean_parent_ids if pid in lookup]
-            parents = ",".join(known) if known else ",".join(f"#{pid}" for pid in clean_parent_ids)
-        else:
-            parents = "root"
-        out.append(f"#{it.exploration_id} ({it.name} <- {parents}): {short_reason}")
-        if len(out) >= limit:
-            break
-    return out
 
 
 def compute_touched_file_line_deltas(

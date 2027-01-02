@@ -25,6 +25,7 @@ from jinja2 import Environment, TemplateError
 from jinja2 import nodes as jnodes
 
 from forersi.agent_runtimes.tools.tool_mcp import create_tool_mcp
+from forersi.agent_runtimes.usage.store import role_seat_prefix, role_snake_name
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import build_prompt_environment
@@ -626,12 +627,12 @@ def _verify_loaded_workflow(
                 workgroup = workflow_obj.workgroups.ensure(str(lead_workgroup))
             else:
                 workgroup_name = (
-                    "knowledge" if role_name == "Knowledge" else f"{role_name.lower()}s"
+                    "knowledge" if role_name == "Knowledge" else f"{role_snake_name(role_name)}s"
                 )
                 workgroup = workflow_obj.workgroups.ensure(workgroup_name)
             try:
                 agent_instance = role_cls(
-                    f"{role_name.lower()}-1",
+                    f"{role_seat_prefix(role_name)}-1",
                     workgroup,
                     probe_agent_config,
                     workflow=workflow_obj,
@@ -675,7 +676,9 @@ def _verify_loaded_workflow(
             )
         elif prompt_env is not None and prompt_env.loader is not None:
             for role_name, role_cls in workflow_obj.agent_roles.items():
-                template_dir = getattr(role_cls, "system_template_dir", None) or role_name.lower()
+                template_dir = getattr(role_cls, "system_template_dir", None) or role_snake_name(
+                    role_name
+                )
                 system_template = f"{template_dir}/system.j2"
                 try:
                     prompt_env.loader.get_source(prompt_env, system_template)
@@ -710,7 +713,7 @@ def _verify_loaded_workflow(
                     (name, set(tools))
                     for candidate in role_candidates
                     for name, tools in role_schemas.items()
-                    if name.lower() == candidate
+                    if name.lower() == candidate.replace("-", "").replace("_", "")
                 ),
                 ("Team", None),
             )

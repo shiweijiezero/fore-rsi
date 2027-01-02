@@ -486,6 +486,7 @@ def build_watchdog_sidecar_submission(
             "Maintainer",
             "Knowledge",
             "Checker",
+            "ResourceManager",
             "Experimenter",
         )
         for alloc in effective_roles.get(donor_role, ())

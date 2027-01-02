@@ -210,7 +210,7 @@ class WatchdogRoleQuota(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     role: SingleLineText = Field(
-        description="Role name (`Explorer`, `Experimenter`, `Checker`, `Knowledge`, etc.)."
+        description="Role name (`Explorer`, `ResourceManager`, `Checker`, `Knowledge`, etc.)."
     )
     quota: NonNegativeInt | Literal["unlimited"] = Field(
         description="Seat count (`0` stops) or `'unlimited'`."
@@ -339,7 +339,6 @@ class WatchdogAgent(BaseAgent):
     activity_kind = "oversight"
     writable = False
     allows_team_messaging = False
-    enables_knowledge_search = True
     system_template_dir = "watchdog"
     audit_tools = ExpectedToolCalls(
         step="watchdog_review",
@@ -363,47 +362,6 @@ class WatchdogAgent(BaseAgent):
     def extra_system_prompt_context(self) -> dict[str, object]:
         return {"standalone_readonly_mode": self.workflow.attached_parent is None}
 
-    def knowledge_search_specs(self) -> tuple[tuple[Path, str, str], ...]:
-        """Return `(root, scope, package_label)` tuples for target session and inherited knowledge."""
-        from forersi.workflow_runtimes.knowledge.store import (
-            KNOWLEDGE_DIR_NAME,
-            discover_effective_session_knowledge_roots,
-        )
-
-        specs: list[tuple[Path, str, str]] = []
-        seen: set[Path] = set()
-        target_session = self.workflow.resolve_target_session_dir()
-        if target_session is not None:
-            resolved_target = target_session.expanduser().resolve()
-            session_kb = (resolved_target / KNOWLEDGE_DIR_NAME).resolve()
-            if session_kb.is_dir() and not session_kb.is_symlink():
-                seen.add(session_kb)
-                specs.append((session_kb, "session", "session"))
-            snap_root = (
-                resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / KNOWLEDGE_DIR_NAME
-            ).resolve()
-            for cand in discover_effective_session_knowledge_roots(resolved_target):
-                resolved = cand.expanduser().resolve()
-                if not resolved.is_dir() or resolved.is_symlink() or resolved in seen:
-                    continue
-                seen.add(resolved)
-                if resolved == session_kb:
-                    specs.append((resolved, "session", "session"))
-                elif resolved.is_relative_to(snap_root) and resolved != snap_root:
-                    specs.append((resolved, "mounted", resolved.relative_to(snap_root).as_posix()))
-                else:
-                    specs.append((resolved, "mounted", resolved.name))
-        for root, scope, pkg in super().knowledge_search_specs():
-            resolved = root.expanduser().resolve()
-            if resolved.is_dir() and not resolved.is_symlink() and resolved not in seen:
-                seen.add(resolved)
-                specs.append((resolved, scope, pkg))
-        return tuple(specs)
-
-    def knowledge_search_roots(self) -> tuple[Path, ...]:
-        """Search target session `<session>/knowledge/` plus mounted/inherited knowledge packages."""
-        return tuple(root for root, _, _ in self.knowledge_search_specs())
-
     async def submit_watchdog_audit(
         self,
         inspected_paths: Annotated[
@@ -412,8 +370,8 @@ class WatchdogAgent(BaseAgent):
                 min_length=1,
                 description=(
                     "Firsthand primary files inspected on disk during this check-in (source files, "
-                    "raw `artifacts/`, `transcript.jsonl`, `runtime/eval/workers/`, or the isolated "
-                    "holdout directory), never summary reports alone."
+                    "raw `artifacts/`, `transcript.jsonl`, `runtime/infra/`, `runtime/profiling/`, "
+                    "`runtime/resources/`, or the isolated holdout directory), never summary reports alone."
                 ),
             ),
         ],
@@ -571,9 +529,12 @@ class WatchdogAgent(BaseAgent):
                 )
                 role_map = targets.inner_roles if resolved_layer == "inner" else targets.outer_roles
                 target_role = role_map.get(resolved_seat, _infer_role_from_seat(resolved_seat))
-                if target_role not in {"Experimenter", "Checker", "Watchdog"} and (
-                    _text_leaks_private_eval(entry.message, private_eval_dirs)
-                ):
+                if target_role not in {
+                    "ResourceManager",
+                    "Experimenter",
+                    "Checker",
+                    "Watchdog",
+                } and (_text_leaks_private_eval(entry.message, private_eval_dirs)):
                     raise ToolError(
                         f"Message to {target_role or 'seat'} `{resolved_seat}` must not mention "
                         "or leak `.private_eval` or `runtime/private_eval` paths; summarize only "
@@ -703,7 +664,7 @@ class WatchdogAgent(BaseAgent):
                     )
                 q_layer: _WatchdogTargetLayer = entry.layer or "outer"
                 if inner_dir is not None and entry.layer is None:
-                    if entry.role in ("Explorer", "Experimenter", "Knowledge"):
+                    if entry.role in ("Explorer", "ResourceManager", "Experimenter", "Knowledge"):
                         q_layer = "inner"
                     elif entry.role in ("Supervisor", "Watchdog"):
                         q_layer = "outer"
@@ -824,9 +785,9 @@ def _is_reclaimed_retired_workspace_path(raw_path: str, session_dirs: tuple[Path
 
 _WORKGROUP_TO_ROLE: dict[str, str] = {
     "explorers": "Explorer",
+    "resource_managers": "ResourceManager",
     "experimenters": "Experimenter",
     "supervisors": "Supervisor",
-    "maintainers": "Maintainer",
     "checkers": "Checker",
     "knowledge": "Knowledge",
     "watchdogs": "Watchdog",
@@ -962,6 +923,7 @@ def _resolve_steerable_target_members(
                         register("outer", "knowledge/knowledge-1", "knowledge-1", role="Knowledge")
         for driver_attr, wg_name, role_label in (
             ("explorers", "explorers", "Explorer"),
+            ("resources", "resource_managers", "ResourceManager"),
             ("experiments", "experimenters", "Experimenter"),
         ):
             driver = getattr(parent, driver_attr, None)

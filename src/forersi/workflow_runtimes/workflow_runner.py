@@ -719,7 +719,6 @@ class WorkflowRunner:
                 for prefix, fallback_builtin in (
                     ("task-", "task-default"),
                     ("rsi-", "rsi-default"),
-                    ("forersi-maintain", "forersi-maintain"),
                     ("sidecar-checker", "sidecar-checker"),
                     ("sidecar-watchdog", "sidecar-watchdog"),
                     ("sidecar-knowledge-live", "sidecar-knowledge-live"),
@@ -1746,9 +1745,6 @@ class WorkflowRunner:
             EXPLORATIONS_DIR_NAME,
             ExplorationPool,
         )
-        from forersi.workflow_runtimes.exploration_pool.git_lineage import (
-            cleanup_deleted_session_git_refs,
-        )
         from forersi.workflow_runtimes.workspaces.provisioning import (
             prune_git_common_dir,
             resolve_git_common_dir,
@@ -1825,12 +1821,6 @@ class WorkflowRunner:
                 and is_directory_usable_for_cache(saved_cache_dir)
                 else resolve_project_path(Path("./cache"))
             )
-            if owned_targets:
-                cleanup_deleted_session_git_refs(
-                    owned_targets,
-                    external_common_dirs=ext_common_dirs,
-                    cache_root=resolved_cache_root,
-                )
             return (
                 targets,
                 owned_targets,

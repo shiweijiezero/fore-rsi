@@ -21,8 +21,8 @@ When attached to a parent workflow, active prompt overlays pass down automatical
 
 ## Verification rules
 
-- Raw evidence before claims: `Checker` defines what healthy work or genuine falsification looks like first. It then inspects full source modules, raw logs, `artifacts/`, diffs against `#0` and parent nodes, evaluation scripts, and isolated `.private_eval/<session>/` holdouts before opening author claims.
-- Quality and reproducibility gates: It blocks special-case overfitting, sends noise-band jumps back for `Experimenter` re-run confirmation, preserves clean architectural foundations and reusable reference assets with intact workspaces, and requires a clean workspace with one-shot reproducibility before supplying `stop_confirmation`.
+- Raw evidence before claims: `Checker` defines what healthy work or genuine falsification looks like first. It then inspects raw `artifacts/`, complete post-edit owning modules and call chains, `runtime/infra/`, `runtime/profiling/`, `runtime/resources/`, and isolated `.private_eval/<session>/` holdouts before opening author claims.
+- Quality and reproducibility gates: It audits Explorer self-reported `submit_result` entries against raw logs, blocks special-case overfitting, sends noise-band jumps back for targeted re-run confirmation, preserves clean architectural foundations and reusable reference assets with intact workspaces, and requires a clean workspace with one-shot reproducibility before supplying `stop_confirmation`.
 - Consistent re-reviews: Prior rounds from `review_history/node-<id>.jsonl` appear only after `Checker` finishes inspecting current raw code and artifacts, keeping review standards consistent across judges.
 
 ## Four-field verdict
@@ -31,7 +31,7 @@ Every candidate receives a structured `PublicationVerdict`:
 
 | Field | Values and role |
 | --- | --- |
-| `next_step` | Routes the explorer to `study`, `reflect`, or `work` |
+| `next_step` | Routes the explorer to `explore` or `reflect` |
 | `outcome` | Settles the node as `mature`, `reference`, `retire`, or returns `revise` |
 | `feedback` | Persists actionable review notes to disk without leaking hidden holdout items or per-item failure logs |
 | `reason` | Records the node's official objective conclusion and expectation check in `record.md` and `exploration_map.md` |

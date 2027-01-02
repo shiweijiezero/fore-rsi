@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-watchdog`
 
-`SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) is ForeRSI's resident technical architect supervising every role in a session, including explorers, experimenters, checkers, coordinators, knowledge writers, and outer supervisors on two-layer runs.
+`SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) is ForeRSI's resident technical architect supervising every role in a session, including explorers, resource managers, checkers, coordinators, knowledge writers, and outer supervisors on two-layer runs.
 
 ## Quick start
 
@@ -19,7 +19,7 @@ forersi --session watchdog-forensics \
 
 ## Patrol lifecycle
 
-- Opening check after `#0`: When attached in-process, `Watchdog` sleeps at zero token cost until `#0` finishes its first run. It then checks baseline authenticity, `runtime/eval/workers/`, and `.private_eval/<session>/` holdout isolation.
+- Opening check after `#0`: When attached in-process, `Watchdog` sleeps at zero token cost until `#0` finishes its first run. It then checks baseline authenticity, `runtime/infra/`, `runtime/resources/`, and `.private_eval/<session>/` holdout isolation.
 - Quiet routine patrols: Afterward, it wakes on its own declared `next_check_after_seconds` (`60-3600s`, defaulting to `min(configured_default, max(60, time_budget / 3))` when omitted) or immediately on explicit urgent signals and operator steering, skipping routine reports while work stays healthy. Every 5th check-in runs a strategic reflection and self-audit.
 - Continuous context: `Watchdog` keeps one continuous KV-cached conversation across wakeups and hands off concise shift transcript pointers across post-4-compaction 55% (force 5) context rotations and model-quota failovers.
 

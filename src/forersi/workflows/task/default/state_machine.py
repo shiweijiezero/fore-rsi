@@ -1,20 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Declarative 5-step small-step state graphs and slot scaling for `TaskDefaultWorkflow`.
+"""Declarative 3-step `Explorer` and single-step `ResourceManager` state graphs for `TaskDefaultWorkflow`.
 
 All legal cognitive steps, Jinja2 templates, mandatory MCP exit tools, and outgoing transitions
-for `Explorer` and `Experimenter` live in `EXPLORER_STATE_GRAPH` and `EXPERIMENTER_STATE_GRAPH`.
+for `Explorer` and `ResourceManager` live in `EXPLORER_STATE_GRAPH` and
+`RESOURCE_MANAGER_STATE_GRAPH`.
 
-Explorer nonlinear 5-step graph:
-    STUDY <--> REFLECT <--> WORK <--> AWAIT_EXPERIMENT
-      ^          ^           |          ^
-      |          |           +----------+
-      |          +--- BLIND_CHECK <-----+
-      +--------------------|
-                           +--> STUDY   (accepted cleanly / next direction)
-                           +--> REFLECT (Checker-routed expectation/assumption check)
-                           +--> WORK    (revise / fix bug / keep attacking)
+Explorer 3-step graph:
+    EXPLORE <--> REFLECT
+       |            |
+       +---> BLIND_CHECK ---> EXPLORE | REFLECT
+
+ResourceManager single-step graph:
+    MANAGE_RESOURCES <--> AWAIT_EVENT
 """
 
 from __future__ import annotations
@@ -35,67 +34,60 @@ if TYPE_CHECKING:
     from .tools import ExplorerAgent
 
 __all__ = [
-    "EXPERIMENTER_STATE_GRAPH",
     "EXPLORER_STATE_GRAPH",
-    "ExperimenterStep",
+    "RESOURCE_MANAGER_STATE_GRAPH",
     "ExplorerSlot",
     "ExplorerStep",
     "PendingCheckSubmission",
+    "ResourceManagerStep",
     "collect_peer_slot_activities",
     "compute_desired_active_explorers",
 ]
 
 
 class ExplorerStep(StrEnum):
-    """Explicit 5-step nonlinear cognitive states for each autonomous `ExplorerSlot`."""
+    """Explicit 3-step cognitive states for each autonomous `ExplorerSlot`."""
 
-    STUDY = "study"
+    EXPLORE = "explore"
     REFLECT = "reflect"
-    WORK = "work"
-    AWAIT_EXPERIMENT = "await_experiment"
     BLIND_CHECK = "blind_check"
 
     @property
     def is_external_wait(self) -> bool:
-        """Return `True` for zero-token passive waits on `Experimenter` or blind `Checker`."""
-        return self in (ExplorerStep.AWAIT_EXPERIMENT, ExplorerStep.BLIND_CHECK)
+        """Return `True` for zero-token passive wait on blind `Checker`."""
+        return self == ExplorerStep.BLIND_CHECK
 
 
-class ExperimenterStep(StrEnum):
-    """Explicit small-step cognitive states for each `Experimenter` worker."""
+class ResourceManagerStep(StrEnum):
+    """Single-step event-driven states for each `ResourceManager` worker."""
 
-    STUDY_ENVIRONMENT = "study_environment"
-    AWAIT_QUEUE = "await_queue"
-    RUN_EXPERIMENT = "run_experiment"
+    MANAGE_RESOURCES = "manage_resources"
+    AWAIT_EVENT = "await_event"
 
 
 EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
     "task-default/explorer",
     (
         StepSpec(
-            state=ExplorerStep.STUDY,
+            state=ExplorerStep.EXPLORE,
             purpose=(
-                "Lock-free primary research and direction framing: inspect frontier, raw artifacts, "
-                "primary docs/repos/papers, and peer directions, update target_profile.md or "
-                "landmarks, then open a real exploring node directly into WORK via `open_node` "
-                "(or return to an already-open node via `complete_study(next_step='work')`)."
+                "Unified end-to-end exploration turn: research primary sources and bottlenecks, "
+                "open a node in-turn via `open_node`, implement cleanly, acquire shared hardware "
+                "when needed (`request_resource`/`release_resource`), run diagnostics and canonical "
+                "evaluations, record objective measurements via `submit_result`, and exit via "
+                "`enter_reflect` or `submit_for_check`."
             ),
-            template="explorer/study.j2",
+            template="explorer/explore.j2",
             exit_tools=frozenset(
                 {
-                    "open_node",
-                    "complete_study",
                     "enter_reflect",
-                    "submit_experiment",
                     "submit_for_check",
                 }
             ),
             allowed_next=frozenset(
                 {
-                    ExplorerStep.STUDY,
+                    ExplorerStep.EXPLORE,
                     ExplorerStep.REFLECT,
-                    ExplorerStep.WORK,
-                    ExplorerStep.AWAIT_EXPERIMENT,
                     ExplorerStep.BLIND_CHECK,
                 }
             ),
@@ -103,62 +95,22 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         StepSpec(
             state=ExplorerStep.REFLECT,
             purpose=(
-                "Lock-free focused reflection (on-demand via Explorer or routed by Checker): "
-                "reconcile expectation vs reality, update assumptions, notify peers or "
-                "knowledge-1 if useful, then route via `open_node`, `complete_reflection` "
-                "(WORK or STUDY), or `submit_for_check` (BLIND_CHECK)."
+                "Read-only focused reflection (on-demand via Explorer or routed by Checker): "
+                "reconcile expectation vs reality, diagnose true dominant bottleneck gaps, update "
+                "assumptions, then route via `complete_reflection` back to `EXPLORE` or settle via "
+                "`submit_for_check`."
             ),
             template="explorer/reflect.j2",
             exit_tools=frozenset(
                 {
-                    "open_node",
                     "complete_reflection",
                     "submit_for_check",
                 }
             ),
             allowed_next=frozenset(
                 {
-                    ExplorerStep.WORK,
-                    ExplorerStep.STUDY,
-                    ExplorerStep.AWAIT_EXPERIMENT,
+                    ExplorerStep.EXPLORE,
                     ExplorerStep.BLIND_CHECK,
-                }
-            ),
-        ),
-        StepSpec(
-            state=ExplorerStep.WORK,
-            purpose=(
-                "Implement, run local diagnostics, optionally update parent metadata "
-                "(`set_parents`), inspect raw experiment results, then enter STUDY or REFLECT, "
-                "queue an experiment (AWAIT_EXPERIMENT), or submit to BLIND_CHECK."
-            ),
-            template="explorer/work.j2",
-            exit_tools=frozenset(
-                {
-                    "enter_study",
-                    "enter_reflect",
-                    "submit_experiment",
-                    "submit_for_check",
-                }
-            ),
-            allowed_next=frozenset(
-                {
-                    ExplorerStep.STUDY,
-                    ExplorerStep.REFLECT,
-                    ExplorerStep.AWAIT_EXPERIMENT,
-                    ExplorerStep.BLIND_CHECK,
-                }
-            ),
-        ),
-        StepSpec(
-            state=ExplorerStep.AWAIT_EXPERIMENT,
-            purpose="Zero-token wait until Experimenter submits objective results or returns a crash.",
-            template=None,
-            exit_tools=frozenset(),
-            allowed_next=frozenset(
-                {
-                    ExplorerStep.WORK,
-                    ExplorerStep.STUDY,
                 }
             ),
         ),
@@ -166,78 +118,72 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             state=ExplorerStep.BLIND_CHECK,
             purpose=(
                 "Unique settlement/exit gate: independent blind Checker verifies firsthand code "
-                "and artifacts and decides next step (STUDY, REFLECT, or WORK)."
+                "and raw artifacts and routes next step (`EXPLORE` or `REFLECT`)."
             ),
             template=None,
             exit_tools=frozenset(),
             allowed_next=frozenset(
                 {
-                    ExplorerStep.STUDY,
+                    ExplorerStep.EXPLORE,
                     ExplorerStep.REFLECT,
-                    ExplorerStep.WORK,
                 }
             ),
         ),
     ),
-    reset_origins=frozenset({ExplorerStep.STUDY}),
+    reset_origins=frozenset({ExplorerStep.EXPLORE}),
 )
 
 
-EXPERIMENTER_STATE_GRAPH: StateGraph[ExperimenterStep] = StateGraph(
-    "task-default/experimenter",
+RESOURCE_MANAGER_STATE_GRAPH: StateGraph[ResourceManagerStep] = StateGraph(
+    "task-default/resource_manager",
     (
         StepSpec(
-            state=ExperimenterStep.STUDY_ENVIRONMENT,
+            state=ResourceManagerStep.MANAGE_RESOURCES,
             purpose=(
-                "Prepare runtime/eval/workers/<seat>/, check machines and dependencies, "
-                "and optionally run and submit baseline #0 in the same turn once ready."
+                "Probe hardware, publish `<1s` probe script and resource catalog, maintain shared "
+                "infra & `.private_eval/` aggregate wrapper, resolve contended resource requests, "
+                "reclaim leaked leases, and arm fallback periodic check-ins."
             ),
-            template="experimenter/study_framework.j2",
+            template="resource_manager/manage_resources.j2",
             exit_tools=frozenset(
-                {"complete_environment_study", "submit_result", "schedule_checkin"}
+                {
+                    "publish_resource_catalog",
+                    "manage_resource_lease",
+                    "schedule_checkin",
+                }
             ),
-            allowed_next=frozenset({ExperimenterStep.AWAIT_QUEUE}),
+            allowed_next=frozenset(
+                {
+                    ResourceManagerStep.AWAIT_EVENT,
+                    ResourceManagerStep.MANAGE_RESOURCES,
+                }
+            ),
             allow_multiple=True,
         ),
         StepSpec(
-            state=ExperimenterStep.AWAIT_QUEUE,
-            purpose="Zero-token sleep until queued experiments, peer messages, or a self-scheduled check-in timer arrives.",
+            state=ResourceManagerStep.AWAIT_EVENT,
+            purpose=(
+                "Zero-token sleep until a contended resource request, lease anomaly, teammate "
+                "message, resource revision, or fallback check-in timer arrives."
+            ),
             template=None,
             exit_tools=frozenset(),
             allowed_next=frozenset(
                 {
-                    ExperimenterStep.STUDY_ENVIRONMENT,
-                    ExperimenterStep.RUN_EXPERIMENT,
+                    ResourceManagerStep.MANAGE_RESOURCES,
                 }
             ),
-        ),
-        StepSpec(
-            state=ExperimenterStep.RUN_EXPERIMENT,
-            purpose="Run single, batched, tiered, or ad-hoc evaluations, check background jobs, and submit objective results.",
-            template="experimenter/run_experiment.j2",
-            exit_tools=frozenset(
-                {
-                    "submit_result",
-                    "schedule_checkin",
-                    "return_experiment",
-                }
-            ),
-            allowed_next=frozenset(
-                {
-                    ExperimenterStep.AWAIT_QUEUE,
-                    ExperimenterStep.RUN_EXPERIMENT,
-                }
-            ),
-            allow_multiple=True,
         ),
     ),
-    reset_origins=frozenset({ExperimenterStep.AWAIT_QUEUE, ExperimenterStep.STUDY_ENVIRONMENT}),
+    reset_origins=frozenset(
+        {ResourceManagerStep.AWAIT_EVENT, ResourceManagerStep.MANAGE_RESOURCES}
+    ),
 )
 
 
 @dataclass(frozen=True, slots=True)
 class PendingCheckSubmission:
-    """In-memory submission payload passed from `WORK` into `BLIND_CHECK`."""
+    """In-memory submission payload passed from `EXPLORE`/`REFLECT` into `BLIND_CHECK`."""
 
     exploration_id: str
     summary: str = ""
@@ -252,9 +198,8 @@ class ExplorerSlot:
     slot_index: int
     saved_agent_name: str | None = None
     agent: ExplorerAgent | None = None
-    state: ExplorerStep = ExplorerStep.STUDY
+    state: ExplorerStep = ExplorerStep.EXPLORE
     active_item_id: str | None = None
-    experiment_return_step: ExplorerStep | None = None
     suggested_direction: str | None = None
     feedback: str | None = None
     preferred_settings: Any = None
@@ -264,42 +209,29 @@ class ExplorerSlot:
     turn_saw_baseline: bool = True
 
     def is_waiting_externally_at(self, step: ExplorerStep | None = None) -> bool:
-        """Return `True` when bound to an in-flight candidate at an external wait `step`."""
+        """Return `True` when bound to an in-flight candidate in `BLIND_CHECK`."""
         active_step = self.state if step is None else step
         return self.active_item_id is not None and active_step.is_external_wait
 
     @property
     def is_waiting_externally(self) -> bool:
-        """Return `True` when bound to an in-flight candidate in `AWAIT_EXPERIMENT` or `BLIND_CHECK`."""
+        """Return `True` when bound to an in-flight candidate in `BLIND_CHECK`."""
         return self.is_waiting_externally_at()
 
 
 def compute_desired_active_explorers(
     *,
     authorized_max_slots: int,
-    baseline_ready: bool,
-    requested_directions_count: int,
     in_flight_bound_slots: int,
     base_role_quota: int | None = None,
     passive_waiting_slots: int = 0,
     elastic_slots: bool = False,
-    baseline_runnable: bool | None = None,
-    has_reference: bool = False,
 ) -> int:
-    """Compute the live desired active `Explorer` slot count (`0..authorized_max_slots`).
+    """Compute desired active `Explorer` slots (`0..authorized_max_slots`) with immediate `t = 0` concurrency.
 
-    2-phase `#0` startup ramp plus steady-state scaling:
-      1. Return `0` immediately when `authorized_max_slots <= 0` or `base_role_quota <= 0` so
-         dynamically setting `Explorer` quota to `0` pauses exploration cleanly.
-      2. Never exceed `authorized_max_slots` (or `base_role_quota` when `elastic_slots=False`).
-      3. Phase A (`not baseline_runnable`): admit strictly 1 slot (the `baseline_owner_slot_index`
-         seat) so peers stay asleep at `$0` until `#0` has runnable code/measurements/queue.
-      4. Phase B (`baseline_runnable and not baseline_ready`): admit
-         `max(in_flight_bound_slots, min(base_cap, 3 + (1 if has_reference else 0)))` slots.
-      5. Phase C (`baseline_ready`): release full `base_cap` concurrency, expanding onto passive
-         waiting headroom strictly when `elastic_slots=True`.
+    Zero startup-phase throttling: at `t = 0`, all authorized Explorer slots launch in parallel
+    (Slot 0 establishing `#0` while Slots `1..N` launch independent roots off virtual `start`).
     """
-    _ = requested_directions_count
     raw_cap = int(authorized_max_slots)
     if raw_cap <= 0:
         return 0
@@ -309,29 +241,10 @@ def compute_desired_active_explorers(
     quota_floor = max(0, int(base_role_quota)) if base_role_quota is not None else 0
     if not elastic_slots and base_role_quota is not None:
         cap = min(cap, max(1, quota_floor))
-    if cap == 1:
-        return 1
     base_cap = min(cap, max(1, quota_floor)) if quota_floor > 0 else cap
     bound = max(0, int(in_flight_bound_slots))
-    runnable = (
-        bool(baseline_ready)
-        if baseline_runnable is None
-        else bool(baseline_runnable or baseline_ready)
-    )
-    if not runnable:
-        return min(cap, max(1, bound))
-    if not baseline_ready:
-        phase_b_target = min(base_cap, 3 + (1 if has_reference else 0))
-        return min(cap, max(bound, phase_b_target))
     passive_waiting = max(0, min(bound, int(passive_waiting_slots))) if elastic_slots else 0
-    return min(
-        cap,
-        max(
-            1,
-            base_cap + passive_waiting,
-            bound,
-        ),
-    )
+    return min(cap, max(1, base_cap + passive_waiting, bound))
 
 
 def _format_peer_item_activity(
@@ -343,7 +256,7 @@ def _format_peer_item_activity(
     focus_snippet: str = "",
 ) -> str:
     """Format one active peer node with untruncated description, workspace path, parents, and focus."""
-    parents = ", ".join(f"#{pid}" for pid in dict.fromkeys(item.parent_exploration_ids)) or "root"
+    parents = ", ".join(f"#{pid}" for pid in dict.fromkeys(item.parent_exploration_ids)) or "start"
     root_part = f", root `#{root_id}`" if root_id else ""
     workspace_part = (
         f", workspace `{item.code_workspace_path}`"
@@ -387,7 +300,7 @@ def collect_peer_slot_activities(
         )
         focus_snippet = (
             " ".join(peer.feedback.split())
-            if (peer.feedback and peer.state in (ExplorerStep.STUDY, ExplorerStep.REFLECT))
+            if (peer.feedback and peer.state in (ExplorerStep.EXPLORE, ExplorerStep.REFLECT))
             else ""
         )
         if (active_it := by_id.get(peer.active_item_id or "")) is not None:
@@ -404,7 +317,7 @@ def collect_peer_slot_activities(
                     focus_snippet=focus_snippet,
                 )
             )
-        elif peer.state == ExplorerStep.STUDY and (
+        elif peer.state == ExplorerStep.EXPLORE and (
             (
                 peer.agent is not None
                 and not peer.agent.state.is_terminal
@@ -416,7 +329,7 @@ def collect_peer_slot_activities(
                 " ".join(peer.suggested_direction.split()) if peer.suggested_direction else ""
             )
             hint = f": {hint_text}" if hint_text else ""
-            activities.append(f"`explorers/{label}` in `study`{hint}")
+            activities.append(f"`explorers/{label}` in `explore`{hint}")
         elif peer.state == ExplorerStep.REFLECT and (
             peer.agent is not None
             and not peer.agent.state.is_terminal

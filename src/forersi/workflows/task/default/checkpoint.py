@@ -3,9 +3,9 @@
 
 """Minimal durable checkpointing and seat identity recovery for `TaskDefaultWorkflow`.
 
-Active node ownership, lifecycle status, and the experiment queue/claims live solely in
-`explorations/lineage.sqlite3`; `checkpoint.json` persists only seat name counters/identities,
-active Explorer steps, inboxes, retired transcript pointers, and closeout coordination flags.
+Active node ownership and lifecycle status live solely in `explorations/lineage.sqlite3`;
+`checkpoint.json` persists only seat name counters/identities, active Explorer steps, inboxes,
+retired transcript pointers, and closeout coordination flags.
 Tolerates retired fields from older releases via `extra="ignore"`.
 """
 
@@ -26,11 +26,10 @@ from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 
 __all__ = [
     "CHECKPOINT_FILENAME",
-    "EXPERIMENTERS_WORKGROUP_NAME",
     "EXPLORERS_WORKGROUP_NAME",
+    "RESOURCE_MANAGERS_WORKGROUP_NAME",
     "EvaluationMode",
     "InboxNoticeCheckpoint",
-    "PendingCheckCheckpoint",
     "TaskDefaultWorkflowCheckpoint",
     "checkpoint_file_path",
     "load_checkpoint",
@@ -39,20 +38,9 @@ __all__ = [
 
 CHECKPOINT_FILENAME = "checkpoint.json"
 EXPLORERS_WORKGROUP_NAME = "explorers"
-EXPERIMENTERS_WORKGROUP_NAME = "experimenters"
+RESOURCE_MANAGERS_WORKGROUP_NAME = "resource_managers"
 
 type EvaluationMode = str
-
-
-class PendingCheckCheckpoint(BaseModel):
-    """Serializable in-flight `BLIND_CHECK` submission preserved across pause/resume."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    exploration_id: str
-    summary: str = ""
-    reusable_contributions: list[str] | None = None
-    submission_token: str = ""
 
 
 class TaskDefaultWorkflowCheckpoint(BaseModel):
@@ -63,24 +51,17 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     agent_name_counters: dict[str, int] = Field(default_factory=dict)
     coordinator_name: str | None = None
     baseline_owner_slot_index: int = 0
-    baseline_settled: bool = False
-    study_rounds: int = 0
     network_reachability: str = ""
-    max_inflight_syntheses_override: int | None = None
-    min_non_merge_nodes_between_syntheses_override: int | None = None
     knowledge_curation_interval_override: int | None = None
-    requested_directions: list[str] = Field(default_factory=list)
-    experimenter_env_ready: bool = False
+    resource_manager_initialized: bool = False
     explorer_pool_agents: list[str] = Field(default_factory=list)
-    experimenter_pool_agents: list[str] = Field(default_factory=list)
+    resource_manager_pool_agents: list[str] = Field(default_factory=list)
     explorer_active_steps: dict[str, str] = Field(default_factory=dict)
     unbound_slot_steps: dict[str, str] = Field(default_factory=dict)
     slot_cycle_started_at: dict[str, float] = Field(default_factory=dict)
     slot_prenode_work_seconds: dict[str, float] = Field(default_factory=dict)
     prenode_settled_by_seat: dict[str, float] = Field(default_factory=dict)
     slot_feedbacks: dict[str, str] = Field(default_factory=dict)
-    experiment_return_steps: dict[str, str] = Field(default_factory=dict)
-    pending_checks: dict[str, PendingCheckCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
     coordinator_settled_event_ids: list[str] = Field(default_factory=list)
@@ -122,7 +103,7 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
             checkpoint.agent_name_counters["coordinator"] = max(
                 checkpoint.agent_name_counters.get("coordinator", 0), 1
             )
-        elif match := re.fullmatch(r"([a-z0-9_]+)-(\d+)(?:-\d+)?", agent_name):
+        elif match := re.fullmatch(r"([a-z0-9_-]+?)-(\d+)(?:-\d+)?", agent_name):
             role_prefix, index = match[1], int(match[2])
             checkpoint.agent_name_counters[role_prefix] = max(
                 checkpoint.agent_name_counters.get(role_prefix, 0), index
@@ -146,11 +127,11 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
             latest_by_role_seat.items()
         ):
             if (
-                workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
-                and role_prefix == "experimenter"
-                and agent_name not in checkpoint.experimenter_pool_agents
+                workgroup_name == RESOURCE_MANAGERS_WORKGROUP_NAME
+                and role_prefix == "resource-manager"
+                and agent_name not in checkpoint.resource_manager_pool_agents
             ):
-                checkpoint.experimenter_pool_agents.append(agent_name)
+                checkpoint.resource_manager_pool_agents.append(agent_name)
             elif (
                 workgroup_name == EXPLORERS_WORKGROUP_NAME
                 and role_prefix == "explorer"

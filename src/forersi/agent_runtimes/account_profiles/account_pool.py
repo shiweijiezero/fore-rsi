@@ -7,7 +7,7 @@ Single state owner for:
   - User-defined named ordered pools in `<state_root>/account_profiles/<harness>/pools.json`.
   - Orthogonal session routing in `<session>/runtime/harnesses/<harness>/account_profiles.json`:
     `pool_order`, `explicit_all`, `enabled_profiles`, `assignments` (per-seat pins), and local
-    `seat_leases`, plus per-session `account_concurrency_cap` (default 25) in `workflow.json`.
+    `seat_leases`, plus per-session `account_concurrency_cap` (default 64) in `workflow.json`.
   - Per-process exclusive `<state_root>/account_profiles/<harness>/leases/<host>--<pid>--<session_hash>.json`
     lease files with dead-PID pruning and immediate slot release on member retirement (`#71/#94`).
   - Pure functional drain ranking: user-specified `pool_order` first, within-pool waterfall by
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import math
 import os
 import re
 import socket
@@ -26,11 +27,11 @@ import threading
 import time
 import zlib
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
-from contextlib import ExitStack, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict
@@ -299,17 +300,27 @@ def _candidate_workflow_roots(session_directory: Path | None) -> list[Path]:
     return roots
 
 
-def effective_account_concurrency_cap(session_directory: Path | None) -> int:
-    """Return the active per-account weighted concurrency cap (default 25) for `session_directory`."""
+def _effective_concurrency_cap_limit(session_directory: Path | None) -> float:
+    """Return numeric concurrency cap limit (`math.inf` when `account_concurrency_cap == 'unlimited'`)."""
     for root in _candidate_workflow_roots(session_directory):
         record = read_stat_cached_json(
             root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
         )
         if isinstance(record, Mapping):
             raw_cap = record.get("account_concurrency_cap")
+            if isinstance(raw_cap, str) and raw_cap.strip().lower() == "unlimited":
+                return math.inf
             if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 1:
-                return raw_cap
-    return WorkflowConfig.DEFAULT_ACCOUNT_CONCURRENCY_CAP
+                return float(raw_cap)
+    return float(WorkflowConfig.DEFAULT_ACCOUNT_CONCURRENCY_CAP)
+
+
+def effective_account_concurrency_cap(session_directory: Path | None) -> int:
+    """Return the active per-account weighted concurrency cap (default 64) for `session_directory`."""
+    limit = _effective_concurrency_cap_limit(session_directory)
+    if not math.isfinite(limit):
+        return 1_000_000
+    return max(1, int(limit))
 
 
 def set_session_account_concurrency_cap(
@@ -933,15 +944,18 @@ def _rank_candidates(
     ]
     if not assessed:
         return []
-    cap = max(1.0, float(concurrency_cap))
+    unlimited = not math.isfinite(concurrency_cap) or concurrency_cap <= 0.0
+    cap = math.inf if unlimited else max(1.0, float(concurrency_cap))
     weight = max(0.0, float(seat_weight))
     order_index = {item.profile.profile_id: idx for idx, item in enumerate(assessed)}
 
     def sort_key(item: ProfileRunwayAssessment) -> tuple[object, ...]:
         pid = item.profile.profile_id
         projected = max(0.0, item.active_seat_count) + weight
-        over_cap = 0 if projected <= cap + 1e-9 else 1
-        overflow_tier = 0 if over_cap == 0 else int(max(0.0, projected - 1e-9) // cap)
+        over_cap = 0 if (unlimited or projected <= cap + 1e-9) else 1
+        overflow_tier = (
+            0 if (unlimited or over_cap == 0) else int(max(0.0, projected - 1e-9) // cap)
+        )
         deadline = (
             item.effective_deadline_at if item.effective_deadline_at is not None else float("inf")
         )
@@ -972,7 +986,8 @@ def _desired_seat_profile(
     exclude_ids: Collection[str] = (),
     allow_switch: bool = False,
     entries_override: Mapping[str, Mapping[str, object]] | None = None,
-    concurrency_cap: int | None = None,
+    concurrency_cap: int | float | None = None,
+    saved_profiles: Sequence[SavedAccountProfile] | None = None,
 ) -> tuple[SavedAccountProfile | None, ProfileRunwayAssessment | None, bool]:
     """Select the target profile for a seat, preserving healthy warm leases unless explicitly pinned or `allow_switch=True`."""
     clean_group, clean_agent, base_agent, base_full = normalize_member_base_seat(
@@ -995,14 +1010,12 @@ def _desired_seat_profile(
     if explicit and explicit not in excluded:
         pinned = by_id.get(explicit)
         if pinned is None:
-            pinned = next(
-                (
-                    p
-                    for p in list_account_profiles(normalized, home=home, now=now)
-                    if p.profile_id == explicit
-                ),
-                None,
+            saved_source = (
+                saved_profiles
+                if saved_profiles is not None
+                else list_account_profiles(normalized, home=home, now=now)
             )
+            pinned = next((p for p in saved_source if p.profile_id == explicit), None)
         if pinned is not None:
             pinned_assessment = evaluate_profile_runway_slack(
                 normalized, pinned, model=default_model, home=home, now=now
@@ -1034,7 +1047,7 @@ def _desired_seat_profile(
     cap = float(
         concurrency_cap
         if concurrency_cap is not None
-        else effective_account_concurrency_cap(session_dir)
+        else _effective_concurrency_cap_limit(session_dir)
     )
     loads = _weighted_profile_loads(
         normalized,
@@ -1071,36 +1084,43 @@ def resolve_member_session_oauth_profile_id(
     default_model: str | None = None,
     home: Path | None = None,
     now: float | None = None,
+    pool: SessionOAuthPoolSnapshot | None = None,
+    saved_profiles: Sequence[SavedAccountProfile] | None = None,
 ) -> str:
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return "default"
     base_now = time.time() if now is None else now
-    pool = describe_session_oauth_pool(normalized, workflow_directory, home=home, now=base_now)
-    if not pool.enabled_profiles and not pool.assignments:
+    resolved_pool = (
+        pool
+        if pool is not None
+        else describe_session_oauth_pool(normalized, workflow_directory, home=home, now=base_now)
+    )
+    if not resolved_pool.enabled_profiles and not resolved_pool.assignments:
         return (
             SIGNED_OUT_PROFILE_ID
-            if pool.restrict_profiles
+            if resolved_pool.restrict_profiles
             else active_account_profile_id(normalized, home=home)
         )
     chosen, _, _ = _desired_seat_profile(
         normalized,
-        pool,
+        resolved_pool,
         workgroup_name=workgroup_name,
         agent_name=agent_name,
         default_model=default_model,
         session_dir=workflow_directory,
         home=home,
         now=base_now,
+        saved_profiles=saved_profiles,
     )
     if chosen is not None:
         return chosen.profile_id
     return (
-        pool.enabled_profiles[0].profile_id
-        if pool.enabled_profiles
+        resolved_pool.enabled_profiles[0].profile_id
+        if resolved_pool.enabled_profiles
         else (
             SIGNED_OUT_PROFILE_ID
-            if pool.restrict_profiles
+            if resolved_pool.restrict_profiles
             else active_account_profile_id(normalized, home=home)
         )
     )
@@ -1236,34 +1256,6 @@ def _write_updated_seat_lease(
         _write_leases(payload, leases)
 
 
-def _finish_lease_side_effects(
-    normalized: str,
-    *,
-    workflow_directory: Path,
-    base_full_seat: str,
-    workgroup_name: str,
-    agent_name: str,
-    model_key: str,
-    chosen: SavedAccountProfile | None,
-    home: Path | None,
-    now: float,
-    sync_occupancy: bool = True,
-) -> None:
-    """Sync per-process lease file strictly OUTSIDE `pool_file` lock (thinking scrub runs in `AgentRuntime` after stop)."""
-    if sync_occupancy:
-        _sync_seat_occupancy(
-            normalized,
-            session_dir=workflow_directory,
-            base_full_seat=base_full_seat,
-            workgroup_name=workgroup_name,
-            agent_name=agent_name,
-            profile=chosen,
-            model_key=model_key,
-            home=home,
-            now=now,
-        )
-
-
 def _overlay_session_leases_on_occupancy(
     live_occ: Mapping[str, Mapping[str, object]] | None,
     leases: Mapping[str, _SeatProfileLease],
@@ -1274,13 +1266,7 @@ def _overlay_session_leases_on_occupancy(
     occ_file_exists: bool,
     fresh_lease_window_seconds: float = 120.0,
 ) -> dict[str, Mapping[str, object]]:
-    """Overlay freshly locked current-session `seat_leases` onto `live_occ` to close startup TOCTOU.
-
-    Inside the `pool_file` lock critical section, concurrent seat startups write their newly bound
-    `seat_leases` before syncing per-process `leases/*.json`. Overlaying fresh current-session
-    leases ensures subsequent seats immediately observe the incremented per-account load and
-    respect `concurrency_cap`.
-    """
+    """Overlay freshly locked current-session `seat_leases` onto `live_occ`."""
     merged: dict[str, Mapping[str, object]] = dict(live_occ) if live_occ is not None else {}
     prefix = f"{session_dir.expanduser().resolve()}::"
     for seat, lease in leases.items():
@@ -1299,6 +1285,115 @@ def _overlay_session_leases_on_occupancy(
     return merged
 
 
+def _mutate_seat_lease[T](
+    normalized: str,
+    *,
+    lease_dir: Path,
+    workgroup_name: str,
+    agent_name: str,
+    model_key: str,
+    home: Path | None,
+    now: float,
+    sync_occupancy: bool,
+    mutate: Callable[
+        [
+            dict[str, object],
+            SessionOAuthPoolSnapshot,
+            dict[str, _SeatProfileLease],
+            dict[str, Mapping[str, object]],
+            float,
+        ],
+        tuple[T, SavedAccountProfile | None, bool],
+    ],
+    fast_path: Callable[
+        [dict[str, object], SessionOAuthPoolSnapshot, dict[str, _SeatProfileLease]],
+        tuple[bool, T | None, SavedAccountProfile | None, bool],
+    ]
+    | None = None,
+) -> T:
+    """Execute one atomic seat-lease + global-occupancy mutation under strict lock order.
+
+    Lock hierarchy (0% ABBA deadlock):
+      - Optional `fast_path`: acquires `pool_file` only; if lease is unhealthy/needs reselection,
+        RELEASES `pool_file` FIRST before entering the slow path.
+      - Slow path: acquires `lease_bind` (OUTER) -> reads live occupancy -> acquires `pool_file`
+        (INNER) -> persists `seat_leases` -> releases `pool_file` -> syncs global per-process
+        occupancy (`leases/*.json`) while STILL holding `lease_bind` -> releases `lease_bind`.
+    """
+    _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
+    pool_file = session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
+
+    if fast_path is not None:
+        fast_hit = False
+        fast_result: T | None = None
+        fast_sync_profile: SavedAccountProfile | None = None
+        fast_should_sync = False
+        with mutate_locked_private_json(pool_file) as payload:
+            pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=now)
+            leases = _parse_leases(payload.get("seat_leases"))
+            fast_hit, fast_result, fast_sync_profile, fast_should_sync = fast_path(
+                payload, pool, leases
+            )
+        if fast_hit:
+            if fast_should_sync and sync_occupancy:
+                _sync_seat_occupancy(
+                    normalized,
+                    session_dir=lease_dir,
+                    base_full_seat=base_full,
+                    workgroup_name=workgroup_name,
+                    agent_name=agent_name,
+                    profile=fast_sync_profile,
+                    model_key=model_key,
+                    home=home,
+                    now=now,
+                )
+            return cast("T", fast_result)
+
+    bind_lock = account_profile_lock_path(normalized, "lease_bind", scope="pool", home=home)
+    with exclusive_file_lock(bind_lock, timeout_seconds=2.5):
+        occ_file_exists = _leases_directory(normalized, home=home).is_dir()
+        live_occ: Mapping[str, Mapping[str, object]] | None = (
+            read_live_occupancy_entries(normalized, home=home, now=now) if occ_file_exists else None
+        )
+        cap = _effective_concurrency_cap_limit(lease_dir)
+        with mutate_locked_private_json(pool_file) as payload:
+            pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=now)
+            leases = _parse_leases(payload.get("seat_leases"))
+            healthy_ids = {
+                p.profile_id
+                for p in pool.enabled_profiles
+                if is_profile_quota_healthy(
+                    normalized,
+                    p,
+                    model=None if model_key == "*" else model_key,
+                    home=home,
+                    now=now,
+                )
+            }
+            effective_occ = _overlay_session_leases_on_occupancy(
+                live_occ,
+                leases,
+                session_dir=lease_dir,
+                healthy_ids=healthy_ids,
+                now=now,
+                occ_file_exists=occ_file_exists,
+            )
+            result, sync_profile, should_sync = mutate(payload, pool, leases, effective_occ, cap)
+        if should_sync and sync_occupancy:
+            _sync_seat_occupancy(
+                normalized,
+                session_dir=lease_dir,
+                base_full_seat=base_full,
+                workgroup_name=workgroup_name,
+                agent_name=agent_name,
+                profile=sync_profile,
+                model_key=model_key,
+                home=home,
+                now=now,
+            )
+        return result
+
+
 def bind_member_session_oauth_lease(
     harness_key: str,
     workflow_directory: Path | None,
@@ -1310,7 +1405,7 @@ def bind_member_session_oauth_lease(
     home: Path | None = None,
     now: float | None = None,
 ) -> str:
-    """Bind/refresh a seat lease and cross-session occupancy with zero nested locks."""
+    """Bind/refresh a seat lease and cross-session occupancy under strict `lease_bind -> pool_file` order."""
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return "default"
@@ -1330,146 +1425,136 @@ def bind_member_session_oauth_lease(
         workgroup_name, agent_name
     )
     model_key = normalize_quota_model_key(default_model)
-    pool_file = session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
 
-    # Serialize multi-session cold starts selecting a new account via a short per-harness pool lock
-    # covering "read leases/ -> select & persist seat_leases -> write leases/".
-    peek_pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=base_now)
-    peek_by_id = {profile.profile_id: profile for profile in peek_pool.enabled_profiles}
-    peek_lease = peek_pool.seat_leases.get(base_full)
-    peek_explicit = match_seat_assignment(
-        peek_pool.assignments,
-        clean_group=clean_group,
-        clean_agent=clean_agent,
-        base_agent=base_agent,
-        base_full_seat=base_full,
-        session_scope=lease_dir.name,
-        node_label=default_node_label(),
-    )
-    warm_healthy = bool(
-        peek_lease is not None
-        and peek_lease.lease_state != "quota_exhausted"
-        and peek_lease.profile_id in peek_by_id
-        and (not peek_explicit or peek_explicit == peek_lease.profile_id)
-        and is_profile_quota_healthy(
+    def _fast_bind(
+        payload: dict[str, object],
+        pool: SessionOAuthPoolSnapshot,
+        leases: dict[str, _SeatProfileLease],
+    ) -> tuple[bool, str | None, SavedAccountProfile | None, bool]:
+        if not pool.enabled_profiles and not pool.assignments:
+            fallback = (
+                SIGNED_OUT_PROFILE_ID
+                if pool.restrict_profiles
+                else active_account_profile_id(normalized, home=home)
+            )
+            return True, fallback, None, False
+        by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
+        existing = leases.get(base_full)
+        explicit = match_seat_assignment(
+            pool.assignments,
+            clean_group=clean_group,
+            clean_agent=clean_agent,
+            base_agent=base_agent,
+            base_full_seat=base_full,
+            session_scope=lease_dir.name,
+            node_label=default_node_label(),
+        )
+        if (
+            existing is not None
+            and existing.lease_state != "quota_exhausted"
+            and existing.profile_id in by_id
+            and (not explicit or explicit == existing.profile_id)
+            and is_profile_quota_healthy(
+                normalized,
+                by_id[existing.profile_id],
+                model=default_model,
+                home=home,
+                now=base_now,
+            )
+        ):
+            chosen = by_id[existing.profile_id]
+            _write_updated_seat_lease(
+                payload,
+                leases,
+                base_full_seat=base_full,
+                model_key=model_key,
+                chosen=chosen,
+                assessment=None,
+                now=base_now,
+            )
+            return True, chosen.profile_id, chosen, True
+        return False, None, None, False
+
+    def _slow_bind(
+        payload: dict[str, object],
+        pool: SessionOAuthPoolSnapshot,
+        leases: dict[str, _SeatProfileLease],
+        effective_occ: dict[str, Mapping[str, object]],
+        cap: float,
+    ) -> tuple[str, SavedAccountProfile | None, bool]:
+        if not pool.enabled_profiles and not pool.assignments:
+            fallback = (
+                SIGNED_OUT_PROFILE_ID
+                if pool.restrict_profiles
+                else active_account_profile_id(normalized, home=home)
+            )
+            return fallback, None, False
+        chosen, assessment, _ = _desired_seat_profile(
             normalized,
-            peek_by_id[peek_lease.profile_id],
-            model=default_model,
+            pool,
+            workgroup_name=workgroup_name,
+            agent_name=agent_name,
+            default_model=default_model,
+            session_dir=lease_dir,
             home=home,
             now=base_now,
+            entries_override=effective_occ,
+            concurrency_cap=cap,
         )
-    )
-    needs_pool_lock = not warm_healthy and bool(peek_pool.enabled_profiles or peek_pool.assignments)
-
-    chosen_profile: SavedAccountProfile | None = None
-    should_sync_occupancy = False
-    result_profile_id: str | None = None
+        old_lease = leases.get(base_full)
+        by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
+        if chosen is None:
+            should_sync = False
+            if not _any_profile_only_burst_cooling(
+                normalized,
+                pool.enabled_profiles,
+                model=default_model,
+                home=home,
+                now=base_now,
+            ):
+                if old_lease is not None:
+                    leases[base_full] = old_lease.model_copy(
+                        update={"model_key": model_key, "lease_state": "quota_exhausted"}
+                    )
+                    _write_leases(payload, leases)
+                should_sync = True
+            fallback_id = (
+                old_lease.profile_id
+                if (old_lease and old_lease.profile_id in by_id)
+                else (
+                    pool.enabled_profiles[0].profile_id
+                    if pool.enabled_profiles
+                    else SIGNED_OUT_PROFILE_ID
+                )
+            )
+            return fallback_id, None, should_sync
+        _write_updated_seat_lease(
+            payload,
+            leases,
+            base_full_seat=base_full,
+            model_key=model_key,
+            chosen=chosen,
+            assessment=assessment,
+            now=base_now,
+        )
+        return chosen.profile_id, chosen, True
 
     try:
-        with ExitStack() as bind_stack:
-            if needs_pool_lock:
-                bind_lock = account_profile_lock_path(
-                    normalized, "lease_bind", scope="pool", home=home
-                )
-                bind_stack.enter_context(exclusive_file_lock(bind_lock, timeout_seconds=2.5))
-
-            occ_file_exists = _leases_directory(normalized, home=home).is_dir()
-            live_occ: Mapping[str, Mapping[str, object]] | None = (
-                read_live_occupancy_entries(normalized, home=home, now=base_now)
-                if occ_file_exists
-                else None
+        return (
+            _mutate_seat_lease(
+                normalized,
+                lease_dir=lease_dir,
+                workgroup_name=workgroup_name,
+                agent_name=agent_name,
+                model_key=model_key,
+                home=home,
+                now=base_now,
+                sync_occupancy=sync_occupancy,
+                mutate=_slow_bind,
+                fast_path=_fast_bind,
             )
-            cap = effective_account_concurrency_cap(lease_dir)
-
-            with mutate_locked_private_json(pool_file) as payload:
-                pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=base_now)
-                if not pool.enabled_profiles and not pool.assignments:
-                    return (
-                        SIGNED_OUT_PROFILE_ID
-                        if pool.restrict_profiles
-                        else active_account_profile_id(normalized, home=home)
-                    )
-                leases = _parse_leases(payload.get("seat_leases"))
-                healthy_ids = {
-                    p.profile_id
-                    for p in pool.enabled_profiles
-                    if is_profile_quota_healthy(
-                        normalized, p, model=default_model, home=home, now=base_now
-                    )
-                }
-                effective_occ = _overlay_session_leases_on_occupancy(
-                    live_occ,
-                    leases,
-                    session_dir=lease_dir,
-                    healthy_ids=healthy_ids,
-                    now=base_now,
-                    occ_file_exists=occ_file_exists,
-                )
-                chosen, assessment, _ = _desired_seat_profile(
-                    normalized,
-                    pool,
-                    workgroup_name=workgroup_name,
-                    agent_name=agent_name,
-                    default_model=default_model,
-                    session_dir=lease_dir,
-                    home=home,
-                    now=base_now,
-                    entries_override=effective_occ,
-                    concurrency_cap=cap,
-                )
-                old_lease = leases.get(base_full)
-                by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
-                if chosen is None:
-                    # Short 60s burst-429 cooldowns must NOT mark live seats `quota_exhausted`.
-                    if not _any_profile_only_burst_cooling(
-                        normalized,
-                        pool.enabled_profiles,
-                        model=default_model,
-                        home=home,
-                        now=base_now,
-                    ):
-                        if old_lease is not None:
-                            leases[base_full] = old_lease.model_copy(
-                                update={"model_key": model_key, "lease_state": "quota_exhausted"}
-                            )
-                            _write_leases(payload, leases)
-                        should_sync_occupancy = True
-                    result_profile_id = (
-                        old_lease.profile_id
-                        if (old_lease and old_lease.profile_id in by_id)
-                        else (
-                            pool.enabled_profiles[0].profile_id
-                            if pool.enabled_profiles
-                            else SIGNED_OUT_PROFILE_ID
-                        )
-                    )
-                else:
-                    _write_updated_seat_lease(
-                        payload,
-                        leases,
-                        base_full_seat=base_full,
-                        model_key=model_key,
-                        chosen=chosen,
-                        assessment=assessment,
-                        now=base_now,
-                    )
-                    chosen_profile = chosen
-                    should_sync_occupancy = True
-                    result_profile_id = chosen.profile_id
-
-            if should_sync_occupancy:
-                _finish_lease_side_effects(
-                    normalized,
-                    workflow_directory=lease_dir,
-                    base_full_seat=base_full,
-                    workgroup_name=workgroup_name,
-                    agent_name=agent_name,
-                    model_key=model_key,
-                    chosen=chosen_profile,
-                    home=home,
-                    now=base_now,
-                    sync_occupancy=sync_occupancy,
-                )
+            or SIGNED_OUT_PROFILE_ID
+        )
     except (AccountLockTimeoutError, TimeoutError) as exc:
         logger.warning(
             "Lock contention binding {} OAuth lease for {}: {}; using read-only fallback.",
@@ -1486,8 +1571,6 @@ def bind_member_session_oauth_lease(
             home=home,
             now=base_now,
         )
-
-    return result_profile_id or SIGNED_OUT_PROFILE_ID
 
 
 def reconcile_seat_oauth_lease_after_turn(
@@ -1510,144 +1593,130 @@ def reconcile_seat_oauth_lease_after_turn(
     lease_dir = workflow_directory.expanduser().resolve()
     _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
     model_key = normalize_quota_model_key(model)
-    pool_file = session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
 
-    # Phase 1 (unlocked): pre-read live occupancy and concurrency cap (zero nested locks).
-    occ_file_exists = _leases_directory(normalized, home=home).is_dir()
-    live_occ: Mapping[str, Mapping[str, object]] | None = (
-        read_live_occupancy_entries(normalized, home=home, now=now) if occ_file_exists else None
-    )
-    cap = effective_account_concurrency_cap(lease_dir)
-
-    switched_profile: SavedAccountProfile | None = None
-    sync_profile: SavedAccountProfile | None = None
-    should_sync = False
-
-    # Phase 2 (short `pool_file` lock only).
-    try:
-        with mutate_locked_private_json(pool_file) as payload:
-            pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=now)
-            if not pool.enabled_profiles and not pool.assignments:
-                return None
-            by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
-            leases = _parse_leases(payload.get("seat_leases"))
-            healthy_ids = {
-                p.profile_id
-                for p in pool.enabled_profiles
-                if is_profile_quota_healthy(normalized, p, model=model, home=home, now=now)
-            }
-            effective_occ = _overlay_session_leases_on_occupancy(
-                live_occ,
+    def _reconcile(
+        payload: dict[str, object],
+        pool: SessionOAuthPoolSnapshot,
+        leases: dict[str, _SeatProfileLease],
+        effective_occ: dict[str, Mapping[str, object]],
+        cap: float,
+    ) -> tuple[str | None, SavedAccountProfile | None, bool]:
+        if not pool.enabled_profiles and not pool.assignments:
+            return None, None, False
+        by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
+        existing = leases.get(base_full)
+        current_profile = by_id.get(profile_id)
+        if current_profile is None:
+            current_profile = next(
+                (
+                    p
+                    for p in list_account_profiles(normalized, home=home, now=now)
+                    if p.profile_id == profile_id
+                ),
+                None,
+            )
+        desired, assessment, is_explicit = _desired_seat_profile(
+            normalized,
+            pool,
+            workgroup_name=workgroup_name,
+            agent_name=agent_name,
+            default_model=model,
+            session_dir=lease_dir,
+            home=home,
+            now=now,
+            allow_switch=allow_conversation_switch,
+            entries_override=effective_occ,
+            concurrency_cap=cap,
+        )
+        loads = _weighted_profile_loads(
+            normalized,
+            pool,
+            exclude_seat=base_full,
+            exclude_session_dir=lease_dir,
+            entries_override=effective_occ,
+            home=home,
+            now=now,
+        )
+        current_assessment = (
+            evaluate_profile_runway_slack(
+                normalized,
+                current_profile,
+                model=model,
+                active_seat_count=loads.get(current_profile.profile_id, 0.0),
+                home=home,
+                now=now,
+            )
+            if current_profile is not None
+            else None
+        )
+        should_switch = (
+            desired is not None
+            and desired.profile_id != profile_id
+            and (
+                is_explicit
+                or allow_conversation_switch
+                or current_profile is None
+                or current_assessment is None
+                or not is_profile_quota_healthy(
+                    normalized, current_profile, model=model, home=home, now=now
+                )
+            )
+        )
+        if should_switch and desired is not None:
+            _write_updated_seat_lease(
+                payload,
                 leases,
-                session_dir=lease_dir,
-                healthy_ids=healthy_ids,
+                base_full_seat=base_full,
+                model_key=model_key,
+                chosen=desired,
+                assessment=assessment,
                 now=now,
-                occ_file_exists=occ_file_exists,
             )
-            existing = leases.get(base_full)
-            current_profile = by_id.get(profile_id)
-            if current_profile is None:
-                current_profile = next(
-                    (
-                        p
-                        for p in list_account_profiles(normalized, home=home, now=now)
-                        if p.profile_id == profile_id
-                    ),
-                    None,
+            return desired.profile_id, desired, True
+        if current_profile is not None:
+            burst_only = current_assessment is None and (
+                profile_burst_cooldown_until(
+                    normalized, current_profile.profile_id, model=model, home=home, now=now
                 )
-            desired, assessment, is_explicit = _desired_seat_profile(
-                normalized,
-                pool,
-                workgroup_name=workgroup_name,
-                agent_name=agent_name,
-                default_model=model,
-                session_dir=lease_dir,
-                home=home,
-                now=now,
-                allow_switch=allow_conversation_switch,
-                entries_override=effective_occ,
-                concurrency_cap=cap,
+                is not None
             )
-            loads = _weighted_profile_loads(
-                normalized,
-                pool,
-                exclude_seat=base_full,
-                exclude_session_dir=lease_dir,
-                entries_override=effective_occ,
-                home=home,
-                now=now,
+            lease_state: Literal["active", "quota_exhausted"] = (
+                "active" if (current_assessment is not None or burst_only) else "quota_exhausted"
             )
-            current_assessment = (
-                evaluate_profile_runway_slack(
-                    normalized,
-                    current_profile,
-                    model=model,
-                    active_seat_count=loads.get(current_profile.profile_id, 0.0),
-                    home=home,
-                    now=now,
-                )
-                if current_profile is not None
-                else None
-            )
-            should_switch = (
-                desired is not None
-                and desired.profile_id != profile_id
-                and (
-                    is_explicit
-                    or allow_conversation_switch
-                    or current_profile is None
-                    or current_assessment is None
-                    or not is_profile_quota_healthy(
-                        normalized, current_profile, model=model, home=home, now=now
+            leases[base_full] = _SeatProfileLease(
+                profile_id=current_profile.profile_id,
+                model_key=model_key,
+                pinned_at=existing.pinned_at if existing else now,
+                fingerprint=current_profile.fingerprint,
+                organization_id=current_profile.organization_id,
+                lease_state=lease_state,
+                anchor_long_reset_at=(
+                    current_assessment.long_resets_at
+                    if (
+                        current_assessment is not None
+                        and current_assessment.long_resets_at is not None
                     )
-                )
+                    else (existing.anchor_long_reset_at if existing else None)
+                ),
+                last_turn_at=now,
             )
-            if should_switch and desired is not None:
-                _write_updated_seat_lease(
-                    payload,
-                    leases,
-                    base_full_seat=base_full,
-                    model_key=model_key,
-                    chosen=desired,
-                    assessment=assessment,
-                    now=now,
-                )
-                switched_profile = desired
-                sync_profile = desired
-                should_sync = True
-            elif current_profile is not None:
-                burst_only = current_assessment is None and (
-                    profile_burst_cooldown_until(
-                        normalized, current_profile.profile_id, model=model, home=home, now=now
-                    )
-                    is not None
-                )
-                lease_state: Literal["active", "quota_exhausted"] = (
-                    "active"
-                    if (current_assessment is not None or burst_only)
-                    else "quota_exhausted"
-                )
-                leases[base_full] = _SeatProfileLease(
-                    profile_id=current_profile.profile_id,
-                    model_key=model_key,
-                    pinned_at=existing.pinned_at if existing else now,
-                    fingerprint=current_profile.fingerprint,
-                    organization_id=current_profile.organization_id,
-                    lease_state=lease_state,
-                    anchor_long_reset_at=(
-                        current_assessment.long_resets_at
-                        if (
-                            current_assessment is not None
-                            and current_assessment.long_resets_at is not None
-                        )
-                        else (existing.anchor_long_reset_at if existing else None)
-                    ),
-                    last_turn_at=now,
-                )
-                _write_leases(payload, leases)
-                sync_profile = current_profile if lease_state == "active" else None
-                should_sync = True
-    except AccountLockTimeoutError as exc:
+            _write_leases(payload, leases)
+            return None, (current_profile if lease_state == "active" else None), True
+        return None, None, False
+
+    try:
+        return _mutate_seat_lease(
+            normalized,
+            lease_dir=lease_dir,
+            workgroup_name=workgroup_name,
+            agent_name=agent_name,
+            model_key=model_key,
+            home=home,
+            now=now,
+            sync_occupancy=True,
+            mutate=_reconcile,
+        )
+    except (AccountLockTimeoutError, TimeoutError) as exc:
         logger.warning(
             "Lock contention reconciling {} OAuth lease for {}: {}; keeping current lease.",
             normalized,
@@ -1655,21 +1724,6 @@ def reconcile_seat_oauth_lease_after_turn(
             exc,
         )
         return None
-
-    # Phase 3 (unlocked): sync per-process lease file.
-    if should_sync:
-        _finish_lease_side_effects(
-            normalized,
-            workflow_directory=lease_dir,
-            base_full_seat=base_full,
-            workgroup_name=workgroup_name,
-            agent_name=agent_name,
-            model_key=model_key,
-            chosen=sync_profile,
-            home=home,
-            now=now,
-        )
-    return switched_profile.profile_id if switched_profile is not None else None
 
 
 def failover_member_oauth_profile(
@@ -1683,7 +1737,7 @@ def failover_member_oauth_profile(
     home: Path | None = None,
     now: float | None = None,
 ) -> SavedAccountProfile | None:
-    """Failover to next healthy account or mark `quota_exhausted` (thinking scrub runs in `AgentRuntime` after stop)."""
+    """Atomically fail over to next healthy account under `lease_bind -> pool_file`, preventing 429 stampedes."""
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES or workflow_directory is None:
         return None
@@ -1691,84 +1745,70 @@ def failover_member_oauth_profile(
     lease_dir = workflow_directory.expanduser().resolve()
     _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
     model_key = normalize_quota_model_key(model)
-    pool_file = session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
 
-    # Phase 1 (unlocked): pre-read live occupancy and concurrency cap.
-    occ_file_exists = _leases_directory(normalized, home=home).is_dir()
-    live_occ: Mapping[str, Mapping[str, object]] | None = (
-        read_live_occupancy_entries(normalized, home=home, now=base_now)
-        if occ_file_exists
-        else None
-    )
-    cap = effective_account_concurrency_cap(lease_dir)
-
-    chosen_profile: SavedAccountProfile | None = None
-    old_profile: SavedAccountProfile | None = None
-    should_sync = False
-
-    # Phase 2 (short `pool_file` lock only).
-    try:
-        with mutate_locked_private_json(pool_file) as payload:
-            pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=base_now)
-            by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
-            old_profile = by_id.get(exhausted_profile_id)
-            leases = _parse_leases(payload.get("seat_leases"))
-            healthy_ids = {
-                p.profile_id
-                for p in pool.enabled_profiles
-                if p.profile_id != exhausted_profile_id
-                and is_profile_quota_healthy(normalized, p, model=model, home=home, now=base_now)
-            }
-            effective_occ = _overlay_session_leases_on_occupancy(
-                live_occ,
-                leases,
-                session_dir=lease_dir,
-                healthy_ids=healthy_ids,
-                now=base_now,
-                occ_file_exists=occ_file_exists,
-            )
-            chosen, assessment, _ = _desired_seat_profile(
-                normalized,
-                pool,
-                workgroup_name=workgroup_name,
-                agent_name=agent_name,
-                default_model=model,
-                session_dir=lease_dir,
-                home=home,
-                now=base_now,
-                exclude_ids={exhausted_profile_id},
-                allow_switch=True,
-                entries_override=effective_occ,
-                concurrency_cap=cap,
-            )
-            if chosen is None:
-                if not _any_profile_only_burst_cooling(
-                    normalized, pool.enabled_profiles, model=model, home=home, now=base_now
-                ):
-                    previous = leases.get(base_full)
-                    leases[base_full] = _SeatProfileLease(
-                        profile_id=exhausted_profile_id,
-                        model_key=model_key,
-                        pinned_at=previous.pinned_at if previous else base_now,
-                        fingerprint=old_profile.fingerprint if old_profile else "",
-                        organization_id=old_profile.organization_id if old_profile else "",
-                        lease_state="quota_exhausted",
-                    )
-                    _write_leases(payload, leases)
-                    should_sync = True
-            else:
-                _write_updated_seat_lease(
-                    payload,
-                    leases,
-                    base_full_seat=base_full,
+    def _failover(
+        payload: dict[str, object],
+        pool: SessionOAuthPoolSnapshot,
+        leases: dict[str, _SeatProfileLease],
+        effective_occ: dict[str, Mapping[str, object]],
+        cap: float,
+    ) -> tuple[SavedAccountProfile | None, SavedAccountProfile | None, bool]:
+        by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
+        old_profile = by_id.get(exhausted_profile_id)
+        chosen, assessment, _ = _desired_seat_profile(
+            normalized,
+            pool,
+            workgroup_name=workgroup_name,
+            agent_name=agent_name,
+            default_model=model,
+            session_dir=lease_dir,
+            home=home,
+            now=base_now,
+            exclude_ids={exhausted_profile_id},
+            allow_switch=True,
+            entries_override=effective_occ,
+            concurrency_cap=cap,
+        )
+        if chosen is None:
+            if not _any_profile_only_burst_cooling(
+                normalized, pool.enabled_profiles, model=model, home=home, now=base_now
+            ):
+                previous = leases.get(base_full)
+                leases[base_full] = _SeatProfileLease(
+                    profile_id=exhausted_profile_id,
                     model_key=model_key,
-                    chosen=chosen,
-                    assessment=assessment,
-                    now=base_now,
+                    pinned_at=previous.pinned_at if previous else base_now,
+                    fingerprint=old_profile.fingerprint if old_profile else "",
+                    organization_id=old_profile.organization_id if old_profile else "",
+                    lease_state="quota_exhausted",
                 )
-                chosen_profile = chosen
-                should_sync = True
-    except AccountLockTimeoutError as exc:
+                _write_leases(payload, leases)
+                return None, None, True
+            return None, None, False
+        _write_updated_seat_lease(
+            payload,
+            leases,
+            base_full_seat=base_full,
+            model_key=model_key,
+            chosen=chosen,
+            assessment=assessment,
+            now=base_now,
+        )
+        return chosen, chosen, True
+
+    try:
+        return _mutate_seat_lease(
+            normalized,
+            lease_dir=lease_dir,
+            workgroup_name=workgroup_name,
+            agent_name=agent_name,
+            model_key=model_key,
+            home=home,
+            now=base_now,
+            sync_occupancy=True,
+            mutate=_failover,
+        )
+    except (AccountLockTimeoutError, TimeoutError) as exc:
         logger.warning(
             "Lock contention during {} OAuth failover for {}: {}; skipping failover write.",
             normalized,
@@ -1776,21 +1816,6 @@ def failover_member_oauth_profile(
             exc,
         )
         return None
-
-    # Phase 3 (unlocked): sync per-process lease file.
-    if should_sync:
-        _finish_lease_side_effects(
-            normalized,
-            workflow_directory=lease_dir,
-            base_full_seat=base_full,
-            workgroup_name=workgroup_name,
-            agent_name=agent_name,
-            model_key=model_key,
-            chosen=chosen_profile,
-            home=home,
-            now=base_now,
-        )
-    return chosen_profile
 
 
 def select_ephemeral_session_oauth_profile(
@@ -2328,6 +2353,39 @@ def apply_cli_session_account_profiles(
         configure_session_oauth_mode(harness, session_directory)
 
 
+def _has_persisted_session_oauth_config(session_directory: Path) -> bool:
+    """Return `True` when any harness has persisted session pool or profile routing on disk."""
+    policy_keys = ("enabled_profiles", "pool_order", "pool_name", "explicit_all")
+    for harness in _HARNESS_ORDER:
+        raw_policy, raw_assignments, _ = _locate_pool_payloads(harness, session_directory)
+        if isinstance(raw_policy, Mapping) and any(k in raw_policy for k in policy_keys):
+            return True
+        if isinstance(raw_assignments, Mapping) and bool(
+            _parse_str_map(raw_assignments.get("assignments"))
+        ):
+            return True
+    return False
+
+
+def _normalize_exported_specs(
+    specs: Sequence[str],
+    *,
+    include_assignments: bool = True,
+) -> tuple[str, ...]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in specs:
+        spec = raw.strip()
+        if not spec:
+            continue
+        if not include_assignments and "=" in spec:
+            continue
+        if spec not in seen:
+            seen.add(spec)
+            cleaned.append(spec)
+    return tuple(cleaned)
+
+
 def export_session_account_pool_specs(
     session_directory: Path,
     *,
@@ -2343,7 +2401,11 @@ def export_session_account_pool_specs(
             output.append(f"{short_name}:all")
         elif pool.pool_order:
             output.append(f"{short_name}:{','.join(pool.pool_order)}")
-    return tuple(output) if output else tuple(fallback_specs)
+    if output:
+        return _normalize_exported_specs(output)
+    if _has_persisted_session_oauth_config(session_directory):
+        return ()
+    return _normalize_exported_specs(fallback_specs)
 
 
 def export_session_account_profile_specs(
@@ -2364,7 +2426,11 @@ def export_session_account_profile_specs(
         if include_assignments:
             for seat, profile_id in sorted(pool.assignments.items()):
                 output.append(f"{short_name}:{seat}={profile_id}")
-    return tuple(output) if output else tuple(fallback_specs)
+    if output:
+        return _normalize_exported_specs(output, include_assignments=include_assignments)
+    if _has_persisted_session_oauth_config(session_directory):
+        return ()
+    return _normalize_exported_specs(fallback_specs, include_assignments=include_assignments)
 
 
 def seed_child_session_oauth_profiles(

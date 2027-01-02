@@ -13,12 +13,19 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from forersi.cli.validation import CliUsageError, usage_error, validate_config
+from forersi.cli.validation import (
+    CliUsageError,
+    ResolvedCliContext,
+    resolve_cli_context,
+    usage_error,
+    validate_config,
+)
 from forersi.config import Config, LoggingConfig, ReasoningEffort, SessionAction, WorkflowConfig
 from forersi.utils.paths import safe_expanduser
 
 __all__ = [
     "parse_args",
+    "parse_cli_request",
 ]
 
 _LOG_LEVELS: tuple[str, ...] = (
@@ -160,8 +167,16 @@ _SUBCOMMANDS: frozenset[str] = frozenset(spec.name for spec in _SUBCOMMAND_SPECS
 def parse_args(args: Sequence[str] | None = None) -> Config:
     """Parse CLI tokens via stdlib `argparse` subparsers and return a validated `Config`.
 
-    Called by `forersi.main.main` and `forersi.sessions.controls`.
     Exits with status 0 for `--help` or `--version`, and status 2 for syntax or usage errors.
+    """
+    return parse_cli_request(args).config
+
+
+def parse_cli_request(args: Sequence[str] | None = None) -> ResolvedCliContext:
+    """Parse CLI tokens, run pure `validate_config`, and resolve startup targets in one pass.
+
+    Called by `forersi.main.main`. Exits with status 0 for `--help`/`--version` and status 2
+    for syntax or semantic usage errors.
     """
     raw_arguments = list(args) if args is not None else sys.argv[1:]
     hoisted_arguments = _hoist_subcommand(raw_arguments)
@@ -172,9 +187,11 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
     try:
         config = _namespace_to_config(namespace, frozenset(explicit_sink))
         validate_config(config)
+        return resolve_cli_context(config)
     except CliUsageError as error:
         usage_error(str(error))
-    return config
+    except (OSError, RuntimeError) as error:
+        raise SystemExit(f"forersi: {error}") from None
 
 
 def _hoist_subcommand(arguments: list[str]) -> list[str]:
@@ -698,18 +715,32 @@ def _namespace_to_config(
     if account_concurrency_cap < 1:
         raise CliUsageError("--account-concurrency-cap must be at least 1.")
 
+    raw_ssh = getattr(namespace, "ssh", None)
+    cleaned_ssh = raw_ssh.strip() if isinstance(raw_ssh, str) else None
+    raw_session = getattr(namespace, "session", None)
+    if isinstance(raw_session, str):
+        cleaned_session: str | None = (
+            raw_session.strip().rstrip("/\\") if cleaned_ssh is not None else raw_session.strip()
+        )
+    else:
+        cleaned_session = None
+    raw_model = getattr(namespace, "entry_model", None)
+    cleaned_model = raw_model.strip() if isinstance(raw_model, str) else None
+    raw_attach_inner = getattr(namespace, "attach_inner", None)
+    cleaned_attach_inner = raw_attach_inner.strip() if isinstance(raw_attach_inner, str) else None
+
     workflow = WorkflowConfig(
         workflow_name=getattr(namespace, "workflow_name", WorkflowConfig.DEFAULT_WORKFLOW_NAME),
         task=getattr(namespace, "task", None),
         references=tuple(getattr(namespace, "references", ())),
-        attach_inner=getattr(namespace, "attach_inner", None),
+        attach_inner=cleaned_attach_inner,
         skills=tuple(getattr(namespace, "skills", ())),
         knowledge=tuple(getattr(namespace, "knowledge", ())),
         account_profiles=tuple(getattr(namespace, "account_profiles", ())),
         account_pools=tuple(getattr(namespace, "account_pools", ())),
         account_concurrency_cap=account_concurrency_cap,
         harness=getattr(namespace, "harness", None),
-        entry_model=getattr(namespace, "entry_model", None),
+        entry_model=cleaned_model,
         entry_effort=cast(ReasoningEffort | None, getattr(namespace, "entry_effort", None)),
         max_attempts=max_attempts,
         elastic_slots=bool(getattr(namespace, "elastic_slots", False)),
@@ -725,8 +756,8 @@ def _namespace_to_config(
     )
     return Config(
         session_action=cast(SessionAction | None, namespace.session_action),
-        session=getattr(namespace, "session", None),
-        ssh=getattr(namespace, "ssh", None),
+        session=cleaned_session,
+        ssh=cleaned_ssh,
         output_dir=getattr(namespace, "output_dir", Path("./outputs")),
         cache_dir=getattr(namespace, "cache_dir", Path("./cache")),
         detach=bool(getattr(namespace, "detach", False)),

@@ -175,6 +175,34 @@ class SubworkflowResult:
     usage: SessionUsageSummary
 
 
+def _read_live_child_state_and_summary(child_dir: Path) -> tuple[str, str]:
+    """Read live `(state, summary)` directly from `<child_dir>/runtime/workflow.json`."""
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+    wf_json = child_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    if not wf_json.is_file():
+        return WorkflowState.UNKNOWN.value, ""
+    raw_record: dict[str, Any] = {}
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        parsed = json.loads(wf_json.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            raw_record = parsed
+    observed_info: dict[str, object] | None = None
+    with suppress(OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        observed_info = WorkflowRunner.read_workflow_session(child_dir)
+    live_state = (
+        str(
+            (observed_info or {}).get("state")
+            or raw_record.get("state")
+            or WorkflowState.UNKNOWN.value
+        )
+        .strip()
+        .lower()
+    )
+    summary = str(raw_record.get("report_outcome") or raw_record.get("stop_reason") or "").strip()
+    return live_state, summary
+
+
 def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowBinding, ...]:
     """Discover all subworkflows bound via `runtime/subworkflows.json` or `<session>/subworkflows/*`."""
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -199,18 +227,7 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
                 parsed = json.loads(wf_json.read_text(encoding="utf-8"))
                 if isinstance(parsed, dict):
                     raw_record = parsed
-            observed_info: dict[str, object] | None = None
-            with suppress(OSError, sqlite3.Error, ValueError, KeyError, TypeError):
-                observed_info = WorkflowRunner.read_workflow_session(child)
-            live_state = (
-                str(
-                    (observed_info or {}).get("state")
-                    or raw_record.get("state")
-                    or WorkflowState.UNKNOWN.value
-                )
-                .strip()
-                .lower()
-            )
+            live_state, live_summary = _read_live_child_state_and_summary(child)
             wf_name = str(raw_record.get("workflow_name") or "").strip()
             raw_parent_nid = raw_record.get("parent_node_id")
             inferred_nid = (
@@ -222,9 +239,7 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
                 inferred_nid = match.group(1)
 
             prior = by_name.get(child.name)
-            summary = (prior.summary if prior and prior.summary else "") or str(
-                raw_record.get("stop_reason") or ""
-            ).strip()
+            summary = live_summary or (prior.summary if prior and prior.summary else "")
             by_name[child.name] = SubworkflowBinding(
                 name=child.name,
                 workflow_name=wf_name
@@ -242,7 +257,7 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
 
 
 def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBinding, ...]:
-    """Read persisted `SubworkflowBinding` entries from `<session>/runtime/subworkflows.json`."""
+    """Read static bindings from `runtime/subworkflows.json`, hydrating live state from child `workflow.json`."""
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     record_file = subworkflows_record_path(session_directory)
@@ -287,8 +302,13 @@ def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBindi
         ).strip() or WorkflowRunner.infer_saved_workflow_name(resolved_dir, entry)
         raw_nid = entry.get("node_id")
         node_id = str(raw_nid).strip() if raw_nid is not None and str(raw_nid).strip() else None
-        state = str(entry.get("state") or WorkflowState.UNKNOWN.value).strip().lower()
-        summary = str(entry.get("summary") or "").strip()
+        live_state, live_summary = _read_live_child_state_and_summary(resolved_dir)
+        state = (
+            live_state
+            if live_state != WorkflowState.UNKNOWN.value
+            else str(entry.get("state") or WorkflowState.UNKNOWN.value).strip().lower()
+        )
+        summary = live_summary or str(entry.get("summary") or "").strip()
         seen.add(name)
         bindings.append(
             SubworkflowBinding(
@@ -335,8 +355,6 @@ def upsert_subworkflow_binding(
                     "directory": to_session_relative_path(session_directory, item.directory)
                     or str(item.directory),
                     "node_id": item.node_id,
-                    "state": item.state,
-                    "summary": item.summary,
                 }
                 for item in existing
             ]
@@ -376,8 +394,6 @@ def remove_subworkflow_binding(session_directory: Path, name: str) -> None:
                     "directory": to_session_relative_path(session_directory, item.directory)
                     or str(item.directory),
                     "node_id": item.node_id,
-                    "state": item.state,
-                    "summary": item.summary,
                 }
                 for item in remaining
             ]
@@ -413,14 +429,9 @@ def subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:
     with suppress(OSError, ValueError):
         if WatchdogReports(resolved).list():
             return True
-    durations_file = (
-        resolved
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / "review_durations.jsonl"
-    )
+    activity_file = resolved / WorkflowConfig.RUNTIME_DIR_NAME / "activity.jsonl"
     with suppress(OSError):
-        if durations_file.is_file() and durations_file.stat().st_size > 0:
+        if activity_file.is_file() and activity_file.stat().st_size > 0:
             return True
     ckpt_file = (
         resolved
@@ -450,7 +461,7 @@ def subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:
     kb_root = resolved / "knowledge"
     if kb_root.is_dir():
         with suppress(OSError, UnicodeError, ValueError):
-            if KnowledgeStore(resolved, package_roots=()).list_session():
+            if KnowledgeStore(resolved, package_roots=()).list_session(include_companions=False):
                 return True
     db_file = resolved / "explorations" / "lineage.sqlite3"
     if db_file.is_file():
@@ -871,6 +882,30 @@ def derive_subworkflow_base_slug(
     return SUBWORKFLOW_SLUG_RE.sub("-", raw_base.lower()).strip("-") or "subworkflow"
 
 
+def _allocate_subworkflow_name_locked(
+    session_directory: Path,
+    slug: str,
+) -> str:
+    """Reserve a collision-free directory under `<session>/subworkflows/` (caller holds lock)."""
+    root = subworkflows_directory(session_directory)
+    existing_names = {entry.name for entry in read_subworkflow_bindings(session_directory)}
+    if root.is_dir():
+        with suppress(OSError):
+            existing_names.update(child.name for child in root.iterdir())
+    candidate = slug
+    seq = 2
+    while True:
+        if candidate not in existing_names:
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                (root / candidate).mkdir(mode=0o700, exist_ok=False)
+                return candidate
+            except FileExistsError:
+                existing_names.add(candidate)
+        candidate = f"{slug}-{seq}"
+        seq += 1
+
+
 def resolve_resumable_subworkflow_name(
     session_directory: Path,
     *,
@@ -879,7 +914,7 @@ def resolve_resumable_subworkflow_name(
     node_id: str | None = None,
     resume: bool | None = None,
 ) -> tuple[str, bool]:
-    """Resolve `(subworkflow_name, should_resume)` so named, `node_id`-scoped, or `resume=True` runs resume in place."""
+    """Resolve `(subworkflow_name, should_resume)` atomically under `_subworkflows_lock_path`."""
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     has_requested_name = bool(requested_name and requested_name.strip())
@@ -888,31 +923,24 @@ def resolve_resumable_subworkflow_name(
         requested_name=requested_name,
         node_id=node_id,
     )
-    if (has_requested_name and resume is not False) or resume is True:
-        candidate_dir = (subworkflows_directory(session_directory) / slug).resolve()
-        wf_json = (
-            candidate_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-        )
-        if wf_json.is_file():
-            observed: dict[str, object] | None = None
-            with suppress(OSError, sqlite3.Error, ValueError, KeyError, TypeError):
-                observed = WorkflowRunner.read_workflow_session(candidate_dir)
-            saved_state = str((observed or {}).get("state") or "").strip().lower()
-            if resume is True or saved_state != WorkflowState.COMPLETED.value:
-                return slug, True
-    if resume is True:
-        raise ValueError(
-            f"Cannot resume subworkflow {slug!r}: no saved runtime/workflow.json found."
-        )
-    return (
-        allocate_subworkflow_name(
-            session_directory,
-            workflow_name=workflow_name,
-            requested_name=requested_name,
-            node_id=node_id,
-        ),
-        False,
-    )
+    with exclusive_file_lock(_subworkflows_lock_path(session_directory)):
+        if (has_requested_name and resume is not False) or resume is True:
+            candidate_dir = (subworkflows_directory(session_directory) / slug).resolve()
+            wf_json = (
+                candidate_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+            )
+            if wf_json.is_file():
+                observed: dict[str, object] | None = None
+                with suppress(OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+                    observed = WorkflowRunner.read_workflow_session(candidate_dir)
+                saved_state = str((observed or {}).get("state") or "").strip().lower()
+                if resume is True or saved_state != WorkflowState.COMPLETED.value:
+                    return slug, True
+        if resume is True:
+            raise ValueError(
+                f"Cannot resume subworkflow {slug!r}: no saved runtime/workflow.json found."
+            )
+        return _allocate_subworkflow_name_locked(session_directory, slug), False
 
 
 def allocate_subworkflow_name(
@@ -928,24 +956,8 @@ def allocate_subworkflow_name(
         requested_name=requested_name,
         node_id=node_id,
     )
-    root = subworkflows_directory(session_directory)
     with exclusive_file_lock(_subworkflows_lock_path(session_directory)):
-        existing_names = {entry.name for entry in read_subworkflow_bindings(session_directory)}
-        if root.is_dir():
-            with suppress(OSError):
-                existing_names.update(child.name for child in root.iterdir())
-        candidate = slug
-        seq = 2
-        while True:
-            if candidate not in existing_names:
-                root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                try:
-                    (root / candidate).mkdir(mode=0o700, exist_ok=False)
-                    return candidate
-                except FileExistsError:
-                    existing_names.add(candidate)
-            candidate = f"{slug}-{seq}"
-            seq += 1
+        return _allocate_subworkflow_name_locked(session_directory, slug)
 
 
 def build_subworkflow_result(
@@ -1008,7 +1020,11 @@ def summarize_subworkflow_outcome(session_directory: Path, fallback_reason: str 
     kb_root = session_directory / "knowledge"
     if kb_root.is_dir():
         with suppress(OSError, UnicodeError, ValueError):
-            kb_total = len(KnowledgeStore(session_directory, package_roots=()).list_session())
+            kb_total = len(
+                KnowledgeStore(session_directory, package_roots=()).list_session(
+                    include_companions=False
+                )
+            )
 
     if latest_mature_summary:
         return latest_mature_summary
@@ -1313,7 +1329,7 @@ async def delegate_subagent(
         (session_root / WorkflowConfig.RUNTIME_DIR_NAME / "private_eval").resolve(),
     )
     caller_role = str(getattr(caller, "role_name", "") or "").strip().lower()
-    if caller_role not in {"experimenter", "checker", "watchdog"} and (
+    if caller_role not in {"resourcemanager", "experimenter", "checker", "watchdog"} and (
         any(cwd.is_relative_to(priv_root) for priv_root in private_eval_roots)
         or _is_private_eval_path(str(cwd))
     ):

@@ -29,7 +29,7 @@ struct AgentProcess {
     start_token: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(super) struct AgentJobTracker {
     process: Option<AgentProcess>,
     in_background: bool,

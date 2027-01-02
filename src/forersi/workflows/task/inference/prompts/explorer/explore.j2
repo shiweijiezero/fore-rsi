@@ -2,7 +2,8 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
-{% extends "task-default/explorer/work.j2" %}
+{% extends "task-default/explorer/explore.j2" %}
 {% block extra_context_paths %}- Inference cache: `{{ inference_cache_dir }}`{% if inference_captures_dir is defined and inference_captures_dir %} | 1-device captures: `{{ inference_captures_dir }}`{% endif %}{% if session_skills_directory is defined and session_skills_directory %} | Inference skills: `{{ session_skills_directory }}`{% endif %}
 {% endblock %}
-{% block implementation_and_eval_guidance %}{{ super() }} Verify the inference invariants in your system prompt (dispatch reachability, host-sync/CUDA-graph safety, multi-rank collective sync, memory headroom, and non-truncated accuracy parity vs `#0`).{% endblock %}
+{% block explore_guidance %}{{ super() }}
+- Inference roofline & invariants: verify Roofline bounds in `{{ profiling_dir }}/` and node `artifacts/`, check live `{{ catalog_path }}` and lease accelerators via `request_resource`/`release_resource`, and verify dispatch reachability, host-sync/CUDA-graph safety, multi-rank collective sync, memory headroom, and non-truncated accuracy parity vs `#0`.{% endblock %}

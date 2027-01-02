@@ -43,6 +43,7 @@ from forersi.agent_runtimes.usage.summary import (
     TokenUsage,
     collect_live_session_components,
     collect_single_member_usage,
+    collect_subworkflow_usage_components,
     latest_member_prompt_tokens,
     normalize_short_harness,
     save_session_usage,
@@ -73,6 +74,7 @@ from forersi.workflow_runtimes._run_settlement import (
     execute_workflow_run,
     run_teardown_sequence,
 )
+from forersi.workflow_runtimes._supervision import OneForOneSupervisor
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.handoffs.briefing import (
     HandoffSection,
@@ -327,6 +329,7 @@ class BaseWorkflow(ABC):
         self.research_repos_dir = self.research_directory / "repos"
         self.research_literature_dir = self.research_directory / "literature"
         self.infra_directory = (self.runtime_directory / "infra").resolve()
+        self.profiling_directory = (self.runtime_directory / "profiling").resolve()
         saved_record = read_session_workflow_record(self.session_directory)
         raw_saved_wd = saved_record.get("working_directory") if saved_record is not None else None
         resolved_saved_wd = (
@@ -372,7 +375,9 @@ class BaseWorkflow(ABC):
         from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
         from forersi.workflow_runtimes.workgroup import Workgroups
 
-        self.subflow_tasks = asyncio.TaskGroup()
+        self.subflow_tasks: OneForOneSupervisor = OneForOneSupervisor(
+            name=f"{getattr(self, 'workflow_name', 'workflow')}:subflows"
+        )
         self.tool_mcp_host: ToolMcpHost = ToolMcpHost()
         self_ref = weakref.ref(self)
         fallback_cwd = self.agent_working_directory
@@ -426,6 +431,7 @@ class BaseWorkflow(ABC):
         self._pending_subworkflow_usage_handle: asyncio.TimerHandle | None = None
         self._subworkflow_usage_refresh_task: asyncio.Task[None] | None = None
         self._subworkflow_usage_refresh_dirty: bool = False
+        self._pending_agent_states_handle: asyncio.Handle | None = None
         self.last_portable_snapshot_at: float | None = None
         self.portable_snapshot_task: asyncio.Task[None] | None = None
         self._last_quota_reconcile_mono: float = 0.0
@@ -515,10 +521,14 @@ class BaseWorkflow(ABC):
         return session_uuid, repo_root, repo_root
 
     def ensure_agent_working_directory(self) -> Path:
-        """Materialize `<user_state_dir>/session-cwds/<session_uuid>`, `.owner.json`, and `runtime/infra/` on launch."""
+        """Materialize `<user_state_dir>/session-cwds/<session_uuid>`, `.owner.json`, `runtime/infra/`, and `runtime/profiling/` on launch."""
         if not self.storage_abandoned:
             with suppress(OSError):
                 self.infra_directory.mkdir(
+                    mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
+                )
+            with suppress(OSError):
+                self.profiling_directory.mkdir(
                     mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
                 )
         if not self.binds_launch_repository_cwd:
@@ -1032,6 +1042,7 @@ class BaseWorkflow(ABC):
     async def close_workflow(self) -> None:
         """Optional hook invoked as `run_workflow` exits, before awaiting `subflow_tasks`."""
         self._cancel_pending_subworkflow_usage_refresh()
+        self._cancel_pending_agent_states_publish()
         pending_bg_tasks = (
             *(
                 (self._subworkflow_usage_refresh_task,)
@@ -1156,6 +1167,10 @@ class BaseWorkflow(ABC):
         if not self.storage_abandoned:
             with suppress(OSError):
                 self.infra_directory.mkdir(
+                    mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
+                )
+            with suppress(OSError):
+                self.profiling_directory.mkdir(
                     mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
                 )
         try:
@@ -1729,7 +1744,6 @@ class BaseWorkflow(ABC):
         outcome: str | None = None,
         items: Sequence[ExplorationItem] | None = None,
         usage: SessionUsageSummary | None = None,
-        knowledge_store: KnowledgeStore | None = None,
     ) -> None:
         """Render `<session>/explorations/exploration_map.md` via the default map publisher."""
         from forersi.reporting.exploration_map import write_exploration_map
@@ -1740,7 +1754,6 @@ class BaseWorkflow(ABC):
             outcome=outcome,
             items=items,
             usage=usage,
-            knowledge_store=knowledge_store,
         )
 
     @classmethod
@@ -1815,6 +1828,7 @@ class BaseWorkflow(ABC):
         active_seconds: float | None = None,
         items: Sequence[ExplorationItem] | None = None,
         commit_native_members: bool = False,
+        prefer_saved_subworkflows: bool = False,
     ) -> SessionUsageSummary:
         """Collect deduplicated LLM token usage, USD cost, and runtime metrics via `self.usage_ledger`."""
         self.ensure_node_usage_loaded()
@@ -1822,6 +1836,7 @@ class BaseWorkflow(ABC):
             self.session_directory,
             role_names=self.agent_roles.keys(),
             items=items,
+            prefer_saved_subworkflows=prefer_saved_subworkflows,
         )
         role_lookup = {name.lower(): name for name in self.agent_roles}
         resolved_active = (
@@ -1835,6 +1850,103 @@ class BaseWorkflow(ABC):
             experiment_seconds=exp_secs,
             experiment_unit_seconds=exp_unit_secs,
             commit_native_members=commit_native_members,
+        )
+
+    def _has_active_turn_recursive(self) -> bool:
+        """Return whether this workflow or any nested attached subworkflow has a running turn."""
+        for group in tuple(self.workgroups.values()):
+            for member in tuple(group.agents.values()):
+                if member.state == AgentState.RUNNING or member.agent_runtime.turn_active:
+                    return True
+        for child in tuple(self.active_subworkflows.values()):
+            if child.storage_abandoned or child.shutting_down:
+                continue
+            if child._has_active_turn_recursive():
+                return True
+        return False
+
+    def _persist_usage_snapshot_locked(self, snapshot: SessionUsageSummary) -> None:
+        """Persist `snapshot` under `self._usage_lock`, never overwriting a richer committed summary."""
+        if self.storage_abandoned or snapshot.is_empty:
+            return
+        with self._usage_lock:
+            latest = self.usage_ledger.cached_summary
+            chosen = snapshot
+            if latest is not None and (
+                latest.total.total_tokens,
+                latest.total.priced_tokens,
+                latest.total.cost_usd,
+            ) > (
+                snapshot.total.total_tokens,
+                snapshot.total.priced_tokens,
+                snapshot.total.cost_usd,
+            ):
+                chosen = latest
+            if chosen.is_empty:
+                return
+            save_session_usage(self.session_directory, chosen)
+            self.last_usage_written_at = time.monotonic()
+
+    def refresh_active_turn_usage(
+        self,
+        *,
+        active_seconds: float | None = None,
+    ) -> SessionUsageSummary:
+        """Incrementally tail only known active members (`O(delta_bytes)`) and sidecar `usage.json`.
+
+        Avoids full-directory harness scans and recursive sidecar directory walks during periodic
+        mid-turn refreshes: idle and retired seats are already committed in `self.usage_ledger`,
+        active turns read only newly appended bytes via `IncrementalTranscriptTail`, and attached
+        sidecars persist lightweight `runtime/usage.json` under their `_usage_lock`.
+        """
+        self.ensure_node_usage_loaded()
+        role_names = tuple(self.agent_roles.keys())
+        role_lookup = {name.lower(): name for name in role_names}
+
+        # Refresh any attached child subworkflows (including nested children) that currently have
+        # an active turn so their lightweight `runtime/usage.json` stays current before parent reads.
+        for child in tuple(self.active_subworkflows.values()):
+            if child.storage_abandoned or child.shutting_down:
+                continue
+            if child._has_active_turn_recursive():
+                with suppress(OSError, ValueError):
+                    child_summary = child.refresh_active_turn_usage()
+                    child._persist_usage_snapshot_locked(child_summary)
+
+        active_members: list[MemberUsage] = []
+        for group in tuple(self.workgroups.values()):
+            for member in tuple(group.agents.values()):
+                if not (member.state == AgentState.RUNNING or member.agent_runtime.turn_active):
+                    continue
+                short_h = normalize_short_harness(member.agent_runtime.harness_name)
+                live = collect_single_member_usage(
+                    self.session_directory,
+                    workgroup=group.workgroup_name,
+                    agent=member.agent_name,
+                    harness=short_h,
+                    role_names=role_names,
+                )
+                if live is not None:
+                    active_members.append(live)
+
+        subworkflows, sub_exp_secs, sub_exp_unit_secs = collect_subworkflow_usage_components(
+            self.session_directory,
+            prefer_saved=True,
+        )
+        resolved_active = (
+            active_seconds if active_seconds is not None else self.resolved_live_active_seconds()
+        )
+        cached = self.usage_ledger.cached_summary
+        exp_secs = max(cached.experiment_seconds if cached else 0, sub_exp_secs)
+        exp_unit_secs = max(cached.experiment_unit_seconds if cached else 0, sub_exp_unit_secs)
+        return self.usage_ledger.reconcile_collected_components(
+            active_members,
+            subworkflows=subworkflows,
+            role_lookup=role_lookup,
+            active_seconds=resolved_active,
+            experiment_seconds=exp_secs,
+            experiment_unit_seconds=exp_unit_secs,
+            commit_native_members=False,
         )
 
     def ensure_node_usage_loaded(self) -> None:
@@ -1862,9 +1974,7 @@ class BaseWorkflow(ABC):
             self._cancel_pending_usage_handle()
             if not self.storage_abandoned and not usage_snapshot.is_empty:
                 try:
-                    save_session_usage(self.session_directory, usage_snapshot)
-                    with self._usage_lock:
-                        self.last_usage_written_at = time.monotonic()
+                    self._persist_usage_snapshot_locked(usage_snapshot)
                 except OSError as error:
                     logger.warning(
                         "Could not persist session usage summary for {}: {}",
@@ -2001,7 +2111,15 @@ class BaseWorkflow(ABC):
             active_seconds=self.resolved_live_active_seconds(),
         )
         if (delta.total_tokens > 0 or delta.cost_usd > 0.0) and not updated.is_empty:
-            self.persist_usage_coalesced(updated)
+            if (
+                self._attached_parent() is not None or self.parent_usage_listener is not None
+            ) and not self.storage_abandoned:
+                # Attached sidecars persist lightweight `usage.json` immediately on turn end under
+                # `self._usage_lock` so parent folds updates via `(mtime_ns, size)` without races.
+                with suppress(OSError):
+                    self._persist_usage_snapshot_locked(updated)
+            else:
+                self.persist_usage_coalesced(updated)
         return live_member, fallback_latest_prompt, updated
 
     def _apply_member_turn_usage_on_loop(
@@ -2393,8 +2511,8 @@ class BaseWorkflow(ABC):
 
         Visibility and delivery contract:
             - Only 1-to-1 `scope="member"` is supported; shared findings belong in durable disk
-              files (`record.md`, `target_profile.md`, `runtime/eval/workers/`) rather than
-              broadcast channels.
+              files (`record.md`, `runtime/infra/`, `runtime/profiling/`) rather than broadcast
+              channels.
             - Writes `runtime/messages/direct/<wg>--<agent>.md` and delivers into the addressed
               teammate's inbox (`<workgroup>/<agent>` or unambiguous `<agent>`), honoring
               `urgent=True` preemption only for orchestration and oversight senders.
@@ -2403,8 +2521,8 @@ class BaseWorkflow(ABC):
             raise ValueError(
                 "send_team_message only supports 1-to-1 `scope='member'` with a specific "
                 "`target='<workgroup>/<member>'`. Record shared findings, falsifications, and "
-                "evaluation scripts on disk in `record.md`, `target_profile.md`, or "
-                "`runtime/eval/workers/`."
+                "shared utilities on disk in `record.md`, `runtime/infra/`, or "
+                "`runtime/profiling/`."
             )
         clean_msg = normalize_team_message_newlines(message).strip()
         if not clean_msg:
@@ -2412,7 +2530,7 @@ class BaseWorkflow(ABC):
         if len(clean_msg) > 4000:
             raise ValueError(
                 "message exceeds 4000 characters; write detailed artifacts on disk "
-                "(e.g. `record.md`, `target_profile.md`, or `runtime/eval/workers/`) "
+                "(e.g. `record.md`, `runtime/infra/`, or `runtime/profiling/`) "
                 "and reference the file path in your message."
             )
 
@@ -2780,6 +2898,8 @@ class BaseWorkflow(ABC):
             return ""
         if role_name == "Checker":
             return "review"
+        if role_name == "ResourceManager":
+            return "resources"
         if role_name == "Experimenter":
             return "eval"
         if role_name == "Knowledge":
@@ -2825,6 +2945,47 @@ class BaseWorkflow(ABC):
         self.auth_badge_sync_tasks.add(task)
         task.add_done_callback(self.auth_badge_sync_tasks.discard)
 
+    def _cancel_pending_agent_states_publish(self) -> None:
+        loop, on_loop = self._resolve_event_loop()
+        if loop is not None and not on_loop:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._cancel_pending_agent_states_publish)
+            return
+        handle = self._pending_agent_states_handle
+        if handle is not None:
+            handle.cancel()
+            self._pending_agent_states_handle = None
+
+    def _flush_scheduled_agent_states(self) -> None:
+        self._pending_agent_states_handle = None
+        if self.storage_abandoned or self.shutting_down:
+            return
+        publish_workflow_agent_states(self)
+
+    def schedule_publish_agent_states(self, *, delay_seconds: float = 0.05) -> None:
+        """Coalesce rapid startup/completion state publishes outside locks into one event-loop write."""
+        if self.storage_abandoned or self.shutting_down:
+            return
+        loop, on_loop = self._resolve_event_loop()
+        if loop is None:
+            self.publish_agent_states()
+            return
+        if not on_loop:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(
+                    lambda: self.schedule_publish_agent_states(delay_seconds=delay_seconds)
+                )
+            return
+        if self._pending_agent_states_handle is not None:
+            return
+        if delay_seconds <= 0.0:
+            self._pending_agent_states_handle = loop.call_soon(self._flush_scheduled_agent_states)
+        else:
+            self._pending_agent_states_handle = loop.call_later(
+                delay_seconds,
+                self._flush_scheduled_agent_states,
+            )
+
     def publish_agent_states(
         self,
         *,
@@ -2832,6 +2993,7 @@ class BaseWorkflow(ABC):
         completed_all: bool = False,
     ) -> None:
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
+        self._cancel_pending_agent_states_publish()
         publish_workflow_agent_states(
             self,
             paused_all=paused_all,
@@ -3220,6 +3382,7 @@ class BaseWorkflow(ABC):
             active_seconds=active_seconds,
             items=items,
             commit_native_members=force_flush,
+            prefer_saved_subworkflows=not force_flush,
         )
         if not summary.is_empty:
             save_session_usage(self.session_directory, summary)
@@ -3270,9 +3433,20 @@ class BaseWorkflow(ABC):
             return None
         with suppress(OSError, ValueError):
             self.ensure_node_usage_loaded()
-            return self.collect_usage(
+            subworkflows, sub_exp_secs, sub_exp_unit_secs = collect_subworkflow_usage_components(
+                self.session_directory,
+                prefer_saved=not self.shutting_down,
+            )
+            cached = self.usage_ledger.cached_summary
+            return self.usage_ledger.reconcile_collected_components(
+                (),
+                subworkflows=subworkflows,
                 active_seconds=active_seconds,
-                commit_native_members=self.shutting_down,
+                experiment_seconds=max(cached.experiment_seconds if cached else 0, sub_exp_secs),
+                experiment_unit_seconds=max(
+                    cached.experiment_unit_seconds if cached else 0, sub_exp_unit_secs
+                ),
+                commit_native_members=False,
             )
         return None
 

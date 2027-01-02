@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use interprocess::local_socket::traits::{ListenerExt as _, Stream as _};
+#[cfg(unix)]
+use interprocess::local_socket::traits::ListenerExt as _;
+use interprocess::local_socket::traits::Stream as _;
 use tracing::{debug, error, info, warn};
 
 #[cfg(all(test, unix))]
@@ -134,8 +136,9 @@ fn start_server_inner(
                 ) else {
                     warn!(
                         limit = MAX_CONCURRENT_API_CONNECTIONS,
-                        "api connection limit reached; dropping connection"
+                        "api connection limit reached; rejecting connection with server_busy"
                     );
+                    reject_overloaded_connection(stream);
                     return;
                 };
                 let api_tx = api_tx.clone();
@@ -175,6 +178,32 @@ fn start_server_inner(
         identity,
         running,
     })
+}
+
+/// Writes a bounded non-blocking `server_busy` JSON error line before closing
+/// an accepted connection that exceeded `MAX_CONCURRENT_API_CONNECTIONS`.
+fn reject_overloaded_connection(mut stream: LocalStream) {
+    let _ = stream.set_nonblocking(true);
+    let response = error_response_json(
+        String::new(),
+        "server_busy",
+        format!("api connection limit reached ({MAX_CONCURRENT_API_CONNECTIONS}); retry shortly"),
+    );
+    let payload = format!("{response}\n");
+    #[cfg(windows)]
+    {
+        const OVERLOAD_WRITE_TIMEOUT: Duration = Duration::from_millis(25);
+        let _ = crate::platform::write_client_stream_with_timeout(
+            &mut stream,
+            payload.as_bytes(),
+            OVERLOAD_WRITE_TIMEOUT,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = stream.write_all(payload.as_bytes());
+        let _ = stream.flush();
+    }
 }
 
 /// Starts one connection's worker. When the OS refuses a thread, only this
@@ -717,7 +746,6 @@ fn read_request_line_buffered(
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use interprocess::local_socket::traits::Listener as _;
     use std::io::{BufRead, BufReader};
     use std::sync::mpsc::{self, Receiver};
 

@@ -21,8 +21,9 @@ pub fn show_desktop_notification(_title: &str, _body: Option<&str>) -> std::io::
 
 static ALLOW_UNELEVATED_CLIENTS: OnceLock<bool> = OnceLock::new();
 
-#[cfg(test)]
-pub(crate) struct PrivateLocalListener {
+pub(crate) const WINDOWS_NAMED_PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+
+pub(crate) struct WindowsLocalListener {
     listener: interprocess::os::windows::named_pipe::PipeListener<
         interprocess::os::windows::named_pipe::pipe_mode::Bytes,
         interprocess::os::windows::named_pipe::pipe_mode::Bytes,
@@ -30,21 +31,23 @@ pub(crate) struct PrivateLocalListener {
     stream_nonblocking: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(test)]
-impl PrivateLocalListener {
+impl WindowsLocalListener {
     pub(crate) fn bind(path: &std::path::Path) -> std::io::Result<Self> {
-        use interprocess::os::windows::{
-            named_pipe::PipeListenerOptions, security_descriptor::SecurityDescriptor,
-        };
+        Self::bind_with_security_descriptor(path, local_server_security_descriptor()?)
+    }
 
-        let sddl = widestring::U16CString::from_str("D:P(A;;GA;;;SY)(A;;GA;;;OW)")
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-        let security_descriptor = SecurityDescriptor::deserialize(&sddl)?;
-        // The default 512-byte buffers serialize busy SSH output behind reader polling.
+    pub(crate) fn bind_with_security_descriptor(
+        path: &std::path::Path,
+        security_descriptor: interprocess::os::windows::security_descriptor::SecurityDescriptor,
+    ) -> std::io::Result<Self> {
+        use interprocess::os::windows::named_pipe::PipeListenerOptions;
+
+        // Use 64 KiB pipe buffers so API snapshots and terminal bursts avoid
+        // serializing behind 512-byte default pipe chunks.
         let listener = PipeListenerOptions::new()
             .path(format!(r"\\.\pipe\{}", path.to_string_lossy()))
-            .input_buffer_size_hint(64 * 1024)
-            .output_buffer_size_hint(64 * 1024)
+            .input_buffer_size_hint(WINDOWS_NAMED_PIPE_BUFFER_BYTES)
+            .output_buffer_size_hint(WINDOWS_NAMED_PIPE_BUFFER_BYTES)
             .security_descriptor(Some(security_descriptor))
             .create_duplex()?;
         Ok(Self {
@@ -59,6 +62,13 @@ impl PrivateLocalListener {
         Ok(crate::ipc::LocalStream::NamedPipe(stream.into()))
     }
 
+    pub(crate) fn incoming(
+        &self,
+    ) -> impl Iterator<Item = std::io::Result<crate::ipc::LocalStream>> + '_ {
+        std::iter::from_fn(|| Some(self.accept()))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_nonblocking(
         &self,
         mode: interprocess::local_socket::ListenerNonblockingMode,
@@ -67,6 +77,32 @@ impl PrivateLocalListener {
         self.stream_nonblocking
             .store(mode.stream_nonblocking(), AtomicOrdering::Release);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct PrivateLocalListener(WindowsLocalListener);
+
+#[cfg(test)]
+impl PrivateLocalListener {
+    pub(crate) fn bind(path: &std::path::Path) -> std::io::Result<Self> {
+        use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+
+        let sddl = widestring::U16CString::from_str("D:P(A;;GA;;;SY)(A;;GA;;;OW)")
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        let security_descriptor = SecurityDescriptor::deserialize(&sddl)?;
+        WindowsLocalListener::bind_with_security_descriptor(path, security_descriptor).map(Self)
+    }
+
+    pub(crate) fn accept(&self) -> std::io::Result<crate::ipc::LocalStream> {
+        self.0.accept()
+    }
+
+    pub(crate) fn set_nonblocking(
+        &self,
+        mode: interprocess::local_socket::ListenerNonblockingMode,
+    ) -> std::io::Result<()> {
+        self.0.set_nonblocking(mode)
     }
 }
 
@@ -338,7 +374,7 @@ pub(crate) fn write_client_stream_with_timeout(
 ) -> std::io::Result<()> {
     use std::io::{self, Write as _};
 
-    const WRITE_CHUNK_BYTES: usize = 512;
+    const WRITE_CHUNK_BYTES: usize = WINDOWS_NAMED_PIPE_BUFFER_BYTES as usize;
     const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
     let mut progress = Instant::now();
@@ -3158,7 +3194,6 @@ mod tests {
 
     #[test]
     fn local_resources_authorize_account_without_admin_rights() {
-        use interprocess::local_socket::traits::Listener as _;
         use std::io::{Read, Write};
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::Security::{

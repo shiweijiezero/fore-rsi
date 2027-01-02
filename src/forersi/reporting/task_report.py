@@ -40,6 +40,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     format_minute_duration,
+    format_node_status_badge,
     format_seconds,
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
@@ -49,6 +50,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_reference_landmarks,
 )
 from forersi.workflow_runtimes.knowledge.store import KnowledgeEntry, KnowledgeStore
+from forersi.workflow_runtimes.monitoring.activity_log import (
+    read_activity_records,
+    summarize_node_active_work_seconds,
+)
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
@@ -162,9 +167,7 @@ def _write_task_report_with_status(
 
     kb = knowledge_store if knowledge_store is not None else KnowledgeStore(directory)
     if write_brief:
-        write_exploration_map(
-            pool, goal, outcome=outcome, items=items, usage=usage, knowledge_store=kb
-        )
+        write_exploration_map(pool, goal, outcome=outcome, items=items, usage=usage)
 
     reference_landmarks = read_reference_landmarks(directory)
     assets_dir = directory / REPORT_ASSETS_DIRECTORY
@@ -257,10 +260,10 @@ def _write_task_report_with_status(
                 "total_explorations_count": len(explorations),
                 "knowledge_entries": _format_knowledge_entries(
                     directory,
-                    list(kb.list_session()),
+                    list(kb.list_session(include_companions=False)),
                 ),
                 "mounted_knowledge_summary": _format_mounted_kb_summary(
-                    list(kb.list_packages()), is_zh
+                    list(kb.list_packages(include_companions=False)), is_zh
                 ),
                 "comparisons": comparisons,
                 "condition_tables": cond_tables,
@@ -543,9 +546,19 @@ def _render_comparisons(
     }
     ordered_targets: list[ComparisonKey] = []
     seen_targets: set[ComparisonKey] = set()
-    for item in items:
-        if item.status in ("retired", "rejected"):
-            continue
+    prioritized_items = [
+        *[
+            it
+            for it in items
+            if it.exploration_id == BASELINE_ID and it.status not in ("retired", "rejected")
+        ],
+        *[
+            it
+            for it in items
+            if it.exploration_id != BASELINE_ID and it.status not in ("retired", "rejected")
+        ],
+    ]
+    for item in prioritized_items:
         for target in item.target_metrics:
             if target.scope and target.scope.strip().lower() != "global":
                 continue
@@ -592,13 +605,22 @@ def _render_comparisons(
         locked_keys.extend(remaining_entries[: MAX_REPORT_CHART_SERIES - len(locked_keys)])
 
     chart_keys = set(locked_keys)
+    locked_order = {key: idx for idx, key in enumerate(locked_keys)}
+    display_entries = sorted(
+        sorted_entries,
+        key=lambda kv: (
+            0 if kv[0] in locked_order else 1,
+            locked_order.get(kv[0], len(locked_keys)),
+            kv[0],
+        ),
+    )
 
     pending_jobs: list[dict[str, object]] = []
     digests_updates: dict[str, str] = {}
     sections: list[dict[str, object]] = []
     chart_targets: list[tuple[dict[str, object], str, str]] = []
 
-    for key, observations in sorted_entries:
+    for key, observations in display_entries:
         condition, metric, unit, direction = key
         objective = (
             ("越高越好" if direction == "higher" else "越低越好")
@@ -727,12 +749,16 @@ def _build_exploration_rows(
     is_zh: bool,
     paused: bool,
 ) -> list[dict[str, object]]:
+    live_active_work = summarize_node_active_work_seconds(read_activity_records(directory))
     rows: list[dict[str, object]] = []
     for item in items:
         eid = item.exploration_id
         assert eid is not None
         loc = pool.item_directory(eid).relative_to(directory)
         dur = item.node_duration_seconds(active_seconds)
+        if (act_s := live_active_work.get(eid, 0.0)) > 0.0:
+            act_round = max(1, round(act_s))
+            dur = max(dur or 0, act_round)
         raw_c = (
             item.checker_conclusion
             or item.branch_stop_reason
@@ -756,7 +782,10 @@ def _build_exploration_rows(
                 "name": item.name,
                 "record_url": quote((loc / item.exploration_record_path).as_posix()),
                 "status": _fmt_status(
-                    item.status, is_zh, paused and item.status in ACTIVE_EXPLORATION_STATUSES
+                    item.status,
+                    is_zh,
+                    paused and item.status in ACTIVE_EXPLORATION_STATUSES,
+                    branch_stop_reason=item.branch_stop_reason,
                 ),
                 "duration": _fmt_node_duration(item, dur, is_zh),
                 "duration_seconds": dur,
@@ -769,6 +798,7 @@ def _build_exploration_rows(
                 "analysis": compact_report_cell(raw_c, max_chars=220) if raw_c else None,
                 "is_mature": item.status == "mature",
                 "is_reference": item.status == "reference",
+                "is_retired": item.status == "retired",
                 "is_baseline": eid == BASELINE_ID,
             }
         )
@@ -1111,12 +1141,21 @@ def _usage_row(label: str, u: TokenUsage, duration: str = "—") -> dict[str, st
     }
 
 
-def _fmt_status(status: str, is_zh: bool, paused: bool) -> str:
-    lbl = (
-        _ZH_STATUS.get(status, status)
-        if is_zh
-        else _EN_STATUS.get(status, status.replace("_", " "))
-    )
+def _fmt_status(
+    status: str,
+    is_zh: bool,
+    paused: bool,
+    *,
+    branch_stop_reason: str | None = None,
+) -> str:
+    if status == "retired":
+        lbl = format_node_status_badge(status, branch_stop_reason, is_zh=is_zh)
+    else:
+        lbl = (
+            _ZH_STATUS.get(status, status)
+            if is_zh
+            else _EN_STATUS.get(status, status.replace("_", " "))
+        )
     return (f"{lbl}（已暂停）" if is_zh else f"{lbl} (paused)") if paused else lbl
 
 

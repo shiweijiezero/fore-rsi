@@ -31,15 +31,20 @@ from forersi.agent_runtimes import AgentTool, canonical_harness_name, create_age
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
+    all_profiles_model_incompatible,
     bind_member_session_oauth_lease,
     classify_profile_quota_or_auth_fault,
     clear_profile_quota_exhaustion,
     failover_member_oauth_profile,
     has_pending_seat_assignment_switch,
+    is_account_forbidden_fault,
     is_burst_rate_limit_fault,
+    is_model_incompatible_fault,
     is_non_oauth_auth_mode,
+    list_session_enabled_profiles,
     parse_burst_retry_delay_seconds,
     record_profile_burst_cooldown,
+    record_profile_model_incompatible,
     record_profile_quota_exhausted,
 )
 from forersi.agent_runtimes.base_runtime import (
@@ -63,7 +68,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     has_substantive_saved_member_work,
     list_saved_member_transcript_files,
 )
-from forersi.agent_runtimes.usage.store import MemberUsage
+from forersi.agent_runtimes.usage.store import MemberUsage, role_seat_prefix, role_snake_name
 from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.agent_runtimes.usage.turn_attribution import (
     init_turn_senders_ledger,
@@ -94,6 +99,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentNonRetryableTurnError,
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
+    TurnErrorCategory,
     classify_turn_error,
     is_closed_runtime_turn_race,
     is_conversation_local_turn_fault,
@@ -245,7 +251,6 @@ class BaseAgent:
     mounts_session_skills: ClassVar[bool] = True
     mounts_session_knowledge: ClassVar[bool] = True
     mounts_playwright_mcp: ClassVar[bool] = False
-    enables_knowledge_search: ClassVar[bool] = False
     allows_team_messaging: ClassVar[bool] = True
     read_only_subagents: ClassVar[bool] = False
     turn_timeout_seconds: ClassVar[float | None] = DEFAULT_TURN_SAFETY_TIMEOUT_SECONDS
@@ -317,7 +322,7 @@ class BaseAgent:
         # Migrate any legacy in-memory workgroup inbox buffer into `mailbox.sqlite3`.
         workgroup.pop_saved_inbox(
             agent_name,
-            role_prefix=self.role_name.lower(),
+            role_prefix=role_seat_prefix(self.role_name),
             extra_reserved_names=workflow.saved_workgroup_member_names(workgroup.workgroup_name),
         )
         self._active_mailbox_claim_tokens: list[str] = []
@@ -360,15 +365,6 @@ class BaseAgent:
                 direct_tool = register_agent_tool(send_direct_team_message, caller=self)
                 direct_tool.__name__ = send_team_message.__name__
                 bound_tools.append(direct_tool)
-        if (
-            self.enables_knowledge_search
-            and self.mounts_session_knowledge
-            and self.role_name != "Checker"
-            and not any(tool.__name__ == "search_knowledge" for tool in bound_tools)
-        ):
-            from forersi.workflow_runtimes.knowledge.search import search_agent_knowledge
-
-            bound_tools.append(register_agent_tool(search_agent_knowledge, caller=self))
         self.core_tools: tuple[AgentTool, ...] = tuple(bound_tools)
         self.core_observed_tools: tuple[AgentTool, ...] = tuple(
             self.observe_tool_submission(tool) for tool in self.core_tools
@@ -463,7 +459,7 @@ class BaseAgent:
 
     @property
     def logical_seat_name(self) -> str:
-        """Return the generation-invariant logical seat name (e.g. `explorer-1`, `experimenter-1`)."""
+        """Return the generation-invariant logical seat name (e.g. `explorer-1`, `resource-manager-1`)."""
         return resolve_logical_seat_identity(self.workgroup.workgroup_name, self.agent_name)[0]
 
     @property
@@ -471,14 +467,12 @@ class BaseAgent:
         """Return the generation-invariant qualified seat address (e.g. `explorers/explorer-1`)."""
         return resolve_logical_seat_identity(self.workgroup.workgroup_name, self.agent_name)[1]
 
-    def seat_eval_worker_directory(self) -> Path:
-        """Return `<session>/runtime/eval/workers/<logical_seat_name>/` invariant across `-2/-3` shifts."""
+    def seat_resources_directory(self) -> Path:
+        """Return `<session>/runtime/resources/` owned by `ResourceManager`."""
         return (
             self.base_workflow.session_directory.expanduser().resolve()
             / WorkflowConfig.RUNTIME_DIR_NAME
-            / "eval"
-            / "workers"
-            / self.logical_seat_name
+            / "resources"
         )
 
     @staticmethod
@@ -593,34 +587,6 @@ class BaseAgent:
     def mounted_knowledge_directories(self) -> tuple[Path, ...]:
         """Return physical `<session>/runtime/knowledge/<slug>` directories mounted onto this member."""
         return tuple(kb.directory for kb in self.mounted_knowledge())
-
-    def knowledge_search_specs(self) -> tuple[tuple[Path, str, str], ...]:
-        """Return `(focus_root, scope, package_label)` tuples searched by `search_knowledge`.
-
-        Passes each mounted slice's `focus_directory` (not the full package root) so seats sliced
-        to `<pkg>/<subtopic>` never bleed into unrelated sibling subtopics.
-        """
-        if not self.mounts_session_knowledge or self.role_name == "Checker":
-            return ()
-        from forersi.workflow_runtimes.knowledge.store import KNOWLEDGE_DIR_NAME
-
-        specs: list[tuple[Path, str, str]] = []
-        seen: set[Path] = set()
-        session_kb = (self.base_workflow.session_directory / KNOWLEDGE_DIR_NAME).resolve()
-        if session_kb.is_dir() and not session_kb.is_symlink():
-            seen.add(session_kb)
-            specs.append((session_kb, "session", "session"))
-        for kb, sub, focus_dir in self.mounted_knowledge_slices():
-            resolved = focus_dir.expanduser().resolve()
-            if resolved.is_dir() and not resolved.is_symlink() and resolved not in seen:
-                seen.add(resolved)
-                pkg_label = f"{kb.slug}/{sub}" if sub else kb.slug
-                specs.append((resolved, "mounted", pkg_label))
-        return tuple(specs)
-
-    def knowledge_search_roots(self) -> tuple[Path, ...]:
-        """Return readable knowledge roots searched by the read-only `search_knowledge` MCP tool."""
-        return tuple(root for root, _, _ in self.knowledge_search_specs())
 
     def seat_knowledge_store(self, base_store: "KnowledgeStore") -> "KnowledgeStore":
         """Return a `KnowledgeStore` view scoped to this member's allocated `knowledge` plus `<session>/knowledge/`."""
@@ -1121,7 +1087,7 @@ class BaseAgent:
         ):
             self.step_tool_calls = None
 
-        step_label = expected.step if expected is not None else (step or "study")
+        step_label = expected.step if expected is not None else (step or "explore")
         started = time.monotonic()
         self.active_step_name = step_label
         self.turn_attempt_generation += 1
@@ -1300,7 +1266,7 @@ class BaseAgent:
                 node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
             )
         expected = state.expected
-        eff_step = expected.step if expected is not None else (state.step_label or "study")
+        eff_step = expected.step if expected is not None else (state.step_label or "explore")
         calls = self.step_tool_calls if expected is not None else None
         if (
             expected is not None
@@ -1603,7 +1569,7 @@ class BaseAgent:
         self,
         prompt: str,
         *,
-        step: str = "study",
+        step: str = "explore",
         turn_timeout_seconds: float | None = None,
     ) -> None:
         """Execute an unstructured turn without required tool submissions."""
@@ -2770,6 +2736,48 @@ class BaseAgent:
                 raise error
             detail = str(error).strip() or type(error).__name__
             api_key_mode = self.agent_runtime.session_auth_mode() == "api_key"
+            if not api_key_mode and is_model_incompatible_fault(detail):
+                (
+                    reloaded_compat,
+                    all_incompat_msg,
+                    quota_blocked_msg,
+                ) = await self._try_failover_model_incompatible_profile(
+                    detail,
+                    allow_failover=credential_failovers < self.MAX_CREDENTIAL_FAILOVER_RETRIES,
+                )
+                if reloaded_compat:
+                    credential_failovers += 1
+                    if credential_failovers > 1:
+                        await asyncio.sleep(min(5.0, 0.5 * credential_failovers))
+                    return max(0, attempt - 1), False, credential_failovers
+                if all_incompat_msg:
+                    await self.set_state(AgentState.FAILED)
+                    raise AgentNonRetryableTurnError(
+                        all_incompat_msg,
+                        category=TurnErrorCategory.NON_RETRYABLE,
+                    ) from error
+                if quota_blocked_msg:
+                    quota_err = AgentQuotaExhaustedError(
+                        quota_blocked_msg,
+                        agent=self,
+                        category=TurnErrorCategory.QUOTA_EXHAUSTED,
+                    )
+                    await self.set_state(AgentState.QUOTA_EXHAUSTED)
+                    raise quota_err from error
+            if not api_key_mode and is_account_forbidden_fault(detail):
+                if (
+                    credential_failovers < self.MAX_CREDENTIAL_FAILOVER_RETRIES
+                    and await self.try_rotate_expired_auth_profile(detail, account_forbidden=True)
+                ):
+                    credential_failovers += 1
+                    if credential_failovers > 1:
+                        await asyncio.sleep(min(5.0, 0.5 * credential_failovers))
+                    return max(0, attempt - 1), False, credential_failovers
+                await self.set_state(AgentState.FAILED)
+                raise AgentNonRetryableTurnError(
+                    f"Account forbidden/suspended (403) on {label}: {detail}",
+                    category=TurnErrorCategory.NON_RETRYABLE,
+                ) from error
             is_auth_fault = bool(
                 classify_profile_quota_or_auth_fault(detail)[1]
                 or (api_key_mode and API_KEY_FORBIDDEN_RE.search(detail))
@@ -3067,7 +3075,119 @@ class BaseAgent:
         self.base_workflow.publish_agent_states()
         return True
 
-    async def try_rotate_expired_auth_profile(self, detail: str) -> bool:
+    async def _try_failover_model_incompatible_profile(
+        self,
+        detail: str,
+        *,
+        allow_failover: bool,
+    ) -> tuple[bool, str | None, str | None]:
+        """Record per-(profile, model) incompatibility and fail over immediately onto a compatible account.
+
+        Returns `(reloaded_compat, all_incompatible_error, quota_blocked_error)`.
+        """
+        normalized = normalize_budget_harness_key(self.agent_runtime.harness_name)
+        if normalized not in ISOLATED_PROFILE_HARNESSES or is_non_oauth_auth_mode(
+            self.agent_runtime.session_auth_mode(), normalized
+        ):
+            return False, None, None
+        launched = self.agent_runtime.launched_profile_stamp
+        current_id = (
+            launched[0]
+            if launched is not None and launched[0] and launched[0] != SIGNED_OUT_PROFILE_ID
+            else self.agent_runtime.resolve_member_oauth_profile_id()
+        )
+        if current_id == SIGNED_OUT_PROFILE_ID:
+            return False, None, None
+        target_model = (
+            self.agent_runtime.model_selection()[0] or self.agent_runtime.agent_config.model
+        )
+        if not target_model:
+            return False, None, None
+        session_dir = (
+            self.agent_scheduler.session_directory or self.agent_runtime.workflow_directory
+        )
+        now = time.time()
+        await asyncio.to_thread(
+            record_profile_model_incompatible,
+            normalized,
+            current_id,
+            target_model,
+            reason=detail,
+            now=now,
+        )
+        if allow_failover:
+            backup = await asyncio.to_thread(
+                failover_member_oauth_profile,
+                normalized,
+                session_dir,
+                self.workgroup.workgroup_name,
+                self.agent_name,
+                exhausted_profile_id=current_id,
+                model=target_model,
+                now=now,
+            )
+            if backup is not None:
+                had_work = await asyncio.to_thread(self.has_substantive_work_history)
+                rt = self.agent_runtime
+                reloaded = False
+                if not had_work:
+                    with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                        await self.discard_unsettled_conversation(
+                            rebind_entry_pane=True,
+                            suppress_errors=False,
+                        )
+                        rt.profile_reload_pending = True
+                        reloaded = await rt.try_reload_mid_turn_credentials()
+                else:
+                    rt.profile_reload_pending = True
+                    with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                        reloaded = await rt.try_reload_mid_turn_credentials()
+                if reloaded:
+                    if self.state != AgentState.RUNNING:
+                        self.state = self.idle_state
+                    self.base_workflow.publish_agent_states()
+                    logger.info(
+                        "Failed over {} from model-incompatible profile '{}' to '{}' for model '{}'.",
+                        self.get_full_name(),
+                        current_id,
+                        backup.profile_id,
+                        target_model,
+                    )
+                    return True, None, None
+        enabled = await asyncio.to_thread(
+            list_session_enabled_profiles, normalized, session_dir, now=now
+        )
+        all_incompat, bad_ids = await asyncio.to_thread(
+            all_profiles_model_incompatible,
+            normalized,
+            enabled,
+            model=target_model,
+            now=now,
+        )
+        if all_incompat:
+            profiles_list = ", ".join(bad_ids)
+            return (
+                False,
+                f"All enabled {normalized} accounts cannot access model '{target_model}' "
+                f"(model_incompatible on: {profiles_list}). Switch to a supported model or add "
+                f"an account entitled to '{target_model}'.",
+                None,
+            )
+        if enabled:
+            return (
+                False,
+                None,
+                f"Profile '{current_id}' cannot access model '{target_model}' and all remaining "
+                f"compatible {normalized} accounts are currently quota-exhausted or cooling.",
+            )
+        return False, None, None
+
+    async def try_rotate_expired_auth_profile(
+        self,
+        detail: str,
+        *,
+        account_forbidden: bool = False,
+    ) -> bool:
         """Fail over onto a healthy saved account profile when an isolated profile's login expires.
 
         Handles 7-day OAuth grant expirations (such as Pi `google-ai-ultra` reporting
@@ -3127,7 +3247,8 @@ class BaseAgent:
             runtime_model=None,
             reason=detail,
             resets_at=None,
-            auth_expired=True,
+            auth_expired=not account_forbidden,
+            account_forbidden=account_forbidden,
             now=now,
         )
         backup = await asyncio.to_thread(
@@ -3583,7 +3704,7 @@ class BaseAgent:
         from forersi.utils.prompt_renderer import merge_prompts
 
         workflow = self.base_workflow
-        template_dir = self.system_template_dir or self.role_name.lower()
+        template_dir = self.system_template_dir or role_snake_name(self.role_name)
         base_ctx: dict[str, Any] = {"role_name": self.role_name}
         role_ctx: dict[str, Any] = {
             **base_ctx,
@@ -4501,10 +4622,15 @@ class BaseAgent:
         self.last_dispatched_inbox.clear()
 
     def take_inbox(self) -> list[InboxMessage]:
-        """Atomically claim `PENDING -> IN_FLIGHT` notices from `mailbox.sqlite3`."""
+        """Atomically claim `PENDING -> IN_FLIGHT` notices from `mailbox.sqlite3` within byte budget.
+
+        Always claims at least the 1st complete message regardless of size; overflow messages
+        remain `PENDING` in SQLite for the next turn without mid-body slicing or message loss.
+        """
         claim_token, claimed = self.mailbox.claim_pending(
             self.logical_seat_full_name,
             max_messages=self.MAX_INBOX_MESSAGES,
+            max_bytes=self.MAX_DRAINED_INBOX_BYTES,
         )
         if claimed:
             self._active_mailbox_claim_tokens.append(claim_token)

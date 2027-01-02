@@ -26,10 +26,8 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
     prune_covered_directories,
-    read_json_object,
     remove_directory_tree,
     write_private_bytes,
-    write_private_json,
     write_private_text,
 )
 from forersi.utils.prompt_renderer import merge_prompts
@@ -49,7 +47,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     is_unprobed_draft_retirement,
 )
-from forersi.workflow_runtimes.exploration_pool.git_lineage import resolve_node_snapshot_ref
 from forersi.workflow_runtimes.exploration_pool.record_markdown import (
     resolve_item_knowledge_refs,
 )
@@ -58,21 +55,12 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
 )
-from forersi.workflow_runtimes.knowledge.research_corpus import research_manifest_path
 from forersi.workflow_runtimes.knowledge.resolver import (
     KnowledgeOutputScope,
     SnapshottedKnowledge,
     load_snapshotted_session_knowledge,
     parse_knowledge_slice_spec,
     resolve_knowledge_output_target,
-)
-from forersi.workflow_runtimes.knowledge.search import (
-    resolve_knowledge_search_session_dir,
-    sync_knowledge_search_index,
-)
-from forersi.workflow_runtimes.knowledge.session_briefs import (
-    TARGET_PROFILE_FILENAME,
-    resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.knowledge.store import (
     FENCE_RE,
@@ -114,11 +102,11 @@ from forersi.workflow_runtimes.subworkflows import (
 )
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspaces.git_repo import SessionGitStore
 
 KNOWLEDGE_WORKGROUP_NAME = "knowledge"
 LOCAL_OVERLAY_SNAPSHOT_PREFIX = "__local_overlay__/"
 KNOWLEDGE_OUTPUT_ENV_VAR = "FORERSI_KNOWLEDGE_OUTPUT"
-BATCH_REVIEW_STATE_FILENAME = "batch_review_state.json"
 BATCH_REVIEW_BASELINE_DIRNAME = "batch_review_baseline"
 DEFAULT_META_KNOWLEDGE_PACKAGE = "general"
 DEFAULT_META_KNOWLEDGE_SUBTOPIC = "research-and-learning"
@@ -154,6 +142,21 @@ class KnowledgeTaskSubmission(TaskSubmission):
     )
 
 
+class BatchReviewState(BaseModel):
+    """Typed crash/resume batch-review state folded directly into Knowledge's checkpoint."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    version: int = 1
+    target_knowledge_dir: str
+    paired_overlay_dir: str | None = None
+    stage: Literal["author_round_1", "review_1", "revise_round", "review_2"] = "author_round_1"
+    batch_added: list[str] = Field(default_factory=list)
+    batch_modified: list[str] = Field(default_factory=list)
+    batch_removed: list[str] = Field(default_factory=list)
+    review_1: dict[str, Any] | None = None
+
+
 class KnowledgeCheckpointBase(LeadCheckerCheckpoint):
     """Shared durable checkpoint fields for `live`, `distill`, and `survey` knowledge workflows."""
 
@@ -167,6 +170,7 @@ class KnowledgeCheckpointBase(LeadCheckerCheckpoint):
     last_turn_added: list[str] = Field(default_factory=list)
     last_turn_modified: list[str] = Field(default_factory=list)
     last_turn_removed: list[str] = Field(default_factory=list)
+    batch_review_state: BatchReviewState | None = None
 
 
 class KnowledgeTurnSubmission(BaseModel):
@@ -411,8 +415,8 @@ def collect_primary_node_coordinates(
         coords: list[str] = []
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             coords.append(f"workspace `{Path(item.code_workspace_path).resolve()}`")
-        elif snap := resolve_node_snapshot_ref(pool, eid):
-            coords.append(f"git_ref `{snap.ref_name}`")
+        elif snap := SessionGitStore(pool.workspace).resolve_node_ref(eid):
+            coords.append(f"git_ref `{snap[0]}`")
         artifacts_path = item_dir / "artifacts"
         if artifacts_path.exists():
             coords.append(f"artifacts `{artifacts_path.resolve()}`")
@@ -576,7 +580,6 @@ class KnowledgeAgent(BaseAgent):
 
     role_name = "Knowledge"
     mounts_playwright_mcp = True
-    enables_knowledge_search = True
     curation_tools = ExpectedToolCalls(
         step="curate_knowledge",
         tools=frozenset({"submit_knowledge_turn"}),
@@ -607,30 +610,6 @@ class KnowledgeAgent(BaseAgent):
             tools=[register_agent_tool(self.submit_knowledge_turn), *extra_tools],
         )
         self.refresh_system_prompt()
-
-    def knowledge_search_specs(self) -> tuple[tuple[Path, str, str], ...]:
-        """Search published target wiki (`session`) plus mounted reference slices (`mounted`)."""
-        specs: list[tuple[Path, str, str]] = []
-        seen: set[Path] = set()
-        primary = (
-            (self.active_target_knowledge_dir or self.workflow.resolve_target_knowledge_dir())
-            .expanduser()
-            .resolve()
-        )
-        if primary.is_dir() and not primary.is_symlink():
-            seen.add(primary)
-            specs.append((primary, "session", "session"))
-        for kb, sub, focus_dir in self.mounted_knowledge_slices():
-            resolved = focus_dir.expanduser().resolve()
-            if resolved.is_dir() and not resolved.is_symlink() and resolved not in seen:
-                seen.add(resolved)
-                pkg_label = f"{kb.slug}/{sub}" if sub else kb.slug
-                specs.append((resolved, "mounted", pkg_label))
-        return tuple(specs)
-
-    def knowledge_search_roots(self) -> tuple[Path, ...]:
-        """Search target wiki plus mounted reference packages."""
-        return tuple(root for root, _, _ in self.knowledge_search_specs())
 
     def mounted_knowledge_slices(
         self,
@@ -724,7 +703,7 @@ class KnowledgeAgent(BaseAgent):
             Field(
                 min_length=1,
                 description=(
-                    "Concise factual summary of 9-section articles merged, rewritten, added, or "
+                    "Concise factual summary of cards merged, rewritten, added, or "
                     "deleted (or why zero durable cards warranted change)."
                 ),
             ),
@@ -741,7 +720,7 @@ class KnowledgeAgent(BaseAgent):
             ),
         ],
     ) -> dict[str, object]:
-        """Validate symlinks/links/25KB cap directly on target `knowledge/`, rebuild indexes, and sync FTS5."""
+        """Validate symlinks/links/25KB cap directly on target `knowledge/` and rebuild recursive `index.md` atomically."""
         self.require_tool_submission("submit_knowledge_turn")
         try:
             submission = KnowledgeTurnSubmission(
@@ -895,15 +874,6 @@ class KnowledgeAgent(BaseAgent):
             unified_diff="",
         )
 
-        if dirty_kb_rels or force_full:
-            with suppress(OSError, sqlite3.Error, ValueError):
-                await asyncio.to_thread(
-                    sync_knowledge_search_index,
-                    target_dir,
-                    session_directory=resolve_knowledge_search_session_dir(self.workflow),
-                    dirty_paths=None if force_full else dirty_kb_rels,
-                )
-
         self.workflow.refresh_mounted_knowledge_stores()
 
         self.pending_turn_submission = submission
@@ -987,7 +957,6 @@ class KnowledgeCheckerAgent(BaseAgent):
     role_name = "Checker"
     mounts_session_skills = False
     mounts_session_knowledge = False
-    enables_knowledge_search = False
     allows_team_messaging = False
     review_tools = ExpectedToolCalls(
         step="batch_blind_review",
@@ -1392,7 +1361,7 @@ class KnowledgeWorkflowBase[
         return prune_covered_directories(dirs)
 
     def active_teammate_names(self) -> list[str]:
-        """Return active parent `Explorer`/`Experimenter` member targets (`<wg>/<agent>`) for direct tips."""
+        """Return active parent `Explorer`/`ResourceManager` member targets (`<wg>/<agent>`) for direct tips."""
         parent = self.attached_parent
         if parent is None:
             return []
@@ -1402,7 +1371,8 @@ class KnowledgeWorkflowBase[
                 for wg in tuple(parent.workgroups.values())
                 if wg.workgroup_name not in (parent.config.GLOBAL_WORKGROUP_NAME, "checkers")
                 for ag in tuple(wg.agents.values())
-                if ag.role_name in ("Explorer", "Experimenter", "Maintainer", "Supervisor")
+                if ag.role_name
+                in ("Explorer", "ResourceManager", "Experimenter", "Maintainer", "Supervisor")
             }
         )
 
@@ -1452,14 +1422,14 @@ class KnowledgeWorkflowBase[
             "research_dir": research_dir,
             "research_repos_dir": research_repos_dir,
             "research_literature_dir": research_literature_dir,
-            "research_manifest_path": research_manifest_path(effective_owner.session_directory),
             "repos_cache_dir": research_repos_dir,
             "literature_cache_dir": research_literature_dir,
-            "target_profile_path": resolve_session_brief_path(
-                target_session, TARGET_PROFILE_FILENAME
-            ),
-            "eval_workers_directory": (
-                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "eval" / "workers"
+            "infra_dir": (target_session / WorkflowConfig.RUNTIME_DIR_NAME / "infra").resolve(),
+            "profiling_dir": (
+                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "profiling"
+            ).resolve(),
+            "resources_dir": (
+                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "resources"
             ).resolve(),
             "exploration_map_path": (
                 target_session / "explorations" / "exploration_map.md"
@@ -1529,14 +1499,15 @@ class KnowledgeWorkflowBase[
                 expanded_checks=expanded_checks,
             )
             if merged_msg and not steered_in_place:
-                existing = (self.checkpoint.pending_feedback or "").strip()
-                blocks = {blk.strip() for blk in existing.split("\n\n") if blk.strip()}
-                if merged_msg not in blocks:
-                    self.checkpoint.pending_feedback = (
-                        f"{existing}\n\n{merged_msg}".strip() if existing else merged_msg
-                    )
-            if "operator_steering" not in self.checkpoint.pending_wake_reasons:
-                self.checkpoint.pending_wake_reasons.append("operator_steering")
+                seat = self._lead_logical_seat()
+                self.mailbox.enqueue_message(
+                    seat,
+                    sender="global/coordinator",
+                    body=merged_msg,
+                    recipient=seat,
+                    coalesce_key="operator_steering",
+                )
+            self.enqueue_lead_wake_reason("operator_steering")
             self.save_checkpoint()
         self.notify_operator_interrupt()
 
@@ -1552,7 +1523,12 @@ class KnowledgeWorkflowBase[
     ) -> tuple[str, str | None]:
         agent.refresh_system_prompt()
         agent.sync_accessible_directories()
-        feedback = (self.checkpoint.pending_feedback or "").strip() or None
+        pending_steers = [
+            msg.body.strip()
+            for msg in self.mailbox.peek_pending(self._lead_logical_seat())
+            if msg.coalesce_key == "operator_steering" and msg.body.strip()
+        ]
+        feedback = "\n\n".join(pending_steers) if pending_steers else None
         rendered_body = self.render_role_prompt(
             template_name,
             {
@@ -1585,7 +1561,6 @@ class KnowledgeWorkflowBase[
         """Run one `knowledge-1` turn editing `target_dir` directly with atomic index rebuilds and safe rollback."""
         target_dir = self.resolve_target_knowledge_dir()
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_dir)
-        search_session_dir = resolve_knowledge_search_session_dir(self)
 
         def _stat_target() -> tuple[
             dict[str, tuple[int, int, int]],
@@ -1639,11 +1614,6 @@ class KnowledgeWorkflowBase[
                     or before_overlay_snapshot
                 ):
                     restore_knowledge_files(paired_overlay_dir, before_overlay_snapshot)
-                with suppress(OSError, sqlite3.Error, ValueError):
-                    sync_knowledge_search_index(
-                        target_dir,
-                        session_directory=search_session_dir,
-                    )
                 last_rolled_back_attempt = attempt_id
 
         async def _rollback_uncommitted_async(attempt_id: int) -> None:
@@ -1768,35 +1738,21 @@ class KnowledgeWorkflowBase[
             ):
                 refresh_hook()
 
-    def consume_pending_feedback_blocks(self, consumed_feedback: str | None) -> bool:
-        """Subtract `consumed_feedback` paragraph blocks in place without clobbering mid-turn steers."""
-        if not consumed_feedback or not self.checkpoint.pending_feedback:
-            return False
-        consumed_blocks = {blk.strip() for blk in consumed_feedback.split("\n\n") if blk.strip()}
-        if not consumed_blocks:
-            return False
-        remaining = [
-            blk.strip()
-            for blk in self.checkpoint.pending_feedback.strip().split("\n\n")
-            if blk.strip() and blk.strip() not in consumed_blocks
-        ]
-        next_feedback = "\n\n".join(remaining) or None
-        if next_feedback == self.checkpoint.pending_feedback:
-            return False
-        self.checkpoint.pending_feedback = next_feedback
-        return True
-
     async def _consume_feedback_and_bump_turn(
         self,
         consumed_feedback: str | None,
         turn_num: int,
     ) -> None:
+        _ = consumed_feedback
         async with self._steering_lock:
             self.checkpoint.curation_turn_number = max(
                 self.checkpoint.curation_turn_number,
                 turn_num,
             )
-            self.consume_pending_feedback_blocks(consumed_feedback)
+            self.mailbox.ack_pending_by_coalesce_key(
+                self._lead_logical_seat(),
+                "operator_steering",
+            )
             self.save_checkpoint()
 
     async def _close_checker_members(self) -> None:
@@ -2248,7 +2204,6 @@ class KnowledgeWorkflowBase[
     ) -> list[str]:
         """Delete newly added rejected cards (single or full page-bundle) or restore pre-run bytes atomically."""
         dropped: list[str] = []
-        dirty_fts_paths: list[str] = []
         resolved_target = target_kb_dir.expanduser().resolve()
         for rel in cards_to_drop:
             if not rel or _is_auto_index_rel(rel):
@@ -2285,7 +2240,6 @@ class KnowledgeWorkflowBase[
                             mode=0o644,
                             dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
                         )
-                        dirty_fts_paths.append(prior_legacy_single_rel)
                 if paired_overlay_dir is not None and (
                     paired_overlay_dir.is_dir() or prior_overlay_files
                 ):
@@ -2294,7 +2248,6 @@ class KnowledgeWorkflowBase[
                     )
                 if existed_now or rel in pre_run_bytes:
                     dropped.append(rel)
-                    dirty_fts_paths.extend((rel, comp_dir_rel))
                 continue
 
             prior_content = pre_run_bytes.get(rel)
@@ -2314,13 +2267,11 @@ class KnowledgeWorkflowBase[
                         paired_overlay_dir, comp_prefix, prior_overlay_files
                     )
                 dropped.append(rel)
-                dirty_fts_paths.extend((rel, comp_dir_rel))
             else:
                 # Newly added single-file card in this batch: remove card file and restore/remove companion + overlay dirs.
                 if card_path.is_file() or card_path.is_symlink():
                     card_path.unlink(missing_ok=True)
                     dropped.append(rel)
-                    dirty_fts_paths.extend((rel, comp_dir_rel))
                 self._restore_subtree_from_snapshot(resolved_target, comp_prefix, prior_comp_files)
                 if paired_overlay_dir is not None and (
                     paired_overlay_dir.is_dir() or prior_overlay_files
@@ -2339,23 +2290,9 @@ class KnowledgeWorkflowBase[
                         break
                     cur_parent = cur_parent.parent
         if dropped:
-            sanitized_rels = self._sanitize_broken_relative_links_in_tree(resolved_target)
+            self._sanitize_broken_relative_links_in_tree(resolved_target)
             rebuild_knowledge_index(resolved_target)
-            with suppress(OSError, sqlite3.Error, ValueError):
-                sync_knowledge_search_index(
-                    resolved_target,
-                    session_directory=resolve_knowledge_search_session_dir(self),
-                    dirty_paths=[*dict.fromkeys((*dirty_fts_paths, *sanitized_rels))],
-                )
         return dropped
-
-    def _batch_review_state_path(self) -> Path:
-        return (
-            self.session_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-            / BATCH_REVIEW_STATE_FILENAME
-        )
 
     def _batch_review_baseline_dir(self) -> Path:
         return (
@@ -2451,28 +2388,25 @@ class KnowledgeWorkflowBase[
         batch_removed: Sequence[str],
         review_1: BatchKnowledgeReviewSubmission | None = None,
     ) -> None:
-        write_private_json(
-            self._batch_review_state_path(),
-            {
-                "version": 1,
-                "target_knowledge_dir": str(target_kb_dir.expanduser().resolve()),
-                "paired_overlay_dir": (
-                    str(paired_overlay_dir.expanduser().resolve())
-                    if paired_overlay_dir is not None
-                    else None
-                ),
-                "stage": stage,
-                "batch_added": sorted(set(batch_added)),
-                "batch_modified": sorted(set(batch_modified)),
-                "batch_removed": sorted(set(batch_removed)),
-                "review_1": review_1.model_dump(mode="json") if review_1 is not None else None,
-            },
-            dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+        self.checkpoint.batch_review_state = BatchReviewState(
+            target_knowledge_dir=str(target_kb_dir.expanduser().resolve()),
+            paired_overlay_dir=(
+                str(paired_overlay_dir.expanduser().resolve())
+                if paired_overlay_dir is not None
+                else None
+            ),
+            stage=stage,
+            batch_added=sorted(set(batch_added)),
+            batch_modified=sorted(set(batch_modified)),
+            batch_removed=sorted(set(batch_removed)),
+            review_1=review_1.model_dump(mode="json") if review_1 is not None else None,
         )
+        self.save_checkpoint()
 
     def _clear_batch_review_state_sync(self) -> None:
-        with suppress(OSError):
-            self._batch_review_state_path().unlink(missing_ok=True)
+        if self.checkpoint.batch_review_state is not None:
+            self.checkpoint.batch_review_state = None
+            self.save_checkpoint()
         remove_directory_tree(self._batch_review_baseline_dir(), ignore_errors=True)
 
     @classmethod
@@ -2586,22 +2520,20 @@ class KnowledgeWorkflowBase[
             dict[str, bytes],
             BatchKnowledgeReviewSubmission | None,
         ]:
-            saved = read_json_object(self._batch_review_state_path())
+            saved_state = self.checkpoint.batch_review_state
             if (
-                isinstance(saved, Mapping)
-                and str(saved.get("target_knowledge_dir") or "") == resolved_target_str
-                and saved.get("stage") in ("author_round_1", "review_1", "revise_round", "review_2")
+                saved_state is not None
+                and saved_state.target_knowledge_dir == resolved_target_str
                 and self._batch_review_baseline_dir().is_dir()
             ):
-                stage: Literal["author_round_1", "review_1", "revise_round", "review_2"] = saved[
-                    "stage"
-                ]
+                stage = saved_state.stage
                 restored_baseline, restored_indexes = self._load_batch_baseline_sync()
                 restored_r1: BatchKnowledgeReviewSubmission | None = None
-                raw_r1 = saved.get("review_1")
-                if isinstance(raw_r1, Mapping):
+                if isinstance(saved_state.review_1, Mapping):
                     with suppress(ValidationError):
-                        restored_r1 = BatchKnowledgeReviewSubmission.model_validate(raw_r1)
+                        restored_r1 = BatchKnowledgeReviewSubmission.model_validate(
+                            saved_state.review_1
+                        )
                 if stage == "author_round_1":
                     # Hard-crash recovery: restore target tree cleanly to pre-run baseline while
                     # preserving custom `index.md` titles and lead lines.
@@ -2723,7 +2655,7 @@ class KnowledgeWorkflowBase[
                 and not (
                     self.shutting_down or self.stop_requested.is_set() or self.task.should_stop
                 )
-                and bool((self.checkpoint.pending_feedback or "").strip())
+                and self.has_pending_lead_wakeup()
             ):
                 steer_followups += 1
                 if await self.rotate_lead_if_needed(live_agent):

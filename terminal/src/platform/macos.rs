@@ -299,6 +299,27 @@ pub fn raise_server_nofile_limit() {
     }
 }
 
+const MACOS_FALLBACK_NOFILE_LIMIT: libc::rlim_t = 10_240;
+
+fn kern_maxfilesperproc() -> Option<libc::rlim_t> {
+    let mut value: libc::c_int = 0;
+    let mut size: libc::size_t = std::mem::size_of::<libc::c_int>();
+    let ret = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&mut value as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ret == 0 && size == std::mem::size_of::<libc::c_int>() && value > 0 {
+        Some(value as libc::rlim_t)
+    } else {
+        None
+    }
+}
+
 fn raise_nofile_limit(
     target: libc::rlim_t,
 ) -> std::io::Result<Option<(libc::rlim_t, libc::rlim_t)>> {
@@ -308,29 +329,47 @@ fn raise_nofile_limit(
     }
 
     let mut limit = unsafe { limit.assume_init() };
-    let Some(target) = target_nofile_soft_limit(limit.rlim_cur, limit.rlim_max, target) else {
+    let max_per_proc = kern_maxfilesperproc();
+    let Some(target) =
+        target_nofile_soft_limit(limit.rlim_cur, limit.rlim_max, target, max_per_proc)
+    else {
         return Ok(None);
     };
 
     let previous = limit.rlim_cur;
     limit.rlim_cur = target;
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
-        return Err(std::io::Error::last_os_error());
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == 0 {
+        return Ok(Some((previous, target)));
     }
 
-    Ok(Some((previous, target)))
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EINVAL) {
+        let fallback = target.min(MACOS_FALLBACK_NOFILE_LIMIT);
+        if previous < fallback && fallback < target {
+            limit.rlim_cur = fallback;
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == 0 {
+                return Ok(Some((previous, fallback)));
+            }
+        }
+    }
+
+    Err(err)
 }
 
 fn target_nofile_soft_limit(
     current: libc::rlim_t,
     hard: libc::rlim_t,
     target: libc::rlim_t,
+    maxfilesperproc: Option<libc::rlim_t>,
 ) -> Option<libc::rlim_t> {
-    let target = if hard == libc::RLIM_INFINITY {
+    let mut target = if hard == libc::RLIM_INFINITY {
         target
     } else {
         target.min(hard)
     };
+    if let Some(max_per_proc) = maxfilesperproc {
+        target = target.min(max_per_proc);
+    }
 
     (current < target).then_some(target)
 }
@@ -1184,20 +1223,31 @@ mod tests {
     #[test]
     fn nofile_target_raises_low_soft_limit_to_cap_when_hard_is_unlimited() {
         assert_eq!(
-            target_nofile_soft_limit(256, libc::RLIM_INFINITY, 8192),
+            target_nofile_soft_limit(256, libc::RLIM_INFINITY, 8192, None),
             Some(8192)
         );
     }
 
     #[test]
+    fn nofile_target_clamps_to_kern_maxfilesperproc() {
+        assert_eq!(
+            target_nofile_soft_limit(256, libc::RLIM_INFINITY, 32_768, Some(10_240)),
+            Some(10_240)
+        );
+    }
+
+    #[test]
     fn nofile_target_respects_finite_hard_limit() {
-        assert_eq!(target_nofile_soft_limit(256, 4096, 8192), Some(4096));
+        assert_eq!(
+            target_nofile_soft_limit(256, 4096, 8192, Some(10_240)),
+            Some(4096)
+        );
     }
 
     #[test]
     fn nofile_target_does_not_lower_existing_soft_limit() {
         assert_eq!(
-            target_nofile_soft_limit(16_384, libc::RLIM_INFINITY, 8192),
+            target_nofile_soft_limit(16_384, libc::RLIM_INFINITY, 8192, Some(24_576)),
             None
         );
     }

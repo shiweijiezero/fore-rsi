@@ -1,0 +1,7 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "task-default/resource_manager/manage_resources.j2" %}
+{% block extra_resource_manager_guidance %}
+- Inference cache: `{{ inference_cache_dir }}`{% if inference_captures_dir is defined and inference_captures_dir %} | 1-device captures: `{{ inference_captures_dir }}`{% endif %}. Confirm GPU free memory, NUMA topology, interconnect (`topo`), and zero orphaned VRAM holders before publishing or updating the catalog.{% endblock %}

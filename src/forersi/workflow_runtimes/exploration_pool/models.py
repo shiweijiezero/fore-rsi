@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
@@ -41,14 +41,17 @@ __all__ = [
     "EXPLORATION_DB_FILENAME",
     "EXPLORATION_NAME_FIELD_DESCRIPTION",
     "EXPLORATION_RECORD_FILENAME",
+    "NODE_ALLOWED_TRANSITIONS",
     "SETTLED_EXPLORATION_STATUSES",
     "ExplorationItem",
     "ExplorationItemStatus",
     "ExplorationNameInput",
     "ExplorationSubmission",
     "SessionProgress",
+    "StaleNodeStateError",
     "exploration_item_directory",
     "format_minute_duration",
+    "format_node_status_badge",
     "format_seconds",
     "normalize_external_ref_entry",
     "normalize_knowledge_ref_entry",
@@ -125,8 +128,6 @@ type ExplorationItemStatus = Literal[
     "approved",
     "rejected",
     "exploring",
-    "queued_for_experiment",
-    "experimenting",
     "reference",
     "retired",
     "mature",
@@ -137,8 +138,6 @@ ACTIVE_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
         "pending_confirmation",
         "approved",
         "exploring",
-        "queued_for_experiment",
-        "experimenting",
     }
 )
 
@@ -150,6 +149,100 @@ SETTLED_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
         "rejected",
     }
 )
+
+# Explicit CAS state-machine transition table. Ordinary `SETTLED -> *` transitions are forbidden;
+# only Watchdog invalidation (`allow_oversight_override=True`) may demote `mature|reference -> retired`,
+# and only `ExplorationPool.restore_node` may restore from `retired`.
+NODE_ALLOWED_TRANSITIONS: Mapping[ExplorationItemStatus, frozenset[ExplorationItemStatus]] = {
+    "pending_confirmation": frozenset(
+        {
+            "approved",
+            "exploring",
+            "mature",
+            "reference",
+            "retired",
+            "rejected",
+        }
+    ),
+    "approved": frozenset({"exploring", "retired", "rejected"}),
+    "exploring": frozenset(
+        {
+            "exploring",
+            "pending_confirmation",
+            "mature",
+            "reference",
+            "retired",
+            "rejected",
+        }
+    ),
+    "mature": frozenset(),
+    "reference": frozenset(),
+    "retired": frozenset(),
+    "rejected": frozenset(),
+}
+
+
+class StaleNodeStateError(RuntimeError):
+    """Raised when an atomic SQLite CAS status transition observes stale status or `row_version`."""
+
+    def __init__(
+        self,
+        exploration_id: str,
+        *,
+        expected_status: ExplorationItemStatus | Collection[ExplorationItemStatus],
+        expected_row_version: int,
+        actual_status: ExplorationItemStatus,
+        actual_row_version: int,
+        reason: str = "",
+    ) -> None:
+        self.exploration_id = exploration_id
+        self.expected_status = expected_status
+        self.expected_row_version = expected_row_version
+        self.actual_status = actual_status
+        self.actual_row_version = actual_row_version
+        detail = f" ({reason})" if reason else ""
+        super().__init__(
+            f"Stale CAS on exploration #{exploration_id}: expected status={expected_status!r} "
+            f"v{expected_row_version}, found status={actual_status!r} v{actual_row_version}{detail}."
+        )
+
+
+def format_node_status_badge(
+    status: str,
+    branch_stop_reason: str | None = None,
+    *,
+    is_zh: bool = False,
+) -> str:
+    """Return the single canonical localized node status badge shared by TUI and reports.
+
+    When `status == 'retired'` and `branch_stop_reason` is non-empty, renders a single
+    `被终止` / `Terminated` badge (eliminating duplicate `未采纳 + 已停止` noise).
+    """
+    clean_status = (status or "").strip().lower()
+    has_stop_reason = bool(branch_stop_reason and branch_stop_reason.strip())
+    if clean_status == "retired":
+        if has_stop_reason:
+            return "被终止" if is_zh else "Terminated"
+        return "未采纳" if is_zh else "Retired"
+    if clean_status == "rejected":
+        return "未采纳" if is_zh else "Not adopted"
+    if clean_status == "mature":
+        return "已采纳" if is_zh else "Mature"
+    if clean_status == "reference":
+        return "参考节点" if is_zh else "Reference"
+    if clean_status == "pending_confirmation":
+        return "审查中" if is_zh else "Reviewing"
+    if clean_status == "experimenting":
+        return "实验中" if is_zh else "Experimenting"
+    if clean_status == "queued_for_experiment":
+        return "排队中" if is_zh else "Queued"
+    if clean_status == "exploring":
+        return "探索中" if is_zh else "Exploring"
+    if clean_status == "approved":
+        return "待探索" if is_zh else "Approved"
+    if clean_status == "blocked":
+        return "待清理" if is_zh else "Cleanup pending"
+    return clean_status or ("未知" if is_zh else "Unknown")
 
 
 ExplorationNameInput = Annotated[
@@ -302,6 +395,15 @@ class ExplorationItem(ExplorationSubmission):
         description="Path within the item's directory to its Markdown plan, design notes, experiments and conclusions.",
     )
     status: ExplorationItemStatus = "pending_confirmation"
+    row_version: int = Field(
+        default=1,
+        ge=1,
+        description="Monotonic optimistic-concurrency CAS fence incremented on every SQLite write.",
+    )
+    submission_token: SingleLineText | None = Field(
+        default=None,
+        description="Atomic check-submission token stamped on `pending_confirmation` and cleared on settle/revise.",
+    )
     branch_stop_reason: RequiredText | None = Field(
         default=None,
         description="Why the workflow stopped this branch early, independent of the item's status.",
@@ -409,7 +511,7 @@ class ExplorationItem(ExplorationSubmission):
         default="",
         description=(
             "Explorer's firsthand process observations from raw logs/artifacts (and any disproved "
-            "or narrowed `knowledge/` or `target_profile.md` claim with counter-evidence; never "
+            "or narrowed `knowledge/` claim with counter-evidence; never "
             "replaces Checker's official `checker_conclusion`)."
         ),
     )
@@ -455,8 +557,8 @@ class ExplorationItem(ExplorationSubmission):
     @field_validator("status", mode="before")
     @classmethod
     def normalize_legacy_status(cls, value: object) -> object:
-        """Map retired `'selecting'` rows from legacy sessions transparently onto `'exploring'`."""
-        if value == "selecting":
+        """Map retired `'selecting'`, `'queued_for_experiment'`, and `'experimenting'` rows onto `'exploring'`."""
+        if value in ("selecting", "queued_for_experiment", "experimenting"):
             return "exploring"
         return value
 

@@ -212,7 +212,7 @@ super().__init__(
 
 工作单元在干净边界结清时，通过 `forersi.workflow_runtimes.handoffs.briefing` 中的 `check_boundary_rotation_due(agent)` 检查是否达到换班水位，达到后调用 `await retire_agent_onto_successor_seat(agent, reason=reason)` 切到继任席位。ForeRSI 满 512K Token 自动压缩，在前期压缩后继续保留热对话窗口以命中 KV 缓存，绝不因 TTL 过期中途切窗。
 
-`Explorer` 仅在满 3 次自动压缩进入 `REFLECT` 时干净换班；其余有状态角色（`Coordinator`、`Experimenter`、`Supervisor`、`Watchdog`、`Knowledge`）则在满 4 次自动压缩且上下文回涨达到 55% 水位（满 5 次强制触发）时切换到 `-2`、`-3` 继任席位。席位换班与候选方案未采纳完全解耦，活跃节点、工作树与在途实验始终绑定逻辑席位名。
+`Explorer` 仅在满 3 次自动压缩进入 `REFLECT` 时干净换班；其余有状态角色（`Coordinator`、`ResourceManager`、`Supervisor`、`Watchdog`、`Knowledge`）则在满 4 次自动压缩且上下文回涨达到 55% 水位（满 5 次强制触发）时切换到 `-2`、`-3` 继任席位。席位换班与候选方案未采纳完全解耦，活跃节点、工作树与共享资源基建始终绑定逻辑席位名。
 
 首轮、水位换班、跨模型配额切换与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一去重交接块。同模型原地换号与 `preempt_steer` 保持在途会话不重注首轮交接，`Checker` 始终保持零历史白纸：
 
@@ -225,10 +225,10 @@ super().__init__(
 
 如果任务符合多路并行探索、实验评测与审查晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池，用少量代码叠加领域提示词、知识包与提交校验：
 
-- 5 步非线性 `Explorer` 状态图：覆盖 `STUDY`、`REFLECT`、`WORK`、`AWAIT_EXPERIMENT` 与 `BLIND_CHECK`，支持从 `WORK`、`STUDY` 或 `REFLECT`（已开节点时）进入 `BLIND_CHECK` 结算。各分支在只读 `STUDY`/`REFLECT` 调研后直接调用 `open_node` 从任意已结算父节点（`#0`、前沿成熟节点、历史节点、多父合流或空仓起点）开出独立工作区进入 `WORK`，退役导出 `workspace.patch` 后自动回收大体积目录。
+- 3 步 `Explorer` 状态图：覆盖 `EXPLORE`、`REFLECT` 与 `BLIND_CHECK`，`t = 0` 即全并发启动。探索者在 `EXPLORE` 回合内直接调用 `open_node` 开出独立工作区（支持任意已结项父节点、多父合流或虚拟 `start` 独立根 `parent_exploration_ids=[]`），退役导出 `workspace.patch` 后自动回收大体积目录。
 - 双源一手调研与错卡即时修订：结合会话隔离的 `runtime/research/{repos,literature}`（以及可选离线预置的 `SharedCache`）外部源码论文与已挂载 `knowledge/` 卡片（纯文本 `<topic>/<slug>.md` 或目录卡 `<topic>/<slug>/<slug>.md` 及可选附属文件）。全角色将卡片、技能、论文、第三方库与前序结论都视为带前提的可证伪假设；一旦结算节点证伪已引用卡片，`sidecar-knowledge-live` 立即异步唤醒审慎界定前提、原地修订或淘汰。
-- 第一性建模与干净重构并重：平等支持直面问题结构与错例的原创建模、从干净父节点或 `#0` 做大减法重建、跨分支合流互补收益与无锁 `STUDY` 调研。`WORK` 中低成本验证关键假设、通过 `submit_experiment` 提交待测问题、通读原始日志与 `artifacts/`，最终经独立 `Checker` 写下官方结论。
-- 单一 SQLite 谱系投影：`ExplorationPool` 基于 `lineage.sqlite3` 生成 8 KB 以内的 `record.md`，并将全树因果总览表投影到 `explorations/exploration_map.md`。
+- 第一性建模、自跑评测与干净重构并重：结合外部一手调研、领域自然瓶颈分析与清晰模块化工程品味。在 `EXPLORE` 内按需向宿主申请共享硬件租约（`request_resource`/`release_resource`），直接自跑诊断与正式评测并通过 `submit_result` 落库客观指标，最终经独立 `Checker` 写下官方结论。
+- 单一 SQLite 谱系投影：`ExplorationPool` 基于 `lineage.sqlite3` 生成 8 KB 以内的 `record.md`，并将纯派生谱系树与指标索引投影到 `explorations/exploration_map.md`。
 
 ```python
 from pathlib import Path
@@ -260,39 +260,39 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             "kernel_cache_dir": str(self.shared_cache.root),
         }
 
-    def validate_exploration_submission(
+    def validate_conclusion_submission(
         self,
         item: ExplorationItem,
         *,
-        record_markdown: str | None = None,
-        experiment_spec: str | None,
-        evaluation_mode: str | None,
+        analysis_summary: str,
+        conclusion_markdown: str | None = None,
+        allow_drifted_retirement: bool = False,
     ) -> None:
-        super().validate_exploration_submission(
+        super().validate_conclusion_submission(
             item,
-            record_markdown=record_markdown,
-            experiment_spec=experiment_spec,
-            evaluation_mode=evaluation_mode,
+            analysis_summary=analysis_summary,
+            conclusion_markdown=conclusion_markdown,
+            allow_drifted_retirement=allow_drifted_retirement,
         )
-        if evaluation_mode == "full" and not (experiment_spec or "").strip():
+        if not allow_drifted_retirement and not (item.experiment_spec or "").strip():
             raise WorkflowValidationError("请在 `experiment_spec` 中写明具体的算子评测工况。")
 ```
 
-放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/work.j2" %}`（或 `study.j2` / `reflect.j2`）覆盖指定模板块。
+放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/explore.j2" %}`（或 `reflect.j2` / `resource_manager/manage_resources.j2`）覆盖指定模板块。
 
-内置交接块与热索引汇总前沿节点相对 `#0` 的增删行数、最大修改模块体量、实验周转耗时比与 `TaskConstraints` 合流参数，同时列出在途候选预期净增幅、待合流垫脚石、头号未闭合瓶颈占比及已证伪死路三元组。
+运行时直接从 SQLite 只读计算实时搜索形态摘要并注入 Explorer 与 Watchdog 回合，汇报四项客观事实：在途结构占比（深度 1 新根、主干深化、参考节点深化、多父组合）、各谱系近期边际收益斜率与零子节点饥饿 `reference` 地基、近期多父合流占比与结算胜率，以及近期结算效率；`explorations/exploration_map.md` 则严格聚焦为纯派生谱系树与指标索引。
 
 ### 评测编排与垫脚石晋级
 
-每个有资格启动的 `Explorer` 槽位在 `STUDY` 或 `REFLECT` 中调用 `open_node` 开启真实 `#N` 与干净的数字目录 `workspaces/<N>/`（兼容既有 `<N>-<slug>/` 工作区）并直接进入 `WORK`。探索者可从 `workspaces/` 下任意已结项父节点拷贝或合并文件，在结项前随时按需调用 `set_parents(parent_exploration_ids=[...])` 更新父节点元数据（仅改元数据、不自动克隆文件），通过 `submit_experiment` 提交剖析或正式评测，再通过 `submit_for_check` 交由独立 `Checker` 结算。
+每个 `Explorer` 槽位在 `t = 0` 立即并发启动于 `EXPLORE`，回合内调用 `open_node` 开启真实 `#N` 与干净的数字目录 `workspaces/<N>/`（Slot 0 建立 `#0`，其余槽位直接从虚拟 `start` 开独立根），可从 `workspaces/` 下任意已结项父节点拷贝或合并文件，随时调用 `set_parents(parent_exploration_ids=[...])` 更新父节点元数据，自跑评测后通过 `submit_result` 落库客观指标，再通过 `submit_for_check` 交由独立 `Checker` 结算。
 
-评测编排、并发批跑与后台盯防归口给 `Experimenter`。每个席位在各自的 `runtime/eval/workers/<seat>/` 目录维护脚本与日志（写隔离、同伴可读且可直发消息），通过 `list_experiment_queue()` 查看全队列，按实况单跑、并发批跑或先快筛后全量，长跑期间用 `schedule_checkin` 定时自查，空闲时零 Token 休眠。
+对于声明了共享算力、参考基准或隐藏留出集的任务，`ResourceManager` 以单步事件驱动图（`MANAGE_RESOURCES` <-> `AWAIT_EVENT`）运行，维护 `<session>/runtime/resources/catalog.json`、`<1s` 实时探针脚本、版本化共享工具（`runtime/infra/<name>_vN/`）、剖析输出目录（`runtime/profiling/`）与共享热服务，并通过 `publish_resource_catalog`、`list_resource_leases`、`manage_resource_lease`、`schedule_checkin` 仲裁争抢租约。宿主 `ResourceBroker` 在物理空闲时 `<1s / $0` 立即签发带 `FORERSI_RESOURCE_LEASE` Cookie 的租约，释放或退出时仅按本用户 UID + Cookie 精准清理。
 
-每次 `submit_result(...)` 提交不含晋升裁定的 `ExperimentResultRecord` 后立即落库 `lineage.sqlite3` 并唤醒 `Explorer`。需要隐藏留出集的任务将原题、答案与逐题日志物理隔离在 `<output-dir>/.private_eval/<session>/`（`private_eval_dir`，仅 `Experimenter`、`Checker`、`Watchdog` 可见），总分与分项仍对 `Explorer` 公开。
+需要隐藏留出集的任务将原题、答案与逐题日志物理隔离在 `<output-dir>/.private_eval/<session>/`（`private_eval_dir`，仅 `ResourceManager`、`Checker`、`Watchdog` 可见），由 `ResourceManager` 在 `runtime/infra/private_eval_vN/` 提供只出聚合分的封装脚本。
 
-暂停会话（含 `--pause-after-cost`）不中断在跑后台实验与热服务，仅在显式停止或删除会话时执行各席位可选的 `cleanup.sh`。采纳全局 `mature` 工况须具备对齐正式数据并通过跨家族独立审查。
+暂停会话（含 `--pause-after-cost`）不中断在跑后台实验与热服务，仅在显式停止或删除会话时执行 `ResourceManager` 可选的停机 `cleanup_script` 并清理会话租约/席位 Cookie。采纳全局 `mature` 工况须具备对齐正式数据并通过跨家族独立审查。
 
-垫脚石成果、已验可复用算子及剖析与诊断工具、旧父节点上的正交子模块突破、正确性或评测保真度修复以及高上限新范式的干净首版地基均以 `reference` 参考节点入树，完整保留工作区与 `git_lineage`（默认不折叠），不覆盖正式 `mature` 前沿节点；不含可复用代码或工具的纯负结果证伪实验直接结算为 `retire`，并在 `reason` 中清晰记录证伪结论。`starting_anchors` 与 `explorations/exploration_map.md` 会单列未合流参考节点与正交成熟分支，直到被新主干吸纳。
+垫脚石成果、已验可复用算子及剖析与诊断工具、旧父节点上的正交子模块突破、正确性或评测保真度修复以及高上限新范式的干净首版地基均以 `reference` 参考节点入树，完整保留工作区与 `git_lineage`（默认不折叠），不覆盖正式 `mature` 前沿节点；不含可复用代码或工具的纯负结果证伪实验直接结算为 `retire`，并在 `reason` 中清晰记录证伪结论。`explorations/exploration_map.md` 无截断索引完整谱系树、核心指标与各状态节点，实时 SQLite 搜索形态摘要则标出零子节点饥饿 `reference` 地基，方便探索者接续深化或跨父组合。
 
 基类提交钩子默认核验父节点锚点、硬件释放状态、有效测量对应的非空 `artifacts/` 目录及工作区一致性。子类覆盖时先调 `super()`，对不合规参数抛 `WorkflowValidationError` 即可当轮修正重试；未捕获异常会在 1 ms 内把热切换工作流回滚到上一版快照。
 

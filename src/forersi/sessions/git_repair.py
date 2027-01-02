@@ -10,6 +10,8 @@ import os
 import re
 import sqlite3
 import subprocess
+from collections import deque
+from collections.abc import Callable, Iterable
 from contextlib import closing, suppress
 from pathlib import Path
 from urllib.parse import unquote
@@ -18,18 +20,13 @@ from loguru import logger
 
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import (
-    PORTABLE_BASELINE_WORKSPACE_NAME,
     is_inside,
     open_session_sqlite,
+    repair_session_git_worktrees,
     resolve_session_path,
     win_long_path,
 )
 from forersi.utils.paths import write_private_bytes, write_private_text
-from forersi.workflow_runtimes.exploration_pool.git_lineage import (
-    hydrate_relocated_git_lineage_refs,
-    iter_lineage_ancestor_ids,
-    rotate_isolated_session_lineage_namespace,
-)
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     resolve_git_head,
@@ -43,6 +40,7 @@ _REPOS_WORKTREE_RE = re.compile(r"[/\\]repos[/\\]([^/\\]+)[/\\]\.git[/\\]worktre
 _SESSION_WORKTREE_RE = re.compile(
     r"[/\\]workspaces[/\\]([^/\\]+)[/\\]\.git[/\\]worktrees[/\\]([^/\\]+)$"
 )
+_RUNTIME_REPO_WORKTREE_RE = re.compile(r"[/\\]runtime[/\\]repo\.git[/\\]worktrees[/\\]([^/\\]+)$")
 # Only pure cache/venv directories are skipped when materializing an unanchored standalone repo;
 # never blindly skip `build/`, `target/`, or `dist/` because tracked source files may live there (#35).
 _STANDALONE_SKIP_DIRS = frozenset(
@@ -76,14 +74,12 @@ def repair_relocated_git_workspaces(
     """
     workspaces_root = session_root / WorkflowConfig.WORKSPACES_DIR_NAME
     if not workspaces_root.is_dir():
-        if isolate_external_worktrees:
-            rotate_isolated_session_lineage_namespace(session_root)
         return True
 
     lineage_rows = _read_sqlite_exploration_lineage(session_root)
     topology = _build_workspace_topology(lineage_rows)
     dangling_workspaces: list[Path] = []
-    repair_ok = True
+    repair_ok = repair_session_git_worktrees(session_root)
 
     for workspace_dir in sorted(workspaces_root.iterdir()):
         if not workspace_dir.is_dir() or workspace_dir.is_symlink():
@@ -102,6 +98,21 @@ def repair_relocated_git_workspaces(
         old_target = raw_pointer.removeprefix("gitdir:").strip()
         resolved_dot_git = dot_git.resolve()
         normalized_target = old_target.replace("\\", "/")
+
+        runtime_repo_wt_root = (
+            session_root / WorkflowConfig.RUNTIME_DIR_NAME / "repo.git" / "worktrees"
+        ).resolve()
+        if runtime_repo_wt_root.is_dir():
+            cand_runtime_admin: Path | None = None
+            if (rt_match := _RUNTIME_REPO_WORKTREE_RE.search(normalized_target)) is not None:
+                cand_runtime_admin = (runtime_repo_wt_root / rt_match.group(1)).resolve()
+            elif not Path(old_target).is_absolute():
+                resolved_rel = (workspace_dir / old_target).resolve()
+                if resolved_rel.parent == runtime_repo_wt_root:
+                    cand_runtime_admin = resolved_rel
+            if cand_runtime_admin is not None and cand_runtime_admin.is_dir():
+                # Already repaired (preserving relative paths when supported) by `repair_session_git_worktrees`.
+                continue
 
         if (session_match := _SESSION_WORKTREE_RE.search(normalized_target)) is not None:
             local_wt = (
@@ -195,21 +206,6 @@ def repair_relocated_git_workspaces(
         else:
             repair_ok = False
 
-    primary_common = _select_primary_standalone_common_dir(session_root, workspaces_root)
-    if primary_common is not None:
-        try:
-            hydrate_relocated_git_lineage_refs(session_root, (primary_common,))
-        except OSError:
-            repair_ok = False
-    if isolate_external_worktrees:
-        try:
-            rotate_isolated_session_lineage_namespace(
-                session_root,
-                local_common_dirs=((primary_common,) if primary_common is not None else ()),
-            )
-        except OSError:
-            repair_ok = False
-
     if materialized_dirs:
         if not _remap_relocated_workspace_patch_heads(
             session_root, materialized_dirs, lineage_rows
@@ -283,37 +279,27 @@ def _build_workspace_topology(
     return topology
 
 
-def _select_primary_standalone_common_dir(session_root: Path, workspaces_root: Path) -> Path | None:
-    """Return the primary standalone `.git` directory (`#0` / `0-portable` / first local repo)."""
-    database_path = session_root / "explorations" / "lineage.sqlite3"
-    if database_path.is_file():
-        with (
-            suppress(sqlite3.Error, OSError),
-            open_session_sqlite(database_path, writable=False) as connection,
-        ):
-            with closing(
-                connection.execute(
-                    "SELECT code_workspace_path FROM explorations WHERE exploration_id = '0'"
-                )
-            ) as cursor:
-                row = cursor.fetchone()
-            if row and isinstance(row[0], str) and row[0].strip():
-                ws = resolve_session_path(session_root, row[0].strip())
-                if (
-                    ws is not None
-                    and ws.is_dir()
-                    and not ws.is_symlink()
-                    and is_inside(ws, session_root)
-                    and (ws / ".git").is_dir()
-                ):
-                    return (ws / ".git").resolve()
-    for cand in (
-        workspaces_root / PORTABLE_BASELINE_WORKSPACE_NAME,
-        *sorted(workspaces_root.iterdir()),
-    ):
-        if cand.is_dir() and not cand.is_symlink() and (cand / ".git").is_dir():
-            return (cand / ".git").resolve()
-    return None
+def _iter_lineage_ancestor_ids(
+    start_id: str | None,
+    direct_parents: Iterable[str],
+    get_parents: Callable[[str], Iterable[str]],
+) -> list[str]:
+    """Return BFS-ordered ancestor IDs starting from `direct_parents`, avoiding cycles."""
+    seen: set[str] = {start_id} if start_id else set()
+    queue: deque[str] = deque()
+    ordered: list[str] = []
+    for pid in direct_parents:
+        if pid and pid not in seen:
+            seen.add(pid)
+            queue.append(pid)
+    while queue:
+        cur = queue.popleft()
+        ordered.append(cur)
+        for nxt in get_parents(cur):
+            if nxt and nxt not in seen:
+                seen.add(nxt)
+                queue.append(nxt)
+    return ordered
 
 
 def _worktree_admin_owned_elsewhere(admin_dir: Path, resolved_dot_git: Path) -> bool:
@@ -350,7 +336,7 @@ def _materialize_standalone_git_workspace(
         if (
             parent_workspace is not None
             and parent_workspace != workspace_dir
-            and (parent_workspace / ".git").is_dir()
+            and (parent_workspace / ".git").exists()
             and run_git(
                 workspace_dir,
                 ["fetch", "-q", str(parent_workspace), "HEAD"],
@@ -601,7 +587,7 @@ def _remap_relocated_workspace_patch_heads(
             ]
             diff_body = b"".join(lines[diff_start:]) if diff_start is not None else b""
             chosen_head: str | None = None
-            for aid in iter_lineage_ancestor_ids(
+            for aid in _iter_lineage_ancestor_ids(
                 item_id if item_id in parents_by_id else None,
                 candidates,
                 lambda k: parents_by_id.get(k, ()),
@@ -635,7 +621,6 @@ def _patch_applies_on_git_ancestor(
         return True
     if not diff_body:
         return False
-    from forersi.workflow_runtimes.workspaces.provisioning import run_git
 
     return (
         run_git(

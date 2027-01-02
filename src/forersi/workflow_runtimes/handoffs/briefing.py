@@ -263,10 +263,10 @@ async def retire_agent_onto_successor_seat(
     """Archive `agent` as `RETIRED` and arm a flat pending handoff onto its monotone successor seat.
 
     Logical-seat ownership invariant: retiring a generation (`explorer-1 -> explorer-1-2`,
-    `experimenter-1 -> experimenter-1-2`) archives only the predecessor's conversation process.
-    Active nodes, uncommitted Git worktrees, logical-seat worker directories
-    (`runtime/eval/workers/<logical_seat>/`), and in-flight background experiments stay bound to
-    the logical seat and are never reset, killed, or orphaned during shift rotation.
+    `resource-manager-1 -> resource-manager-1-2`) archives only the predecessor's conversation
+    process. Active nodes, uncommitted Git worktrees, shared resource catalogs/daemons
+    (`runtime/resources/`), and active leases stay bound to the logical seat and are never reset,
+    killed, or orphaned during shift rotation.
     """
     from forersi.agent_runtimes.account_profiles import bind_member_session_oauth_lease
     from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
@@ -281,7 +281,7 @@ async def retire_agent_onto_successor_seat(
     active_node_ids = tuple(nid for nid in agent.resolved_active_work_node_ids() if nid)
     active_workspaces = tuple(str(p) for p in collect_agent_active_workspace_paths(agent))
     worker_dir = (
-        str(agent.seat_eval_worker_directory()) if agent.role_name == "Experimenter" else ""
+        str(agent.seat_resources_directory()) if agent.role_name == "ResourceManager" else ""
     )
     role_name = agent.role_name
     is_non_blind = role_name != "Checker"
@@ -472,7 +472,7 @@ async def finalize_quota_failover_handoff(
     active_node_ids = tuple(nid for nid in agent.resolved_active_work_node_ids() if nid)
     active_workspaces = tuple(str(p) for p in collect_agent_active_workspace_paths(agent))
     worker_dir = (
-        str(agent.seat_eval_worker_directory()) if agent.role_name == "Experimenter" else ""
+        str(agent.seat_resources_directory()) if agent.role_name == "ResourceManager" else ""
     )
     write_pending_turn1_briefing(
         workflow.workflow_runtime_directory,

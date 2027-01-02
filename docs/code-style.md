@@ -36,6 +36,14 @@ Before writing, refactoring, or reviewing code, study the current major version'
 | Jinja2 and visuals | Template inheritance (`extends`, `include`) and macros for prompts and structured prose, plus firsthand inspection of rendered `1440px` and `375px` images | Multi-hundred-line Python string-concatenation prompt builders or unverified blind UI/chart edits |
 | Rust (`terminal/`) | Tokio cancellation-safe persistent stream buffers and Serde derived schemas | Holding a synchronous `MutexGuard` across `.await` or placing ForeRSI logic inside `terminal/vendor/` |
 
+## Master engineering craft (Ousterhout, Hickey, Torvalds/Carmack)
+
+Anchor module boundaries and refactoring decisions to three concrete engineering standards rather than vague style preferences:
+
+- **Deep cohesive modules (John Ousterhout)**: design modules with thin, stable interfaces that hide substantial internal complexity (`ResourceBroker` hiding live probing, wait queues, and cookie reaping behind `request_resource`/`release_resource`). Reject shallow pass-through wrappers, leaking internal state across boundaries, and flag-stacking that pushes complexity onto every caller.
+- **Decomplecting single-responsibility state (Rich Hickey)**: give every mutable state structure one clear owner, separate pure transformation/alignment logic from I/O and concurrency side effects, and replace tangled cross-module coupling instead of layering defensive shims around it.
+- **Data-first good taste and fearless subtraction (Linus Torvalds / John Carmack)**: choose clean data structures and flat control flow that eliminate special-case branches, keep hot paths direct and readable, and delete superseded code, dead flags, and compatibility shims in one cut rather than letting debt accumulate.
+
 ## Core logic at the top and orthogonal cohesion
 
 Order every file from primary orchestration down to supporting helpers so readers meet the main flow on screen 1:

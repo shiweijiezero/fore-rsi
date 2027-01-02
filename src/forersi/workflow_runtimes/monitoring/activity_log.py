@@ -17,6 +17,8 @@ import json
 import math
 import os
 import threading
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -25,19 +27,24 @@ from loguru import logger
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, write_private_bytes
+from forersi.workflow_runtimes.monitoring.active_work import interval_union_seconds
 from forersi.workflow_runtimes.types import VALID_ROLE_ACTIVITY_KINDS, RoleActivityKind
 
 ACTIVITY_LOG_FILENAME = "activity.jsonl"
 _MAX_ACTIVITY_LOG_BYTES = 16 * 1024 * 1024
 _COMPACTED_ACTIVITY_LOG_BYTES = 8 * 1024 * 1024
 _ACTIVITY_APPEND_LOCK = threading.Lock()
+_SPOT_CHECK_STEP_NAMES: frozenset[str] = frozenset({"spot_check_node", "spot_check"})
 
 __all__ = [
     "ACTIVITY_LOG_FILENAME",
     "ActivityRecord",
     "append_activity_record",
     "normalize_role_activity_kind",
+    "parse_activity_record_line",
     "read_activity_records",
+    "summarize_checker_review_durations",
+    "summarize_node_active_work_seconds",
 ]
 
 
@@ -135,6 +142,63 @@ def append_activity_record(runtime_directory: Path, record: ActivityRecord) -> N
             logger.warning("Failed to append activity record to {}: {}", target, error)
 
 
+def parse_activity_record_line(raw_line: str) -> ActivityRecord | None:
+    """Parse one JSONL line from `runtime/activity.jsonl`, returning `None` if malformed/empty."""
+    stripped = raw_line.strip()
+    if not stripped:
+        return None
+    try:
+        obj = json.loads(stripped)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    workgroup = str(obj.get("workgroup") or "").strip()
+    agent = str(obj.get("agent") or "").strip()
+    role = str(obj.get("role") or "").strip()
+    start_raw = obj.get("start_seconds")
+    end_raw = obj.get("end_seconds")
+    if (
+        not workgroup
+        or not agent
+        or not isinstance(start_raw, int | float)
+        or not isinstance(end_raw, int | float)
+    ):
+        return None
+    start_s = max(0.0, float(start_raw))
+    end_s = float(end_raw)
+    pre_raw = obj.get("pre_clock_seconds", 0.0)
+    pre_clock_s = (
+        max(0.0, float(pre_raw))
+        if isinstance(pre_raw, int | float) and math.isfinite(float(pre_raw))
+        else 0.0
+    )
+    if end_s <= start_s and pre_clock_s <= 0.0:
+        return None
+    raw_nodes = obj.get("node_ids")
+    node_ids = (
+        tuple(
+            str(nid).strip().lstrip("#")
+            for nid in raw_nodes
+            if isinstance(nid, str | int) and str(nid).strip()
+        )
+        if isinstance(raw_nodes, list)
+        else ()
+    )
+    return ActivityRecord(
+        workgroup=workgroup,
+        agent=agent,
+        role=role or agent,
+        kind=normalize_role_activity_kind(obj.get("kind")),
+        step=str(obj.get("step") or ""),
+        node_ids=node_ids,
+        start_seconds=start_s,
+        end_seconds=end_s,
+        is_intervention=bool(obj.get("is_intervention", False)),
+        pre_clock_seconds=pre_clock_s,
+    )
+
+
 def read_activity_records(session_directory: Path) -> tuple[ActivityRecord, ...]:
     """Read structured `ActivityRecord` rows from `<session_directory>/runtime/activity.jsonl`."""
     path = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / ACTIVITY_LOG_FILENAME
@@ -144,61 +208,109 @@ def read_activity_records(session_directory: Path) -> tuple[ActivityRecord, ...]
     try:
         with path.open("r", encoding="utf-8", errors="replace") as stream:
             for raw_line in stream:
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                try:
-                    obj = json.loads(stripped)
-                except ValueError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                workgroup = str(obj.get("workgroup") or "").strip()
-                agent = str(obj.get("agent") or "").strip()
-                role = str(obj.get("role") or "").strip()
-                start_raw = obj.get("start_seconds")
-                end_raw = obj.get("end_seconds")
-                if (
-                    not workgroup
-                    or not agent
-                    or not isinstance(start_raw, int | float)
-                    or not isinstance(end_raw, int | float)
-                ):
-                    continue
-                start_s = max(0.0, float(start_raw))
-                end_s = float(end_raw)
-                pre_raw = obj.get("pre_clock_seconds", 0.0)
-                pre_clock_s = (
-                    max(0.0, float(pre_raw))
-                    if isinstance(pre_raw, int | float) and math.isfinite(float(pre_raw))
-                    else 0.0
-                )
-                if end_s <= start_s and pre_clock_s <= 0.0:
-                    continue
-                raw_nodes = obj.get("node_ids")
-                node_ids = (
-                    tuple(
-                        str(nid).strip().lstrip("#")
-                        for nid in raw_nodes
-                        if isinstance(nid, str | int) and str(nid).strip()
-                    )
-                    if isinstance(raw_nodes, list)
-                    else ()
-                )
-                records.append(
-                    ActivityRecord(
-                        workgroup=workgroup,
-                        agent=agent,
-                        role=role or agent,
-                        kind=normalize_role_activity_kind(obj.get("kind")),
-                        step=str(obj.get("step") or ""),
-                        node_ids=node_ids,
-                        start_seconds=start_s,
-                        end_seconds=end_s,
-                        is_intervention=bool(obj.get("is_intervention", False)),
-                        pre_clock_seconds=pre_clock_s,
-                    )
-                )
+                if (record := parse_activity_record_line(raw_line)) is not None:
+                    records.append(record)
     except OSError:
         return ()
     return tuple(records)
+
+
+def _logical_seat_key(workgroup: str, agent: str) -> str:
+    from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
+
+    return resolve_logical_seat_identity(workgroup, agent)[1].lower()
+
+
+def summarize_node_active_work_seconds(
+    records: Sequence[ActivityRecord],
+    *,
+    prenode_watermarks: Mapping[str, float] | None = None,
+    include_prenode: bool = True,
+) -> dict[str, float]:
+    """Compute exact Explorer/working active seconds per `exploration_id` from `activity.jsonl`.
+
+    When `include_prenode=True`, includes unbound pre-node `STUDY` intervals transferred onto the
+    next node opened by the same logical seat (using `resolve_logical_seat_identity` and respecting
+    `prenode_watermarks` when provided, matching `node_timing.py`), so `prenode_work + bound_work`
+    is exact and idempotent across repeated flushes. Pass `include_prenode=False` for pure
+    post-`open_node` active work (e.g. `sidecar-checker` `spot_check`).
+    """
+    single_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    extra_credit: dict[str, float] = defaultdict(float)
+    pending_prenode: dict[str, list[tuple[float, float, float]]] = defaultdict(list)
+    claimed_prenode_nodes: set[str] = set()
+    watermarks: dict[str, float] = {}
+    if include_prenode and prenode_watermarks:
+        for raw_key, raw_wm in prenode_watermarks.items():
+            if isinstance(raw_key, str) and raw_key.strip() and raw_wm > 0.0:
+                if "/" in raw_key:
+                    wg, ag = raw_key.split("/", 1)
+                    sk = _logical_seat_key(wg, ag)
+                else:
+                    sk = _logical_seat_key("explorers", raw_key)
+                watermarks[sk] = max(watermarks.get(sk, 0.0), float(raw_wm))
+
+    for rec in records:
+        if rec.kind not in ("working", "supervising"):
+            continue
+        span = max(0.0, rec.end_seconds - rec.start_seconds)
+        pre = max(0.0, rec.pre_clock_seconds)
+        if span <= 0.0 and pre <= 0.0:
+            continue
+        if not rec.node_ids:
+            if include_prenode:
+                seat_key = _logical_seat_key(rec.workgroup, rec.agent)
+                pending_prenode[seat_key].append((rec.start_seconds, rec.end_seconds, pre))
+            continue
+        if len(rec.node_ids) == 1:
+            nid = rec.node_ids[0]
+            if include_prenode and nid not in claimed_prenode_nodes:
+                seat_key = _logical_seat_key(rec.workgroup, rec.agent)
+                if pending_prenode.get(seat_key):
+                    claimed_prenode_nodes.add(nid)
+                    wm = watermarks.get(seat_key, 0.0)
+                    for ps, pe, ppre in pending_prenode.pop(seat_key, ()):
+                        if wm > 0.0 and rec.start_seconds > wm:
+                            if pe > wm + 1e-3:
+                                single_intervals[nid].append((max(ps, wm), pe))
+                        elif pe > ps:
+                            single_intervals[nid].append((ps, pe))
+                        if ppre > 0.0 and (wm <= 0.0 or pe > wm + 1e-3):
+                            extra_credit[nid] += ppre
+            if span > 0.0:
+                single_intervals[nid].append((rec.start_seconds, rec.end_seconds))
+            if pre > 0.0:
+                extra_credit[nid] += pre
+        else:
+            if include_prenode:
+                pending_prenode.pop(_logical_seat_key(rec.workgroup, rec.agent), None)
+            share = (span + pre) / len(rec.node_ids)
+            for nid in rec.node_ids:
+                extra_credit[nid] += share
+
+    totals: dict[str, float] = {}
+    for nid in set(single_intervals) | set(extra_credit):
+        total = interval_union_seconds(single_intervals.get(nid, ())) + extra_credit.get(nid, 0.0)
+        if total > 0.0:
+            totals[nid] = round(total, 3)
+    return totals
+
+
+def summarize_checker_review_durations(
+    records: Sequence[ActivityRecord],
+) -> tuple[list[float], list[float]]:
+    """Extract `(blind_check_durations, spot_check_durations)` in seconds from `activity.jsonl`."""
+    blind_durations: list[float] = []
+    spot_durations: list[float] = []
+    for rec in records:
+        if rec.kind != "reviewing" and rec.role.lower() != "checker":
+            continue
+        dur = max(0.0, rec.end_seconds - rec.start_seconds) + max(0.0, rec.pre_clock_seconds)
+        if dur <= 0.0:
+            continue
+        step_low = rec.step.strip().lower()
+        if step_low in _SPOT_CHECK_STEP_NAMES:
+            spot_durations.append(round(dur, 1))
+        else:
+            blind_durations.append(round(dur, 1))
+    return blind_durations, spot_durations

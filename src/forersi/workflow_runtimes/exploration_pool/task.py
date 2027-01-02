@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from subprocess import CalledProcessError
 from time import monotonic, time
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt, model_validator
@@ -46,8 +46,6 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
-    DEFAULT_MAX_INFLIGHT_SYNTHESES,
-    DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     REFERENCE_LANDMARKS_FILENAME,
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
@@ -83,8 +81,6 @@ _ACTIVE_CLOCK_COALESCE_TOLERANCE_SECONDS = 1.0
 
 __all__ = [
     "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
-    "DEFAULT_MAX_INFLIGHT_SYNTHESES",
-    "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "REFERENCE_LANDMARKS_FILENAME",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
@@ -145,7 +141,7 @@ def _prune_low_level_constraint_schema(schema: dict[str, Any]) -> None:
 
 
 class ExperimentResources(BaseModel):
-    """Total measurement budget and independently assignable resource units shared by Experimenters."""
+    """Total measurement budget and independently assignable resource units managed by `ResourceManager`."""
 
     model_config = ConfigDict(extra="allow", strict=True)
     units: dict[RequiredText, RequiredText] = Field(
@@ -206,20 +202,14 @@ class TaskConstraints(BaseModel):
         default_factory=dict,
         description="Per-harness token/cost caps keyed by 'agy', 'codex', 'claude', or 'pi'.",
     )
-    max_inflight_syntheses: Annotated[int, Field(strict=True, ge=0)] = Field(
-        default=DEFAULT_MAX_INFLIGHT_SYNTHESES,
-    )
-    min_non_merge_nodes_between_syntheses: Annotated[int, Field(strict=True, ge=0)] = Field(
-        default=DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
-    )
     knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] | None = Field(
         default=None,
         description=(
-            "Number of newly settled positive exploration outcomes (`mature` / `reference`) between "
-            "event-driven `sidecar-knowledge-live` curation wakes (defaults to `5`; `#0` first real "
-            "measurement always wakes once for opening scouting, and direct messages always wake "
-            "immediately; no wall-clock timers). Set to `0` to disable count-based wakes and respond "
-            "only to messages."
+            "Controls routine `sidecar-knowledge-live` curation cadence: any positive value enables "
+            "the 30-minute auto-reset routine cadence (batching new settlements and research entries "
+            "into one pass once 30m have elapsed since the previous curation pass, while `#0` opening "
+            "scouting, direct 1-to-1 messages, and explicit flushes wake immediately and reset the "
+            "30m timer). Set to `0` to disable routine wakes and respond only to messages/flushes."
         ),
     )
     checker_spot_check_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
@@ -328,11 +318,17 @@ class TaskSubmission(BaseModel):
 
 @dataclass(frozen=True)
 class TaskRevision:
-    """Immutable snapshot of one accepted task submission and its persisted JSON file path."""
+    """Immutable snapshot of one accepted task submission and its persisted JSON file path.
+
+    `revision_kind="charter"` marks full Coordinator task revisions; `revision_kind="quota_only"`
+    marks Watchdog quota-only revisions committed under the same `.task-revision.lock` without
+    rewriting `operator_intent.md`, triggering task reparse, or busting worker KV-Cache.
+    """
 
     revision_number: int
     revision_file_path: Path
     task_submission: TaskSubmission
+    revision_kind: Literal["charter", "quota_only"] = "charter"
 
 
 class Task:
@@ -383,6 +379,7 @@ class Task:
         *,
         allow_clear_stop: bool = False,
         force_new_revision: bool = False,
+        revision_kind: Literal["charter", "quota_only"] = "charter",
     ) -> TaskRevision:
         """Validate intake state, persist a new revision if changed, and wake revision observers.
 
@@ -436,7 +433,11 @@ class Task:
                 return current
             if had_stop:
                 self.clear_stop()
-            revision = self.write_task_revision(len(self.task_revisions) + 1, task_submission)
+            revision = self.write_task_revision(
+                len(self.task_revisions) + 1,
+                task_submission,
+                revision_kind=revision_kind,
+            )
             self.task_revisions.append(revision)
         if self.auto_start_clock:
             self.start_clock()
@@ -447,8 +448,6 @@ class Task:
     def update_runtime_preferences(
         self,
         *,
-        max_inflight_syntheses: int | None = None,
-        min_non_merge_nodes_between_syntheses: int | None = None,
         knowledge_curation_interval: int | None = None,
         clear_knowledge_curation_interval: bool = False,
         team_roles: Mapping[str, Sequence[AgentAllocation]] | None = None,
@@ -505,24 +504,6 @@ class Task:
                     raise ValueError("`token_budget` must be > 0.")
                 if current_constraints.token_budget != clean_tok:
                     constraint_updates["token_budget"] = clean_tok
-            if max_inflight_syntheses is not None:
-                clean_max = int(max_inflight_syntheses)
-                if clean_max < 0:
-                    raise ValueError("`max_inflight_syntheses` must be >= 0.")
-                if (
-                    current_constraints.max_inflight_syntheses != clean_max
-                    or active_policy.max_inflight_syntheses != clean_max
-                ):
-                    constraint_updates["max_inflight_syntheses"] = clean_max
-            if min_non_merge_nodes_between_syntheses is not None:
-                clean_gap = int(min_non_merge_nodes_between_syntheses)
-                if clean_gap < 0:
-                    raise ValueError("`min_non_merge_nodes_between_syntheses` must be >= 0.")
-                if (
-                    current_constraints.min_non_merge_nodes_between_syntheses != clean_gap
-                    or active_policy.min_non_merge_nodes_between_syntheses != clean_gap
-                ):
-                    constraint_updates["min_non_merge_nodes_between_syntheses"] = clean_gap
             if clear_knowledge_curation_interval and knowledge_curation_interval is not None:
                 raise ValueError(
                     "Cannot pass both `knowledge_curation_interval` and `clear_knowledge_curation_interval=True`."
@@ -570,6 +551,9 @@ class Task:
             revision = self.write_task_revision(
                 len(self.task_revisions) + 1,
                 current.task_submission.model_copy(update=updates),
+                revision_kind=(
+                    "quota_only" if (team_updates and not constraint_updates) else "charter"
+                ),
             )
             self.task_revisions.append(revision)
             cadence_updated = tuple(
@@ -744,10 +728,10 @@ class Task:
         loaded: TaskRevision | None = None
         while (path := self.directory / f"revision_{next_num}.json").is_file():
             try:
-                submission = load_persisted_task_submission(path)
+                submission, rev_kind = _load_persisted_task_revision(path)
             except (OSError, ValueError):
                 break
-            loaded = TaskRevision(next_num, path, submission)
+            loaded = TaskRevision(next_num, path, submission, revision_kind=rev_kind)
             self.task_revisions.append(loaded)
             next_num += 1
         disk_stop = read_task_stop(self.session_directory)
@@ -1095,8 +1079,10 @@ class Task:
         """Populate revisions, `recorded_stop`, cumulative usage, and `base_elapsed_seconds` from disk."""
         revision_number = 1
         while (path := self.directory / f"revision_{revision_number}.json").is_file():
-            submission = load_persisted_task_submission(path)
-            self.task_revisions.append(TaskRevision(revision_number, path, submission))
+            submission, rev_kind = _load_persisted_task_revision(path)
+            self.task_revisions.append(
+                TaskRevision(revision_number, path, submission, revision_kind=rev_kind)
+            )
             revision_number += 1
         self.recorded_stop = read_task_stop(self.session_directory)
         saved_usage = read_saved_session_usage(self.session_directory)
@@ -1147,15 +1133,25 @@ class Task:
         self.changed = asyncio.Event()
 
     def write_task_revision(
-        self, revision_number: int, task_submission: TaskSubmission
+        self,
+        revision_number: int,
+        task_submission: TaskSubmission,
+        *,
+        revision_kind: Literal["charter", "quota_only"] = "charter",
     ) -> TaskRevision:
         """Write `<session>/runtime/task/revision_<revision_number>.json` and return its descriptor."""
         destination = self.directory / f"revision_{revision_number}.json"
-        write_private_text(destination, task_submission.model_dump_json(indent=2) + "\n")
+        if revision_kind == "quota_only":
+            payload = task_submission.model_dump(mode="json")
+            payload["revision_kind"] = "quota_only"
+            write_private_text(destination, json.dumps(payload, indent=2) + "\n")
+        else:
+            write_private_text(destination, task_submission.model_dump_json(indent=2) + "\n")
         return TaskRevision(
             revision_number=revision_number,
             revision_file_path=destination,
             task_submission=task_submission,
+            revision_kind=revision_kind,
         )
 
 
@@ -1216,10 +1212,17 @@ async def check_team_backends_ready(
         return None
 
     if distinct_harnesses:
-        install_results = await asyncio.gather(*(_install_harness(h) for h in distinct_harnesses))
-        for install_error in install_results:
-            if install_error is not None:
-                return install_error
+        install_results = await asyncio.gather(
+            *(_install_harness(h) for h in distinct_harnesses),
+            return_exceptions=True,
+        )
+        for harness_name, install_res in zip(distinct_harnesses, install_results, strict=True):
+            if isinstance(install_res, BaseException):
+                if isinstance(install_res, asyncio.CancelledError):
+                    raise install_res
+                return f"could not install or locate {harness_name!r} CLI: {install_res}"
+            if install_res is not None:
+                return install_res
 
     async def _probe_target(target_harness: str, model: str | None) -> tuple[str, bool, str | None]:
         runtime_class = get_agent_runtime_class(target_harness)
@@ -1289,10 +1292,30 @@ async def check_team_backends_ready(
         return (runtime_class.harness_name, False, await asyncio.to_thread(_check_auth_and_pool))
 
     if distinct_targets:
-        probe_results = await asyncio.gather(*(_probe_target(h, m) for h, m in distinct_targets))
+        probe_results = await asyncio.gather(
+            *(_probe_target(h, m) for h, m in distinct_targets),
+            return_exceptions=True,
+        )
         auth_required_by_harness: dict[str, bool] = {}
         first_blocker: str | None = None
-        for harness_name, needs_auth, blocker in probe_results:
+        for (target_harness, target_model), result in zip(
+            distinct_targets, probe_results, strict=True
+        ):
+            if isinstance(result, BaseException):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                logger.warning(
+                    "Backend readiness probe failed for ({!r}, {!r}): {}",
+                    target_harness,
+                    target_model,
+                    result,
+                )
+                if first_blocker is None:
+                    first_blocker = (
+                        f"backend probe failed for {target_harness!r} ({target_model!r}): {result}"
+                    )
+                continue
+            harness_name, needs_auth, blocker = result
             auth_required_by_harness[harness_name] = (
                 auth_required_by_harness.get(harness_name, False) or needs_auth
             )
@@ -1339,13 +1362,21 @@ def find_unpriced_budget_models(
     return tuple(unpriced)
 
 
-def load_persisted_task_submission(path: Path) -> TaskSubmission:
-    """Load `revision_<N>.json` from disk, migrating retired team and constraint fields."""
+def _load_persisted_task_revision(
+    path: Path,
+) -> tuple[TaskSubmission, Literal["charter", "quota_only"]]:
+    """Load `revision_<N>.json` from disk, returning `(TaskSubmission, revision_kind)`."""
     raw_text = path.read_text(encoding="utf-8")
     raw = json.loads(raw_text)
+    revision_kind: Literal["charter", "quota_only"] = "charter"
     if isinstance(raw, dict):
         mutated = False
         updated_raw = dict(raw)
+        raw_kind = updated_raw.pop("revision_kind", None)
+        if raw_kind is not None:
+            mutated = True
+            if raw_kind == "quota_only":
+                revision_kind = "quota_only"
         if isinstance(team := updated_raw.get("agent_team"), dict) and any(
             k in team
             for k in (
@@ -1383,7 +1414,12 @@ def load_persisted_task_submission(path: Path) -> TaskSubmission:
             mutated = True
         if mutated:
             raw_text = json.dumps(updated_raw)
-    return TaskSubmission.model_validate_json(raw_text)
+    return TaskSubmission.model_validate_json(raw_text), revision_kind
+
+
+def load_persisted_task_submission(path: Path) -> TaskSubmission:
+    """Load `revision_<N>.json` from disk, migrating retired team and constraint fields."""
+    return _load_persisted_task_revision(path)[0]
 
 
 def _merge_adjacent_clock_windows(

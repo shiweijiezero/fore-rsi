@@ -38,7 +38,11 @@ from forersi.agent_runtimes.base_runtime import (
     TERMINAL_PANE_STATES,
 )
 from forersi.agent_runtimes.quota_monitor import is_profile_quota_healthy
-from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
+from forersi.agent_runtimes.usage.store import (
+    parse_member_seat_and_generation,
+    role_seat_prefix,
+    role_snake_name,
+)
 from forersi.config import AgentConfig
 from forersi.sessions.location import owns_native_harness_storage
 from forersi.utils.paths import read_json_object, write_private_text
@@ -695,9 +699,18 @@ def _publish_workflow_agent_states_locked(
 
     from forersi.agent_runtimes import find_saved_member_harnesses
 
-    role_by_prefix = {role_name.lower(): role_name for role_name in workflow.agent_roles}
-    for comp_name in getattr(workflow, "companion_role_names", ()):
-        role_by_prefix.setdefault(str(comp_name).lower(), str(comp_name))
+    role_by_prefix: dict[str, str] = {}
+    for role_name in (
+        *workflow.agent_roles,
+        *(str(c) for c in getattr(workflow, "companion_role_names", ())),
+    ):
+        for key in (
+            role_name.lower(),
+            role_seat_prefix(role_name),
+            role_snake_name(role_name),
+        ):
+            if key:
+                role_by_prefix.setdefault(key, role_name)
     for group in tuple(workflow.workgroups.values()):
         for full_key, paths in tuple(group.retired_records.items()):
             wg_part, sep, ag_part = full_key.partition("/")

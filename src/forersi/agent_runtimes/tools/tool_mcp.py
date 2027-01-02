@@ -256,29 +256,40 @@ class ToolMcpHost:
             ),
         )
         endpoint.route = route
+        started_signaled = False
         try:
-            with anyio.CancelScope() as session_scope:
-                async with server.session_manager.run():
-                    self.mcp_router.routes.append(route)
-                    self.tool_endpoints[server] = endpoint
-                    try:
-                        if address_file is not None:
-                            _ensure_private_address_directories(address_file)
-                            write_private_text(address_file, endpoint.url)
-                        task_status.started(endpoint.url)
-                        await endpoint.stop_event.wait()
-                    finally:
+            try:
+                with anyio.CancelScope() as session_scope:
+                    async with server.session_manager.run():
+                        self.mcp_router.routes.append(route)
+                        self.tool_endpoints[server] = endpoint
                         try:
-                            if route in self.mcp_router.routes:
-                                self.mcp_router.routes.remove(route)
-                            if self.tool_endpoints.get(server) is endpoint:
-                                self.tool_endpoints.pop(server, None)
                             if address_file is not None:
-                                with suppress(OSError):
-                                    if address_file.read_text(encoding="utf-8") == endpoint.url:
-                                        address_file.unlink()
+                                _ensure_private_address_directories(address_file)
+                                write_private_text(address_file, endpoint.url)
+                            task_status.started(endpoint.url)
+                            started_signaled = True
+                            await endpoint.stop_event.wait()
                         finally:
-                            session_scope.cancel()
+                            try:
+                                if route in self.mcp_router.routes:
+                                    self.mcp_router.routes.remove(route)
+                                if self.tool_endpoints.get(server) is endpoint:
+                                    self.tool_endpoints.pop(server, None)
+                                if address_file is not None:
+                                    with suppress(OSError):
+                                        if address_file.read_text(encoding="utf-8") == endpoint.url:
+                                            address_file.unlink()
+                            finally:
+                                session_scope.cancel()
+            except Exception as exc:
+                if not started_signaled:
+                    raise
+                logger.opt(exception=exc).error(
+                    "Isolated MCP endpoint failure for {} (sibling agents unaffected): {}",
+                    endpoint.url,
+                    exc,
+                )
         finally:
             endpoint.closed_event.set()
 

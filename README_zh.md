@@ -134,7 +134,7 @@ forersi --session my-serving \
 - 选对 `--workflow`：省略 `--workflow` 默认运行双层 `rsi-default`，无需额外的外层冷启动推理开销即可直接拉起内层任务会话，内层健康推进期外层保持 0 Token 休眠，仅在浮现流程瓶颈或整波结算时唤醒改进工作流（也可传 `--attach-inner <会话>` 让新开的第二层直接接管一个跑到一半的底层任务会话，无需从头重跑）。需要纯单层直跑时，代码工程、算法竞赛与表格建模传 `--workflow task-default`，大模型推理优化传 `--workflow task-inference` 并自动挂载内置五项推理加速技能。
 - 写好 `my-task.md`：写清目标指标与不可退让的公平边界、结果写入 `$ARTIFACTS_DIR` 的评测命令、本地显卡配额或通过免密 `ssh` 与 `rsync` 驱动远端常驻容器的方式，以及角色并发和时长或费用预算（见[编写任务说明](docs/guide_zh.md#编写任务说明)与[示例任务](tasks/README_zh.md)）。
 - 挂载技能与知识包：在命令行传入 `--skill` 或 `--knowledge` 指定目录路径，或指定放在 Git 忽略目录 `local/skills/`、`local/knowledge/` 及用户配置目录里的名称，ForeRSI 会将它们快照进会话 `runtime/skills/` 与 `runtime/knowledge/`（见[挂载自定义与私有技能](docs/guide_zh.md#挂载自定义与私有技能)与[挂载自定义与私有知识包](docs/guide_zh.md#挂载自定义与私有知识包)）。
-- 单队列多方向开 `--elastic-slots`：多条 `Explorer` 探索分支共用单台实验机或单个远端容器排队评测时，加上 `--elastic-slots` 允许角色在前序分支等待评测期间扩展至最高 2 倍槽位继续写新方案，防止实验排队堵住探索。
+- 审查等待期按需开启 `--elastic-slots`：多条 `Explorer` 探索分支被动等待独立 `Checker` 盲审结算时，加上 `--elastic-slots` 允许角色扩展至最高 2 倍槽位继续推进新方向。
 
 ### 查看进展与控制会话
 
@@ -191,9 +191,9 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 | 角色 | 所属范围 | 核心职责 |
 | --- | --- | --- |
 | Coordinator | 会话入口 | 解析任务目标与约束，运行中调整团队规模与预算，转达用户指令 |
-| Explorer | 探索池 | 调研外部一手源码与已挂载知识，在独立工作区用探针核验假设，对照测量数据结项 |
-| Checker | 独立审查 | 在全新上下文中独立核对基线、代码改动、评测一致性与任务结束条件 |
-| Experimenter | 实验池 | 主动演进评测基建、统筹全局需求调度以打满共享硬件槽位、按需调研高效评测与复用方案，并核实进程与设备清理干净 |
+| Explorer | 探索池 | 从 `t = 0` 全并发按 3 步环（`explore`、`reflect`、`blind_check`）推进：调研一手源码与瓶颈、独立写码、经宿主 `ResourceBroker` 租用共享算力、自跑评测并以 `submit_result` 落库，经盲审结项 |
+| Checker | 独立审查 | 在全新上下文中独立核对基线、代码改动、探索者自报 `submit_result` 真实性、评测一致性与任务结束条件 |
+| ResourceManager | 资源池（按需启用） | 维护硬件目录与 `<1s` 实时探针（`runtime/resources/`）、版本化评测加速与剖析工具（`runtime/infra/` -> `runtime/profiling/`）、仅出聚合分的 `.private_eval/` 封装、常驻热服务及争抢租约仲裁 |
 | Watchdog | 全程巡检 | 按自调度巡检节奏与异常信号唤醒，核对原始代码差异与退出码，用客观事实纠偏偏航席位、按需调整角色并发并修正无效测量记录 |
 | Knowledge | 知识池 | 基于一手源码与实验轨迹直接整理结构化 Markdown 知识卡片（`TL;DR` 加按需正文小节），写时原地修订或删除已被推翻的旧结论，并异步主动拓荒未覆盖主瓶颈 |
 

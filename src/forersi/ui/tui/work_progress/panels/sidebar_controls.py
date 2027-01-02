@@ -118,6 +118,7 @@ _WORKFLOW_TOKENS = {
     WorkflowState.INTERRUPTED: "interrupted",
 }
 _GRAPH_TAB_IDS = ("exploration-graph-tab", "team-graph-tab", "charts-graph-tab")
+_UNSET = object()
 
 
 def resolve_inner_target_directory(
@@ -200,9 +201,35 @@ def find_rotatable_coordinator_member(
     return None
 
 
-async def progress_pane_id(herdr_session: str) -> str:
+def _progress_pane_id_from_snapshot(snapshot: Mapping[str, object] | None) -> str:
     if env_pane := (os.environ.get("HERDR_PANE_ID") or "").strip():
         return env_pane
+    if not isinstance(snapshot, Mapping):
+        return ""
+    raw_panes = snapshot.get("panes")
+    if not isinstance(raw_panes, list):
+        return ""
+    for pane in raw_panes:
+        if not isinstance(pane, Mapping):
+            continue
+        if not (pid := str(pane.get("pane_id") or "").strip()):
+            continue
+        toks = pane.get("tokens")
+        is_prog = isinstance(toks, Mapping) and toks.get("forersi_view") == "progress"
+        if pane.get("managed_key") == Config.WORK_PROGRESS_PANE_KEY or is_prog:
+            return pid
+    return ""
+
+
+async def progress_pane_id(
+    herdr_session: str, *, terminal_snapshot: Mapping[str, object] | object | None = _UNSET
+) -> str:
+    if env_pane := (os.environ.get("HERDR_PANE_ID") or "").strip():
+        return env_pane
+    if terminal_snapshot is not _UNSET:
+        if isinstance(terminal_snapshot, Mapping):
+            return _progress_pane_id_from_snapshot(terminal_snapshot)
+        return ""
     for pane in await list_terminal_panes(herdr_session) or ():
         if not (pid := str(pane.get("pane_id") or "").strip()):
             continue
@@ -348,35 +375,41 @@ async def focus_exploration_item_pane(
 
 async def query_terminal_client_state(
     root_session_directory: Path,
+    *,
+    terminal_snapshot: Mapping[str, object] | object | None = _UNSET,
 ) -> tuple[bool | None, bool, ClientSignalsSnapshot | None]:
     """Return `(viewer_active, has_attached_clients, client_signals)` from one `session.snapshot` RPC."""
     if not inside_forersi_pane():
         return None, False, None
     hs = active_terminal_session_name(root_session_directory.name)
-    if not (hp := await progress_pane_id(hs)):
-        return None, False, None
     with suppress(OSError, subprocess.SubprocessError, ValueError):
-        snap = await terminal_session_snapshot(hs)
-        if isinstance(snap, Mapping):
-            clients = snap.get("attached_clients")
-            has_attached = (
-                int(clients) > 0
-                if (isinstance(clients, int) and not isinstance(clients, bool))
-                else False
-            )
-            attached = has_attached
-            focused = snap.get("focused_clients")
-            if isinstance(focused, int) and not isinstance(focused, bool):
-                attached = attached and focused > 0
-            viewed = snap.get("viewed_pane_ids")
-            viewer_active = attached and (not isinstance(viewed, list) or hp in viewed)
-            raw_caps = snap.get("client_capabilities")
-            signals = (
-                client_signals_from_capabilities(raw_caps)
-                if isinstance(raw_caps, Mapping)
-                else None
-            )
-            return viewer_active, has_attached, signals
+        snap = (
+            await terminal_session_snapshot(hs)
+            if terminal_snapshot is _UNSET
+            else (terminal_snapshot if isinstance(terminal_snapshot, Mapping) else None)
+        )
+        if not isinstance(snap, Mapping):
+            return None, False, None
+        hp = await progress_pane_id(hs, terminal_snapshot=snap)
+        if not hp:
+            return None, False, None
+        clients = snap.get("attached_clients")
+        has_attached = (
+            int(clients) > 0
+            if (isinstance(clients, int) and not isinstance(clients, bool))
+            else False
+        )
+        attached = has_attached
+        focused = snap.get("focused_clients")
+        if isinstance(focused, int) and not isinstance(focused, bool):
+            attached = attached and focused > 0
+        viewed = snap.get("viewed_pane_ids")
+        viewer_active = attached and (not isinstance(viewed, list) or hp in viewed)
+        raw_caps = snap.get("client_capabilities")
+        signals = (
+            client_signals_from_capabilities(raw_caps) if isinstance(raw_caps, Mapping) else None
+        )
+        return viewer_active, has_attached, signals
     return None, False, None
 
 
@@ -393,15 +426,22 @@ async def sync_terminal_sidebar_model(
     inner_sessions: Sequence[InnerSessionSummary],
     view_state: ViewStateSnapshot | None = None,
     prior_digest: str | None = None,
+    terminal_snapshot: Mapping[str, object] | object | None = _UNSET,
 ) -> str | None:
     """Build and push the Python-owned `ForeRsiSidebarModel` over `herdr.sock` when changed."""
     if not inside_forersi_pane():
         return prior_digest
     hs = active_terminal_session_name(root_session_directory.name)
-    if not (hp := await progress_pane_id(hs)):
+    snap = (
+        await terminal_session_snapshot(hs)
+        if terminal_snapshot is _UNSET
+        else (terminal_snapshot if isinstance(terminal_snapshot, Mapping) else None)
+    )
+    if not isinstance(snap, Mapping):
         return prior_digest
-    snap = await terminal_session_snapshot(hs)
-    raw_panes = snap.get("panes") if isinstance(snap, Mapping) else None
+    if not (hp := await progress_pane_id(hs, terminal_snapshot=snap)):
+        return prior_digest
+    raw_panes = snap.get("panes")
     panes_list = (
         [p for p in raw_panes if isinstance(p, Mapping)] if isinstance(raw_panes, list) else []
     )

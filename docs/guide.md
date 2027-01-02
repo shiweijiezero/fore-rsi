@@ -20,7 +20,7 @@ Pick between the three primary task and evolution workflows based on what you ar
 | `--workflow` | When to choose it | What it sets up |
 | --- | --- | --- |
 | `task-default` | Direct single-layer run for software engineering, algorithm competitions, tabular ML, or general research | Dedicated exploration, experiment, blind `Checker`, and `Watchdog` loop spending 100% of budget on the task |
-| `task-inference` | Direct single-layer run for LLM or deep-learning serving on a fixed model, accelerator chip, and workload | Stage and Roofline profiling first (`target_profile.md` and per-seat `runtime/eval/workers/<seat>/`), persistent compiler cache under `<cache-dir>/workflows/task-inference/`, and auto-mounted `skills/inference/` tools |
+| `task-inference` | Direct single-layer run for LLM or deep-learning serving on a fixed model, accelerator chip, and workload | Stage and Roofline profiling first (`runtime/resources/`, `runtime/infra/`, and `runtime/profiling/`), persistent compiler cache under `<cache-dir>/workflows/task-inference/`, and auto-mounted `skills/inference/` tools |
 | `rsi-default` (default when omitted) | Standard or long unattended run where workflow rules may become a bottleneck, or evolving a reusable `--workflow` folder from `--reference` runs | Launches a pre-seeded inner `task-default` or `task-inference` session with zero outer cold-start LLM overhead, keeps outer supervision sleeping at 0 tokens while progress is healthy, and evolves workflow prompts and hooks live when recurring process bottlenecks appear |
 
 Repository maintenance runs through the `.agents/skills/forersi-maintain/SKILL.md` skill. ForeRSI also ships `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-live`, `sidecar-knowledge-distill`, and `sidecar-knowledge-survey` for blind verification, pool repair, live trajectory synthesis, cross-session distillation, and primary-source domain surveys.
@@ -55,9 +55,9 @@ For repeatable multi-hour runs, put four concrete facts in a Markdown file and p
 1. Goal and fairness boundaries: State the baseline and target or stretch metrics alongside non-negotiable invariants and what they protect, such as BF16 precision, context length, read-only holdout labels, or generation quality parity.
 2. Evaluation command and metric priority: Provide reproducible commands writing outputs into `$ARTIFACTS_DIR`, define fast screening versus full evaluation tiers, and state which metric breaks ties across concurrencies or splits.
 3. Hardware and remote cluster access: List local CPU or GPU limits, or specify how local ForeRSI drives a remote cluster via `rsync` and passwordless `ssh` into a resident GPU container (SSH alias, container name, weight/cache paths, GPU IDs, and ports).
-4. Team concurrency and budgets: Assign role counts and models (typically 2-4 `Explorer` seats, 1 `Experimenter` per independent queue, 1 cross-family `Checker`, and 1 `Watchdog`), enable `--elastic-slots` on shared queues, and keep stop metrics separate from optional runtime or USD budgets (no hard USD cap by default unless specified via `--budget` or your task file).
+4. Team concurrency and budgets: Assign role counts and models (typically 2-4 `Explorer` seats, 1 `ResourceManager` whenever shared compute, benchmarks, or hidden holdouts apply, 1 cross-family `Checker`, and 1 `Watchdog`; omit `ResourceManager` on pure local SWE/UI/research tasks), optionally enable `--elastic-slots`, and keep stop metrics separate from optional runtime or USD budgets (no hard USD cap by default unless specified via `--budget` or your task file).
 
-During the run, `Experimenter` manages single or batched benchmarks inside per-seat `runtime/eval/workers/<seat>/` workspaces and submits objective `ExperimentResultRecord` entries via `submit_result`. Tasks with blind holdout sets isolate per-item raw logs outside `<session>` under `<output-dir>/.private_eval/<session>/`, visible only to `Experimenter`, `Checker`, and `Watchdog`.
+During the run, `Explorer` seats lease shared compute in `<1s / $0` via host `ResourceBroker`, run diagnostics and canonical benchmarks directly, and record objective `ExperimentResultRecord` entries in-turn via `submit_result`. `ResourceManager` maintains the `<1s` hardware probe catalog (`runtime/resources/`), versioned eval/profiling helpers (`runtime/infra/<name>_vN/` -> `runtime/profiling/`), shared warm daemons, and contended lease arbitration. Tasks with blind holdout sets isolate raw items and per-item logs outside `<session>` under `<output-dir>/.private_eval/<session>/`, visible only to `ResourceManager`, `Checker`, and `Watchdog`, with an aggregate-only wrapper in `runtime/infra/private_eval_vN/`.
 
 Local CPU modeling task example:
 
@@ -78,7 +78,7 @@ Reaching CV RMSE <= 0.120 is a solid baseline win; push toward <= 0.112.
 
 ## Agent team
 - Explorer: 1 on claude (claude-opus-4-6, medium), 1 on codex (gpt-5.4, medium)
-- Experimenter: 1 on codex (gpt-5.4, medium)
+- ResourceManager: 1 on codex (gpt-5.4, medium)
 - Checker: 1 on pi (deepseek-chat, medium)
 - Watchdog: 1 on codex (gpt-5.4-mini, low)
 
@@ -117,7 +117,7 @@ that improve c=16 throughput without regressing c=1 TPOT or GSM8K accuracy.
       `profile-stage-bottlenecks` and `replay-layer-in-seconds`
     - 2 specialized slots on codex (gpt-5.4, medium) for `kernel-and-attention`
       and `scheduler-and-ipc`, mounting matching subsystem skills
-- Experimenter: 1 on codex (gpt-5.4-mini, medium), mounting only
+- ResourceManager: 1 on codex (gpt-5.4-mini, medium), mounting only
   `cache-compile-and-warm-load`, `hot-reload-live-server`, and `cluster-eval`
 - Checker: 1 on agy (gemini-4-neon, high)
 - Watchdog: 1 on codex (gpt-5.4-mini, low)
@@ -183,7 +183,7 @@ Describe per-group focus areas and skill assignments plainly under `## Agent tea
       `priv-kernel-diag`
     - 1 `scheduler-batching` slot: mount `profile-stage-bottlenecks` and
       `priv-sched-trace`
-- Experimenter (1 slot): mount only `cache-compile-and-warm-load`,
+- ResourceManager (1 slot): mount only `cache-compile-and-warm-load`,
   `hot-reload-live-server`, and `priv-cluster-runner`
 - Checker (1 slot, cross-family model) and Watchdog (1 slot)
 ```
@@ -326,7 +326,7 @@ Every backend row in Accounts & Budgets also includes an `[API Key]` toggle for 
 
 ### Drain seats across ordered subscription account pools
 
-When two or more saved OAuth profiles are enabled for a session, ForeRSI drains accounts in your specified pool order (`--account-pool`) and waterfall-drains accounts inside each pool by `min(weekly_reset, subscription_expiry)` up to `--account-concurrency-cap` (default `25` weighted seats per account; control seats count as `0.25`) before spilling incoming seats to the next healthy account. Sticky leases live in `<session>/runtime/harnesses/<harness>/account_profiles.json` so each base seat (`explorer-1` across `-2` and `-3` rotations) keeps local transcripts and cloud prompt caches warm across turns.
+When two or more saved OAuth profiles are enabled for a session, ForeRSI drains accounts in your specified pool order (`--account-pool`) and waterfall-drains accounts inside each pool by `min(weekly_reset, subscription_expiry)` up to `--account-concurrency-cap` (default `64` weighted seats per account; control seats count as `0.25`) before spilling incoming seats to the next healthy account. Sticky leases live in `<session>/runtime/harnesses/<harness>/account_profiles.json` so each base seat (`explorer-1` across `-2` and `-3` rotations) keeps local transcripts and cloud prompt caches warm across turns.
 
 When one account hits a `429` quota limit, ForeRSI cools only the depleted model-family bucket on that account (for example, Antigravity Gemini and third-party Claude/OpenAI buckets cool independently) and moves affected seats in place with the same member name and conversation ID. Short per-minute burst `429` rate limits apply a brief burst cooldown and shift seats onto a healthy sibling account without contaminating long-window exhaustion state.
 
@@ -343,7 +343,7 @@ Managed inner sessions launched by `rsi-default` share the outer session's enabl
 ```bash
 forersi --session multi-acct --harness agy \
   --account-pool agy:primary \
-  --account-concurrency-cap 25 \
+  --account-concurrency-cap 64 \
   --account-profile agy:explorers/explorer-1=alice@example.com \
   --account-profile codex:default,bob@example.com
 ```
@@ -352,7 +352,7 @@ When assigning a fresh seat in `Auto` mode, ForeRSI drains pools in user-specifi
 
 ### Run detached, reattach, and use elastic slots
 
-Start an unattended run in the background with `--detach`, and add `--elastic-slots` whenever multiple `Explorer` tracks share a single `Experimenter` rig or remote container:
+Start an unattended run in the background with `--detach`, and optionally add `--elastic-slots` when `Explorer` branches wait passively on blind `Checker` settlement:
 
 ```bash
 forersi --session nightly-run \
@@ -372,7 +372,7 @@ forersi --session nightly-run
 
 Inside an attached workspace, press `Ctrl+B` then `q` (or click `[detach]` in the bottom-left footer) to close the viewer while keeping the workflow running in the background. Pressing `Ctrl+C` twice inside a running session stops all agents and saves checkpoints (matching `forersi stop --session nightly-run` from your shell); pressing `Ctrl+C` once exits a paused, standby, or finished view.
 
-Without `--elastic-slots`, an `Explorer` branch waiting in the `Experimenter` queue occupies its slot until measurement finishes. Enabling `--elastic-slots` at launch, on `forersi resume`, or via Coordinator chat lets roles open up to 2x concurrent slots while earlier branches wait passively on downstream work.
+Without `--elastic-slots`, an `Explorer` branch waiting on blind `Checker` review occupies its slot until settlement finishes. Enabling `--elastic-slots` at launch, on `forersi resume`, or via Coordinator chat lets roles open up to 2x concurrent slots while earlier branches wait passively on downstream review.
 
 ### Pause, extend budgets, and resume
 
@@ -387,7 +387,7 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 | `[Sign in / Switch]` | Re-authenticate or switch to another saved account when sign-in expires or hits a cap |
 | `[Details]` (or click alert text) | Open the full untruncated pause or fault diagnostic modal with log context, member jump, and clipboard copy |
 
-Pausing via `[⏸ Pause]` (or on a budget or quota limit) halts new LLM turns without running `runtime/eval/workers/<seat>/cleanup.sh` against healthy background benchmarks; on resume, `Experimenter` inspects live PIDs and `artifacts/` directly. Running `forersi stop`, `forersi delete`, double `Ctrl+C`, or `[■ Terminate]` stops local and remote experiment processes immediately so accelerators never leak.
+Pausing via `[⏸ Pause]` (or on a budget or quota limit) halts new LLM turns without running `ResourceManager`'s stop-only `cleanup_script` against healthy background benchmarks or warm daemons; on resume, `ResourceManager` inspects live hardware probes and `artifacts/` directly. Running `forersi stop`, `forersi delete`, double `Ctrl+C`, or `[■ Terminate]` runs `cleanup_script` (when trusted) and reaps verified self-owned lease and seat-cookie processes immediately so accelerators never leak.
 
 When a session pauses on a configured active runtime, USD (no hard USD cap by default unless set via `--budget`), or token cap, reopen `forersi --session nightly-run` and click a `+Resume` button in the top bar (or press `b` to edit limits). You can also pass `--budget`, `--timeout`, `--drain-on-budget` (opt-in graceful drain of active turns on budget cap, off by default), or operator-only `--pause-after-cost` to `forersi resume`, or ask the Coordinator in chat.
 
@@ -433,18 +433,18 @@ Enabled companion sidecars (`sidecar-checker`, `sidecar-watchdog`, and `sidecar-
 
 - Watchdog circuit breaker and periodic reflection: Sleeps at zero idle tokens between self-scheduled patrols during healthy runs, leaving `summary` empty on clean patrols so healthy turns stay quiet. Routine patrols inspect raw diffs, exit codes, queue backlogs, idle-hardware spinning, expected versus measured trajectories, and periodic strategic health (primary bottlenecks, gain magnitude, iteration speed, token/USD efficiency, tree diversity, and supervision spend share), steering drifted seats with objective facts and repairing invalid pool records.
 - Mid-flight Checker spot-check: Triggers a non-blocking zero-context blind `spot_check` (`pass`, `revise`, or `retire`) once an active branch accumulates `checker_spot_check_interval_seconds` of pure `exploring` active time (default `1800` seconds = 30 minutes; set to `0` to disable), protecting steady training or deep builds while steering or retiring spinning local search without mutating non-retired node status.
-- Live knowledge curation: `sidecar-knowledge-live` runs an opening pass after `#0` settles and then wakes only on direct teammate, `Watchdog`, or `Coordinator` messages or every `N=5` newly settled positive (`mature`/`reference`) nodes (zero wall-clock polling). `knowledge-1` edits `<session>/knowledge/` directly (opening cards with a `TL;DR` and skipping empty sections cleanly), checks symlink/link safety and the 25 KB card cap, rebuilds recursive `index.md` files atomically via `submit_knowledge_turn`, and syncs FTS5 search, while `Watchdog` spot-checks published cards asynchronously against primary evidence.
-- Non-blocking blind-spot scouting: Runs one bounded scout once `#0`, `target_profile.md`, and `reference_landmarks.json` settle, and scouts again on direct teammate, `Watchdog`, or `Coordinator` requests or positive settlement milestones (sharing `runtime/research/manifest.jsonl` with `Explorer` to avoid duplicate fetches; routing outer `rsi-default` requests into `<inner_session>/knowledge/`).
+- Live knowledge curation: `sidecar-knowledge-live` runs an opening pass after `#0` settles and then wakes only on direct teammate, `Watchdog`, or `Coordinator` messages or every `N=5` newly settled positive (`mature`/`reference`) nodes (zero wall-clock polling). `knowledge-1` edits `<session>/knowledge/` directly (opening cards with a `TL;DR` and skipping empty sections cleanly), checks symlink/link safety and the 25 KB card cap, and rebuilds recursive `index.md` files atomically via `submit_knowledge_turn`, while `Watchdog` spot-checks published cards asynchronously against primary evidence.
+- Non-blocking blind-spot scouting: Runs one bounded scout once `#0` and `reference_landmarks.json` settle, and scouts again on direct teammate, `Watchdog`, or `Coordinator` requests or positive settlement milestones (checking `runtime/research/` first to avoid duplicate pulls with `Explorer`; routing outer `rsi-default` requests into `<inner_session>/knowledge/`).
 - Standalone sidecar runs: Run `sidecar-watchdog --reference` externally to inspect any session, distill completed sessions with `sidecar-knowledge-distill`, or survey upstream repositories and papers with `sidecar-knowledge-survey`.
 
 <details>
-<summary>Run manual external experiments when Experimenter is paused</summary>
+<summary>Relay manually executed external cluster benchmarks via Coordinator</summary>
 
-By default, `Experimenter` seats run benchmarks from `runtime/eval/workers/<seat>/` and append verdict-free `ExperimentResultRecord` entries via `submit_result`, waking the owning `Explorer` immediately.
+By default, `Explorer` seats run diagnostics and canonical benchmarks directly (leasing shared hardware via `ResourceManager`'s host `ResourceBroker` when enabled) and record verdict-free `ExperimentResultRecord` entries via `submit_result`.
 
-When benchmarks must run manually on an external cluster, set Experimenter concurrency to 0 (press `b` or ask the Coordinator) after in-flight runs finish. Once a candidate enters the experiment queue, open `<output-dir>/<session>/explorations/<id>/record.md` to inspect its workspace path (`workspaces/<id>/`) and benchmark request.
+When a benchmark must run manually on an air-gapped external cluster, inspect `<output-dir>/<session>/explorations/<id>/record.md` for the candidate workspace path (`workspaces/<id>/`) and benchmark spec.
 
-After running the benchmark externally, save raw logs and diagnostic outputs under the node's `artifacts/` folder and message the Coordinator with the candidate ID, run label (such as `"fast"` or `"full"`), explicit `kind` (`"canonical"`, `"diagnostic"`, or `"early_stopped"`), primary numeric metrics with per-metric `direction` (`"higher"` or `"lower"`) and optional `unit`, pass/fail check flags, artifact paths, and elapsed time. The Coordinator records the `ExperimentResultRecord` through `relay_experiment_result` (the same schema `Experimenter` uses in `submit_result`) and wakes the owning `Explorer` immediately.
+After running the benchmark externally, save raw logs and diagnostic outputs under the node's `artifacts/` folder and message the Coordinator with the candidate ID, run label (such as `"fast"` or `"full"`), explicit `kind` (`"canonical"`, `"diagnostic"`, or `"early_stopped"`), primary numeric metrics with per-metric `direction` (`"higher"` or `"lower"`) and optional `unit`, pass/fail check flags, artifact paths, and elapsed time. The Coordinator records the `ExperimentResultRecord` through `relay_experiment_result` (sharing the same schema and alignment rules as `Explorer`'s `submit_result`).
 
 </details>
 

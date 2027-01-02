@@ -424,30 +424,21 @@ const SELF_REPORTED_AGENT_SHELL_RECHECK: std::time::Duration = std::time::Durati
 
 /// Herdr cannot identify a self-reported agent's process, so the pane's shell
 /// returning to an idle prompt is the only sign that the agent exited.
-async fn report_self_reported_agent_shell_return(
+fn should_check_self_reported_agent_shell_return(
     active: &AtomicBool,
     pid: u32,
     now: std::time::Instant,
     last_check: &mut Option<std::time::Instant>,
-    state_events: &mpsc::Sender<AppEvent>,
-    pane_id: PaneId,
-) {
+) -> bool {
     if pid == 0 || !active.load(Ordering::Acquire) {
         *last_check = None;
-        return;
+        return false;
     }
     if last_check.is_some_and(|last| now.duration_since(last) < SELF_REPORTED_AGENT_SHELL_RECHECK) {
-        return;
+        return false;
     }
     *last_check = Some(now);
-    if crate::detect::pane_shell_is_idle(pid) {
-        let _ = state_events
-            .send(AppEvent::ReportedAgentShellReturned {
-                pane_id,
-                observed_at: now,
-            })
-            .await;
-    }
+    true
 }
 const PROCESS_RECHECK_IDENTIFIED: std::time::Duration = std::time::Duration::from_secs(5);
 const PROCESS_RECHECK_MISSING_FOREGROUND_GROUP: std::time::Duration =
@@ -962,6 +953,199 @@ fn probe_foreground_process(pid: u32, foreground_pgid: Option<u32>) -> ProcessPr
     )
 }
 
+type ProcessProbeJob = Box<dyn FnOnce() + Send + 'static>;
+
+static PROCESS_PROBE_WORKER: std::sync::Mutex<Option<std::sync::mpsc::Sender<ProcessProbeJob>>> =
+    std::sync::Mutex::new(None);
+
+/// Single dedicated blocking prober thread serializing OS process probes
+/// (`/proc`, `proc_pidinfo`/`sysctl`, `CreateToolhelp32Snapshot`) across all
+/// panes so Tokio async worker threads never stall at 30-50+ panes.
+fn process_probe_sender() -> Option<std::sync::mpsc::Sender<ProcessProbeJob>> {
+    let mut guard = PROCESS_PROBE_WORKER.lock().ok()?;
+    if let Some(tx) = guard.as_ref() {
+        return Some(tx.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<ProcessProbeJob>();
+    match crate::thread_spawn::spawn_named("herdr-proc-probe", move || {
+        while let Ok(job) = rx.recv() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                warn!("process probe worker job panicked; continuing");
+            }
+        }
+    }) {
+        Ok(_) => {
+            *guard = Some(tx.clone());
+            Some(tx)
+        }
+        Err(err) => {
+            warn!(err = %err, "failed to spawn process probe worker thread");
+            None
+        }
+    }
+}
+
+fn reset_process_probe_sender() {
+    if let Ok(mut guard) = PROCESS_PROBE_WORKER.lock() {
+        *guard = None;
+    }
+}
+
+async fn run_process_probe<T, F>(work: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    if let Some(tx) = process_probe_sender() {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let job: ProcessProbeJob = Box::new(move || {
+            if !reply_tx.is_closed() {
+                let _ = reply_tx.send(work());
+            }
+        });
+        match tx.send(job) {
+            Ok(()) => return reply_rx.await.ok(),
+            Err(std::sync::mpsc::SendError(job)) => {
+                reset_process_probe_sender();
+                let _ = tokio::task::spawn_blocking(job).await;
+                return reply_rx.await.ok();
+            }
+        }
+    }
+    tokio::task::spawn_blocking(work).await.ok()
+}
+
+struct PaneProcessTickProbeInput {
+    pane_id: PaneId,
+    pid: u32,
+    check_self_reported_shell_idle: bool,
+    foreground_observation_due: bool,
+    lifecycle_authority_active: bool,
+    process_probe_input: ProcessProbeInput,
+    suppressed_agent: Option<Agent>,
+    agent_presence: AgentDetectionPresence,
+    agent_job: AgentJobTracker,
+    pending_foreground_shell_clear: bool,
+    foreground_shell_exit_reported: bool,
+    terminal_for_theme_restore: Option<Arc<PaneTerminal>>,
+}
+
+struct PaneProcessTickProbeOutput {
+    self_reported_shell_idle: bool,
+    checked_process: bool,
+    process_group_changed: bool,
+    process_name: Option<String>,
+    process_group_id: Option<u32>,
+    tracked_process_group_id: Option<u32>,
+    new_agent: Option<Agent>,
+    clear_pending_release: bool,
+    previous_agent: Option<Agent>,
+    foreground_action: ForegroundShellAgentAction,
+    presence_changed: bool,
+    agent_presence: AgentDetectionPresence,
+    agent_job: AgentJobTracker,
+    pending_foreground_shell_clear: bool,
+    foreground_shell_exit_reported: bool,
+    theme_restored: bool,
+}
+
+fn execute_pane_process_tick_probe(
+    mut input: PaneProcessTickProbeInput,
+) -> PaneProcessTickProbeOutput {
+    let self_reported_shell_idle =
+        input.check_self_reported_shell_idle && crate::detect::pane_shell_is_idle(input.pid);
+    let foreground_pgid = if input.foreground_observation_due {
+        crate::detect::foreground_process_group_id(input.pid)
+    } else {
+        input.process_probe_input.last_foreground_pgid
+    };
+    let process_group_changed = foreground_group_changed(
+        foreground_pgid,
+        input.process_probe_input.last_foreground_pgid,
+    );
+    let should_check_process = {
+        let probe_input = ProcessProbeInput {
+            foreground_pgid,
+            ..input.process_probe_input
+        };
+        should_check_foreground_process(
+            input.lifecycle_authority_active,
+            input.agent_job.in_background(),
+            probe_input,
+        )
+    };
+
+    let mut process_name = None;
+    let mut process_group_id = None;
+    let mut tracked_process_group_id = input.process_probe_input.last_foreground_pgid;
+    let mut new_agent = None;
+    let mut clear_pending_release = false;
+    let mut previous_agent = input.agent_presence.current_agent();
+    let mut foreground_action = ForegroundShellAgentAction::ObserveProbe;
+    let mut presence_changed = false;
+
+    if should_check_process {
+        let probe = probe_foreground_process(input.pid, foreground_pgid);
+        process_name = probe.process_name;
+        process_group_id = probe.process_group_id;
+        tracked_process_group_id =
+            process_group_for_change_tracking(foreground_pgid, process_group_id);
+        let foreground_is_pane_shell = probe.foreground_is_pane_shell;
+        new_agent = probe.agent;
+        if let Some(suppressed_agent) = input.suppressed_agent {
+            if new_agent == Some(suppressed_agent) {
+                new_agent = None;
+            } else {
+                clear_pending_release = true;
+            }
+        }
+        previous_agent = input.agent_presence.current_agent();
+        let (action, changed) = observe_foreground_agent(
+            &mut input.agent_presence,
+            &mut input.agent_job,
+            &mut input.pending_foreground_shell_clear,
+            &mut input.foreground_shell_exit_reported,
+            ForegroundAgentObservation {
+                shell_pid: input.pid,
+                agent: new_agent,
+                agent_pid: new_agent.and(probe.agent_pid),
+                process_group_id,
+                foreground_is_pane_shell,
+            },
+            &PlatformAgentProcesses,
+            input.pane_id,
+        );
+        foreground_action = action;
+        presence_changed = changed;
+    }
+
+    let theme_restored = input
+        .terminal_for_theme_restore
+        .as_ref()
+        .is_some_and(|terminal| {
+            terminal.maybe_restore_host_terminal_theme(input.pane_id, input.pid)
+        });
+
+    PaneProcessTickProbeOutput {
+        self_reported_shell_idle,
+        checked_process: should_check_process,
+        process_group_changed,
+        process_name,
+        process_group_id,
+        tracked_process_group_id,
+        new_agent,
+        clear_pending_release,
+        previous_agent,
+        foreground_action,
+        presence_changed,
+        agent_presence: input.agent_presence,
+        agent_job: input.agent_job,
+        pending_foreground_shell_clear: input.pending_foreground_shell_clear,
+        foreground_shell_exit_reported: input.foreground_shell_exit_reported,
+        theme_restored,
+    }
+}
+
 #[cfg(all(test, unix))]
 // Handoff detection needs both the write-bracketed text revision and detection epoch.
 #[allow(clippy::too_many_arguments)]
@@ -1052,28 +1236,21 @@ fn spawn_basic_detection_task(
             release_was_active = suppressed_agent.is_some();
             let pid = child_pid.load(Ordering::Acquire);
             let mut agent_changed = false;
+            let mut process_group_changed = foreground_group_changed(None, last_foreground_pgid);
             let mut agent = agent_presence.current_agent();
             let lifecycle_authority_active =
                 full_lifecycle_authority_active.load(Ordering::Acquire);
-            report_self_reported_agent_shell_return(
+            let check_self_reported_shell_idle = should_check_self_reported_agent_shell_return(
                 &self_reported_agent_active,
                 pid,
                 now,
                 &mut last_self_reported_shell_check,
-                &state_events,
-                pane_id,
-            )
-            .await;
-            let foreground_pgid = (pid > 0)
-                .then(|| crate::detect::foreground_process_group_id(pid))
-                .flatten();
-            let process_group_changed =
-                foreground_group_changed(foreground_pgid, last_foreground_pgid);
-            let should_check_process = pid > 0 && {
+            );
+            if pid > 0 {
                 let process_probe_input = ProcessProbeInput {
                     current_agent: agent,
                     suppressed_agent,
-                    foreground_pgid,
+                    foreground_pgid: last_foreground_pgid,
                     last_foreground_pgid,
                     has_process_probe,
                     acquisition_age: acquisition_started_at
@@ -1082,85 +1259,90 @@ fn spawn_basic_detection_task(
                     pending_restore_probe: false,
                     elapsed_since_process_check: now.duration_since(last_process_check),
                 };
-                should_check_foreground_process(
-                    lifecycle_authority_active,
-                    agent_job.in_background(),
-                    process_probe_input,
-                )
-            };
-
-            if should_check_process {
-                last_process_check = now;
-                let had_process_probe = has_process_probe;
-                has_process_probe = true;
-                let probe = probe_foreground_process(pid, foreground_pgid);
-                let process_group_id = probe.process_group_id;
-                let tracked_process_group_id =
-                    process_group_for_change_tracking(foreground_pgid, process_group_id);
-                let foreground_is_pane_shell = probe.foreground_is_pane_shell;
-                let mut new_agent = probe.agent;
-                if let Some(suppressed_agent) = suppressed_agent {
-                    if new_agent == Some(suppressed_agent) {
-                        new_agent = None;
-                    } else if let Ok(mut pending_release) = pending_release_for_task.lock() {
-                        *pending_release = None;
-                    }
-                }
-                let previous_agent = agent_presence.current_agent();
-                let (foreground_action, changed) = observe_foreground_agent(
-                    &mut agent_presence,
-                    &mut agent_job,
-                    &mut pending_foreground_shell_clear,
-                    &mut foreground_shell_exit_reported,
-                    ForegroundAgentObservation {
-                        shell_pid: pid,
-                        agent: new_agent,
-                        agent_pid: new_agent.and(probe.agent_pid),
-                        process_group_id,
-                        foreground_is_pane_shell,
-                    },
-                    &PlatformAgentProcesses,
+                let probe_input = PaneProcessTickProbeInput {
                     pane_id,
-                );
-                last_foreground_pgid = tracked_process_group_id;
-                if new_agent.is_some() {
-                    acquisition_started_at = None;
-                    last_content_change_at = None;
-                } else if agent_presence.current_agent().is_none()
-                    && had_process_probe
-                    && process_group_changed
-                {
-                    acquisition_started_at = Some(now);
+                    pid,
+                    check_self_reported_shell_idle,
+                    foreground_observation_due: true,
+                    lifecycle_authority_active,
+                    process_probe_input,
+                    suppressed_agent,
+                    agent_presence,
+                    agent_job,
+                    pending_foreground_shell_clear,
+                    foreground_shell_exit_reported,
+                    terminal_for_theme_restore: None,
+                };
+                let Some(probe_output) =
+                    run_process_probe(move || execute_pane_process_tick_probe(probe_input)).await
+                else {
+                    continue;
+                };
+                process_group_changed = probe_output.process_group_changed;
+                if probe_output.self_reported_shell_idle {
+                    let _ = state_events
+                        .send(AppEvent::ReportedAgentShellReturned {
+                            pane_id,
+                            observed_at: now,
+                        })
+                        .await;
                 }
-                if changed {
-                    agent = agent_presence.current_agent();
-                    agent_changed = previous_agent != agent
-                        || foreground_action
-                            == ForegroundShellAgentAction::ReportReplacementProcess;
-                    if agent_changed {
-                        pending_idle.clear();
-                        last_codex_prompt_ready = false;
-                        last_screen_scan_detection_content_seq = None;
-                        // A replacement agent must not inherit OSC evidence
-                        // from the previous process; a first acquisition keeps
-                        // the evidence its own process already emitted.
-                        clear_osc_evidence_for_agent_transition(&terminal, previous_agent);
-                        if let Some(agent) = agent {
-                            agent_startup_grace_until = Some(now + AGENT_STARTUP_GRACE_WINDOW);
-                            state = AgentState::Unknown;
-                            last_visible_idle = false;
-                            last_visible_blocker = false;
-                            last_visible_working = false;
-                            last_visible_signal_refresh = None;
-                            publish_agent_process_detected_event(
-                                state_events.clone(),
-                                pane_id,
-                                agent,
-                                now,
-                            )
-                            .await;
-                        } else {
-                            agent_startup_grace_until = None;
+                if probe_output.checked_process {
+                    last_process_check = now;
+                    let had_process_probe = has_process_probe;
+                    has_process_probe = true;
+                    if probe_output.clear_pending_release {
+                        if let Ok(mut pending_release) = pending_release_for_task.lock() {
+                            *pending_release = None;
+                        }
+                    }
+                    agent_presence = probe_output.agent_presence;
+                    agent_job = probe_output.agent_job;
+                    pending_foreground_shell_clear = probe_output.pending_foreground_shell_clear;
+                    foreground_shell_exit_reported = probe_output.foreground_shell_exit_reported;
+                    last_foreground_pgid = probe_output.tracked_process_group_id;
+                    if probe_output.new_agent.is_some() {
+                        acquisition_started_at = None;
+                        last_content_change_at = None;
+                    } else if agent_presence.current_agent().is_none()
+                        && had_process_probe
+                        && probe_output.process_group_changed
+                    {
+                        acquisition_started_at = Some(now);
+                    }
+                    if probe_output.presence_changed {
+                        agent = agent_presence.current_agent();
+                        agent_changed = probe_output.previous_agent != agent
+                            || probe_output.foreground_action
+                                == ForegroundShellAgentAction::ReportReplacementProcess;
+                        if agent_changed {
+                            pending_idle.clear();
+                            last_codex_prompt_ready = false;
+                            last_screen_scan_detection_content_seq = None;
+                            // A replacement agent must not inherit OSC evidence
+                            // from the previous process; a first acquisition keeps
+                            // the evidence its own process already emitted.
+                            clear_osc_evidence_for_agent_transition(
+                                &terminal,
+                                probe_output.previous_agent,
+                            );
+                            if let Some(agent) = agent {
+                                agent_startup_grace_until = Some(now + AGENT_STARTUP_GRACE_WINDOW);
+                                state = AgentState::Unknown;
+                                last_visible_idle = false;
+                                last_visible_blocker = false;
+                                last_visible_working = false;
+                                last_visible_signal_refresh = None;
+                                publish_agent_process_detected_event(
+                                    state_events.clone(),
+                                    pane_id,
+                                    agent,
+                                    now,
+                                )
+                                .await;
+                            } else {
+                                agent_startup_grace_until = None;
+                            }
                         }
                     }
                 }
@@ -2768,7 +2950,6 @@ impl PaneRuntime {
         let (detect_handle, detect_reset_notify, pending_release) = if agent_detection
             == AgentDetection::Enabled
         {
-            use crate::detect;
             use std::time::{Duration, Instant};
 
             const TICK_UNIDENTIFIED: Duration = Duration::from_millis(500);
@@ -2873,15 +3054,13 @@ impl PaneRuntime {
                     let mut agent = agent_presence.current_agent();
                     let lifecycle_authority_active =
                         full_lifecycle_authority_active_for_task.load(Ordering::Acquire);
-                    report_self_reported_agent_shell_return(
-                        &self_reported_agent_active_for_task,
-                        pid,
-                        now,
-                        &mut last_self_reported_shell_check,
-                        &state_events,
-                        pane_id,
-                    )
-                    .await;
+                    let check_self_reported_shell_idle =
+                        should_check_self_reported_agent_shell_return(
+                            &self_reported_agent_active_for_task,
+                            pid,
+                            now,
+                            &mut last_self_reported_shell_check,
+                        );
                     let process_probe_input = ProcessProbeInput {
                         current_agent: agent,
                         suppressed_agent,
@@ -2909,88 +3088,91 @@ impl PaneRuntime {
                     );
                     #[cfg(not(windows))]
                     let foreground_observation_due = true;
-                    let foreground_pgid = match (pid, foreground_observation_due) {
-                        (0, _) => None,
-                        (_, true) => detect::foreground_process_group_id(pid),
-                        _ => last_foreground_pgid,
-                    };
                     #[cfg(windows)]
                     if pid > 0 && foreground_observation_due {
                         let retry =
                             last_content_seq.is_some() && last_content_seq != Some(content_seq);
                         last_observation = (now, (!retry).then_some(content_seq));
                     }
-                    let process_group_changed =
-                        foreground_group_changed(foreground_pgid, last_foreground_pgid);
-                    let should_check_process = pid > 0 && {
-                        let process_probe_input = ProcessProbeInput {
-                            foreground_pgid,
-                            ..process_probe_input
-                        };
-                        should_check_foreground_process(
-                            lifecycle_authority_active,
-                            agent_job.in_background(),
-                            process_probe_input,
-                        )
-                    };
 
                     let mut agent_changed = false;
-                    if should_check_process {
-                        last_process_check = now;
-                        let had_process_probe = has_process_probe;
-                        has_process_probe = true;
-                        if pid > 0 {
-                            let probe = probe_foreground_process(pid, foreground_pgid);
-                            let process_name = probe.process_name;
-                            let process_group_id = probe.process_group_id;
-                            let tracked_process_group_id = process_group_for_change_tracking(
-                                foreground_pgid,
-                                process_group_id,
-                            );
-                            let foreground_is_pane_shell = probe.foreground_is_pane_shell;
-                            let mut new_agent = probe.agent;
-
-                            if let Some(suppressed_agent) = suppressed_agent {
-                                if new_agent == Some(suppressed_agent) {
-                                    new_agent = None;
-                                } else if let Ok(mut pending_release) =
-                                    pending_release_for_task.lock()
-                                {
+                    let mut process_group_changed = if pid == 0 {
+                        foreground_group_changed(None, last_foreground_pgid)
+                    } else {
+                        false
+                    };
+                    let terminal_for_theme_restore = (pid > 0
+                        && terminal.has_transient_default_color_override())
+                    .then(|| terminal.clone());
+                    let needs_probe_dispatch = pid > 0
+                        && (foreground_observation_due
+                            || check_self_reported_shell_idle
+                            || terminal_for_theme_restore.is_some()
+                            || should_check_foreground_process(
+                                lifecycle_authority_active,
+                                agent_job.in_background(),
+                                process_probe_input,
+                            ));
+                    if needs_probe_dispatch {
+                        let probe_input = PaneProcessTickProbeInput {
+                            pane_id,
+                            pid,
+                            check_self_reported_shell_idle,
+                            foreground_observation_due,
+                            lifecycle_authority_active,
+                            process_probe_input,
+                            suppressed_agent,
+                            agent_presence,
+                            agent_job,
+                            pending_foreground_shell_clear,
+                            foreground_shell_exit_reported,
+                            terminal_for_theme_restore,
+                        };
+                        let Some(probe_output) =
+                            run_process_probe(move || execute_pane_process_tick_probe(probe_input))
+                                .await
+                        else {
+                            continue;
+                        };
+                        process_group_changed = probe_output.process_group_changed;
+                        if probe_output.self_reported_shell_idle {
+                            let _ = state_events
+                                .send(AppEvent::ReportedAgentShellReturned {
+                                    pane_id,
+                                    observed_at: now,
+                                })
+                                .await;
+                        }
+                        if probe_output.checked_process {
+                            last_process_check = now;
+                            let had_process_probe = has_process_probe;
+                            has_process_probe = true;
+                            if probe_output.clear_pending_release {
+                                if let Ok(mut pending_release) = pending_release_for_task.lock() {
                                     *pending_release = None;
                                 }
                             }
-
-                            let previous_agent = agent_presence.current_agent();
-                            let (foreground_action, changed) = observe_foreground_agent(
-                                &mut agent_presence,
-                                &mut agent_job,
-                                &mut pending_foreground_shell_clear,
-                                &mut foreground_shell_exit_reported,
-                                ForegroundAgentObservation {
-                                    shell_pid: pid,
-                                    agent: new_agent,
-                                    agent_pid: new_agent.and(probe.agent_pid),
-                                    process_group_id,
-                                    foreground_is_pane_shell,
-                                },
-                                &PlatformAgentProcesses,
-                                pane_id,
-                            );
-                            last_foreground_pgid = tracked_process_group_id;
-                            if new_agent.is_some() {
+                            agent_presence = probe_output.agent_presence;
+                            agent_job = probe_output.agent_job;
+                            pending_foreground_shell_clear =
+                                probe_output.pending_foreground_shell_clear;
+                            foreground_shell_exit_reported =
+                                probe_output.foreground_shell_exit_reported;
+                            last_foreground_pgid = probe_output.tracked_process_group_id;
+                            if probe_output.new_agent.is_some() {
                                 acquisition_started_at = None;
                                 last_content_change_at = None;
                             } else if agent_presence.current_agent().is_none()
                                 && had_process_probe
-                                && process_group_changed
+                                && probe_output.process_group_changed
                             {
                                 acquisition_started_at = Some(now);
                             }
                             pending_restore_probe = false;
-                            if changed {
+                            if probe_output.presence_changed {
                                 agent = agent_presence.current_agent();
-                                if agent != previous_agent
-                                    || foreground_action
+                                if agent != probe_output.previous_agent
+                                    || probe_output.foreground_action
                                         == ForegroundShellAgentAction::ReportReplacementProcess
                                 {
                                     pending_idle.clear();
@@ -3002,7 +3184,7 @@ impl PaneRuntime {
                                     // process already emitted.
                                     clear_osc_evidence_for_agent_transition(
                                         &terminal,
-                                        previous_agent,
+                                        probe_output.previous_agent,
                                     );
                                     if let Some(agent) = agent {
                                         agent_startup_grace_until =
@@ -3023,34 +3205,28 @@ impl PaneRuntime {
                                         agent_startup_grace_until = None;
                                     }
                                 }
-                                if let Some(process_name) = process_name {
+                                if let Some(process_name) = probe_output.process_name {
                                     info!(
                                         pane = pane_id.raw(),
-                                        previous_agent = ?previous_agent,
+                                        previous_agent = ?probe_output.previous_agent,
                                         ?agent,
                                         process = %process_name,
-                                        pgid = ?process_group_id,
+                                        pgid = ?probe_output.process_group_id,
                                         "agent changed"
                                     );
                                 } else {
                                     info!(
                                         pane = pane_id.raw(),
-                                        previous_agent = ?previous_agent,
+                                        previous_agent = ?probe_output.previous_agent,
                                         ?agent,
-                                        pgid = ?process_group_id,
+                                        pgid = ?probe_output.process_group_id,
                                         "agent changed"
                                     );
                                 }
                                 agent_changed = true;
                             }
                         }
-                    }
-
-                    let pid = child_pid.load(Ordering::Acquire);
-                    // Keep the terminal restore side effect separate from render notification state.
-                    #[allow(clippy::collapsible_if)]
-                    if pid > 0 && terminal.maybe_restore_host_terminal_theme(pane_id, pid) {
-                        if render_dirty.request_pty(pane_id) {
+                        if probe_output.theme_restored && render_dirty.request_pty(pane_id) {
                             render_notify.notify_one();
                         }
                     }

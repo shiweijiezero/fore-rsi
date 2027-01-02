@@ -37,7 +37,7 @@ from forersi.sessions.location import (
     is_foreign_os_path,
     read_session_workflow_record,
 )
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
@@ -68,6 +68,7 @@ __all__ = [
     "OversightSpendBreakdown",
     "arm_operator_pause_after_cost",
     "check_and_latch_operator_pause_state",
+    "clear_operator_pause_state",
     "clear_triggered_operator_pause_state",
     "collect_richer_session_usage",
     "compute_exhausted_harness_budgets",
@@ -87,6 +88,7 @@ __all__ = [
     "read_parent_outer_session_dir",
     "read_saved_paused_at_epoch",
     "resolve_effective_session_budget_and_usage",
+    "set_operator_pause_target_cost",
     "write_parent_outer_session_pointer",
 ]
 
@@ -137,6 +139,7 @@ class OperatorPauseState:
     triggered: bool = False
     triggered_at_cost_usd: float | None = None
     triggered_at_utc: str | None = None
+    armed_seq: int = 0
 
     @property
     def active_target_cost_usd(self) -> float | None:
@@ -219,13 +222,17 @@ def operator_pause_state_path(session_dir: Path) -> Path:
     return user_state_dir() / OPERATOR_PAUSE_STATE_DIR_NAME / f"{digest}.json"
 
 
+def _operator_pause_lock_path(session_dir: Path) -> Path:
+    """Return the per-session lock file serializing all `<user_state_dir>/operator_pause/` I/O."""
+    return operator_pause_state_path(session_dir).with_suffix(".lock")
+
+
 def _read_num(raw: Mapping[str, object], key: str) -> float | None:
     val = raw.get(key)
     return float(val) if isinstance(val, int | float) and not isinstance(val, bool) else None
 
 
-def read_operator_pause_state(session_dir: Path) -> OperatorPauseState | None:
-    """Read the operator-only segmented pause state for `session_dir`, or `None` when absent."""
+def _read_operator_pause_state_unlocked(session_dir: Path) -> OperatorPauseState | None:
     state_path = operator_pause_state_path(session_dir)
     if not state_path.is_file():
         return None
@@ -239,6 +246,12 @@ def read_operator_pause_state(session_dir: Path) -> OperatorPauseState | None:
             return None
         trig_cost = _read_num(raw, "triggered_at_cost_usd")
         raw_utc = raw.get("triggered_at_utc")
+        raw_seq = raw.get("armed_seq", 0)
+        armed_seq = (
+            max(0, int(raw_seq))
+            if isinstance(raw_seq, int) and not isinstance(raw_seq, bool)
+            else 0
+        )
         return OperatorPauseState(
             pause_after_cost_usd=pause_after,
             baseline_cost_usd=_finite_non_negative(_read_num(raw, "baseline_cost_usd")),
@@ -250,12 +263,18 @@ def read_operator_pause_state(session_dir: Path) -> OperatorPauseState | None:
             triggered_at_utc=raw_utc.strip()
             if isinstance(raw_utc, str) and raw_utc.strip()
             else None,
+            armed_seq=armed_seq,
         )
     return None
 
 
-def _write_operator_pause_state(session_dir: Path, state: OperatorPauseState) -> Path:
-    """Persist `state` privately (`0o600`) under `<user_state_dir>/operator_pause/`."""
+def read_operator_pause_state(session_dir: Path) -> OperatorPauseState | None:
+    """Read the operator-only segmented pause state for `session_dir`, or `None` when absent."""
+    return _read_operator_pause_state_unlocked(session_dir)
+
+
+def _write_operator_pause_state_unlocked(session_dir: Path, state: OperatorPauseState) -> Path:
+    """Persist `state` privately (`0o600`) under `<user_state_dir>/operator_pause/` (caller holds lock)."""
     state_path = operator_pause_state_path(session_dir)
     state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload = {
@@ -269,6 +288,7 @@ def _write_operator_pause_state(session_dir: Path, state: OperatorPauseState) ->
             else None
         ),
         "triggered_at_utc": state.triggered_at_utc,
+        "armed_seq": max(0, int(state.armed_seq)),
     }
     write_private_text(state_path, json.dumps(payload, indent=2) + "\n")
     return state_path
@@ -280,7 +300,7 @@ def arm_operator_pause_after_cost(
     *,
     current_cost_usd: float | None = None,
 ) -> OperatorPauseState:
-    """Arm an operator-only pause segment of `pause_after_cost_usd` above current spend."""
+    """Arm an operator-only pause segment of `pause_after_cost_usd` above current spend (locked)."""
     delta = _finite_positive(pause_after_cost_usd)
     if delta is None:
         raise ValueError("--pause-after-cost must be a positive USD amount.")
@@ -294,20 +314,89 @@ def arm_operator_pause_after_cost(
             else 0.0
         )
     )
-    state = OperatorPauseState(
-        pause_after_cost_usd=delta,
-        baseline_cost_usd=baseline,
-        target_cost_usd=baseline + delta,
+    lock_path = _operator_pause_lock_path(session_dir)
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+        prior = _read_operator_pause_state_unlocked(session_dir)
+        next_seq = (prior.armed_seq + 1) if prior is not None else 1
+        state = OperatorPauseState(
+            pause_after_cost_usd=delta,
+            baseline_cost_usd=baseline,
+            target_cost_usd=baseline + delta,
+            armed_seq=next_seq,
+        )
+        _write_operator_pause_state_unlocked(session_dir, state)
+        return state
+
+
+def set_operator_pause_target_cost(
+    session_dir: Path,
+    target_cost_usd: float,
+) -> tuple[OperatorPauseState, bool]:
+    """Atomically arm an absolute USD pause target under lock, returning `(state, changed)`."""
+    target = _finite_positive(target_cost_usd)
+    if target is None:
+        raise ValueError("Operator pause target must be a positive USD amount.")
+    resolved = session_dir.resolve()
+    spent = (
+        resolve_effective_session_budget_and_usage(resolved).combined_usage.total.cost_usd
+        if resolved.is_dir()
+        else 0.0
     )
-    _write_operator_pause_state(session_dir, state)
-    return state
+    lock_path = _operator_pause_lock_path(session_dir)
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+        existing = _read_operator_pause_state_unlocked(session_dir)
+        if (
+            existing is not None
+            and existing.active_target_cost_usd is not None
+            and math.isclose(existing.active_target_cost_usd, target, rel_tol=1e-6, abs_tol=1e-4)
+        ):
+            return existing, False
+        next_seq = (existing.armed_seq + 1) if existing is not None else 1
+        if target > spent:
+            baseline = spent
+            delta = target - spent
+        else:
+            baseline = 0.0
+            delta = target
+        state = OperatorPauseState(
+            pause_after_cost_usd=delta,
+            baseline_cost_usd=baseline,
+            target_cost_usd=baseline + delta,
+            armed_seq=next_seq,
+        )
+        _write_operator_pause_state_unlocked(session_dir, state)
+        return state, True
+
+
+def clear_operator_pause_state(session_dir: Path) -> bool:
+    """Atomically clear any armed or triggered operator pause threshold under lock."""
+    lock_path = _operator_pause_lock_path(session_dir)
+    state_path = operator_pause_state_path(session_dir)
+    if not state_path.is_file():
+        return False
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+        existed = state_path.is_file()
+        with suppress(OSError):
+            state_path.unlink(missing_ok=True)
+        return existed
 
 
 def clear_triggered_operator_pause_state(session_dir: Path) -> None:
-    """Unlink the operator pause state file on resume once its prior segment triggered."""
-    if (existing := read_operator_pause_state(session_dir)) is not None and existing.triggered:
-        with suppress(OSError):
-            operator_pause_state_path(session_dir).unlink(missing_ok=True)
+    """Unlink the operator pause state file on resume once its prior segment triggered (locked)."""
+    state_path = operator_pause_state_path(session_dir)
+    if not state_path.is_file():
+        return
+    lock_path = _operator_pause_lock_path(session_dir)
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+        if (
+            existing := _read_operator_pause_state_unlocked(session_dir)
+        ) is not None and existing.triggered:
+            with suppress(OSError):
+                state_path.unlink(missing_ok=True)
 
 
 def check_and_latch_operator_pause_state(
@@ -315,23 +404,38 @@ def check_and_latch_operator_pause_state(
     *,
     current_cost_usd: float,
 ) -> OperatorPauseState | None:
-    """Latch `triggered=True` and return the state once `current_cost_usd >= target_cost_usd`."""
-    state = read_operator_pause_state(session_dir)
-    if state is None or state.triggered:
+    """Latch `triggered=True` atomically under lock once `current_cost_usd >= target_cost_usd`.
+
+    Re-reads the live file under `exclusive_file_lock` with monotonic `armed_seq` so a concurrent
+    UI threshold raise cannot be clobbered by a stale 2-second poll.
+    """
+    state_path = operator_pause_state_path(session_dir)
+    if not state_path.is_file():
         return None
     observed = _finite_non_negative(current_cost_usd)
-    if observed < state.target_cost_usd:
+    # Fast-path unlocked check avoids acquiring lock when clearly below threshold.
+    preview = _read_operator_pause_state_unlocked(session_dir)
+    if preview is None or preview.triggered or observed < preview.target_cost_usd:
         return None
-    latched = OperatorPauseState(
-        pause_after_cost_usd=state.pause_after_cost_usd,
-        baseline_cost_usd=state.baseline_cost_usd,
-        target_cost_usd=state.target_cost_usd,
-        triggered=True,
-        triggered_at_cost_usd=observed,
-        triggered_at_utc=datetime.now(UTC).isoformat(),
-    )
-    _write_operator_pause_state(session_dir, latched)
-    return latched
+    lock_path = _operator_pause_lock_path(session_dir)
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+        live = _read_operator_pause_state_unlocked(session_dir)
+        if live is None or live.triggered or observed < live.target_cost_usd:
+            return None
+        if live.armed_seq != preview.armed_seq and observed < live.target_cost_usd:
+            return None
+        latched = OperatorPauseState(
+            pause_after_cost_usd=live.pause_after_cost_usd,
+            baseline_cost_usd=live.baseline_cost_usd,
+            target_cost_usd=live.target_cost_usd,
+            triggered=True,
+            triggered_at_cost_usd=observed,
+            triggered_at_utc=datetime.now(UTC).isoformat(),
+            armed_seq=live.armed_seq,
+        )
+        _write_operator_pause_state_unlocked(session_dir, latched)
+        return latched
 
 
 @dataclass(frozen=True, slots=True)

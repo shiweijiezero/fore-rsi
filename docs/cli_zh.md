@@ -111,7 +111,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、包名或 `<pkg>/<category>` 子专题切片按五级优先级挂载只读知识包（依次检索 `local/knowledge/`、项目 `knowledge/`、`<user_config_dir>/knowledge/` 与随包内置 `knowledge/`）。校验双形态纯 Markdown 递归 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立审查 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
 | `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）按显式优先顺序限定当前会话启用的 OAuth 账号子集，或独立绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定，`<harness>:all` 启用全部已保存账号），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
 | `--account-pool SPEC [...]` | 已保存默认池或全部账号 | 启动 / 恢复 | 从 `<user_state_dir>/account_profiles/<harness>/pools.json` 选择一个或多个命名有序账号池（`[<harness>:]<pool_name>[,...]` 或 `<harness>:all`）；重复传参按顺序合并消耗 |
-| `--account-concurrency-cap INT` | `25` | 启动 / 恢复 | 单个账号的加权并发软上限（至少为 `1`），达到上限后新席位溢出到池内下一个健康账号 |
+| `--account-concurrency-cap INT` | `64` | 启动 / 恢复 | 单个账号的加权并发软上限（至少为 `1`），达到上限后新席位溢出到池内下一个健康账号 |
 | `--harness {pi,codex,claude,agy}` | 自动探测 | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（兼容 `antigravity` 全称；省略时自动选择本机首个已安装且已登录的 CLI） |
 | `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（省略时 `agy` 默认使用 `gemini-4-neon`，`codex`、`claude` 与 `pi` 沿用各自 CLI 的原生默认模型） |
 | `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度档位（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；`agy` 默认 `high`，其余后端默认 `medium`） |
@@ -124,7 +124,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 ```bash
 forersi --session multi-acct --harness agy \
   --account-pool agy:primary \
-  --account-concurrency-cap 25 \
+  --account-concurrency-cap 64 \
   --account-profile agy:explorers/explorer-1=alice@example.com \
   --account-profile codex:default,acct-99a1b2c3
 ```
@@ -175,7 +175,6 @@ forersi --session multi-acct --harness agy \
 ```text
 <output-dir>/<session>/
 ├── operator_intent.md       # 当前激活的任务需求与用户指令
-├── target_profile.md        # 瓶颈画像与能力边界
 ├── reference_landmarks.json # 外部参考基准标定
 ├── report.md                # 实时更新的任务进展、成本与节点汇总报告
 ├── report_assets/           # 自动生成的 SVG 与 PNG 进展图表
@@ -184,10 +183,10 @@ forersi --session multi-acct --harness agy \
 ├── knowledge/               # 本场会话经核验产出的纯 Markdown 领域与机制知识条目
 ├── watchdog/                # 已发布的巡查报告与 published.json 索引
 ├── subworkflows/            # 内嵌 Sidecar 与子工作流（rsi-default 内层在同级目录）
-└── runtime/                 # eval/workers/<seat>/、mailbox.sqlite3、交接档案与日志
+└── runtime/                 # resources/、infra/、profiling/、mailbox.sqlite3、交接档案与日志
 ```
 
-需要隐藏留出集的任务会将原题与逐题日志物理隔离在会话目录之外的 `<output-dir>/.private_eval/<session>/`（`private_eval_dir`，仅 `Experimenter`、`Checker` 与 `Watchdog` 可见）。
+需要隐藏留出集的任务会将原题与逐题日志物理隔离在会话目录之外的 `<output-dir>/.private_eval/<session>/`（`private_eval_dir`，仅 `ResourceManager`、`Checker` 与 `Watchdog` 可见），并通过 `runtime/infra/private_eval_vN/` 向探索者暴露只出聚合分的封装脚本。
 
 跨会话共享的用户级配置与状态保存在系统标准路径下。Linux 与 macOS 默认位于 `~/.config/forersi/` 和 `~/.local/state/forersi/`，Windows 默认位于 `%APPDATA%\forersi` 和 `%LOCALAPPDATA%\forersi`：
 

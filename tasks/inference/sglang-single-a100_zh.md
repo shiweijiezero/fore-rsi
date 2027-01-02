@@ -27,7 +27,7 @@ forersi --session sglang-single-a100 \
 
 ## Agent 团队
 
-4 个 Explorer、最多 4 个 Experimenter、1 个跨模型家族 Checker 与 1 个 Watchdog。
+4 个 Explorer、1 个 ResourceManager、1 个跨模型家族 Checker 与 1 个 Watchdog。
 
 ## 启动候选服务
 

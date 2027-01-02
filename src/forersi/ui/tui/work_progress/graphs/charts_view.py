@@ -903,22 +903,6 @@ class ProgressChartsView(Static):
         with suppress(RuntimeError):
             app.call_later(lambda: self._spawn(_worker()))
 
-    def prewarm_selected_chart(self) -> None:
-        if not self.client_kitty_active() or (key := self.sync_selection()) is None:
-            return
-        _, _, b, c, _ = self.chart_data_source()
-        obs, base = list(c.get(key, ())), b.get(key)
-        if obs or base is not None:
-            dark = self.is_dark_theme()
-            meta = self.build_meta_cached(key, dark_theme=dark)
-            self.schedule_background_png_render(
-                key,
-                self.effective_axis(obs, base, meta),
-                y_mode=self.effective_y_mode(key[3], base, obs),
-                chart_kind=self.chart_kind,
-                dark_theme=dark,
-            )
-
     def effective_viewport_region(self) -> Region:
         if self.region.width > 0 and self.region.height > 0:
             return self.region

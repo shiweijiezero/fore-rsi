@@ -7,7 +7,7 @@ Drives the single continuous operator-facing `Coordinator` conversation (`operat
 for workflows declaring `uses_resident_coordinator = True` (when `attached_parent is None`):
 
     PARSE_TASK (initial `--task` or `subworkflow_reparse_task`; skipped at 0 tokens when pre-seeded)
-        --> SUPERVISE (0-token sleep on in-process `asyncio.Event` + cross-process `coordinator_events.jsonl`)
+        --> SUPERVISE (0-token sleep on in-process `asyncio.Event` + `mailbox.sqlite3` control commands)
             +-- intent_notice ---------> mirror to Coordinator inbox & relay to active team (0 LLM tokens)
             +-- escalation_request ----> ARBITRATE_ESCALATION (`complete_escalation_arbitration`)
             +-- 60s operator-idle + post-compaction high-water (or pending Turn-1 handoff retry)
@@ -39,7 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from forersi.agent_runtimes.usage.summary import format_token_count, format_usd
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import exclusive_file_lock, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
@@ -54,7 +54,6 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
-    TARGET_PROFILE_FILENAME,
     resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.mailbox import (
@@ -78,7 +77,6 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.coordinator_agent import BaseCoordinatorAgent
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
-_COORDINATOR_EVENTS_FILENAME = "coordinator_events.jsonl"
 _COORDINATOR_REGISTER_FILENAME = "coordinator_register.md"
 _COURTESY_INPUT_QUIET_SECONDS = 25.0
 _AUTO_ROTATE_IDLE_SECONDS = 60.0
@@ -100,7 +98,7 @@ class CoordinatorStep(StrEnum):
 
 
 class CoordinatorEvent(BaseModel):
-    """Durable cross-process event queued in `<session>/runtime/workflow/coordinator_events.jsonl`."""
+    """Durable cross-process event queued in `mailbox.sqlite3` (`CONTROL_CHANNEL_COORDINATOR`)."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -134,7 +132,7 @@ def build_coordinator_state_graph(
             ),
             StepSpec(
                 state=CoordinatorStep.SUPERVISE,
-                purpose="Zero-token supervision watch over `asyncio.Event` and cross-process `coordinator_events.jsonl`.",
+                purpose="Zero-token supervision watch over `asyncio.Event` and `mailbox.sqlite3` coordinator commands.",
                 template=None,
                 exit_tools=frozenset(),
                 allowed_next=frozenset(
@@ -169,7 +167,6 @@ __all__ = [
     "ack_coordinator_events",
     "build_coordinator_state_graph",
     "clear_coordinator_events",
-    "coordinator_events_path",
     "drain_coordinator_notices",
     "enqueue_coordinator_event",
     "peek_coordinator_events",
@@ -179,18 +176,8 @@ __all__ = [
 
 
 # ------------------------------------------------------------------
-# Cross-process `coordinator_events.jsonl` queue & live register
+# Durable `mailbox.sqlite3` coordinator queue & live register
 # ------------------------------------------------------------------
-
-
-def coordinator_events_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/workflow/coordinator_events.jsonl`."""
-    return (
-        session_directory
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / _COORDINATOR_EVENTS_FILENAME
-    )
 
 
 def _coordinator_register_path(session_directory: Path) -> Path:
@@ -201,77 +188,6 @@ def _coordinator_register_path(session_directory: Path) -> Path:
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         / _COORDINATOR_REGISTER_FILENAME
     )
-
-
-def _read_pending_coordinator_events_with_health(
-    session_directory: Path,
-    *,
-    log_malformed: bool = True,
-) -> tuple[list[CoordinatorEvent], bool]:
-    """Read pending `CoordinatorEvent` rows in FIFO order and report whether malformed rows were seen."""
-    queue_file = coordinator_events_path(session_directory)
-    if not queue_file.is_file():
-        return [], False
-    events: list[CoordinatorEvent] = []
-    saw_malformed = False
-    with suppress(OSError):
-        raw_text = queue_file.read_text(encoding="utf-8")
-        for line_no, raw_line in enumerate(raw_text.splitlines(), 1):
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                event = CoordinatorEvent.model_validate_json(stripped)
-                if "event_id" not in event.model_fields_set or not event.event_id.strip():
-                    raise ValueError("Missing durable `event_id`")
-                events.append(event)
-            except ValueError as exc:
-                saw_malformed = True
-                if log_malformed:
-                    logger.warning(
-                        "Pruning malformed coordinator event at {}:{}: {}",
-                        queue_file,
-                        line_no,
-                        exc,
-                    )
-    return events, saw_malformed
-
-
-def _read_pending_coordinator_events(session_directory: Path) -> list[CoordinatorEvent]:
-    """Read pending `CoordinatorEvent` rows from `coordinator_events.jsonl` in FIFO order."""
-    events, _ = _read_pending_coordinator_events_with_health(session_directory)
-    return events
-
-
-def _coordinator_events_lock_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/workflow/coordinator_events.lock`."""
-    return coordinator_events_path(session_directory).with_suffix(".lock")
-
-
-def _absorb_legacy_coordinator_jsonl_into_mailbox(session_directory: Path) -> None:
-    """Import any legacy or remote-SSH `coordinator_events.jsonl` rows into `mailbox.sqlite3`."""
-    queue_file = coordinator_events_path(session_directory)
-    if not queue_file.is_file():
-        return
-    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
-        if not queue_file.is_file():
-            return
-        legacy_events = _read_pending_coordinator_events(session_directory)
-        if legacy_events:
-            mb = SessionMailbox(session_directory)
-            try:
-                for ev in legacy_events:
-                    mb.enqueue_command(
-                        CONTROL_CHANNEL_COORDINATOR,
-                        ev.kind,
-                        source=ev.source,
-                        payload=ev.model_dump(mode="json"),
-                        coalesce_key=(f"{ev.kind}:{ev.coalesce_key}" if ev.coalesce_key else None),
-                    )
-            finally:
-                mb.close()
-        with suppress(OSError):
-            queue_file.unlink(missing_ok=True)
 
 
 def enqueue_coordinator_event(
@@ -320,7 +236,6 @@ def peek_coordinator_events(
     coalesce_all_of_kind: bool = True,
 ) -> list[CoordinatorEvent]:
     """Non-destructively read pending `CoordinatorEvent` rows from `mailbox.sqlite3`."""
-    _absorb_legacy_coordinator_jsonl_into_mailbox(session_directory)
     if not mailbox_db_path(session_directory).is_file():
         return []
     mb = SessionMailbox(session_directory, read_only=True)
@@ -348,7 +263,6 @@ def ack_coordinator_events(
     ack_set = {eid.strip() for eid in event_ids if eid and eid.strip()}
     if not ack_set:
         return 0
-    _absorb_legacy_coordinator_jsonl_into_mailbox(session_directory)
     if not mailbox_db_path(session_directory).is_file():
         return 0
     mb = SessionMailbox(session_directory)
@@ -372,7 +286,6 @@ def clear_coordinator_events(
     kind: CoordinatorEventKind | None = None,
 ) -> None:
     """Clear queued `CoordinatorEvent` rows (all or matching `kind`) from `mailbox.sqlite3`."""
-    _absorb_legacy_coordinator_jsonl_into_mailbox(session_directory)
     if not mailbox_db_path(session_directory).is_file():
         return
     mb = SessionMailbox(session_directory)
@@ -486,7 +399,6 @@ def write_coordinator_register(
     )
     spend_split = compute_oversight_spend_breakdown(session_dir, eff_budget.own_usage)
     intent_path = resolve_session_brief_path(session_dir, OPERATOR_INTENT_FILENAME)
-    profile_path = resolve_session_brief_path(session_dir, TARGET_PROFILE_FILENAME)
 
     rev = workflow.task.current_task
     goal_line = (
@@ -524,7 +436,6 @@ def write_coordinator_register(
         f"- Task revision: `{rev.revision_number if rev is not None else 0}` — {goal_line}",
         f"- Stop conditions: {', '.join(f'`{c}`' for c in stop_conds) if stop_conds else '(open-ended deliverable closeout)'}",
         f"- Authoritative operator intent: `{intent_path}` ({'present' if intent_path.is_file() else 'missing'})",
-        f"- Target profile: `{profile_path.name}`={'ready' if profile_path.is_file() else 'pending'}",
         "",
         "## Merged Budget & Spend Ledger",
         f"- Effective elapsed runtime: `{eff_budget.effective_elapsed_seconds:.0f}s`"

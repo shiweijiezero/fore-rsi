@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use regex::Regex;
 
+use crate::api::event_hub::EventHistoryError;
 use crate::api::server::{
     dispatch_to_app_with_caller_timeout, dispatch_to_app_with_timeout, should_stop_connection,
     APP_RESPONSE_TIMEOUT, CONNECTION_POLL_INTERVAL,
@@ -402,7 +403,29 @@ fn wait_for_resolved_agent(
 
         let mut should_probe = false;
         let mut matched_event_status = None;
-        for (sequence, event) in event_hub.events_after(last_event_sequence) {
+        let events = match event_hub.events_after_checked(last_event_sequence) {
+            Ok(events) => events,
+            Err(EventHistoryError::Lost) => {
+                // Evicted events may have included the target transition; advance the
+                // cursor before probing live state so events during the probe stay visible.
+                last_event_sequence = event_hub.current_sequence();
+                should_probe = true;
+                Vec::new()
+            }
+            Err(EventHistoryError::Unavailable) => {
+                return serde_json::to_string(&ErrorResponse {
+                    id: request_id,
+                    error: ErrorBody {
+                        code: "server_unavailable".into(),
+                        message: "event history is unavailable".into(),
+                    },
+                })
+                .map(AgentWaitOutcome::Response)
+                .map(Some)
+                .map_err(std::io::Error::other);
+            }
+        };
+        for (sequence, event) in events {
             last_event_sequence = sequence;
             match event.data {
                 EventData::PaneAgentDetected {
@@ -544,7 +567,14 @@ fn wait_for_resolved_agent(
                 .map(AgentWaitOutcome::Response)
                 .map(Some);
         }
-        std::thread::sleep(CONNECTION_POLL_INTERVAL);
+        let wait_timeout = match deadline {
+            Some(deadline) => CONNECTION_POLL_INTERVAL
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+            None => CONNECTION_POLL_INTERVAL,
+        };
+        if !wait_timeout.is_zero() {
+            event_hub.wait_after(last_event_sequence, wait_timeout);
+        }
     }
 }
 
@@ -777,6 +807,7 @@ pub(super) fn wait_for_event(
         if should_stop_connection(stream, running)? {
             return Ok(None);
         }
+        let observed_sequence = event_hub.current_sequence();
 
         match active.poll_for_wait(api_tx, event_hub) {
             Ok(Some(event)) => return wait_matched_response(&request_id, event).map(Some),
@@ -802,7 +833,14 @@ pub(super) fn wait_for_event(
             .map_err(std::io::Error::other);
         }
 
-        std::thread::sleep(CONNECTION_POLL_INTERVAL);
+        let wait_timeout = match deadline {
+            Some(deadline) => CONNECTION_POLL_INTERVAL
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+            None => CONNECTION_POLL_INTERVAL,
+        };
+        if !wait_timeout.is_zero() {
+            event_hub.wait_after(observed_sequence, wait_timeout);
+        }
     }
 }
 

@@ -14,7 +14,7 @@ Batch changes to audit in one pass:
 {% for card in batch_removed_cards %}  - `{{ card }}`
 {% endfor %}{% endif %}
 Primary evidence coordinates to verify claims against:
-- Session research scratch: repos `{{ repos_cache_dir }}`, literature `{{ literature_cache_dir }}`, manifest `{{ research_manifest_path }}`
+- Session research originals: repos `{{ repos_cache_dir }}`, literature `{{ literature_cache_dir }}`
 {% if reference_session_dirs is defined and reference_session_dirs %}- Reference session(s): {{ reference_session_dirs | human_list(code=true) }}
 {% endif %}{% if primary_node_lines is defined and primary_node_lines %}- Reference primary workspaces and raw `artifacts/`:
 {% for line in primary_node_lines %}  {{ line }}

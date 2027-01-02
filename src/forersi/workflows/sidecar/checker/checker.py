@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -30,7 +31,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 from forersi.agent_runtimes.usage.transcript_heritage import materialize_transcript_text_view
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, exclusive_file_lock, write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 from forersi.workflow_runtimes.agent_scheduler import infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.coordinator_agent import (
@@ -49,7 +50,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.exploration_pool.git_lineage import resolve_node_snapshot_ref
 from forersi.workflow_runtimes.handoffs.history import session_transcript_text_views_directory
 from forersi.workflow_runtimes.handoffs.prompt_filters import format_human_list
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
@@ -67,12 +67,14 @@ from forersi.workflow_runtimes.workspaces.change_summary import (
     resolve_clean_parent_git_commit,
     summarize_artifacts_inventory,
 )
+from forersi.workflow_runtimes.workspaces.git_repo import SessionGitStore
 from forersi.workflow_runtimes.workspaces.provisioning import (
     FINGERPRINT_IGNORED_SUFFIXES,
     FINGERPRINT_SKIPPED_DIRS,
     compute_workspace_fingerprint,
     is_populated_checkout_directory,
     list_non_ignored_workspace_files,
+    preserve_gitignored_symlinks,
     provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
 )
@@ -81,7 +83,7 @@ from forersi.workflow_runtimes.workspaces.reclamation import acquire_live_clone_
 if TYPE_CHECKING:
     from .workflow import SidecarCheckerWorkflow
 
-type CheckerNextStep = Literal["study", "work", "reflect"]
+type CheckerNextStep = Literal["explore", "reflect"]
 type CheckerOutcome = Literal["mature", "reference", "retire", "revise"]
 type SpotCheckAction = Literal["pass", "revise", "retire"]
 type ConclusionValidator = Callable[[ExplorationItem, CheckerOutcome, str], None]
@@ -93,7 +95,6 @@ __all__ = [
     "SPOT_CHECK_TURN_TIMEOUT_SECONDS",
     "TIMEOUT_DIAGNOSTICS_DIR_NAME",
     "UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS",
-    "WATCHDOG_WAKE_QUEUE_FILENAME",
     "CheckerAgent",
     "CheckerNextStep",
     "CheckerOutcome",
@@ -124,7 +125,6 @@ CHECKER_SOFT_WRAPUP_RATIO = 0.75
 TIMEOUT_DIAGNOSTICS_DIR_NAME = "timeout_diagnostics"
 REVIEW_HISTORY_DIR_NAME = "review_history"
 SPOT_CHECKS_DIR_NAME = "spot_checks"
-WATCHDOG_WAKE_QUEUE_FILENAME = "watchdog_wake_queue.jsonl"
 _MAX_TIMEOUT_FILE_CLUES = 64
 _DERIVED_SUMMARY_BASENAMES: frozenset[str] = frozenset(
     {"record.md", "exploration_map.md", "report.md"}
@@ -156,14 +156,14 @@ class PublicationVerdict(BaseModel):
 
     exploration_item_id: RequiredText
     next_step: CheckerNextStep = Field(
-        description="'study', 'reflect', or 'work' (revise only).",
+        description="'explore' or 'reflect'.",
     )
 
     @field_validator("next_step", mode="before")
     @classmethod
     def _normalize_legacy_next_step(cls, value: object) -> object:
-        if value == "select_direction":
-            return "study"
+        if value in ("select_direction", "study", "work"):
+            return "explore"
         return value
 
     outcome: CheckerOutcome = Field(
@@ -595,8 +595,13 @@ class CheckerAgent(BaseAgent):
         )
         stops_txt = format_human_list(stop_conditions, empty="none declared", code=True)
 
-        eval_workers_cand = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "eval" / "workers"
-        eval_workers_dir = eval_workers_cand.resolve() if eval_workers_cand.is_dir() else None
+        runtime_root = target_dir / WorkflowConfig.RUNTIME_DIR_NAME
+        infra_cand = runtime_root / "infra"
+        infra_dir = infra_cand.resolve() if infra_cand.is_dir() else None
+        profiling_cand = runtime_root / "profiling"
+        profiling_dir = profiling_cand.resolve() if profiling_cand.is_dir() else None
+        resources_cand = runtime_root / "resources"
+        resources_dir = resources_cand.resolve() if resources_cand.is_dir() else None
         private_eval_dir = resolve_existing_private_eval_directory(target_dir)
         landmarks_cand = target_dir / REFERENCE_LANDMARKS_FILENAME
         reference_landmarks_path = landmarks_cand.resolve() if landmarks_cand.is_file() else None
@@ -693,7 +698,9 @@ class CheckerAgent(BaseAgent):
                 ).resolve(),
                 "reference_landmarks_path": reference_landmarks_path,
                 "concurrent_reviews": concurrent_reviews,
-                "eval_workers_dir": eval_workers_dir,
+                "infra_dir": infra_dir,
+                "profiling_dir": profiling_dir,
+                "resources_dir": resources_dir,
                 "private_eval_dir": private_eval_dir,
                 "candidate_entries": candidate_entries,
                 "all_zero_code_diff": all_zero_code_diff,
@@ -1209,21 +1216,10 @@ class CheckerAgent(BaseAgent):
                         f"Candidate #{cid} `inspected_files` contains path(s) not found on disk: "
                         f"{missing_paths!r}."
                     )
-            if verdict.outcome in ("mature", "reference", "retire") and verdict.next_step not in (
-                "study",
-                "reflect",
-            ):
+            if verdict.next_step not in ("explore", "reflect"):
                 raise ToolError(
-                    f"Candidate #{cid} has outcome={verdict.outcome!r}; route next_step to "
-                    "'study' or 'reflect' (use outcome='revise' to keep working on it)."
-                )
-            if verdict.outcome == "revise" and verdict.next_step not in (
-                "work",
-                "reflect",
-                "study",
-            ):
-                raise ToolError(
-                    f"Candidate #{cid} has outcome='revise'; route next_step to one of ('work', 'reflect', 'study')."
+                    f"Candidate #{cid} has invalid next_step={verdict.next_step!r}; route "
+                    "next_step to 'explore' or 'reflect'."
                 )
             if (
                 verdict.outcome in ("mature", "reference")
@@ -1427,35 +1423,27 @@ def append_watchdog_wake_event(
     urgent: bool = False,
     source: str = "sidecar-checker",
 ) -> Path | None:
-    """Atomically persist one wake signal into `<target>/runtime/workflow/watchdog_wake_queue.jsonl`."""
-    cleaned = reason.strip()
+    """Atomically enqueue one Watchdog wake signal into `<target>/runtime/mailbox.sqlite3`."""
+    from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_WATCHDOG, SessionMailbox
+
+    cleaned = " ".join(reason.split()).strip()
     if not cleaned:
         return None
-    queue_path = (
-        target_session_directory.expanduser().resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / WATCHDOG_WAKE_QUEUE_FILENAME
-    )
-    row = {
-        "timestamp_utc": datetime.now(UTC).isoformat(),
-        "source": source.strip() or "sidecar-checker",
-        "urgent": bool(urgent),
-        "reason": cleaned,
-    }
-    encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+    mb = SessionMailbox(target_session_directory)
     try:
-        queue_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with exclusive_file_lock(queue_path.with_suffix(".jsonl.lock")):
-            fd = os.open(queue_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            try:
-                os.write(fd, encoded)
-            finally:
-                os.close(fd)
-        return queue_path
+        mb.enqueue_command(
+            CONTROL_CHANNEL_WATCHDOG,
+            "wake",
+            source=source.strip() or "sidecar-checker",
+            payload={"reason": cleaned, "urgent": bool(urgent)},
+            coalesce_key=f"wd_wake:{cleaned[:120]}",
+        )
+        return mb.db_path
     except OSError as error:
-        logger.warning("Failed to append Watchdog wake event to {}: {}", queue_path, error)
+        logger.warning("Failed to enqueue Watchdog wake event in {}: {}", mb.db_path, error)
         return None
+    finally:
+        mb.close()
 
 
 def notify_watchdog_review(
@@ -1466,7 +1454,7 @@ def notify_watchdog_review(
     urgent: bool = False,
     source: str = "sidecar-checker",
 ) -> Path | None:
-    """Trigger in-process parent Watchdog wakeup when attached, or persist to `watchdog_wake_queue.jsonl`."""
+    """Trigger in-process parent Watchdog wakeup when attached, or enqueue into `mailbox.sqlite3`."""
     cleaned = reason.strip()
     if not cleaned:
         return None
@@ -1530,6 +1518,20 @@ def is_verified_zero_code_diff_candidate(
         return True
 
     cand_fp = compute_workspace_fingerprint(ws_path)
+    git_store = SessionGitStore(pool.workspace)
+    if git_store.exists() and cand_fp is not None:
+        if not anchor_ids:
+            if (
+                start_tree := git_store.resolve_tree(git_store.START_REF)
+            ) is not None and cand_fp == f"git-tree:{start_tree}":
+                return True
+        else:
+            for anchor_id in anchor_ids:
+                with suppress(ValueError):
+                    if (
+                        anchor_tree := git_store.resolve_tree(git_store.node_ref(anchor_id))
+                    ) is not None and cand_fp == f"git-tree:{anchor_tree}":
+                        return True
     if not anchor_ids:
         # Independent roots (`parent=[]`) are 0-diff ONLY when unpopulated (checked above),
         # unchanged relative to an explicit `reused_from` source, or identical in fingerprint to `#0`.
@@ -1604,10 +1606,8 @@ def is_verified_zero_code_diff_candidate(
             if is_git_workspace_zero_diff(ws_path, diff_ref=clean_parent_commit) is True:
                 return True
         elif (
-            (snap := resolve_node_snapshot_ref(pool, anchor_id)) is not None
-            and snap.commit_sha
-            and is_git_workspace_zero_diff(ws_path, diff_ref=snap.commit_sha) is True
-        ):
+            snap := git_store.resolve_node_ref(anchor_id)
+        ) is not None and is_git_workspace_zero_diff(ws_path, diff_ref=snap[1]) is True:
             return True
 
     return False
@@ -1679,6 +1679,7 @@ def _collect_parent_and_baseline_coordinates(
             ]
         )
     )
+    git_store = SessionGitStore(pool.workspace)
     for aid in ordered_ids:
         if not aid or aid == item.exploration_id:
             continue
@@ -1687,8 +1688,8 @@ def _collect_parent_and_baseline_coordinates(
             role_tag = "baseline #0" if aid == BASELINE_ID else f"parent #{aid}"
             if anc.code_workspace_path and Path(anc.code_workspace_path).is_dir():
                 coords.append(f"{role_tag}: `{Path(anc.code_workspace_path).resolve()}`")
-            elif (snap := resolve_node_snapshot_ref(pool, aid)) is not None:
-                coords.append(f"{role_tag}: git ref `{snap.ref_name}` ({snap.commit_sha[:12]})")
+            elif (snap := git_store.resolve_node_ref(aid)) is not None:
+                coords.append(f"{role_tag}: git ref `{snap[0]}` ({snap[1][:12]})")
     return coords
 
 
@@ -2021,10 +2022,10 @@ def provision_verification_workspace(
     *,
     sequence_number: int,
     exploration_id: str,
+    target_session_dir: Path | None = None,
+    allow_transient_snapshot: bool = False,
 ) -> Path | None:
-    """Create an isolated verification checkout `<sidecar>/workspaces/<n>-verify-node-<id>/`."""
-    if not source_workspace.is_dir():
-        return None
+    """Create a write-isolated verification worktree `<sidecar>/workspaces/<n>-verify-node-<id>/`."""
     target = verification_workspace_path(
         sidecar_workspaces_dir,
         sequence_number=sequence_number,
@@ -2032,6 +2033,58 @@ def provision_verification_workspace(
     )
     remove_provisioned_workspace(target)
     target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+
+    if target_session_dir is not None:
+        store = SessionGitStore(target_session_dir)
+        if store.exists():
+            chosen_ref: str | None = None
+            with suppress(ValueError):
+                pend = store.pending_ref(exploration_id)
+                node = store.node_ref(exploration_id)
+                if source_workspace.is_dir():
+                    live_fp = compute_workspace_fingerprint(source_workspace)
+                    for cand in (pend, node):
+                        if (
+                            cand_tree := store.resolve_tree(cand)
+                        ) is not None and live_fp == f"git-tree:{cand_tree}":
+                            chosen_ref = cand
+                            break
+                    if chosen_ref is None and allow_transient_snapshot:
+                        with suppress(OSError, ValueError, subprocess.SubprocessError):
+                            store.commit_node_ref(
+                                source_workspace,
+                                pend,
+                                message=f"ForeRSI transient review #{exploration_id}",
+                            )
+                            chosen_ref = pend
+                else:
+                    for cand in (pend, node):
+                        if store.resolve_ref(cand) is not None:
+                            chosen_ref = cand
+                            break
+            if chosen_ref is not None:
+                if allow_transient_snapshot:
+                    try:
+                        store.open_isolated_review_worktree(chosen_ref, target)
+                        if source_workspace.is_dir():
+                            preserve_gitignored_symlinks(source_workspace, target)
+                        return target
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        logger.warning(
+                            "Falling back from SessionGitStore review worktree for #{}: {}",
+                            exploration_id,
+                            error,
+                        )
+                        with suppress(OSError, subprocess.SubprocessError):
+                            store.remove_worktree(target)
+                elif not source_workspace.is_dir() and store.materialize_readonly(
+                    chosen_ref, target, overwrite_non_empty=True
+                ):
+                    # Standalone `--reference` mode: zero writes to target `<session>/runtime/repo.git`.
+                    return target
+
+    if not source_workspace.is_dir():
+        return None
     with acquire_live_clone_source(source_workspace) as pinned:
         if not pinned:
             return None

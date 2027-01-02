@@ -23,7 +23,6 @@ from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
 from forersi.workflow_runtimes.handoffs.register import build_operator_intent_pointer_lines
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
-    TARGET_PROFILE_FILENAME,
     UPSTREAM_ISSUES_FILENAME,
     resolve_session_brief_path,
 )
@@ -219,7 +218,6 @@ class SidecarWatchdogWorkflow(
         if target_dir is not None:
             for candidate in (
                 resolve_session_brief_path(target_dir, OPERATOR_INTENT_FILENAME),
-                resolve_session_brief_path(target_dir, TARGET_PROFILE_FILENAME),
                 (target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_MAP_FILENAME).resolve(),
             ):
                 if candidate.is_file() and candidate not in priority:
@@ -263,7 +261,6 @@ class SidecarWatchdogWorkflow(
             "operator_intent_path": intent_path,
             "operator_intent_exists": intent_path.is_file(),
             "raw_task_declaration_path": raw_decl_path,
-            "target_profile_path": resolve_session_brief_path(target_root, TARGET_PROFILE_FILENAME),
             "exploration_map_path": (
                 target_root / EXPLORATIONS_DIR_NAME / EXPLORATION_MAP_FILENAME
             ).resolve(),
@@ -343,13 +340,16 @@ class SidecarWatchdogWorkflow(
                 previous_parent_rev is None
                 or not parent.same_task_requirements(previous_parent_rev, parent_revision)
             )
-            if (
-                not disabled_on_parent
-                and revision_bumped
-                and requirements_changed
-                and "task_revision_updated" not in self.checkpoint.pending_wake_reasons
-            ):
-                self.checkpoint.pending_wake_reasons.append("task_revision_updated")
+            if not disabled_on_parent and revision_bumped and requirements_changed:
+                from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_WATCHDOG
+
+                self.mailbox.enqueue_command(
+                    CONTROL_CHANNEL_WATCHDOG,
+                    "wake",
+                    source="sidecar-watchdog",
+                    payload={"reason": "task_revision_updated", "urgent": False},
+                    coalesce_key="wd_wake:task_revision_updated",
+                )
 
         exhaustion_changed = await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
         exhaustion_sig = (

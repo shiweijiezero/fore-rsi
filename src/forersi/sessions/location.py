@@ -35,10 +35,7 @@ __all__ = [
     "HOST_HEARTBEAT_TTL_SECONDS",
     "HOST_LOCATION_MARKER_NAME",
     "MCP_ADDRESS_DIR_NAME",
-    "PORTABLE_ACTIVE_WORKFLOW_DIR_NAME",
-    "PORTABLE_BASELINE_WORKSPACE_NAME",
     "PORTABLE_TASK_FILENAME",
-    "PORTABLE_WORKFLOW_DIR_NAME",
     "SESSION_CWDS_DIR_NAME",
     "SESSION_LOCK_TIMEOUT_SECONDS",
     "STARTER_CWD_DIR_NAME",
@@ -73,7 +70,7 @@ __all__ = [
     "rebase_task_file_path",
     "rebase_workflow_spec",
     "rebase_workspace_path_string",
-    "resolve_archived_workflow_source",
+    "repair_session_git_worktrees",
     "resolve_enclosing_git_root",
     "resolve_local_workflow_spec_dir",
     "resolve_remote_ssh_mirror",
@@ -97,9 +94,6 @@ MCP_ADDRESS_DIR_NAME = "mcp"
 _OPERATOR_PAUSE_STATE_DIR_NAME = "operator_pause"
 _EVAL_CLEANUP_GRANTS_DIR_NAME = "eval-cleanup-grants"
 PORTABLE_TASK_FILENAME = "source_task.md"
-PORTABLE_WORKFLOW_DIR_NAME = "portable_workflow"
-PORTABLE_ACTIVE_WORKFLOW_DIR_NAME = "portable_active_workflow"
-PORTABLE_BASELINE_WORKSPACE_NAME = "0-portable"
 SESSION_CWDS_DIR_NAME = "session-cwds"
 SESSION_LOCK_TIMEOUT_SECONDS = 30.0
 STARTER_CWD_DIR_NAME = "starter_cwd"
@@ -560,14 +554,24 @@ def open_session_sqlite(
         connection.close()
 
 
+def repair_session_git_worktrees(session_directory: Path) -> bool:
+    """Repair `<session>/runtime/repo.git` worktree links via `git worktree repair` after relocation."""
+    from forersi.workflow_runtimes.workspaces.git_repo import SessionGitStore
+
+    store = SessionGitStore(session_directory)
+    if not store.exists():
+        return True
+    return store.repair_worktrees()
+
+
 def rebase_workspace_path_string(
     raw_path: str | None,
     session_directory: Path,
     *,
     exploration_id: str | None = None,
-    prefer_portable_baseline: bool = False,
 ) -> str | None:
     """Resolve canonical relative or legacy `<prefix>/workspaces/<leaf>` onto `<session>/workspaces/`."""
+    _ = exploration_id
     if not raw_path:
         return raw_path
     cleaned = raw_path.strip()
@@ -583,23 +587,12 @@ def rebase_workspace_path_string(
             if resolved.is_relative_to(session_root):
                 return str(resolved)
     match = _WORKSPACES_SEGMENT_RE.search(cleaned.rstrip("/\\"))
-    portable_base = (local_ws / PORTABLE_BASELINE_WORKSPACE_NAME).resolve()
     exists_local = candidate is not None and candidate.exists()
     if match is None:
-        if (
-            exploration_id == "0"
-            and portable_base.is_dir()
-            and (prefer_portable_baseline or not exists_local)
-        ):
-            return str(portable_base)
         return raw_path
     rebased = (local_ws / match.group(1)).resolve()
     if rebased.exists():
         return str(rebased)
-    if not prefer_portable_baseline and exists_local:
-        return raw_path
-    if exploration_id == "0" and portable_base.is_dir():
-        return str(portable_base)
     return str(rebased) if not exists_local else raw_path
 
 
@@ -669,22 +662,16 @@ def rebase_session_internal_path(
                 or _prefix_matches_session(prefix)
             ):
                 return str(candidate_target)
-    for portable_dir in (
-        PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
-        PORTABLE_WORKFLOW_DIR_NAME,
+    for internal_dir in (
         STARTER_CWD_DIR_NAME,
         "skills",
         "knowledge",
     ):
-        exact = f"/{rt}/{portable_dir}"
-        exclusive = portable_dir in (
-            PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
-            PORTABLE_WORKFLOW_DIR_NAME,
-            STARTER_CWD_DIR_NAME,
-        )
+        exact = f"/{rt}/{internal_dir}"
+        exclusive = internal_dir == STARTER_CWD_DIR_NAME
         if normalized.endswith(exact):
             prefix = normalized[: -len(exact)]
-            candidate_target = (session_root / rt / portable_dir).resolve()
+            candidate_target = (session_root / rt / internal_dir).resolve()
             if (
                 exclusive
                 or not exists_outside
@@ -694,7 +681,7 @@ def rebase_session_internal_path(
                 return str(candidate_target)
         if f"{exact}/" in normalized:
             prefix, tail = normalized.rsplit(f"{exact}/", 1)
-            candidate_target = (session_root / rt / portable_dir / tail).resolve()
+            candidate_target = (session_root / rt / internal_dir / tail).resolve()
             if (
                 exclusive
                 or not exists_outside
@@ -716,54 +703,6 @@ def resolve_local_workflow_spec_dir(workflow_spec: str) -> Path | None:
         return cand.parent.resolve()
     if cand.is_dir() and (cand / "workflow.py").is_file():
         return cand.resolve()
-    return None
-
-
-def resolve_archived_workflow_source(session_directory: Path, raw_source: str) -> Path | None:
-    """Resolve a relocated or archived `ExplorationItem.workflow_source` inside `session_directory`."""
-    cleaned = raw_source.strip()
-    if not cleaned:
-        return None
-    cleaned_path, _ = split_workflow_spec_class_suffix(cleaned)
-    session_root = session_directory.resolve()
-    if (
-        resolved_int := resolve_local_workflow_spec_dir(
-            rebase_session_internal_path(cleaned_path, session_root)
-        )
-    ) is not None:
-        return resolved_int
-    norm_target = cleaned_path.replace("\\", "/").rstrip("/")
-    target_leaf = (
-        norm_target.rsplit("/", 2)[-2]
-        if norm_target.endswith(".py") and "/" in norm_target
-        else norm_target.rsplit("/", 1)[-1]
-    )
-    archive_root = session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow_archive"
-    for entry in reversed(read_jsonl_objects(archive_root / "history.jsonl")):
-        prev_spec = (
-            split_workflow_spec_class_suffix(str(entry.get("previous_workflow_spec") or ""))[0]
-            .replace("\\", "/")
-            .rstrip("/")
-        )
-        archived_raw = str(entry.get("archived_workflow_dir") or "").strip()
-        if not archived_raw:
-            continue
-        resolved_arch = resolve_local_workflow_spec_dir(
-            rebase_session_internal_path(archived_raw, session_root)
-        )
-        if resolved_arch is not None and (
-            prev_spec == norm_target or prev_spec.removesuffix("/workflow.py") == norm_target
-        ):
-            return resolved_arch
-    if target_leaf and archive_root.is_dir():
-        with suppress(OSError):
-            for cand in sorted(archive_root.iterdir(), reverse=True):
-                if (
-                    cand.is_dir()
-                    and (cand / "workflow.py").is_file()
-                    and (cand.name == target_leaf or cand.name.split("-", 1)[-1] == target_leaf)
-                ):
-                    return cand.resolve()
     return None
 
 
@@ -917,9 +856,10 @@ def rebase_workflow_spec(
             return f"{(target / 'workflow.py').resolve()}{class_suffix}"
         return f"{target}{class_suffix}"
 
-    portable_dir = session_root / WorkflowConfig.RUNTIME_DIR_NAME / PORTABLE_WORKFLOW_DIR_NAME
-    if prefer_portable and not is_inside(safe_expanduser(spec_path), session_root):
-        if (
+    if (
+        prefer_portable
+        and not is_inside(safe_expanduser(spec_path), session_root)
+        and (
             in_ws := resolve_session_workspace_subpath(
                 spec_path,
                 session_root=session_root,
@@ -927,10 +867,10 @@ def rebase_workflow_spec(
                 prior_session_name=prior_session_name,
                 require_own_session=not allow_co_relocated_sibling,
             )
-        ) is not None:
-            return _format_target(in_ws)
-        if (portable_dir / "workflow.py").is_file():
-            return f"{(portable_dir / 'workflow.py').resolve()}{class_suffix}"
+        )
+        is not None
+    ):
+        return _format_target(in_ws)
 
     if resolve_local_workflow_spec_dir(spec_path) is not None or (
         spec_path.endswith(".py") and safe_expanduser(spec_path).is_file()
@@ -945,8 +885,6 @@ def rebase_workflow_spec(
         )
     ) is not None:
         return _format_target(ws_target)
-    if (portable_dir / "workflow.py").is_file():
-        return f"{(portable_dir / 'workflow.py').resolve()}{class_suffix}"
     archive_root = session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow_archive"
     if archive_root.is_dir():
         archived = sorted(

@@ -27,7 +27,7 @@ Install `foretoken` on the evaluation host before starting. If the host runs off
 
 ## Agent team
 
-4 Explorers, up to 4 Experimenters, 1 Checker, and 1 Watchdog.
+4 Explorers, 1 ResourceManager, 1 Checker, and 1 Watchdog.
 
 ## Candidate server
 

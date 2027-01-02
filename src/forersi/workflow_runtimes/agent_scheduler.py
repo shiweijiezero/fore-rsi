@@ -32,6 +32,7 @@ from forersi.agent_runtimes.authentication import (
     default_effort_for_harness_model,
 )
 from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
+from forersi.agent_runtimes.usage.store import role_seat_prefix
 from forersi.config import AgentConfig, AgentHarness, CanonicalHarness, ReasoningEffort
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
@@ -755,7 +756,7 @@ class AgentScheduler:
                         if not pg.is_member_retired(n)
                     )
                 prior_role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
-                role_prefix = agent_class.role_name.lower()
+                role_prefix = role_seat_prefix(agent_class.role_name)
                 agent_name, wrote_saved, next_counter = workgroup.allocate_member_name_for_role(
                     agent_class.role_name,
                     is_entry_agent=is_entry_agent,
@@ -776,7 +777,6 @@ class AgentScheduler:
                     self._starting_agents.add(agent)
                     if on_constructed is not None:
                         on_constructed(agent)
-                    workflow.publish_agent_states()
                 except BaseException:
                     if agent is not None:
                         self._starting_agents.discard(agent)
@@ -794,6 +794,9 @@ class AgentScheduler:
             finally:
                 self.waiting_requests.remove(request)
                 self.scheduler_condition.notify_all()
+
+        # Publish reserved seat state outside `scheduler_condition`, coalescing 30+ seat bursts.
+        workflow.schedule_publish_agent_states(delay_seconds=0.0)
 
         # Stage 2: start native runtime outside lock; close runtime before release on any error/cancel.
         await self._start_reserved_agent(
@@ -1391,7 +1394,7 @@ class AgentScheduler:
                         system_prompt=agent.system_prompt,
                     )
                     workgroup.consume_saved_member_name(agent_name)
-                    workflow.publish_agent_states()
+                    workflow.schedule_publish_agent_states(delay_seconds=0.05)
                     started = True
                     break
                 except BaseException as error:

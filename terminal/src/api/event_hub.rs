@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 #[derive(Clone, Default)]
 pub struct EventHub {
     inner: std::sync::Arc<(std::sync::Mutex<EventHubState>, std::sync::Condvar)>,
@@ -6,7 +8,7 @@ pub struct EventHub {
 #[derive(Default)]
 struct EventHubState {
     next_sequence: u64,
-    events: Vec<(u64, crate::api::types::EventEnvelope)>,
+    events: VecDeque<(u64, crate::api::types::EventEnvelope)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,10 +27,9 @@ impl EventHub {
         };
         state.next_sequence += 1;
         let sequence = state.next_sequence;
-        state.events.push((sequence, event));
-        let overflow = state.events.len().saturating_sub(Self::MAX_EVENTS);
-        if overflow > 0 {
-            state.events.drain(0..overflow);
+        state.events.push_back((sequence, event));
+        while state.events.len() > Self::MAX_EVENTS {
+            state.events.pop_front();
         }
         drop(state);
         condvar.notify_all();
@@ -38,12 +39,16 @@ impl EventHub {
         let Ok(state) = self.inner.0.lock() else {
             return Vec::new();
         };
-        state
-            .events
-            .iter()
-            .filter(|(event_sequence, _)| *event_sequence > sequence)
-            .cloned()
-            .collect()
+        let Some((first_sequence, _)) = state.events.front() else {
+            return Vec::new();
+        };
+        if sequence >= state.next_sequence {
+            return Vec::new();
+        }
+        let skip = usize::try_from(sequence.saturating_add(1).saturating_sub(*first_sequence))
+            .unwrap_or(state.events.len())
+            .min(state.events.len());
+        state.events.range(skip..).cloned().collect()
     }
 
     pub(super) fn events_after_checked(
@@ -55,19 +60,19 @@ impl EventHub {
             .0
             .lock()
             .map_err(|_| EventHistoryError::Unavailable)?;
-        if state
-            .events
-            .first()
-            .is_some_and(|(first, _)| sequence < first.saturating_sub(1))
-        {
+        let Some((first_sequence, _)) = state.events.front() else {
+            return Ok(Vec::new());
+        };
+        if sequence < first_sequence.saturating_sub(1) {
             return Err(EventHistoryError::Lost);
         }
-        Ok(state
-            .events
-            .iter()
-            .filter(|(event_sequence, _)| *event_sequence > sequence)
-            .cloned()
-            .collect())
+        if sequence >= state.next_sequence {
+            return Ok(Vec::new());
+        }
+        let skip = usize::try_from(sequence.saturating_add(1).saturating_sub(*first_sequence))
+            .unwrap_or(state.events.len())
+            .min(state.events.len());
+        Ok(state.events.range(skip..).cloned().collect())
     }
 
     pub fn current_sequence(&self) -> u64 {
@@ -86,7 +91,7 @@ impl EventHub {
         if state.next_sequence > sequence {
             return;
         }
-        let _ = condvar.wait_timeout(state, timeout);
+        let _ = condvar.wait_timeout_while(state, timeout, |state| state.next_sequence <= sequence);
     }
 }
 

@@ -13,11 +13,11 @@ import socket
 import sys
 import time
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO
+from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
 from loguru import logger
@@ -31,12 +31,7 @@ from forersi.agent_runtimes.ephemeral import (
 from forersi.agent_runtimes.installation import resolve_cli_executable
 from forersi.agent_runtimes.isolation import loopback_no_proxy_overrides
 from forersi.config import user_state_dir
-from forersi.utils.paths import (
-    open_lock_file_handle,
-    safe_expanduser,
-    try_lock_file_nonblocking,
-    unlock_file,
-)
+from forersi.utils.paths import async_exclusive_file_lock, safe_expanduser
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.lifecycle.windows_job import WindowsProcessJob
@@ -969,29 +964,23 @@ async def _async_install_lock(
     cancel_event: asyncio.Event,
 ) -> AsyncGenerator[bool]:
     """Acquire a non-blocking cross-process OS lock on `lock_path`, yielding `False` on timeout or cancel."""
-    await asyncio.to_thread(lock_path.parent.mkdir, mode=0o700, parents=True, exist_ok=True)
-    handle: BinaryIO | None = None
-    locked = False
-    try:
-        handle = await asyncio.to_thread(open_lock_file_handle, lock_path)
-        deadline = time.monotonic() + max(0.5, float(timeout_seconds))
-        backoff = 0.05
-        while not cancel_event.is_set():
-            if await asyncio.to_thread(try_lock_file_nonblocking, handle):
-                locked = True
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            await _sleep_or_cancel(min(backoff, remaining), cancel_event)
-            backoff = min(0.5, backoff * 1.5)
-        yield locked and not cancel_event.is_set()
-    finally:
-        if handle is not None:
-            if locked:
-                unlock_file(handle)
-            with suppress(OSError):
-                handle.close()
+    if cancel_event.is_set():
+        yield False
+        return
+    async with AsyncExitStack() as stack:
+        try:
+            await stack.enter_async_context(
+                async_exclusive_file_lock(
+                    lock_path,
+                    timeout_seconds=max(0.5, float(timeout_seconds)),
+                    cancel_event=cancel_event,
+                )
+            )
+        except TimeoutError:
+            acquired = False
+        else:
+            acquired = not cancel_event.is_set()
+        yield acquired
 
 
 def _probe_mcp_endpoint(port: int) -> bool:
