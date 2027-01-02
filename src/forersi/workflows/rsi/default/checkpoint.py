@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Durable `RsiCheckpoint` persistence for `RsiDefaultWorkflow`."""
+"""Durable `RsiCheckpoint` persistence for event-driven `RsiDefaultWorkflow`."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ DEFAULT_OUTER_WAKE_EVENTS = 6
 
 
 class FirstLapHypothesis(BaseModel):
-    """Expected observable behavioral delta attached when switching an inner session."""
+    """Expected observable behavioral delta tracked while evaluating a switched `vN/` candidate."""
 
     model_config = ConfigDict(extra="ignore")
     switched_workflow_dir: str
@@ -37,13 +37,13 @@ class FirstLapHypothesis(BaseModel):
     target_mechanism: str = ""
     expected_observable_delta: str = ""
     falsification_signal: str = ""
-    verification_horizon_sec: int = Field(default=1800, ge=60)
     switched_at_elapsed: float = 0.0
     pre_switch_node_ids: list[str] = Field(default_factory=list)
+    reviewed_sample_ids: list[str] = Field(default_factory=list)
 
 
 class RsiCheckpoint(LeadCheckerCheckpoint):
-    """Durable checkpoint preserving TUI keys and pause-safe active-clock timers."""
+    """Durable checkpoint preserving TUI keys and event-driven candidate observation state."""
 
     model_config = ConfigDict(extra="ignore")
     supervisor_name: str | None = None
@@ -54,17 +54,22 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     managed_inner_sessions: list[str] = Field(default_factory=list)
     candidate_inner_sessions: dict[str, list[str]] = Field(default_factory=dict)
     observing_candidate_id: str | None = None
-    next_check_after_seconds: int | None = None
     wake_after_inner_events: int = DEFAULT_OUTER_WAKE_EVENTS
     last_review_elapsed_seconds: float | None = None
-    sleep_started_elapsed_seconds: float | None = None
     first_lap_hypothesis: FirstLapHypothesis | None = None
     staged_inner_session: str | None = None
     staged_inner_workflow: str | None = None
     staged_inner_roles: dict[str, list[dict[str, object]]] = Field(default_factory=dict)
     staged_inner_task_file: str | None = None
     auto_launch_inner_session: bool | None = None
-    last_reviewed_issues_bytes: int = 0
+
+    @field_validator("observing_candidate_id", "blind_check_candidate_id", mode="before")
+    @classmethod
+    def normalize_optional_candidate_id(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = value.strip().lstrip("#").strip()
+        return cleaned or None
 
     @field_validator("wake_after_inner_events", mode="after")
     @classmethod
