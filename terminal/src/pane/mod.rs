@@ -1007,7 +1007,7 @@ where
             Ok(()) => return reply_rx.await.ok(),
             Err(std::sync::mpsc::SendError(job)) => {
                 reset_process_probe_sender();
-                let _ = tokio::task::spawn_blocking(move || job()).await;
+                let _ = tokio::task::spawn_blocking(job).await;
                 return reply_rx.await.ok();
             }
         }
