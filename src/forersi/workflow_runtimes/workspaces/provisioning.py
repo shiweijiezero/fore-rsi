@@ -27,7 +27,10 @@ from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
     copy_tree_without_escaping_symlinks,
     exclusive_file_lock,
+    is_link_or_junction,
+    link_directory,
     remove_directory_tree,
+    unlink_link_or_junction,
     write_private_text,
 )
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
@@ -392,8 +395,10 @@ def resolve_git_common_dir(checkout: Path) -> Path | None:
                             common_path = Path(common_raw)
                             if not common_path.is_absolute():
                                 common_path = resolved_gitdir / common_path
-                            return common_path.resolve()
-                    if resolved_gitdir.is_dir():
+                            resolved_common = common_path.resolve()
+                            if resolved_common.is_dir():
+                                return resolved_common
+                    elif resolved_gitdir.is_dir():
                         return resolved_gitdir
     with suppress(OSError, subprocess.SubprocessError):
         resolved_checkout = checkout.resolve()
@@ -408,7 +413,9 @@ def resolve_git_common_dir(checkout: Path) -> Path | None:
             check=True,
         )
         if raw := proc.stdout.strip():
-            return (resolved_checkout / raw).resolve()
+            resolved_common = (resolved_checkout / raw).resolve()
+            if resolved_common.is_dir():
+                return resolved_common
     return None
 
 
@@ -763,25 +770,36 @@ def preserve_gitignored_symlinks(src: Path, dest: Path) -> None:
                     _recreate_ignored_symlink(resolved_src, resolved_dest, fpath)
 
 
+def _mirror_symlink(src: Path, dest: Path, link_path: Path, dest_entry: Path) -> None:
+    """Create `dest_entry` mirroring symlink `link_path`, falling back to a Windows junction for dirs."""
+    raw_target = os.readlink(link_path)
+    resolved_target = (link_path.parent / raw_target).resolve(strict=False)
+    dest_entry.parent.mkdir(parents=True, exist_ok=True)
+    if resolved_target.is_relative_to(src):
+        rel_target = dest / resolved_target.relative_to(src)
+        link_target = str(rel_target) if Path(raw_target).is_absolute() else raw_target
+        junction_target = rel_target
+    else:
+        link_target = str(resolved_target)
+        junction_target = resolved_target
+    target_is_dir = resolved_target.is_dir()
+    try:
+        os.symlink(link_target, dest_entry, target_is_directory=target_is_dir)
+    except OSError as error:
+        if os.name == "nt" and getattr(error, "winerror", None) == 1314 and target_is_dir:
+            link_directory(dest_entry, junction_target, replace_stale=True)
+            return
+        raise
+
+
 def _recreate_ignored_symlink(src: Path, dest: Path, link_path: Path) -> None:
     """Mirror a single symlink from `src` into `dest` when absent, preserving external targets."""
     with suppress(OSError, ValueError):
         rel = link_path.relative_to(src)
         dest_entry = safe_checkout_entry(dest, rel.as_posix())
-        if dest_entry is None or dest_entry.exists() or dest_entry.is_symlink():
+        if dest_entry is None or dest_entry.exists() or is_link_or_junction(dest_entry):
             return
-        raw_target = os.readlink(link_path)
-        resolved_target = (link_path.parent / raw_target).resolve(strict=False)
-        dest_entry.parent.mkdir(parents=True, exist_ok=True)
-        if resolved_target.is_relative_to(src):
-            link_target = (
-                str(dest / resolved_target.relative_to(src))
-                if Path(raw_target).is_absolute()
-                else raw_target
-            )
-            os.symlink(link_target, dest_entry)
-        else:
-            os.symlink(str(resolved_target), dest_entry)
+        _mirror_symlink(src, dest, link_path, dest_entry)
 
 
 def is_imported_code_snapshot(pool: ExplorationPool, item: ExplorationItem) -> bool:
@@ -1020,11 +1038,32 @@ def _compute_git_tree_oid(resolved: Path, *, base_env: Mapping[str, str]) -> str
         binary=True,
     )
     untracked_paths: list[str] = []
+    nested_untracked_files: list[tuple[str, Path]] = []
     for raw_entry in untracked_proc.stdout.split(b"\x00"):
         if not raw_entry:
             continue
         decoded = raw_entry.decode("utf-8", errors="surrogateescape")
         if decoded.endswith("/"):
+            dir_rel = Path(decoded.rstrip("/")).as_posix()
+            if is_ignored_fingerprint_rel_path(dir_rel, untracked=True):
+                continue
+            sub_dir = safe_checkout_entry(resolved, dir_rel)
+            if sub_dir is None or sub_dir.is_symlink() or not sub_dir.is_dir():
+                continue
+            sub_files = list_non_ignored_workspace_files(
+                sub_dir,
+                skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+                ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+                use_git_ls_files=(sub_dir / ".git").exists(),
+                skip_egg_info=True,
+            )
+            for sub_rel in sub_files:
+                full_rel = f"{dir_rel}/{sub_rel}"
+                if is_ignored_fingerprint_rel_path(full_rel, untracked=True):
+                    continue
+                sub_file = safe_regular_checkout_file(resolved, full_rel)
+                if sub_file is not None:
+                    nested_untracked_files.append((full_rel, sub_file))
             continue
         rel_posix = Path(decoded).as_posix()
         if is_ignored_fingerprint_rel_path(rel_posix, untracked=True):
@@ -1075,6 +1114,41 @@ def _compute_git_tree_oid(resolved: Path, *, base_env: Mapping[str, str]) -> str
                 check=True,
                 binary=True,
             )
+        if nested_untracked_files:
+            index_entries: list[bytes] = []
+            chunk_size = 64
+            for offset in range(0, len(nested_untracked_files), chunk_size):
+                chunk = nested_untracked_files[offset : offset + chunk_size]
+                hash_proc = run_git(
+                    resolved,
+                    ["hash-object", "-w", "--no-filters", "--", *(str(p) for _, p in chunk)],
+                    env=index_env,
+                    timeout=60,
+                    check=True,
+                )
+                oids = [line.strip() for line in hash_proc.stdout.splitlines() if line.strip()]
+                if len(oids) != len(chunk):
+                    return None
+                for (full_rel, sub_file), blob_oid in zip(chunk, oids, strict=True):
+                    mode = (
+                        "100755"
+                        if (os.name != "nt" and bool(sub_file.stat().st_mode & 0o111))
+                        else "100644"
+                    )
+                    index_entries.append(
+                        f"{mode} {blob_oid}\t".encode("ascii")
+                        + full_rel.encode("utf-8", errors="surrogateescape")
+                    )
+            if index_entries:
+                run_git(
+                    resolved,
+                    ["update-index", "-z", "--index-info"],
+                    input_bytes=b"\x00".join(index_entries) + b"\x00",
+                    env=index_env,
+                    timeout=60,
+                    check=True,
+                    binary=True,
+                )
         tree_proc = run_git(resolved, ["write-tree"], env=index_env, timeout=30, check=True)
         tree_oid = tree_proc.stdout.strip()
         return f"git-tree:{tree_oid}" if tree_oid else None
@@ -1224,6 +1298,7 @@ def materialize_workspace_checkout(
         dest,
         ignore=shutil.ignore_patterns(*IGNORED_OVERLAY_PARTS),
     )
+    preserve_gitignored_symlinks(src, dest)
     ensure_git_repo_initialized(dest)
     return True
 
@@ -1373,9 +1448,15 @@ def copy_git_dirty_overlay(src: Path, dest: Path) -> None:
         if ("R" in xy or "C" in xy) and idx < len(tokens):
             orig_str = tokens[idx].decode("utf-8", errors="surrogateescape")
             idx += 1
-            orig_target = safe_checkout_entry(dest, orig_str)
-            if orig_target is not None and (orig_target.is_symlink() or orig_target.is_file()):
-                orig_target.unlink(missing_ok=True)
+            if "R" in xy:
+                src_orig = safe_checkout_entry(src, orig_str)
+                orig_target = safe_checkout_entry(dest, orig_str)
+                if (
+                    (src_orig is None or (not src_orig.exists() and not src_orig.is_symlink()))
+                    and orig_target is not None
+                    and (orig_target.is_symlink() or orig_target.is_file())
+                ):
+                    orig_target.unlink(missing_ok=True)
         if any(part in IGNORED_OVERLAY_PARTS for part in Path(rel_str).parts):
             continue
         src_entry = safe_checkout_entry(src, rel_str)
@@ -1383,21 +1464,12 @@ def copy_git_dirty_overlay(src: Path, dest: Path) -> None:
         if src_entry is None or dest_entry is None:
             continue
         if src_entry.is_symlink():
-            if dest_entry.is_symlink() or dest_entry.is_file():
+            if is_link_or_junction(dest_entry):
+                unlink_link_or_junction(dest_entry)
+            elif dest_entry.is_file():
                 dest_entry.unlink(missing_ok=True)
             with suppress(OSError, ValueError):
-                raw_target = os.readlink(src_entry)
-                resolved_src = (src_entry.parent / raw_target).resolve(strict=False)
-                dest_entry.parent.mkdir(parents=True, exist_ok=True)
-                if resolved_src.is_relative_to(src):
-                    link_target = (
-                        str(dest / resolved_src.relative_to(src))
-                        if Path(raw_target).is_absolute()
-                        else raw_target
-                    )
-                    os.symlink(link_target, dest_entry)
-                else:
-                    os.symlink(str(resolved_src), dest_entry)
+                _mirror_symlink(src, dest, src_entry, dest_entry)
         elif src_entry.is_file():
             if dest_entry.is_symlink():
                 dest_entry.unlink(missing_ok=True)

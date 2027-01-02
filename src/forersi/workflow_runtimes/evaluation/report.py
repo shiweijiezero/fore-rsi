@@ -65,9 +65,9 @@ _PRIVATE_EVAL_BOUNDARY_RE = re.compile(
     re.IGNORECASE,
 )
 _PRIVATE_EVAL_TEXT_PATH_RE = re.compile(
-    r"(?:(?:[A-Za-z]:)?(?:[\\/][^\s`'\"()\[\],;<>]+)*[\\/])?"
+    r"(?:(?:[A-Za-z]:)?(?:[\\/][^\s`'\"()\[\],;<>]+)*[\\/]|(?<![A-Za-z0-9_]))"
     r"(?:\.private_eval|runtime[\\/]private_eval|private_eval)"
-    r"(?:[\\/][^\s`'\"()\[\],;<>]*)?",
+    r"(?:[\\/][^\s`'\"()\[\],;<>]*|(?![A-Za-z0-9_]))",
     re.IGNORECASE,
 )
 
@@ -463,9 +463,26 @@ def append_private_eval_result_index(
     records: Sequence[ExperimentResultRecord],
 ) -> None:
     """Atomically append `(candidate_id, label, submitted_at) -> hidden_detail_paths` rows to `results_index.jsonl`."""
+    resolved_private = private_root.expanduser().resolve()
     rows: list[str] = []
     for rec in records:
         if not rec.hidden_detail_paths:
+            continue
+        stored_paths: list[str] = []
+        for raw_path in rec.hidden_detail_paths:
+            cleaned = raw_path.strip()
+            if not cleaned:
+                continue
+            stored = cleaned
+            with suppress(OSError, RuntimeError, ValueError):
+                cand = Path(cleaned).expanduser()
+                resolved = (
+                    cand.resolve() if cand.is_absolute() else (resolved_private / cand).resolve()
+                )
+                if resolved.is_relative_to(resolved_private):
+                    stored = resolved.relative_to(resolved_private).as_posix()
+            stored_paths.append(stored)
+        if not stored_paths:
             continue
         payload = {
             "candidate_id": rec.candidate_id,
@@ -474,7 +491,7 @@ def append_private_eval_result_index(
             "kind": rec.kind,
             "workspace_fingerprint": rec.workspace_fingerprint,
             "submitted_by": rec.submitted_by,
-            "hidden_detail_paths": list(rec.hidden_detail_paths),
+            "hidden_detail_paths": stored_paths,
         }
         rows.append(json.dumps(payload, ensure_ascii=False))
     if not rows:
@@ -641,12 +658,7 @@ def _path_has_private_eval_segment(raw_path: str) -> bool:
         parts.pop(0)
     if not parts:
         return False
-    if PRIVATE_EVAL_CONTAINER_NAME in parts or parts[0] == "private_eval":
-        return True
-    return any(
-        parts[idx] == "runtime" and parts[idx + 1] == "private_eval"
-        for idx in range(len(parts) - 1)
-    )
+    return PRIVATE_EVAL_CONTAINER_NAME in parts or "private_eval" in parts
 
 
 def _is_private_eval_path(

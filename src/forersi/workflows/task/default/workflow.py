@@ -558,8 +558,21 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     @classmethod
     def _reset_paused_stop_checkpoint(cls, session_directory: Path) -> None:
+        from forersi.workflow_runtimes.mailbox import SessionMailbox
+
+        mailbox = SessionMailbox(session_directory)
+        try:
+            if mailbox.exists:
+                mailbox.clear_pending()
+        finally:
+            mailbox.close()
         ckpt = load_checkpoint(session_directory)
         ckpt.pending_agent_inboxes.clear()
+        ckpt.pending_checks.clear()
+        ckpt.explorer_active_steps.clear()
+        ckpt.experiment_return_steps.clear()
+        ckpt.slot_feedbacks.clear()
+        ckpt.unbound_slot_steps.clear()
         save_checkpoint(session_directory, ckpt)
 
     # ------------------------------------------------------------------
@@ -1284,38 +1297,29 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         sender: str = "coordinator",
     ) -> list[str]:
         """Propagate `operator_intent.md` updates with `OPERATOR` priority to workers and Watchdog."""
-        from forersi.workflow_runtimes.mailbox import MessagePriority, classify_message_priority
+        from forersi.workflow_runtimes.mailbox import MessagePriority
 
         cleaned = notice.strip()
         if not cleaned or self.shutting_down:
             return []
         delivered: list[str] = []
-        prio = classify_message_priority(sender)
-        if prio == MessagePriority.OPERATOR:
-            for slot in tuple(self.explorers.slots):
-                if slot.agent is not None and not slot.agent.agent_runtime.closed:
-                    full_name = slot.agent.get_full_name()
-                    slot.agent.add_to_inbox(
-                        cleaned,
-                        sender=sender,
-                        coalesce_key="operator_intent_update",
-                        recipient=full_name,
-                        priority=MessagePriority.OPERATOR,
-                    )
-                    delivered.append(full_name)
-                elif slot.saved_agent_name:
-                    full_name = f"{EXPLORERS_WORKGROUP_NAME}/{slot.saved_agent_name}"
-                    self.mailbox.enqueue_message(
-                        full_name,
-                        sender=sender,
-                        body=cleaned,
-                        recipient=full_name,
-                        priority=MessagePriority.OPERATOR,
-                        coalesce_key="operator_intent_update",
-                    )
-                    delivered.append(full_name)
-            for seat_name in self.experiments.active_slot_agent_names():
-                full_name = f"{EXPERIMENTERS_WORKGROUP_NAME}/{seat_name}"
+        for slot in tuple(self.explorers.slots):
+            if slot.agent is not None and not slot.agent.agent_runtime.closed:
+                full_name = slot.agent.get_full_name()
+                slot.agent.add_to_inbox(
+                    cleaned,
+                    sender=sender,
+                    coalesce_key="operator_intent_update",
+                    recipient=full_name,
+                    priority=MessagePriority.OPERATOR,
+                )
+                delivered.append(full_name)
+            else:
+                seat_short = self.explorers.resolve_slot_seat_name(
+                    slot.slot_index,
+                    slot.saved_agent_name,
+                )
+                full_name = f"{EXPLORERS_WORKGROUP_NAME}/{seat_short}"
                 self.mailbox.enqueue_message(
                     full_name,
                     sender=sender,
@@ -1325,6 +1329,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     coalesce_key="operator_intent_update",
                 )
                 delivered.append(full_name)
+        for seat_name in self.experiments.active_slot_agent_names():
+            full_name = f"{EXPERIMENTERS_WORKGROUP_NAME}/{seat_name}"
+            self.mailbox.enqueue_message(
+                full_name,
+                sender=sender,
+                body=cleaned,
+                recipient=full_name,
+                priority=MessagePriority.OPERATOR,
+                coalesce_key="operator_intent_update",
+            )
+            delivered.append(full_name)
         if self.watchdog_sidecar_running:
             self.request_watchdog_review("operator_intent_updated")
         self.explorers.wake_all()
@@ -1359,6 +1374,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await self.knowledge_live_sidecar.subworkflow.agent_scheduler.sync_exhaustion_from(
                 self.agent_scheduler
             )
+        self.notify_knowledge_curation_progress()
         await self.explorers.rotate_over_quota_idle_agents()
         await self.experiments.rotate_over_quota_idle_agents()
         self.explorers.wake_all()
@@ -1440,11 +1456,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 f"`{self.operator_intent_path}`."
             )
             await self.relay_operator_intent_update(notice, sender="coordinator")
-            if resources_changed:
-                self.experiments.notify_queue(force_recheck=True)
             return
         self.explorers.wake_all()
-        self.experiments.notify_queue(force_recheck=resources_changed)
+        self.experiments.notify_queue()
         self.save_checkpoint()
 
     def _reconcile_unspawned_pool_quotas(self) -> None:
@@ -1493,7 +1507,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await self._notify_experiment_resources_updated(revision)
         self.watchdog_wake.set()
         self.explorers.wake_all()
-        self.experiments.notify_queue(force_recheck=resources_changed)
+        self.experiments.notify_queue()
         self.save_checkpoint()
 
     def notify_team_message_received(
@@ -1757,41 +1771,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
             self.experiments.remove_from_queue(eid)
         if invalidated:
-            inv_set = set(invalidated)
-            for slot in tuple(self.explorers.slots):
-                if slot.active_item_id not in inv_set:
-                    continue
-                async with self.explorers._slot_lock(slot.slot_index):
-                    old_eid = slot.active_item_id
-                    if old_eid not in inv_set:
-                        continue
-                    slot_task = self.explorers._slot_tasks.get(slot.slot_index)
-                    slot_task_running = slot_task is not None and not slot_task.done()
-                    notice = f"Watchdog invalidated node #{old_eid}: {reason}"
-                    if slot_task_running and slot.state == ExplorerStep.BLIND_CHECK:
-                        continue
-                    if slot_task_running and slot.state == ExplorerStep.AWAIT_EXPERIMENT:
-                        slot.feedback = notice
-                        continue
-                    live_agent = slot.agent
-                    if (
-                        slot_task_running
-                        and live_agent is not None
-                        and live_agent.state in (AgentState.RUNNING, AgentState.QUEUED)
-                    ):
-                        slot.feedback = notice
-                        if live_agent.state == AgentState.QUEUED:
-                            slot.active_item_id = None
-                        await live_agent.preempt_and_steer(
-                            notice,
-                            sender="watchdogs/watchdog",
-                        )
-                        continue
-                    slot.active_item_id = None
-                    slot.pending_check = None
-                    slot.experiment_return_step = None
-                    slot.feedback = notice
-                    slot.state = self.explorers.default_reset_origin()
+            await self.explorers.handle_invalidated_nodes(
+                invalidated,
+                reason=reason,
+                sender="watchdogs/watchdog",
+            )
         updated_quotas = await self.apply_watchdog_role_quotas(
             role_quotas,
             required_role_names=self.required_team_role_names,
@@ -2045,9 +2029,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         # `outcome == "mature"` hard gates:
         has_results = bool(item.experiment_results)
         has_measurements = bool(item.measurements)
-        if self.has_team_experimenter() and not (
-            has_results or has_measurements or item.experiment_result == "succeeded"
-        ):
+        if self.has_team_experimenter() and not (has_results or has_measurements):
             raise WorkflowValidationError(
                 f"Cannot promote `#{item.exploration_id}` to `mature` without settled "
                 "measurements or objective experiment results from `Experimenter`."
@@ -2093,7 +2075,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     f"non-diagnostic experiment result for {labels_text} was `early_stopped`, "
                     "drifted, or had failing checks."
                 )
-        elif self.has_team_experimenter() and item.experiment_result != "succeeded":
+        elif self.has_team_experimenter():
             raise WorkflowValidationError(
                 f"Cannot promote `#{item.exploration_id}` to `mature` without a passing "
                 "`kind='canonical'` experiment result."

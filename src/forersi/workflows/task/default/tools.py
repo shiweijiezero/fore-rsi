@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
@@ -885,7 +885,8 @@ class ExplorerAgent(BaseAgent):
         rev = self.workflow.task.current_task
         rev_num = rev.revision_number if rev is not None else 1
 
-        async with self.workflow.explorers.node_allocation_lock:
+        async with AsyncExitStack() as alloc_stack:
+            await alloc_stack.enter_async_context(self.workflow.explorers.node_allocation_lock)
             if (is_baseline or not slot.turn_saw_baseline) and self.workflow.has_baseline_item():
                 slot.turn_saw_baseline = True
                 raise ToolError(self._format_baseline_already_opened_guidance())
@@ -914,74 +915,80 @@ class ExplorerAgent(BaseAgent):
                 ),
                 task_revision_number=rev_num,
             )
+            if not is_baseline:
+                await alloc_stack.aclose()
 
-        created_workspace_dir = False
-        target_ws: Path | None = None
-        restored_reclaimed_parent = False
-        should_queue = bool(queue_experiment and self.workflow.has_team_experimenter())
-        try:
-            if is_baseline and explicit_ws is not None:
-                target_ws = explicit_ws
-            else:
-                target_ws = (self.workflow.workspaces_directory / str(eid)).resolve()
-                created_workspace_dir = not target_ws.exists()
-                target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
-            self.workflow.exploration_pool.update(eid, code_workspace_path=str(target_ws))
+            created_workspace_dir = False
+            target_ws: Path | None = None
+            restored_reclaimed_parent = False
+            should_queue = bool(queue_experiment and self.workflow.has_team_experimenter())
+            try:
+                if is_baseline and explicit_ws is not None:
+                    target_ws = explicit_ws
+                else:
+                    target_ws = (self.workflow.workspaces_directory / str(eid)).resolve()
+                    created_workspace_dir = not target_ws.exists()
+                    target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
+                self.workflow.exploration_pool.update(eid, code_workspace_path=str(target_ws))
 
-            if is_baseline and inside_directory(target_ws, self.workflow.workspaces_directory):
-                await asyncio.to_thread(ensure_git_repo_initialized, target_ws)
+                if is_baseline and inside_directory(target_ws, self.workflow.workspaces_directory):
+                    await asyncio.to_thread(ensure_git_repo_initialized, target_ws)
 
-            if not is_baseline and chosen_parent is not None:
-                primary_parent_id_resolved = chosen_parent
-                resolved_target_ws = target_ws
+                if not is_baseline and chosen_parent is not None:
+                    primary_parent_id_resolved = chosen_parent
+                    resolved_target_ws = target_ws
 
-                def _maybe_restore_reclaimed_parent() -> bool:
-                    if resolved_target_ws.is_dir() and any(resolved_target_ws.iterdir()):
-                        return False
-                    try:
-                        parent_item = self.workflow.exploration_pool.get(primary_parent_id_resolved)
-                    except FileNotFoundError:
-                        return False
-                    parent_ws = parent_item.code_workspace_path
-                    if parent_ws and Path(parent_ws).is_dir():
-                        return False
-                    restored = provision_workspace_from_parent(
-                        self.workflow.exploration_pool,
-                        primary_parent_id_resolved,
-                        resolved_target_ws,
-                        overwrite_non_empty=False,
+                    def _maybe_restore_reclaimed_parent() -> bool:
+                        if resolved_target_ws.is_dir() and any(resolved_target_ws.iterdir()):
+                            return False
+                        try:
+                            parent_item = self.workflow.exploration_pool.get(
+                                primary_parent_id_resolved
+                            )
+                        except FileNotFoundError:
+                            return False
+                        parent_ws = parent_item.code_workspace_path
+                        if parent_ws and Path(parent_ws).is_dir():
+                            return False
+                        restored = provision_workspace_from_parent(
+                            self.workflow.exploration_pool,
+                            primary_parent_id_resolved,
+                            resolved_target_ws,
+                            overwrite_non_empty=False,
+                        )
+                        resolved_target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
+                        return restored
+
+                    restored_reclaimed_parent = await asyncio.to_thread(
+                        _maybe_restore_reclaimed_parent
                     )
-                    resolved_target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
-                    return restored
 
-                restored_reclaimed_parent = await asyncio.to_thread(_maybe_restore_reclaimed_parent)
-
-            if should_queue:
-                committed_item = self.workflow.exploration_pool.get(eid)
-                queue_updates: dict[str, Any] = {}
-                _, matches_verified = await self._prepare_experiment_queue_updates(
-                    committed_item,
-                    queue_updates,
-                    spec_md=committed_item.experiment_spec,
-                    evaluation_mode="full",
-                )
-                self._enqueue_prepared_experiment(
-                    eid,
-                    item=committed_item,
-                    updates=queue_updates,
-                    matches_verified=matches_verified,
-                    evaluation_mode="full",
-                    return_step=ExplorerStep.WORK,
-                )
-        except BaseException:
-            self.step_next_state = None
-            slot.experiment_return_step = None
-            with suppress(OSError, ValueError):
-                self.workflow.exploration_pool.delete_orphan_item(eid)
-            if created_workspace_dir and target_ws is not None and target_ws.is_dir():
-                with suppress(OSError):
-                    remove_directory_tree(target_ws, ignore_errors=True)
-            raise
+                if should_queue:
+                    committed_item = self.workflow.exploration_pool.get(eid)
+                    queue_updates: dict[str, Any] = {}
+                    _, matches_verified = await self._prepare_experiment_queue_updates(
+                        committed_item,
+                        queue_updates,
+                        spec_md=committed_item.experiment_spec,
+                        evaluation_mode="full",
+                    )
+                    self._enqueue_prepared_experiment(
+                        eid,
+                        item=committed_item,
+                        updates=queue_updates,
+                        matches_verified=matches_verified,
+                        evaluation_mode="full",
+                        return_step=ExplorerStep.WORK,
+                    )
+            except BaseException:
+                self.step_next_state = None
+                slot.experiment_return_step = None
+                with suppress(OSError, ValueError):
+                    self.workflow.exploration_pool.delete_orphan_item(eid)
+                if created_workspace_dir and target_ws is not None and target_ws.is_dir():
+                    with suppress(OSError):
+                        remove_directory_tree(target_ws, ignore_errors=True)
+                raise
 
         slot.active_item_id = eid
         slot.turn_saw_baseline = True
@@ -1086,9 +1093,9 @@ class ExplorerAgent(BaseAgent):
             item = self.workflow.exploration_pool.get(eid)
         except FileNotFoundError as error:
             raise ToolError(str(error)) from error
-        if item.status not in ("exploring", "approved"):
+        if item.status != "exploring":
             raise ToolError(
-                f"Exploration `#{eid}` has status `{item.status}`; only `exploring` or `approved` nodes can be submitted for experiment."
+                f"Exploration `#{eid}` has status `{item.status}`; only `exploring` nodes can be submitted for experiment."
             )
         spec_md = (
             (experiment_spec.strip() or None)
@@ -1140,9 +1147,24 @@ class ExplorerAgent(BaseAgent):
                     check_cadence_limits=not was_merge,
                 )
 
+        try:
+            latest_item = self.workflow.exploration_pool.get(eid)
+        except FileNotFoundError as error:
+            raise ToolError(str(error)) from error
+        if latest_item.status in SETTLED_EXPLORATION_STATUSES:
+            raise ToolError(
+                f"Exploration `#{eid}` became `{latest_item.status}` while preparing submission; "
+                "cannot queue a settled node for experiment."
+            )
+        if latest_item.status != "exploring":
+            raise ToolError(
+                f"Exploration `#{eid}` has status `{latest_item.status}`; only `exploring` nodes "
+                "can be submitted for experiment."
+            )
+
         self._enqueue_prepared_experiment(
             eid,
-            item=item,
+            item=latest_item,
             updates=updates,
             matches_verified=matches_verified,
             evaluation_mode=evaluation_mode,
@@ -1295,9 +1317,9 @@ class ExplorerAgent(BaseAgent):
             item = self.workflow.exploration_pool.get(eid)
         except FileNotFoundError as error:
             raise ToolError(str(error)) from error
-        if item.status not in ("exploring", "approved"):
+        if item.status != "exploring":
             raise ToolError(
-                f"Exploration `#{eid}` has status `{item.status}`; only `exploring` or `approved` nodes can be submitted for check."
+                f"Exploration `#{eid}` has status `{item.status}`; only `exploring` nodes can be submitted for check."
             )
         cleaned_summary = summary.strip()
         clean_reusable = (
@@ -1371,6 +1393,21 @@ class ExplorerAgent(BaseAgent):
 
         if live_fp is not None and item.submitted_workspace_fingerprint is None:
             updates["submitted_workspace_fingerprint"] = live_fp
+
+        try:
+            latest_item = self.workflow.exploration_pool.get(eid)
+        except FileNotFoundError as error:
+            raise ToolError(str(error)) from error
+        if latest_item.status in SETTLED_EXPLORATION_STATUSES:
+            raise ToolError(
+                f"Exploration `#{eid}` became `{latest_item.status}` while preparing submission; "
+                "cannot submit a settled node for blind check."
+            )
+        if latest_item.status != "exploring":
+            raise ToolError(
+                f"Exploration `#{eid}` has status `{latest_item.status}`; only `exploring` nodes "
+                "can be submitted for check."
+            )
 
         updates["status"] = "pending_confirmation"
         try:
@@ -1672,10 +1709,7 @@ class ExperimenterAgent(BaseAgent):
 
     async def list_experiment_queue(self) -> dict[str, object]:
         """Return pending and active evaluation queue entries (`experiment_spec` commands are advisory)."""
-        entries = await asyncio.to_thread(
-            self.workflow.experiments.list_queue,
-            observer_seat=self.agent_name,
-        )
+        entries = await asyncio.to_thread(self.workflow.experiments.list_queue)
         return {
             "count": len(entries),
             "queue": entries,

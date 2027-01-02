@@ -130,12 +130,8 @@ class ActiveClockWindow:
 
 
 _LOW_LEVEL_CONSTRAINT_SCHEMA_KEYS: tuple[str, ...] = (
-    "max_inflight_syntheses",
-    "min_non_merge_nodes_between_syntheses",
     "max_concurrent_direction_selections",
-    "knowledge_curation_interval",
     "watchdog_reflection_interval",
-    "checker_spot_check_interval_seconds",
     "work_checkin_interval_seconds",
 )
 
@@ -271,7 +267,6 @@ class AgentTeam(BaseModel):
         default=DEFAULT_WATCHDOG_INTERVAL_SECONDS,
         description="Baseline Watchdog check-in interval in seconds (omit for default pacing).",
     )
-    team_comments: list[str] = Field(default_factory=list)
 
     @property
     def effective_auto_compact_tokens(self) -> int:
