@@ -1024,7 +1024,6 @@ class PiAgentRuntime(AgentRuntime):
                     else:
                         self._settled_aborted = False
                         self._settled_error = None
-                        self.remote_idle = False
                         self.pending_settled_seq = after
                         self.remote_idle = False
                 return

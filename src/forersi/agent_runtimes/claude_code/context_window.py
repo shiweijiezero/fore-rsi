@@ -529,7 +529,11 @@ def build_claude_isolated_settings_payload(
                         if isinstance(env_k, str) and not _is_claude_secret_env_key(env_k)
                     }
                     if any(
-                        env_k.strip().upper() in _CLAUDE_PROXY_ENV_KEYS and str(env_v or "").strip()
+                        env_k.strip().upper() == "NO_PROXY"
+                        or (
+                            env_k.strip().upper() in _CLAUDE_PROXY_ENV_KEYS
+                            and str(env_v or "").strip()
+                        )
                         for env_k, env_v in cleaned_env.items()
                     ):
                         str_env = {

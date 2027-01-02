@@ -24,6 +24,7 @@ from forersi.agent_runtimes.account_profiles import (
     apply_harness_profile_environment,
     describe_session_auth,
     harness_launch_environment_overrides,
+    is_agy_adc_auth_enabled,
     resolve_host_home,
     resolve_profile_config_dir,
 )
@@ -408,8 +409,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.agent_config.model,
             target=self.agent_config.auto_compact_tokens,
         )
-        from forersi.agent_runtimes.account_profiles import is_agy_adc_auth_enabled
-
         adc_enabled = (
             self.session_auth_mode() == CredentialMode.DEFAULT and is_agy_adc_auth_enabled()
         )
@@ -627,7 +626,9 @@ class AntigravityAgentRuntime(AgentRuntime):
             saved_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
         except (OSError, ValueError):
             return
-        adc_enabled = os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true"
+        adc_enabled = (
+            self.session_auth_mode() == CredentialMode.DEFAULT and is_agy_adc_auth_enabled()
+        )
         host_gem = resolve_host_home() / ".gemini"
         host_cli_store = host_gem / "antigravity-cli" / "conversations"
         extra_conv_stores = tuple(

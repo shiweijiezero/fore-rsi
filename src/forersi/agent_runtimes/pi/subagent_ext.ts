@@ -271,7 +271,7 @@ function normalizeThinkingLevel(raw: string | undefined): string | undefined {
 function isOpusModel(model: string | undefined): boolean {
   const cleaned = model?.trim().toLowerCase();
   if (!cleaned) return false;
-  return /(?:^|[^a-z])opus(?:$|[^a-z])/i.test(cleaned);
+  return /(?:^|[^a-z])opus(?:plan)?(?:$|[^a-z])/i.test(cleaned);
 }
 
 function readConfiguredPiProviders(): Set<string> {
@@ -328,10 +328,7 @@ function readConfiguredPiProviders(): Set<string> {
           if (trimmedKey.startsWith("$")) {
             const envName = trimmedKey.slice(1).replace(/^\{|\}$/g, "").trim();
             resolvedKey = envName ? (process.env[envName]?.trim() ?? "") : "";
-          } else if (
-            /^[A-Z][A-Z0-9_]*$/.test(trimmedKey) &&
-            process.env[trimmedKey] !== undefined
-          ) {
+          } else if (/^[A-Z][A-Z0-9_]*$/.test(trimmedKey)) {
             resolvedKey = process.env[trimmedKey]?.trim() ?? "";
           }
           if (resolvedKey) {
