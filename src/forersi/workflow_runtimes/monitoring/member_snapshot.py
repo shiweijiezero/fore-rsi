@@ -15,12 +15,14 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     CredentialMode,
     describe_session_auth,
     describe_session_oauth_pool,
+    extract_quota_reset_hint,
     is_member_mid_conversation,
     is_non_oauth_auth_mode,
     is_non_oauth_session_auth,
@@ -45,6 +47,7 @@ from forersi.workflow_runtimes.handoffs.briefing import check_boundary_rotation_
 from forersi.workflow_runtimes.monitoring.view_state import publish_workflow_view_state
 
 if TYPE_CHECKING:
+    from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
@@ -52,6 +55,7 @@ __all__ = [
     "PRESERVED_PAUSE_MEMBER_STATES",
     "build_live_member_state_entry",
     "build_member_state_entry",
+    "build_quota_notices_snapshot",
     "build_saved_member_state_entry",
     "list_workflow_team_members",
     "publish_workflow_agent_states",
@@ -845,7 +849,7 @@ def _publish_workflow_agent_states_locked(
     if oauth_pools_summary:
         payload_obj["oauth_pools"] = oauth_pools_summary
     if not inactive_all:
-        if quota_notices := workflow.agent_scheduler.quota_notices_snapshot():
+        if quota_notices := build_quota_notices_snapshot(workflow.agent_scheduler):
             payload_obj["quota_notices"] = quota_notices
         with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
             for key, val in workflow.team_graph_metadata().items():
@@ -886,6 +890,129 @@ def _publish_workflow_agent_states_locked(
         paused_all=effective_paused,
         completed_all=effective_completed,
     )
+
+
+def build_quota_notices_snapshot(scheduler: AgentScheduler) -> list[dict[str, object]]:
+    """Summarize partial or full harness/model quota depletion and active failover targets."""
+    ledger = scheduler.exhaustion_ledger
+    if not ledger.has_any():
+        return []
+    exhausted_models_snap = tuple(ledger.exhausted_models_snapshot())
+    exhausted_set = set(exhausted_models_snap)
+    exhausted_harnesses_snap = ledger.exhausted_harnesses_snapshot()
+    exhausted_reasons_snap = ledger.exhausted_reasons_snapshot()
+    if not exhausted_harnesses_snap and not exhausted_models_snap:
+        return []
+
+    def _format_fallback_slot(slot_harness: str, slot_model: str | None) -> str:
+        badge = "agy" if slot_harness == "antigravity" else slot_harness
+        return f"{badge}/{slot_model}" if slot_model else badge
+
+    affected_harnesses = list(
+        dict.fromkeys(
+            [
+                *exhausted_harnesses_snap.keys(),
+                *(
+                    h
+                    for h, _ in sorted(
+                        exhausted_models_snap,
+                        key=lambda p: (p[0], p[1] or ""),
+                    )
+                ),
+            ]
+        )
+    )
+    slots_snap = scheduler.active_role_quotas_snapshot()
+    declared_snap = scheduler.declared_role_quotas_snapshot()
+    companions_snap = tuple(scheduler.companion_allocations.values())
+    notices: list[dict[str, object]] = []
+    for hk in affected_harnesses:
+        hk_whole = hk in exhausted_harnesses_snap
+        affected_role_count = 0
+        any_affected_role_starved = False
+        role_fallbacks: list[str] = []
+        seen_fallbacks: set[str] = set()
+
+        for role, rs in slots_snap:
+            if role in scheduler.entry_roles:
+                continue
+            declared_rs = declared_snap.get(role) or rs
+            uses_exhausted_hk = any(
+                quota != 0 and s[0] == hk and (hk_whole or (s[0], s[1]) in exhausted_set)
+                for s, quota in tuple(declared_rs.items())
+            )
+            if not uses_exhausted_hk:
+                continue
+            affected_role_count += 1
+            healthy_for_role = [
+                _format_fallback_slot(s[0], s[1])
+                for s, quota in tuple(rs.items())
+                if quota != 0 and not scheduler.is_pair_exhausted(s[0], s[1])
+            ]
+            if not healthy_for_role:
+                any_affected_role_starved = True
+            else:
+                for lbl in healthy_for_role:
+                    if lbl not in seen_fallbacks:
+                        seen_fallbacks.add(lbl)
+                        role_fallbacks.append(lbl)
+
+        for comp_allocs in companions_snap:
+            normalized_comp = [
+                (
+                    alloc,
+                    canonical_harness_name(alloc.harness)
+                    if alloc.harness is not None
+                    else scheduler.default_harness,
+                )
+                for alloc in comp_allocs
+            ]
+            comp_uses_exhausted_hk = any(
+                alloc.quota != 0
+                and norm_h == hk
+                and (hk_whole or (norm_h, alloc.model) in exhausted_set)
+                for alloc, norm_h in normalized_comp
+            )
+            if not comp_uses_exhausted_hk:
+                continue
+            affected_role_count += 1
+            healthy_for_comp = [
+                _format_fallback_slot(norm_h, alloc.model)
+                for alloc, norm_h in normalized_comp
+                if not scheduler.is_pair_exhausted(norm_h, alloc.model)
+            ]
+            if not healthy_for_comp:
+                any_affected_role_starved = True
+            else:
+                for lbl in healthy_for_comp:
+                    if lbl not in seen_fallbacks:
+                        seen_fallbacks.add(lbl)
+                        role_fallbacks.append(lbl)
+
+        active_fallbacks = (
+            role_fallbacks if (affected_role_count > 0 and not any_affected_role_starved) else []
+        )
+        models = sorted({m for h, m in exhausted_models_snap if h == hk and m})
+        reasons = [
+            *([exhausted_harnesses_snap[hk]] if hk_whole else []),
+            *(r for (h, _), r in exhausted_reasons_snap.items() if h == hk and r),
+        ]
+        reset_hint: str | None = None
+        for r_txt in reasons:
+            if (parsed_hint := extract_quota_reset_hint(r_txt)) is not None:
+                reset_hint = parsed_hint
+                break
+        notices.append(
+            {
+                "harness": hk,
+                "whole_harness": hk_whole,
+                "models": models,
+                "reset_hint": reset_hint,
+                "active_fallbacks": active_fallbacks,
+                "reason": reasons[0] if reasons else "",
+            }
+        )
+    return notices
 
 
 def _project_team_member_listing(

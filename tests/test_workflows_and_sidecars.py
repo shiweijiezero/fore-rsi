@@ -153,13 +153,6 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                })\n"
         "                assert not tool_err(res), res\n"
         "                return\n"
-        "            if 'complete_checkpoint_review(' in prompt and 'complete_checkpoint_review' in tools:\n"
-        "                res = await client.call_tool('complete_checkpoint_review', {\n"
-        "                    'summary': 'Stage foundation and budget pacing aligned with user intent.',\n"
-        "                    'aligned_with_user_intent': True,\n"
-        "                })\n"
-        "                assert not tool_err(res), res\n"
-        "                return\n"
         "            if 'complete_escalation_arbitration(' in prompt and 'complete_escalation_arbitration' in tools:\n"
         "                res = await client.call_tool('complete_escalation_arbitration', {\n"
         "                    'summary': 'Clarified charter boundary from primary evidence.',\n"
@@ -179,7 +172,6 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                },\n"
         "                'agent_team': {\n"
         "                    'roles': {'Explorer': alloc, 'Experimenter': alloc, 'Checker': alloc, 'Watchdog': alloc, 'Knowledge': alloc},\n"
-        "                    'team_comments': [],\n"
         "                },\n"
         "                'environment_variables': {},\n"
         "                'task_comments': ['Preserve fp16 numerical parity across all batch sizes.'],\n"
@@ -1085,9 +1077,12 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             WorkflowConfig(workflow_name="task-default"),
             sess_dir / "bad-sub",
         )
-        assert isinstance(bad_wf, forersi.TaskDefaultWorkflow)
-        with pytest.raises(TemplateError):
-            bad_wf.render_role_prompt("explorer/broken.j2")
+        try:
+            assert isinstance(bad_wf, forersi.TaskDefaultWorkflow)
+            with pytest.raises(TemplateError):
+                bad_wf.render_role_prompt("explorer/broken.j2")
+        finally:
+            await bad_wf.close_workflow()
 
         write_private_text(wf.target_profile_path, "# Target Profile\n")
         wf.save_checkpoint()

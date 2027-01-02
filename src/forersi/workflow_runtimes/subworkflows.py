@@ -26,12 +26,10 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from loguru import logger
+
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.account_profiles import classify_profile_quota_or_auth_fault
-from forersi.agent_runtimes.authentication import (
-    default_effort_for_harness_model,
-    default_harness_allocation_model,
-)
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
@@ -88,6 +86,7 @@ SUBWORKFLOW_SLUG_RE = re.compile(r"[^a-z0-9]+")
 NODE_PREFIX_RE = re.compile(r"^(?:node-)?(\d+)-")
 _ATTACHED_SUBWORKFLOW_STARTUP_TIMEOUT_SECONDS = 120.0
 _ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS = 10.0
+_ATTACHED_SUBWORKFLOW_CANCEL_DRAIN_TIMEOUT_SECONDS = 5.0
 
 
 class _AttachedSubworkflowTaskStore(Protocol):
@@ -304,6 +303,11 @@ def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBindi
     return tuple(bindings)
 
 
+def _subworkflows_lock_path(session_directory: Path) -> Path:
+    """Return `<session_directory>/runtime/.subworkflows.lock` serializing bindings and name allocation."""
+    return session_directory.resolve() / WorkflowConfig.RUNTIME_DIR_NAME / ".subworkflows.lock"
+
+
 def upsert_subworkflow_binding(
     session_directory: Path,
     binding: SubworkflowBinding,
@@ -311,8 +315,7 @@ def upsert_subworkflow_binding(
     """Insert or update `binding` by `name` inside `<session>/runtime/subworkflows.json`."""
     record_file = subworkflows_record_path(session_directory)
     record_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock_path = record_file.parent / f".{record_file.name}.lock"
-    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+    with exclusive_file_lock(_subworkflows_lock_path(session_directory), timeout_seconds=10.0):
         existing = list(read_subworkflow_bindings(session_directory))
         replaced = False
         for idx, item in enumerate(existing):
@@ -338,6 +341,7 @@ def upsert_subworkflow_binding(
                 for item in existing
             ]
         }
+        record_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(
             record_file,
             json.dumps(serialized, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
@@ -352,8 +356,7 @@ def remove_subworkflow_binding(session_directory: Path, name: str) -> None:
     record_file = subworkflows_record_path(session_directory)
     if not record_file.parent.is_dir():
         return
-    lock_path = record_file.parent / f".{record_file.name}.lock"
-    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+    with exclusive_file_lock(_subworkflows_lock_path(session_directory), timeout_seconds=10.0):
         if not record_file.is_file():
             return
         remaining = [
@@ -567,11 +570,23 @@ async def stop_attached_subworkflow_task(
         else:
             subworkflow.request_operator_stop(reason)
             subworkflow.attached_close_event.set()
+
+    def _log_task_exception(task: asyncio.Task[SubworkflowResult]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(
+                "Attached subworkflow task exited with error during stop (reason={}): {}: {}",
+                reason,
+                type(exc).__name__,
+                exc,
+            )
+
     if runner_task is None:
         return
     if runner_task.done():
-        if not runner_task.cancelled():
-            _ = runner_task.exception()
+        _log_task_exception(runner_task)
         return
     current = asyncio.current_task()
     initial_cancelling = current.cancelling() if current is not None else 0
@@ -589,14 +604,32 @@ async def stop_attached_subworkflow_task(
                     caller_cancelled_during_stop = True
     if not runner_task.done():
         runner_task.cancel()
+        cancel_drain_budget = (
+            min(timeout_seconds, _ATTACHED_SUBWORKFLOW_CANCEL_DRAIN_TIMEOUT_SECONDS)
+            if timeout_seconds > 0.0
+            else _ATTACHED_SUBWORKFLOW_CANCEL_DRAIN_TIMEOUT_SECONDS
+        )
+        cancel_deadline = monotonic() + max(0.05, cancel_drain_budget)
         while not runner_task.done():
+            remaining = cancel_deadline - monotonic()
+            if remaining <= 0.0:
+                logger.warning(
+                    "Attached subworkflow task did not exit within {:.2f}s after cancel "
+                    "(reason={}); detaching to avoid blocking shutdown.",
+                    cancel_drain_budget,
+                    reason,
+                )
+                runner_task.add_done_callback(_log_task_exception)
+                break
             try:
-                await asyncio.wait((runner_task,))
+                await asyncio.wait((runner_task,), timeout=remaining)
             except asyncio.CancelledError:
                 if current is not None and current.cancelling() > initial_cancelling:
                     caller_cancelled_during_stop = True
-    if runner_task.done() and not runner_task.cancelled():
-        _ = runner_task.exception()
+                if _is_host_aborting(subworkflow):
+                    cancel_deadline = min(cancel_deadline, monotonic() + 0.5)
+    if runner_task.done():
+        _log_task_exception(runner_task)
     if caller_cancelled_during_stop or (
         current is not None and current.cancelling() > initial_cancelling
     ):
@@ -659,81 +692,93 @@ async def await_attached_subworkflow_startup[SubworkflowT: _AttachedResidentSubw
         sub_wf = subworkflow_getter()
         return bool(sub_wf is not None and sub_wf.attached_close_event.is_set())
 
-    if (
-        not _controller_or_parent_stopping()
-        and ready_event.is_set()
-        and not runner_task.done()
-        and (ready_subworkflow := subworkflow_getter()) is not None
-    ):
-        return ready_subworkflow
-
-    ready_wait = asyncio.create_task(ready_event.wait())
-    close_wait = asyncio.create_task(closing_event.wait())
-    parent_stop_wait = asyncio.create_task(parent.stop_requested.wait())
-    signal_waiters: list[asyncio.Task[Any]] = [ready_wait, close_wait, parent_stop_wait]
+    deadline = monotonic() + max(0.0, float(timeout_seconds))
     recorded = parent.task.recorded_stop
-    if not (
+    watch_task_stop = not (
         allow_natural_completion
         and recorded is not None
         and getattr(recorded, "cause", None) == "condition"
-    ):
-        signal_waiters.append(asyncio.create_task(parent.task.wait_for_stop()))
-    try:
-        await asyncio.wait(
-            {runner_task, *signal_waiters},
-            timeout=timeout_seconds,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-    except asyncio.CancelledError:
-        parent_completed = (
-            parent.is_concluding_as_completed() and not parent.is_operator_host_stopping()
-        )
-        await stop_attached_subworkflow_task(
-            subworkflow_getter(),
-            runner_task,
-            reason="Parent session stopping",
-            completed=parent_completed,
-            timeout_seconds=(
-                _ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS if parent_completed else 0.0
-            ),
-        )
-        raise
-    finally:
-        for waiter in signal_waiters:
-            if not waiter.done():
-                waiter.cancel()
-        await asyncio.gather(*signal_waiters, return_exceptions=True)
+    )
 
-    if (
-        not _controller_or_parent_stopping()
-        and ready_event.is_set()
-        and not runner_task.done()
-        and (ready_subworkflow := subworkflow_getter()) is not None
-    ):
-        return ready_subworkflow
+    while True:
+        if (
+            not _controller_or_parent_stopping()
+            and ready_event.is_set()
+            and not runner_task.done()
+            and (ready_subworkflow := subworkflow_getter()) is not None
+        ):
+            return ready_subworkflow
 
-    if _controller_or_parent_stopping():
-        parent_completed = (
-            parent.is_concluding_as_completed() and not parent.is_operator_host_stopping()
-        )
-        await stop_attached_subworkflow_task(
-            subworkflow_getter(),
-            runner_task,
-            reason="Parent session stopping",
-            completed=parent_completed,
-            timeout_seconds=(
-                _ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS if parent_completed else 0.0
-            ),
-        )
-        raise asyncio.CancelledError(
-            f"Aborted `{sidecar_name}` startup because parent session is stopping."
-        )
+        if _controller_or_parent_stopping():
+            parent_completed = (
+                parent.is_concluding_as_completed() and not parent.is_operator_host_stopping()
+            )
+            await stop_attached_subworkflow_task(
+                subworkflow_getter(),
+                runner_task,
+                reason="Parent session stopping",
+                completed=parent_completed,
+                timeout_seconds=(
+                    _ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS if parent_completed else 0.0
+                ),
+            )
+            raise asyncio.CancelledError(
+                f"Aborted `{sidecar_name}` startup because parent session is stopping."
+            )
 
-    if runner_task.done():
-        if runner_task.cancelled():
-            raise asyncio.CancelledError(f"`{sidecar_name}` startup task was cancelled.")
-        runner_task.result()
-        raise RuntimeError(f"`{sidecar_name}` exited before becoming ready.")
+        if runner_task.done():
+            if runner_task.cancelled():
+                raise asyncio.CancelledError(f"`{sidecar_name}` startup task was cancelled.")
+            runner_task.result()
+            raise RuntimeError(f"`{sidecar_name}` exited before becoming ready.")
+
+        remaining = deadline - monotonic()
+        if remaining <= 0.0:
+            break
+
+        ready_wait = asyncio.create_task(ready_event.wait())
+        close_wait = asyncio.create_task(closing_event.wait())
+        parent_stop_wait = asyncio.create_task(parent.stop_requested.wait())
+        signal_waiters: list[asyncio.Task[Any]] = [ready_wait, close_wait, parent_stop_wait]
+        task_stop_wait: asyncio.Task[Any] | None = None
+        if watch_task_stop:
+            task_stop_wait = asyncio.create_task(parent.task.wait_for_stop())
+            signal_waiters.append(task_stop_wait)
+        try:
+            done, _ = await asyncio.wait(
+                {runner_task, *signal_waiters},
+                timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except asyncio.CancelledError:
+            parent_completed = (
+                parent.is_concluding_as_completed() and not parent.is_operator_host_stopping()
+            )
+            await stop_attached_subworkflow_task(
+                subworkflow_getter(),
+                runner_task,
+                reason="Parent session stopping",
+                completed=parent_completed,
+                timeout_seconds=(
+                    _ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS if parent_completed else 0.0
+                ),
+            )
+            raise
+        finally:
+            for waiter in signal_waiters:
+                if not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(*signal_waiters, return_exceptions=True)
+
+        if task_stop_wait is not None and task_stop_wait in done:
+            # Stop re-subscribing once `wait_for_stop()` resolves (for example, a benign
+            # natural-completion `"condition"` stop under `allow_natural_completion=True`
+            # or closed task intake) so subsequent iterations wait cleanly until `deadline`.
+            watch_task_stop = False
+        if ready_wait in done and subworkflow_getter() is None and not runner_task.done():
+            await asyncio.sleep(0.01)
+        if not done:
+            break
 
     await stop_attached_subworkflow_task(
         subworkflow_getter(),
@@ -877,23 +922,30 @@ def allocate_subworkflow_name(
     requested_name: str | None = None,
     node_id: str | None = None,
 ) -> str:
-    """Choose a collision-free single-segment directory name under `<session>/subworkflows/`."""
+    """Atomically reserve a collision-free single-segment directory under `<session>/subworkflows/`."""
     slug = derive_subworkflow_base_slug(
         workflow_name,
         requested_name=requested_name,
         node_id=node_id,
     )
     root = subworkflows_directory(session_directory)
-    existing_names = {entry.name for entry in read_subworkflow_bindings(session_directory)}
-    if root.is_dir():
-        with suppress(OSError):
-            existing_names.update(child.name for child in root.iterdir())
-    if slug not in existing_names:
-        return slug
-    seq = 2
-    while f"{slug}-{seq}" in existing_names:
-        seq += 1
-    return f"{slug}-{seq}"
+    with exclusive_file_lock(_subworkflows_lock_path(session_directory)):
+        existing_names = {entry.name for entry in read_subworkflow_bindings(session_directory)}
+        if root.is_dir():
+            with suppress(OSError):
+                existing_names.update(child.name for child in root.iterdir())
+        candidate = slug
+        seq = 2
+        while True:
+            if candidate not in existing_names:
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                try:
+                    (root / candidate).mkdir(mode=0o700, exist_ok=False)
+                    return candidate
+                except FileExistsError:
+                    existing_names.add(candidate)
+            candidate = f"{slug}-{seq}"
+            seq += 1
 
 
 def build_subworkflow_result(
@@ -1012,13 +1064,8 @@ def resolve_root_owning_session_dir(session_directory: Path) -> Path:
 
 
 def resolve_session_sibling_root(session_directory: Path) -> Path:
-    """Return `<outputs>` sibling root (`<enclosing_parent>.parent` for subworkflows, else `session_directory.parent`)."""
-    enclosing = resolve_enclosing_parent_session_dir(session_directory)
-    return (
-        enclosing.parent
-        if enclosing is not None
-        else session_directory.expanduser().resolve().parent
-    )
+    """Return `<outputs>` sibling root by peeling arbitrary nested subworkflows to the root owning session."""
+    return resolve_root_owning_session_dir(session_directory).parent
 
 
 def read_persisted_session_references(session_directory: Path) -> tuple[str, ...]:
@@ -1065,39 +1112,14 @@ async def publish_attached_sidecar_submission(
     *,
     new_submission: Any,
     constraints: Any,
-    zero_preserve_role: str,
 ) -> None:
-    """Apply `new_submission` role quotas (preserving explicit `quota=0` roles) onto an attached sidecar."""
-    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-
+    """Apply `new_submission` role quotas onto an attached sidecar (`role_quota_update` preserves explicit `0`)."""
+    _ = constraints
     effective = sub_wf.effective_team_roles(new_submission.agent_team.roles)
-    role_allocs = tuple(new_submission.agent_team.roles.get(zero_preserve_role, ()))
-    if not any(a.quota != 0 for a in role_allocs):
-        zeroed = [
-            a.model_copy(update={"quota": 0})
-            for a in (role_allocs or effective.get(zero_preserve_role, ()))
-        ]
-        fallback_model = parent.config.entry_model or default_harness_allocation_model(
-            parent.config.harness_or_default,
-            session_directory=parent.session_directory,
-        )
-        effective[zero_preserve_role] = zeroed or [
-            AgentAllocation(
-                model=fallback_model,
-                effort=(
-                    parent.config.entry_effort
-                    or default_effort_for_harness_model(
-                        parent.config.harness_or_default,
-                        fallback_model,
-                        session_directory=parent.session_directory,
-                    )
-                ),
-                quota=0,
-            )
-        ]
     async with sub_wf.agent_scheduler.role_quota_update(
         effective,
         auto_compact_tokens=new_submission.agent_team.effective_auto_compact_tokens,
+        elastic_slots=parent.config.elastic_slots,
     ):
         sub_wf.task.publish_task(new_submission)
 
@@ -1117,7 +1139,7 @@ def resolve_sidecar_target_session_dir(
         return workflow.attached_parent.session_directory.resolve()
     own_dir = workflow.session_directory
     enclosing = resolve_enclosing_parent_session_dir(own_dir)
-    sibling_root = enclosing.parent if enclosing is not None else own_dir.parent
+    sibling_root = resolve_session_sibling_root(own_dir)
     persisted_refs = read_persisted_session_references(own_dir) or tuple(
         r.strip() for r in workflow.config.references if r and r.strip()
     )
@@ -1246,8 +1268,7 @@ async def delegate_subagent(
         )
     if caller.agent_scheduler.is_pair_exhausted(canonical, clean_model):
         reason = (
-            caller.agent_scheduler.exhausted_reasons.get((canonical, clean_model))
-            or caller.agent_scheduler.exhausted_harnesses.get(canonical)
+            caller.agent_scheduler.exhaustion_ledger.reason_for(canonical, clean_model)
             or "quota exhausted"
         )
         raise ToolError(

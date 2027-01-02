@@ -14,7 +14,6 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, ClassVar
 from uuid import UUID, uuid4
 
@@ -94,7 +93,12 @@ from forersi.agent_runtimes.tools.tool_mcp import (
 )
 from forersi.agent_runtimes.usage.pricing import estimate_call_cost, float_field, int_field
 from forersi.config import AgentConfig, ReasoningEffort
-from forersi.utils.paths import append_unique_lines, stage_runtime_asset, write_private_text
+from forersi.utils.paths import (
+    agent_accessible_temp_dir,
+    append_unique_lines,
+    stage_runtime_asset,
+    write_private_text,
+)
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.lifecycle.windows_job import WindowsProcessJob
@@ -2261,8 +2265,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             scope_root,
             writable=writable,
         )
-        with TemporaryDirectory(prefix="forersi-claude-sub-") as tmp_dir:
-            tmp_path = Path(tmp_dir)
+        with agent_accessible_temp_dir(prefix="forersi-claude-sub-") as tmp_path:
             skill_plugin_dir: Path | None = None
             if skill_directories:
                 from forersi.workflow_runtimes.knowledge.skills import (

@@ -235,7 +235,7 @@ class RemoteSessionMirror:
         self.process: asyncio.subprocess.Process | None = None
         self._stderr_drain: _StderrTailDrain | None = None
         self.synced_task_files: dict[str, tuple[str, int] | None] = {}
-        self.synced_preferences: dict[str, tuple[str | None, str | None]] = {}
+        self.synced_preferences: dict[str, tuple[str | None, str | None, str | None]] = {}
         self.synced_operator_pause: dict[str, bytes | None] = {}
         self.synced_operator_intent: dict[str, bytes | None] = {}
         self.mounted_workspace_id: str | None = None
@@ -756,17 +756,18 @@ class RemoteSessionMirror:
             cur_prefs = _read_local_workflow_preferences(target_root)
             prev_prefs = self.synced_preferences.get(scope)
             if prev_prefs is not None and cur_prefs != prev_prefs:
-                harness, model = cur_prefs
+                harness, model, effort = cur_prefs
                 pref_cmd: dict[str, object] = {
                     "cmd": "update_workflow_preferences",
                     "subworkflow": scope,
                     "harness": harness,
                     "entry_model": model,
+                    "entry_effort": effort,
                 }
 
                 def _commit_prefs(
                     target_scope: str = scope,
-                    prefs: tuple[str | None, str | None] = cur_prefs,
+                    prefs: tuple[str | None, str | None, str | None] = cur_prefs,
                 ) -> None:
                     self.synced_preferences[target_scope] = prefs
 
@@ -1976,8 +1977,8 @@ def _encode_bridge_bundle_stdin_line() -> bytes:
 
 def _read_local_workflow_preferences(
     workflow_directory: Path,
-) -> tuple[str | None, str | None]:
-    harness = entry_model = None
+) -> tuple[str | None, str | None, str | None]:
+    harness = entry_model = entry_effort = None
     rec_file = (
         workflow_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
     )
@@ -1993,7 +1994,12 @@ def _read_local_workflow_preferences(
                 if isinstance(raw.get("entry_model"), str) and raw["entry_model"]
                 else None
             )
-    return (harness, entry_model)
+            entry_effort = (
+                raw["entry_effort"]
+                if isinstance(raw.get("entry_effort"), str) and raw["entry_effort"]
+                else None
+            )
+    return (harness, entry_model, entry_effort)
 
 
 def _operator_intent_scope_for_rel(relative_string: str) -> str | None:

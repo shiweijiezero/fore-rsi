@@ -23,7 +23,7 @@ import time
 import zlib
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
@@ -195,9 +195,9 @@ _URL_TOKEN_RE = re.compile(r"https?://[^\s\"'}$]+")
 
 @dataclass(frozen=True, slots=True)
 class SessionApiKeyEntry:
-    raw_token: str
+    raw_token: str = field(repr=False)
     provider: str
-    secret: str
+    secret: str = field(repr=False)
     fingerprint: str
     masked_tail: str
 
@@ -1512,7 +1512,10 @@ def _parse_key_token(
     cleaned = raw_token.strip()
     if any(ch.isspace() or ord(ch) < 33 or ch in {'"', "'"} for ch in cleaned):
         if strict:
-            raise ValueError(f"Invalid API key token: {cleaned[:12]!r}")
+            raise ValueError(
+                f"Invalid API key token (length={len(cleaned)}, contains whitespace, "
+                "control characters, or quotes)."
+            )
         return None
     explicit_prov, secret = "", cleaned
     if ":" in cleaned:
@@ -1523,7 +1526,10 @@ def _parse_key_token(
             secret = remainder.strip()
     if len(secret) < 12:
         if strict:
-            raise ValueError(f"API key is too short: {cleaned[:12]!r}")
+            key_kind = f"prefixed ({explicit_prov})" if explicit_prov else "unprefixed"
+            raise ValueError(
+                f"API key is too short (kind={key_kind}, secret_length={len(secret)}, minimum=12)."
+            )
         return None
     if (fixed := _FIXED_PROVIDER.get(normalized)) is not None:
         if explicit_prov and explicit_prov != fixed:

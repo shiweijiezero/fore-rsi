@@ -11,7 +11,6 @@ Coordinator-driven pool resume/stop/rotation helpers for `TaskPoolWorkflow` subc
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import re
 import sqlite3
@@ -72,12 +71,16 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 )
 from forersi.workflow_runtimes.handoffs.briefing import write_pending_turn1_briefing
 from forersi.workflow_runtimes.handoffs.turn_errors import (
+    TURN_RUNTIME_EXCEPTIONS,
     AgentStepSubmissionError,
     extract_quota_errors,
     first_recoverable_fault,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
+    OPERATOR_INTENT_STATE_FILENAME,
+    bump_operator_intent_revision,
+    read_operator_intent_revision,
     resolve_session_brief_path,
     split_operator_intent_document,
 )
@@ -92,9 +95,11 @@ from forersi.workflow_runtimes.workgroup import Workgroup
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
-OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
+_MAX_COORDINATOR_DECISION_LOG_ENTRIES = 64
+_MAX_ROTATION_HANDOFF_ATTEMPTS = 3
 
 __all__ = [
+    "OPERATOR_INTENT_STATE_FILENAME",
     "BaseCoordinatorAgent",
     "SubmissionFileInput",
     "TaskSubmissionInput",
@@ -102,6 +107,7 @@ __all__ = [
     "bump_operator_intent_revision",
     "commit_coordinator_task_submission",
     "coordinator_transcript_paths",
+    "default_role_skeleton_quotas",
     "format_operator_steering_directive",
     "format_task_comments",
     "is_task_charter_intent_source",
@@ -161,12 +167,18 @@ class BaseCoordinatorAgent(BaseAgent):
         self.operator_rotation_requested = False
         self.operator_rotation_requested_at = 0.0
         self.operator_rotation_in_flight = False
-        self._operator_rotation_task: asyncio.Task[None] | None = None
+        self._rotation_backoff_until = 0.0
+        self._rotation_failure_count = 0
         self.active_coordinator_event_ids: tuple[str, ...] = ()
         self.active_closeout_candidate_id: str | None = None
         self.active_closeout_intent_revision: int | None = None
+        self.verify_closeout_in_flight = False
         tools = [register_agent_tool(tool, workflow=workflow) for tool in coordinator_tools]
-        for builtin_tool in (self.resume_workflow, self.stop_workflow):
+        for builtin_tool in (
+            self.get_session_overview,
+            self.resume_workflow,
+            self.stop_workflow,
+        ):
             if not any(existing.__name__ == builtin_tool.__name__ for existing in tools):
                 tools.append(register_agent_tool(builtin_tool, workflow=workflow))
         if not any(tool.__name__ == rotate_coordinator_session.__name__ for tool in tools):
@@ -179,17 +191,40 @@ class BaseCoordinatorAgent(BaseAgent):
                 ]
             )
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
+        startup_env_snapshot = (
+            _build_startup_environment_snapshot(workflow)
+            if workflow.config.task is None
+            and workflow.task.current_task is None
+            and not workflow.resume
+            else ""
+        )
         self.update_system_prompt(
             merge_prompts(
                 [
                     workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
                     workflow.render_role_prompt(
                         "coordinator/system.j2",
-                        {"role_name": self.role_name},
+                        {
+                            "role_name": self.role_name,
+                            "startup_environment_snapshot": startup_env_snapshot,
+                        },
                     ),
                 ]
             )
         )
+
+    async def get_session_overview(self, *, workflow: TaskPoolWorkflow) -> dict[str, object]:
+        """Return a read-only zero-side-effect snapshot of session progress, spend, team state, and defaults."""
+        overview, env_snapshot = await asyncio.to_thread(
+            lambda: (
+                workflow.global_situation_snapshot(),
+                _build_startup_environment_snapshot(workflow),
+            )
+        )
+        return {
+            "overview": overview,
+            "environment": env_snapshot,
+        }
 
     def deliver_inbox_message(
         self,
@@ -243,10 +278,27 @@ class BaseCoordinatorAgent(BaseAgent):
         ]
         return cleaned_summary, cleaned_dirs
 
-    def _finalize_coordinator_settlement(self, step: CoordinatorStep) -> None:
+    def _append_coordinator_decision_log(self, entry: str) -> None:
+        log = self.workflow.coordinator_decision_log
+        log.append(entry)
+        if len(log) > _MAX_COORDINATOR_DECISION_LOG_ENTRIES:
+            del log[:-_MAX_COORDINATOR_DECISION_LOG_ENTRIES]
+
+    async def _finalize_coordinator_settlement(
+        self,
+        step: CoordinatorStep,
+        log_label: str,
+        cleaned_summary: str,
+    ) -> None:
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+        self._append_coordinator_decision_log(f"[{stamp}] {log_label}: {cleaned_summary}")
         if self.active_coordinator_event_ids:
             self.workflow.record_settled_coordinator_events(self.active_coordinator_event_ids)
-        write_coordinator_register(self.workflow, active_state=step)
+        await asyncio.to_thread(
+            write_coordinator_register,
+            self.workflow,
+            active_state=step,
+        )
         self.workflow.save_checkpoint()
 
     async def complete_escalation_arbitration(
@@ -262,7 +314,8 @@ class BaseCoordinatorAgent(BaseAgent):
         )
         if clarified_intent_update and clarified_intent_update.strip():
             clarified = clarified_intent_update.strip()
-            record_operator_intent(
+            await asyncio.to_thread(
+                record_operator_intent,
                 self.workflow.session_directory,
                 source="Task requirement clarification",
                 note=clarified,
@@ -276,7 +329,9 @@ class BaseCoordinatorAgent(BaseAgent):
                 cleaned_directions,
                 source_summary=cleaned_summary,
             )
-        self._finalize_coordinator_settlement(CoordinatorStep.ARBITRATE_ESCALATION)
+        await self._finalize_coordinator_settlement(
+            CoordinatorStep.ARBITRATE_ESCALATION, "ARBITRATE_ESCALATION", cleaned_summary
+        )
         return {"arbitrated": True, "summary": cleaned_summary}
 
     async def complete_closeout_verification(
@@ -292,6 +347,36 @@ class BaseCoordinatorAgent(BaseAgent):
             "complete_closeout_verification", summary, followup_directions
         )
         if not self.workflow.has_pending_closeout_request():
+            if not approved:
+                effective_dirs = cleaned_directions or [cleaned_summary]
+                self.workflow.enqueue_coordinator_followup_directions(
+                    effective_dirs,
+                    source_summary=cleaned_summary,
+                )
+                await asyncio.to_thread(
+                    record_operator_intent,
+                    self.workflow.session_directory,
+                    source="Coordinator closeout follow-up",
+                    note=(
+                        f"Hold off on closing out: items still open:\n{cleaned_summary}\n"
+                        + "\n".join(f"- {d}" for d in effective_dirs)
+                    ),
+                )
+                await self.workflow.relay_operator_intent_update(
+                    f"Hold off on closing out: items still open:\n{cleaned_summary}",
+                    sender=self.get_full_name(),
+                )
+                await self._finalize_coordinator_settlement(
+                    CoordinatorStep.VERIFY_CLOSEOUT,
+                    "VERIFY_CLOSEOUT (rejected_for_followup)",
+                    cleaned_summary,
+                )
+                return {
+                    "approved": False,
+                    "stale": True,
+                    "summary": cleaned_summary,
+                    "followup_directions": effective_dirs,
+                }
             if self.active_coordinator_event_ids:
                 self.workflow.record_settled_coordinator_events(self.active_coordinator_event_ids)
                 self.workflow.save_checkpoint()
@@ -332,14 +417,20 @@ class BaseCoordinatorAgent(BaseAgent):
                 "`inspected_primary_paths` entry naming the primary deliverables or artifacts "
                 "verified on disk."
             )
-        for raw_path in cleaned_paths:
-            resolved = safe_expanduser(raw_path)
-            if not resolved.is_absolute():
-                resolved = (self.workflow.session_directory / resolved).resolve()
-            if not resolved.exists():
-                raise ToolError(
-                    f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
-                )
+
+        def _missing_inspected_path() -> str | None:
+            for raw_path in cleaned_paths:
+                resolved = safe_expanduser(raw_path)
+                if not resolved.is_absolute():
+                    resolved = (self.workflow.session_directory / resolved).resolve()
+                if not resolved.exists():
+                    return raw_path
+            return None
+
+        if cleaned_paths and (missing_path := await asyncio.to_thread(_missing_inspected_path)):
+            raise ToolError(
+                f"`inspected_primary_paths` entry `{missing_path}` does not exist on disk."
+            )
         if not approved and not cleaned_directions:
             cleaned_directions = [cleaned_summary]
         verified_cid = self.active_closeout_candidate_id
@@ -384,7 +475,8 @@ class BaseCoordinatorAgent(BaseAgent):
             self.workflow.record_settled_coordinator_events(self.active_coordinator_event_ids)
         if verified_cid and isinstance(result, dict):
             result = {**result, "candidate_id": verified_cid}
-        write_coordinator_register(
+        await asyncio.to_thread(
+            write_coordinator_register,
             self.workflow,
             active_state=CoordinatorStep.VERIFY_CLOSEOUT,
         )
@@ -424,24 +516,10 @@ class BaseCoordinatorAgent(BaseAgent):
 
     def request_operator_confirmed_rotation(self, *, from_ui: bool = False) -> dict[str, object]:
         """Arm an operator-confirmed lossless Coordinator refresh for execution on turn settle."""
+        _ = from_ui
         self.operator_rotation_requested = True
         self.operator_rotation_requested_at = time.monotonic()
-        if not from_ui:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop is not None and (
-                self._operator_rotation_task is None or self._operator_rotation_task.done()
-            ):
-                task = loop.create_task(self.await_and_execute_operator_rotation())
-                self._operator_rotation_task = task
-
-                def _clear_task(done: asyncio.Task[None]) -> None:
-                    if self._operator_rotation_task is done:
-                        self._operator_rotation_task = None
-
-                task.add_done_callback(_clear_task)
+        self._rotation_backoff_until = 0.0
         return {
             "scheduled": True,
             "instruction": (
@@ -451,17 +529,7 @@ class BaseCoordinatorAgent(BaseAgent):
             ),
         }
 
-    async def await_and_execute_operator_rotation(self) -> None:
-        """Poll briefly after `rotate_coordinator_session` so the 1-line acknowledgment settles first."""
-        deadline = time.monotonic() + 30.0
-        while not self.workflow.shutting_down and time.monotonic() < deadline:
-            await asyncio.sleep(0.3)
-            if not self.operator_rotation_requested:
-                return
-            if await self.poll_operator_confirmed_rotation():
-                return
-
-    def is_operator_rotation_busy(self) -> bool:
+    def is_operator_rotation_busy(self, *, check_transcript_mtime: bool = True) -> bool:
         """Return whether an active turn or recent transcript write is still settling on Coordinator."""
         if (
             self.operator_rotation_in_flight
@@ -478,6 +546,11 @@ class BaseCoordinatorAgent(BaseAgent):
             < self.ROTATION_QUIET_SETTLE_SECONDS
         ):
             return True
+        if check_transcript_mtime:
+            return self._has_recent_transcript_write()
+        return False
+
+    def _has_recent_transcript_write(self) -> bool:
         wall_now = time.time()
         for path in self.agent_runtime.conversation_files():
             with suppress(OSError):
@@ -491,8 +564,11 @@ class BaseCoordinatorAgent(BaseAgent):
         if (
             not self.operator_rotation_requested
             or self.workflow.shutting_down
-            or self.is_operator_rotation_busy()
+            or time.monotonic() < self._rotation_backoff_until
+            or self.is_operator_rotation_busy(check_transcript_mtime=False)
         ):
+            return False
+        if await asyncio.to_thread(self._has_recent_transcript_write):
             return False
         return await self.execute_operator_confirmed_rotation()
 
@@ -515,45 +591,98 @@ class BaseCoordinatorAgent(BaseAgent):
         return self.build_coordinator_handoff_note()
 
     async def execute_operator_confirmed_rotation(self) -> bool:
-        """Archive the degraded Coordinator transcript, rebind in place, and deliver flat handoff.
+        """Archive the degraded Coordinator transcript, persist Class-1 heritage, rebind, and greet.
 
-        Rotation flow:
-            flush turn usage --> reset_conversation(allow_operator_chat_reset=True)
-                             --> rebind_live_entry_pane(focus=False) on `forersi_entry`
-                             --> write_pending_turn1_briefing(kind="boundary", note=...)
-                             --> run_unstructured_turn("coordinator_handoff") into fresh window
+        Rotation flow (all under `foreground_turn_lock`):
+            re-verify `is_operator_turn_busy()` --> flush turn usage & build handoff note
+                --> `reset_conversation(allow_operator_chat_reset=True, before_rebind=...)`
+                    (holds `agent_runtime.lifecycle` atomically across suspend, heritage/briefing
+                    persistence, and entry-pane rebind)
+                --> `execute_locked_submission("coordinator_handoff")` with quota recovery & backoff
         """
-        if self.operator_rotation_in_flight or self.workflow.shutting_down:
+        if (
+            self.operator_rotation_in_flight
+            or self.workflow.shutting_down
+            or time.monotonic() < self._rotation_backoff_until
+        ):
             return False
+        was_explicit_request = self.operator_rotation_requested
         self.operator_rotation_in_flight = True
         self.operator_rotation_requested = False
         try:
-            with suppress(OSError, ValueError, sqlite3.Error):
-                self.workflow.record_member_turn_usage(self)
-            handoff_note = self.build_coordinator_handoff_note()
-            reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
-            if not reset_ok:
+            async with self.foreground_turn_lock:
+                if self.workflow.shutting_down or self.agent_runtime.closed:
+                    return False
+                if self.agent_runtime.is_operator_turn_busy():
+                    if was_explicit_request:
+                        self.operator_rotation_requested = True
+                    return False
+                with suppress(OSError, ValueError, sqlite3.Error):
+                    await asyncio.to_thread(self.workflow.record_member_turn_usage, self)
+                handoff_note = await asyncio.to_thread(self.build_coordinator_handoff_note)
+
+                async def _write_handoff_briefing() -> None:
+                    await asyncio.to_thread(
+                        write_pending_turn1_briefing,
+                        self.workflow.workflow_runtime_directory,
+                        self.get_full_name(),
+                        kind="boundary",
+                        reason="operator_confirmed_coordinator_rotation",
+                        note=handoff_note,
+                        role=self.role_name,
+                        planned=True,
+                    )
+
+                reset_ok = await self.reset_conversation(
+                    allow_operator_chat_reset=True,
+                    before_rebind=_write_handoff_briefing,
+                )
+                if not reset_ok:
+                    return False
+
+                handoff_prompt = (
+                    "Your Coordinator conversation was refreshed. Follow your Turn-1 handoff "
+                    "briefing above and post one short natural sentence letting the user know "
+                    "the refreshed window is ready."
+                )
+                for attempt in range(_MAX_ROTATION_HANDOFF_ATTEMPTS):
+                    try:
+                        await self.execute_locked_submission(
+                            handoff_prompt,
+                            expected=None,
+                            step="coordinator_handoff",
+                        )
+                        self._rotation_failure_count = 0
+                        self._rotation_backoff_until = 0.0
+                        self.workflow.publish_agent_states()
+                        return True
+                    except TURN_RUNTIME_EXCEPTIONS as error:
+                        if attempt + 1 < _MAX_ROTATION_HANDOFF_ATTEMPTS and (
+                            await self.try_recover_coordinator_quota(error)
+                        ):
+                            continue
+                        self._rotation_failure_count += 1
+                        backoff = min(300.0, 15.0 * (2 ** (self._rotation_failure_count - 1)))
+                        self._rotation_backoff_until = time.monotonic() + backoff
+                        logger.warning(
+                            "Coordinator handoff turn failed for {} (backoff {:.0f}s): {}",
+                            self.get_full_name(),
+                            backoff,
+                            error,
+                        )
+                        return False
                 return False
-            write_pending_turn1_briefing(
-                self.workflow.workflow_runtime_directory,
+        except TURN_RUNTIME_EXCEPTIONS as error:
+            self._rotation_failure_count += 1
+            backoff = min(300.0, 15.0 * (2 ** (self._rotation_failure_count - 1)))
+            self._rotation_backoff_until = time.monotonic() + backoff
+            logger.warning(
+                "Coordinator rotation failed for {} (backoff {:.0f}s): {}",
                 self.get_full_name(),
-                kind="boundary",
-                reason="operator_confirmed_coordinator_rotation",
-                note=handoff_note,
-                role=self.role_name,
-                planned=True,
+                backoff,
+                error,
             )
-            await self.run_unstructured_turn(
-                "Your Coordinator conversation was refreshed on user confirmation. Anchor first "
-                "on `operator_intent.md` and your Coordinator register on disk, then use "
-                "`read_file` selectively across the full arc of the filtered transcript view(s) "
-                "listed above (jumping to `[Lstart-Lend]` ranges in the full raw transcript or "
-                "the `_index.md` shift directory index as needed), and post one short natural "
-                "sentence letting the user know the refreshed window is ready.",
-                step="coordinator_handoff",
-            )
-            self.workflow.publish_agent_states()
-            return True
+            return False
         finally:
             self.operator_rotation_in_flight = False
 
@@ -672,7 +801,7 @@ class BaseCoordinatorAgent(BaseAgent):
     async def try_recover_coordinator_quota(self, error: BaseException) -> bool:
         """Report Coordinator quota exhaustion and reconnect onto a rotated backup account when available."""
         quota_errors = extract_quota_errors(error)
-        if not quota_errors or self.workflow.shutting_down:
+        if not quota_errors or self.workflow.shutting_down or self.agent_runtime.closed:
             return False
         scheduler = self.workflow.agent_scheduler
         agent_config = self.agent_runtime.agent_config
@@ -813,23 +942,29 @@ def build_default_healthy_role_skeleton(
     }
 
 
-def _format_default_role_skeleton_summary(workflow: TaskPoolWorkflow) -> str | None:
-    """Format a compact 1-line summary of the 0-token default role skeleton for Coordinator intake."""
+def default_role_skeleton_quotas(workflow: TaskPoolWorkflow) -> tuple[tuple[str, int], ...]:
+    """Return the single-source default `(role, quota)` skeleton shared by intake previews and `submit_task`."""
     available_roles = {*workflow.agent_roles, *workflow.companion_role_names}
     if workflow.workflow_name == "rsi-default":
         quotas: list[tuple[str, int]] = [("Supervisor", 1), ("Checker", 1)]
         if "Watchdog" in available_roles:
             quotas.append(("Watchdog", 1))
-        role_quotas: tuple[tuple[str, int], ...] = tuple(quotas)
-    elif "Explorer" in available_roles and "Checker" in available_roles:
+        return tuple(quotas)
+    if "Explorer" in available_roles and "Checker" in available_roles:
         quotas = [("Explorer", 1)]
         if "Experimenter" in available_roles:
             quotas.append(("Experimenter", 1))
         quotas.append(("Checker", 1))
         if "Watchdog" in available_roles:
             quotas.append(("Watchdog", 1))
-        role_quotas = tuple(quotas)
-    else:
+        return tuple(quotas)
+    return ()
+
+
+def _format_default_role_skeleton_summary(workflow: TaskPoolWorkflow) -> str | None:
+    """Format a compact 1-line summary of the 0-token default role skeleton for Coordinator intake."""
+    role_quotas = default_role_skeleton_quotas(workflow)
+    if not role_quotas:
         return None
     skeleton = build_default_healthy_role_skeleton(workflow, role_quotas=role_quotas)
     if not skeleton:
@@ -843,10 +978,9 @@ def _format_default_role_skeleton_summary(workflow: TaskPoolWorkflow) -> str | N
     return ", ".join(parts)
 
 
-def _build_startup_intake_context(
-    startup_task_file: Path,
+def _build_startup_environment_lines(
     *,
-    session_directory: Path | None = None,
+    session_directory: Path | None,
     working_directory: Path,
     default_harness: str,
     default_model: str | None,
@@ -855,18 +989,12 @@ def _build_startup_intake_context(
     cli_cost_budget: float | None = None,
     cli_time_budget: float | None = None,
     default_role_skeleton_summary: str | None = None,
-) -> str:
-    """Build a zero-LLM startup intake block with host facts, pool health, sibling `data/`, and inline task text.
-
-    Called by `BaseCoordinatorAgent.receive_task` so self-contained `--task` intake settles in
-    1-2 tool calls without exploratory `read_file` / `ls` / `nproc` shell probes or guessing
-    signed-in OAuth model-family health when `--model` is omitted.
-    """
+) -> list[str]:
+    """Build lightweight host, backend, default-skeleton, and account-pool health lines."""
     from forersi.agent_runtimes.account_profiles import (
         format_session_model_family_readiness_line,
     )
 
-    resolved_task = startup_task_file.expanduser().resolve()
     model_desc = (
         f"`{default_model}`"
         if default_model
@@ -891,7 +1019,7 @@ def _build_startup_intake_context(
         cli_parts.append(f"time_budget={cli_time_budget:g}s")
     if cli_parts:
         lines.append(
-            "- Pre-filled CLI budgets (auto-applied on `submit_task`, no need to re-specify): "
+            "- Pre-filled CLI budgets (backfilled when omitted or null; explicit user overrides take precedence): "
             + ", ".join(cli_parts)
         )
     if default_role_skeleton_summary:
@@ -905,6 +1033,66 @@ def _build_startup_intake_context(
         entry_model=entry_model if entry_model is not None else default_model,
     ):
         lines.append(pool_health_line)
+    return lines
+
+
+def _build_startup_environment_snapshot(workflow: TaskPoolWorkflow) -> str:
+    """Build the lightweight environment, default-skeleton, and pool-health snapshot for `workflow`."""
+    effective_entry_model = workflow.config.entry_model or workflow.default_agent_config.model
+    effective_entry_effort = (
+        workflow.config.entry_effort
+        if workflow.config.entry_effort is not None
+        else (workflow.default_agent_config.effort if workflow.config.entry_model is None else None)
+    )
+    show_cli_budgets = workflow.task.current_task is None or bool(
+        getattr(workflow, "subworkflow_reparse_task", False)
+    )
+    return "\n".join(
+        _build_startup_environment_lines(
+            session_directory=workflow.session_directory,
+            working_directory=workflow.working_directory,
+            default_harness=canonical_harness_name(workflow.default_agent_config.harness),
+            default_model=effective_entry_model,
+            default_effort=effective_entry_effort,
+            entry_model=workflow.config.entry_model,
+            cli_cost_budget=workflow.cli_cost_budget if show_cli_budgets else None,
+            cli_time_budget=workflow.cli_time_budget if show_cli_budgets else None,
+            default_role_skeleton_summary=_format_default_role_skeleton_summary(workflow),
+        )
+    )
+
+
+def _build_startup_intake_context(
+    startup_task_file: Path,
+    *,
+    session_directory: Path | None = None,
+    working_directory: Path,
+    default_harness: str,
+    default_model: str | None,
+    default_effort: str | None,
+    entry_model: str | None = None,
+    cli_cost_budget: float | None = None,
+    cli_time_budget: float | None = None,
+    default_role_skeleton_summary: str | None = None,
+) -> str:
+    """Build a zero-LLM startup intake block with host facts, pool health, sibling `data/`, and inline task text.
+
+    Called by `BaseCoordinatorAgent.receive_task` so self-contained `--task` intake settles in
+    1-2 tool calls without exploratory `read_file` / `ls` / `nproc` shell probes or guessing
+    signed-in OAuth model-family health when `--model` is omitted.
+    """
+    resolved_task = startup_task_file.expanduser().resolve()
+    lines = _build_startup_environment_lines(
+        session_directory=session_directory,
+        working_directory=working_directory,
+        default_harness=default_harness,
+        default_model=default_model,
+        default_effort=default_effort,
+        entry_model=entry_model,
+        cli_cost_budget=cli_cost_budget,
+        cli_time_budget=cli_time_budget,
+        default_role_skeleton_summary=default_role_skeleton_summary,
+    )
     sibling_data = resolved_task.parent / "data"
     if sibling_data.is_dir():
         data_entries: list[str] = []
@@ -1188,8 +1376,8 @@ async def commit_coordinator_task_submission(
     before_backend_check: Callable[[], None] | None = None,
 ) -> tuple[TaskRevision | None, TaskRevision]:
     """Validate model/effort pairs, pricing, custom pre-checks, and backend auth, then commit quotas."""
-    explicit_cadence_fields = task_submission.constraints.model_fields_set & set(
-        CADENCE_CONSTRAINT_FIELDS
+    explicit_cadence_fields = set(
+        task_submission.constraints.model_fields_set & set(CADENCE_CONSTRAINT_FIELDS)
     )
     if (prior_task := workflow.task.current_task) is not None:
         # Carry forward cadence fields omitted from revision >= 2 edits instead of reverting to defaults.
@@ -1228,14 +1416,37 @@ async def commit_coordinator_task_submission(
             )
             effective_roles = {**effective_roles, **preserved_sidecars}
 
-    normalized_declared_roles = normalize_and_validate_team_allocations(
+    declared_roles_in = task_submission.agent_team.roles
+    normalized_declared_roles = await asyncio.to_thread(
+        normalize_and_validate_team_allocations,
         workflow,
-        task_submission.agent_team.roles,
+        declared_roles_in,
     )
-    effective_roles = normalize_and_validate_team_allocations(
-        workflow,
-        effective_roles,
-    )
+    if effective_roles == declared_roles_in:
+        effective_roles = {k: list(v) for k, v in normalized_declared_roles.items()}
+    else:
+        unnormalized_extra = {
+            role_name: allocs
+            for role_name, allocs in effective_roles.items()
+            if declared_roles_in.get(role_name) != allocs
+        }
+        normalized_extra = (
+            await asyncio.to_thread(
+                normalize_and_validate_team_allocations,
+                workflow,
+                unnormalized_extra,
+            )
+            if unnormalized_extra
+            else {}
+        )
+        effective_roles = {
+            role_name: list(
+                normalized_extra[role_name]
+                if role_name in normalized_extra
+                else normalized_declared_roles[role_name]
+            )
+            for role_name in effective_roles
+        }
     task_submission = task_submission.model_copy(
         update={
             "agent_team": task_submission.agent_team.model_copy(
@@ -1267,22 +1478,24 @@ async def commit_coordinator_task_submission(
     parent_outer_dir = await asyncio.to_thread(
         read_parent_outer_session_dir, workflow.session_directory
     )
-    applied_cli_budgets = False
+    clear_cli_budgets_after_publish = False
     if parent_outer_dir is None and (workflow.task.current_task is None or was_reparse):
+        clear_cli_budgets_after_publish = True
         cli_constraint_updates = {
             **(
                 {"cost_budget": workflow.cli_cost_budget}
                 if workflow.cli_cost_budget is not None
+                and task_submission.constraints.cost_budget is None
                 else {}
             ),
             **(
                 {"time_budget": workflow.cli_time_budget}
                 if workflow.cli_time_budget is not None
+                and task_submission.constraints.time_budget is None
                 else {}
             ),
         }
         if cli_constraint_updates:
-            applied_cli_budgets = True
             task_submission = task_submission.model_copy(
                 update={
                     "constraints": task_submission.constraints.model_copy(
@@ -1524,6 +1737,7 @@ async def commit_coordinator_task_submission(
         async with workflow.agent_scheduler.role_quota_update(
             scheduler_roles,
             auto_compact_tokens=team.effective_auto_compact_tokens,
+            elastic_slots=workflow.config.elastic_slots,
         ):
             previous = workflow.task.current_task
             ckpt = getattr(workflow, "checkpoint", None)
@@ -1556,7 +1770,7 @@ async def commit_coordinator_task_submission(
                 if "knowledge_curation_interval" in fields_to_clear_override:
                     workflow.notify_knowledge_curation_progress()
             workflow.reconcile_watchdog_quota_overrides(revision)
-            if applied_cli_budgets:
+            if clear_cli_budgets_after_publish:
                 workflow.cli_cost_budget = None
                 workflow.cli_time_budget = None
             workflow.subworkflow_reparse_task = False
@@ -1578,38 +1792,7 @@ async def commit_coordinator_task_submission(
             workflow.session_directory,
             kind="closeout_request",
         )
-        clear_hook = getattr(workflow, "clear_pending_closeout_request", None)
-        if callable(clear_hook):
-            clear_hook()
-        else:
-            had_pending = workflow.has_pending_closeout_request()
-            ckpt = getattr(workflow, "checkpoint", None)
-            cleared_any = False
-            if ckpt is not None:
-                if getattr(ckpt, "pending_closeout_due", False):
-                    ckpt.pending_closeout_due = False
-                    cleared_any = True
-                for field_name in (
-                    "pending_closeout_candidate_id",
-                    "pending_closeout_stop_condition",
-                    "pending_closeout_evidence",
-                    "pending_stop_condition",
-                    "pending_stop_evidence",
-                ):
-                    if getattr(ckpt, field_name, None) is not None:
-                        setattr(ckpt, field_name, None)
-                        cleared_any = True
-            if cleared_any or had_pending:
-                wf_state: Any = workflow
-                if hasattr(wf_state, "_last_closeout_verdict"):
-                    wf_state._last_closeout_verdict = (
-                        False,
-                        "Task specification updated; stale closeout request cleared.",
-                    )
-                verdict_event = getattr(workflow, "closeout_verdict_event", None)
-                if isinstance(verdict_event, asyncio.Event):
-                    verdict_event.set()
-                workflow.save_checkpoint()
+        workflow.clear_pending_closeout_request()
     await asyncio.to_thread(
         record_task_submission_intent,
         workflow.session_directory,
@@ -1673,22 +1856,6 @@ def operator_intent_file_path(session_directory: Path) -> Path:
     return resolve_session_brief_path(session_directory, OPERATOR_INTENT_FILENAME)
 
 
-def read_operator_intent_revision(session_directory: Path) -> int:
-    """Return the persisted monotonic write counter for runtime `record_operator_intent` updates."""
-    state_path = (
-        WorkflowRunner.runtime_directory(session_directory) / OPERATOR_INTENT_STATE_FILENAME
-    )
-    if not state_path.is_file():
-        return 0
-    with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
-        payload = json.loads(state_path.read_text(encoding="utf-8"))
-        if isinstance(payload, dict):
-            raw_revision = payload.get("revision")
-            if isinstance(raw_revision, int) and not isinstance(raw_revision, bool):
-                return max(0, raw_revision)
-    return 0
-
-
 def coordinator_transcript_paths(session_directory: Path) -> list[str]:
     """Return saved `global/coordinator*` transcript paths on disk for verbatim operator context."""
     from forersi.agent_runtimes.usage.saved_transcript import (
@@ -1709,24 +1876,6 @@ def coordinator_transcript_paths(session_directory: Path) -> list[str]:
                     )
                 )
     return paths
-
-
-def bump_operator_intent_revision(session_directory: Path) -> int:
-    """Increment and persist `<session>/runtime/.operator-intent-revision.json` under a cross-process lock."""
-    from forersi.utils.paths import exclusive_file_lock
-
-    state_path = (
-        WorkflowRunner.runtime_directory(session_directory) / OPERATOR_INTENT_STATE_FILENAME
-    )
-    state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock_path = state_path.with_name(f".{OPERATOR_INTENT_STATE_FILENAME}.lock")
-    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
-        next_revision = read_operator_intent_revision(session_directory) + 1
-        write_private_text(
-            state_path,
-            json.dumps({"revision": next_revision}, allow_nan=False) + "\n",
-        )
-    return next_revision
 
 
 _TASK_CHARTER_INTENT_SOURCE_PREFIXES: tuple[str, ...] = (
@@ -1774,12 +1923,7 @@ def record_operator_intent(
     existing_path = operator_intent_file_path(session_directory)
     target = resolve_session_brief_path(session_directory, OPERATOR_INTENT_FILENAME)
     target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
-    lock_path = (
-        session_directory.expanduser().resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / "operator_intent.lock"
-    )
+    lock_path = WorkflowRunner.runtime_directory(session_directory) / ".operator-intent.lock"
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with exclusive_file_lock(lock_path):
         stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
@@ -1811,12 +1955,7 @@ def record_operator_intent(
         if clean_checks:
             bullets = "\n".join(f"- {chk}" for chk in clean_checks)
             sections.append(f"### Expanded checks\n\n{bullets}")
-        if not clean_intent or not clean_checks:
-            sections.append(
-                "### Follow-up checks\n\n"
-                "- Carry this requirement across affected sibling surfaces and lifecycle states, and "
-                "verify against primary on-disk evidence."
-            )
+
         joined_sections = "\n\n".join(sections).strip()
         normalized_body = " ".join(joined_sections.split())
         new_block = f"## [{stamp}] {clean_source}\n\n{joined_sections}"
@@ -1933,27 +2072,6 @@ def _raw_comment_items(raw_comments: Sequence[str] | str | None) -> list[str]:
     ]
 
 
-def _uncovered_source_task_clauses(
-    raw_task_text: str,
-    *,
-    covered_text: str,
-) -> str:
-    """Return verbatim paragraphs from `raw_task_text` not already present in `covered_text`."""
-    normalized_covered = " ".join(covered_text.split())
-    uncovered_paragraphs: list[str] = []
-    seen_norm: set[str] = set()
-    for paragraph in re.split(r"\n\s*\n", raw_task_text.strip()):
-        cleaned = paragraph.strip()
-        if not cleaned:
-            continue
-        norm_para = " ".join(cleaned.split())
-        if not norm_para or norm_para in seen_norm or norm_para in normalized_covered:
-            continue
-        seen_norm.add(norm_para)
-        uncovered_paragraphs.append(cleaned)
-    return "\n\n".join(uncovered_paragraphs).strip()
-
-
 def record_task_submission_intent(
     session_directory: Path,
     previous: TaskRevision | None,
@@ -1965,8 +2083,9 @@ def record_task_submission_intent(
 
     Replaces prior `Task requirements (revision #...)` / `Task revision #...` blocks in place so
     multi-wave revisions (`revision_1..N`, archived in `runtime/task/revision_*.json`) never stack
-    duplicate multi-version essays into `operator_intent.md`, while retaining any verbatim
-    `--task` clauses not already covered in `goal` or `task_comments` for blind `Checker` audits.
+    duplicate multi-version essays or resurrect removed `--task` clauses on rev >= 2. On rev 1,
+    includes only a lightweight pointer to `runtime/task/source_task.md` (when present) rather
+    than pasting the full source file a second time.
     """
     submission = current.task_submission
     current_comment_items = list(dict.fromkeys(_raw_comment_items(submission.task_comments)))
@@ -1989,39 +2108,25 @@ def record_task_submission_intent(
         item for item in current_comment_items if " ".join(item.split()) not in normalized_goal
     ]
     comments_markdown = format_task_comments(deduped_comments)
-    covered_charter_text = "\n\n".join(part for part in (goal_text, comments_markdown) if part)
-
-    source_candidates: list[tuple[str, Path]] = []
-    if task_file is not None:
-        expanded_task_file = task_file.expanduser()
-        source_candidates.append((expanded_task_file.name, expanded_task_file))
-    portable_source = (
-        WorkflowRunner.runtime_directory(session_directory) / "task" / "source_task.md"
-    )
-    source_candidates.append((portable_source.name, portable_source))
-
-    uncovered_source_label = ""
-    uncovered_source_text = ""
-    for label, candidate_path in source_candidates:
-        if not candidate_path.is_file():
-            continue
-        with suppress(OSError, UnicodeDecodeError):
-            raw_task_text = candidate_path.read_text(encoding="utf-8", errors="replace").strip()
-            if raw_task_text:
-                uncovered_source_label = label
-                uncovered_source_text = _uncovered_source_task_clauses(
-                    raw_task_text,
-                    covered_text=covered_charter_text,
-                )
-                break
 
     raw_parts: list[str] = []
     if goal_text:
         raw_parts.append(f"Goal:\n{goal_text}")
-    if uncovered_source_text:
-        raw_parts.append(
-            f"Original task file clauses (`{uncovered_source_label}`):\n{uncovered_source_text}"
+
+    # On rev 1 only, attach a lightweight pointer to the original `--task` brief on disk without
+    # re-pasting raw paragraphs. On rev >= 2, the revised submission is the sole truth so deleted
+    # or modified clauses from the initial `--task` file are never resurrected.
+    if previous is None and current.revision_number == 1:
+        portable_source = (
+            WorkflowRunner.runtime_directory(session_directory) / "task" / "source_task.md"
         )
+        source_pointer: str | None = None
+        if portable_source.is_file():
+            source_pointer = "runtime/task/source_task.md"
+        elif task_file is not None and task_file.expanduser().is_file():
+            source_pointer = str(task_file.expanduser().resolve())
+        if source_pointer is not None:
+            raw_parts.append(f"Original task brief on disk: `{source_pointer}`")
 
     interpreted_parts: list[str] = []
     if comments_markdown:

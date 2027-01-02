@@ -409,6 +409,7 @@ def build_agy_headless_command(
     runtime.sync_member_mcp_config()
     runtime.launched_directories = runtime.accessible_directories()
     runtime.launched_skill_directories = runtime.skill_directories
+    runtime.launched_auto_compact_tokens = runtime.agent_config.auto_compact_tokens
     runtime.acknowledge_profile_reload()
     safe_prompt = sanitize_composer_prompt(prompt)
     add_dir_args: list[str] = []

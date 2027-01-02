@@ -66,14 +66,8 @@ _KNOWN_ZIG_RELEASES: dict[tuple[str, str], tuple[str, int]] = {
         97_217_739,
     ),
 }
-UNNEEDED_LIB_VT_DEPENDENCY_NAMES: frozenset[str] = frozenset(
-    {"jetbrains_mono", "nerd_fonts_symbols_only", "iterm2_themes"}
-)
-UNNEEDED_LIB_VT_ARCHIVE_PREFIXES: tuple[str, ...] = (
-    "JetBrainsMono-",
-    "NerdFontsSymbolsOnly-",
-    "ghostty-themes-release-",
-)
+LIB_VT_TOP_LEVEL_DEPENDENCIES: frozenset[str] = frozenset({"uucode", "simdutf"})
+LIB_VT_PACKAGE_SUBDIRS: tuple[str, ...] = ("pkg/simdutf", "pkg/highway", "pkg/wuffs", "pkg/zlib")
 _ZON_DEP_START_RE = re.compile(r"^\s*\.([A-Za-z0-9_]+)\s*=\s*\.\{")
 _ZON_URL_RE = re.compile(r'^\s*\.url\s*=\s*"([^"]+)"')
 
@@ -252,14 +246,23 @@ def archive_url(url: str) -> tuple[str, str]:
 
 
 def dependency_urls(vendor_dir: Path) -> list[str]:
-    """Collect URLs from the top-level and nested packages required by `-Demit-lib-vt`."""
-    return sorted(
-        {
-            url
-            for manifest in sorted(vendor_dir.rglob("build.zig.zon"))
-            for url in _extract_manifest_urls(manifest.read_text(encoding="utf-8"))
-        }
-    )
+    """Collect only the `-Demit-lib-vt` whitelisted dependency URLs (`uucode`, `simdutf`, `highway`, `wuffs`, `zlib`)."""
+    urls: set[str] = set()
+    root_manifest = vendor_dir / "build.zig.zon"
+    if root_manifest.is_file():
+        urls.update(
+            _extract_manifest_urls(
+                root_manifest.read_text(encoding="utf-8"),
+                allowed_dependencies=LIB_VT_TOP_LEVEL_DEPENDENCIES,
+            )
+        )
+    for subdir in LIB_VT_PACKAGE_SUBDIRS:
+        candidate = vendor_dir / subdir / "build.zig.zon"
+        if "zig-pkg" in candidate.relative_to(vendor_dir).parts:
+            continue
+        if candidate.is_file():
+            urls.update(_extract_manifest_urls(candidate.read_text(encoding="utf-8")))
+    return sorted(urls)
 
 
 def prepare_dependencies(zig: Path, vendor_dir: Path, global_cache: Path) -> None:
@@ -405,27 +408,41 @@ def _remove_cache_entry(destination: Path) -> None:
         shutil.rmtree(destination, ignore_errors=True)
 
 
-def _extract_manifest_urls(manifest_text: str) -> list[str]:
-    """Extract `.url` entries from one `build.zig.zon`, skipping lazy GUI font/theme blocks."""
+def _extract_manifest_urls(
+    manifest_text: str,
+    *,
+    allowed_dependencies: frozenset[str] | None = None,
+) -> list[str]:
+    """Extract `.url` entries from one `build.zig.zon`, restricting to `allowed_dependencies` when set."""
     urls: list[str] = []
-    skip_depth = 0
+    if allowed_dependencies is None:
+        for line in manifest_text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("//"):
+                continue
+            if url_match := _ZON_URL_RE.match(line):
+                urls.append(url_match.group(1))
+        return urls
+
+    in_allowed_block = False
+    block_depth = 0
     for line in manifest_text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("//"):
             continue
-        if skip_depth > 0:
-            skip_depth = max(0, skip_depth + line.count("{") - line.count("}"))
+        if in_allowed_block:
+            if url_match := _ZON_URL_RE.match(line):
+                urls.append(url_match.group(1))
+            block_depth += line.count("{") - line.count("}")
+            if block_depth <= 0:
+                in_allowed_block = False
+                block_depth = 0
             continue
-        if (dep := _ZON_DEP_START_RE.match(line)) and dep.group(
-            1
-        ) in UNNEEDED_LIB_VT_DEPENDENCY_NAMES:
-            skip_depth = max(0, line.count("{") - line.count("}"))
-            continue
-        if (url_match := _ZON_URL_RE.match(line)) and not any(
-            archive_url(url_match.group(1))[1].startswith(p)
-            for p in UNNEEDED_LIB_VT_ARCHIVE_PREFIXES
-        ):
-            urls.append(url_match.group(1))
+        if (dep := _ZON_DEP_START_RE.match(line)) and dep.group(1) in allowed_dependencies:
+            block_depth = line.count("{") - line.count("}")
+            if url_match := _ZON_URL_RE.match(line):
+                urls.append(url_match.group(1))
+            in_allowed_block = block_depth > 0
     return urls
 
 

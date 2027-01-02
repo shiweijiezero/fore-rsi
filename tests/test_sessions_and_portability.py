@@ -44,7 +44,7 @@ from forersi.workflow_runtimes import WorkflowRunner
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.exploration_pool.task import Task
 
-from .conftest import SANDBOX_ID_ENV, ForersiSandbox, wait_until_async
+from .conftest import SANDBOX_ID_ENV, ForersiSandbox, scoped_environment, wait_until_async
 from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
 
 __all__ = [
@@ -686,17 +686,8 @@ async def is_terminal_stopped(session_name: str) -> bool:
 @contextmanager
 def scoped_ssh_transport(ssh_shim: Path) -> Generator[None]:
     """Point `RemoteSessionMirror` at a local Python stdio transport executing `_remote_bridge.py`."""
-    overrides = {
-        "FORERSI_SSH_COMMAND": f'"{sys.executable}" "{ssh_shim}"',
-        "FORERSI_SSH_PYTHON": sys.executable,
-    }
-    previous = {key: os.environ.get(key) for key in overrides}
-    os.environ.update(overrides)
-    try:
+    with scoped_environment(
+        FORERSI_SSH_COMMAND=f'"{sys.executable}" "{ssh_shim}"',
+        FORERSI_SSH_PYTHON=sys.executable,
+    ):
         yield
-    finally:
-        for key, prior_val in previous.items():
-            if prior_val is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = prior_val

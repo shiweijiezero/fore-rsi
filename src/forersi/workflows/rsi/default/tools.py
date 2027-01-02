@@ -1200,10 +1200,14 @@ async def _validate_inner_submission(
 ) -> tuple[TaskSubmission, dict[str, list[AgentAllocation]]]:
     raw_roles = _zero_inner_watchdog_roles(inner_submission.agent_team.roles)
     sub = inner_submission
-    scrubbed = normalize_and_validate_team_allocations(
-        workflow, raw_roles, error_prefix="Inner task declaration was not accepted"
+    scrubbed = await asyncio.to_thread(
+        normalize_and_validate_team_allocations,
+        workflow,
+        raw_roles,
+        error_prefix="Inner task declaration was not accepted",
     )
     scrubbed = _zero_inner_watchdog_roles(scrubbed)
+    sub = inner_submission
     outer_rev = workflow.task.current_task
     if (
         (outer_rev is not None and outer_rev.task_submission.constraints.cost_budget is not None)

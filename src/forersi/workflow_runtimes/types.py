@@ -69,14 +69,14 @@ def is_os_io_error_text(detail: str | None) -> bool:
 
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
-LINE_BREAK_WHITESPACE_RE = re.compile(r"\s*[\r\n\t\x0b\x0c\x85\u2028\u2029]+\s*")
+_LINE_BREAK_WHITESPACE_RE = re.compile(r"\s*[\r\n\t\x0b\x0c\x85\u2028\u2029]+\s*")
 
 
-def normalize_single_line_text(value: object) -> object:
+def _normalize_single_line_text(value: object) -> object:
     """Strip ANSI escapes and collapse embedded line breaks, tabs, and control whitespace into single spaces."""
     if isinstance(value, str):
         cleaned = _ANSI_ESCAPE_RE.sub("", value)
-        return LINE_BREAK_WHITESPACE_RE.sub(" ", cleaned).strip()
+        return _LINE_BREAK_WHITESPACE_RE.sub(" ", cleaned).strip()
     return value
 
 
@@ -86,7 +86,7 @@ RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_lengt
 # Single-line `RequiredText` normalizing line breaks/tabs/ANSI and rejecting remaining control bytes.
 SingleLineText = Annotated[
     RequiredText,
-    BeforeValidator(normalize_single_line_text),
+    BeforeValidator(_normalize_single_line_text),
     StringConstraints(pattern=r"^[^\x00-\x1f\x7f-\x9f" "\u2028\u2029" r"]+$"),
 ]
 

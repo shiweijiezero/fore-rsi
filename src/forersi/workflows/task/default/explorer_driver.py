@@ -169,7 +169,10 @@ class ExplorerPoolDriver:
             )
         )
         idle = slot.active_item_id is None
-        over_cap = idle and slot.slot_index >= desired and not (has_mail and slot.slot_index < auth)
+        paused_by_zero_quota = auth <= 0 and slot.state != ExplorerStep.AWAIT_EXPERIMENT
+        over_cap = paused_by_zero_quota or (
+            idle and slot.slot_index >= desired and not (has_mail and slot.slot_index < auth)
+        )
         if not (over_cap or (wf.has_pending_closeout_request() and idle)):
             return False
 
@@ -177,9 +180,15 @@ class ExplorerPoolDriver:
             wf.save_checkpoint()
             self.wake_all()
         is_overflow = idle and slot.slot_index >= auth
-        if slot.agent and (is_overflow or wf.agent_scheduler.is_agent_over_quota(slot.agent)):
+        if slot.agent and (
+            is_overflow
+            or paused_by_zero_quota
+            or wf.agent_scheduler.is_agent_over_quota(slot.agent)
+        ):
             async with self._slot_lock(slot.slot_index):
-                await self._retire_slot_agent_if_over_quota(slot, force_overflow=is_overflow)
+                await self._retire_slot_agent_if_over_quota(
+                    slot, force_overflow=(is_overflow or paused_by_zero_quota)
+                )
         if is_overflow and slot.agent is None and self.slots and self.slots[-1] is slot:
             self._trim_idle_slots(auth, allow_current_task=True)
             wf.save_checkpoint()
@@ -976,11 +985,15 @@ class ExplorerPoolDriver:
         return out
 
     def desired_active_slots(self) -> int:
-        """Compute current dynamic active `Explorer` slot target (`1..authorized_max`)."""
+        """Compute current dynamic active `Explorer` slot target (`0..authorized_max`)."""
         wf, cp = self.workflow, self.workflow.checkpoint
         max_s = wf.authorized_explorer_slots()
+        if max_s <= 0:
+            return 0
         raw_base = wf.agent_scheduler.max_concurrent_role(ExplorerAgent)
-        base_q = max_s if raw_base == "unlimited" else max(1, min(max_s, int(raw_base)))
+        base_q = max_s if raw_base == "unlimited" else max(0, min(max_s, int(raw_base)))
+        if base_q <= 0:
+            return 0
         elastic = wf.agent_scheduler.is_role_elastic(ExplorerAgent)
         return compute_desired_active_explorers(
             authorized_max_slots=max_s,
@@ -1018,7 +1031,7 @@ class ExplorerPoolDriver:
 
     def ensure_slot_capacity(self, max_slots: int) -> None:
         """Align `self.slots` with `max_slots` and spawn worker coroutines."""
-        wf, cap = self.workflow, max(1, int(max_slots))
+        wf, cap = self.workflow, max(0, int(max_slots))
         self._trim_idle_slots(cap)
         while len(self.slots) < cap:
             # Brand-new cold-start slots start symmetrically in lock-free `STUDY` so late-joining
@@ -1295,7 +1308,7 @@ class ExplorerPoolDriver:
         return True
 
     def _trim_idle_slots(self, max_slots: int, *, allow_current_task: bool = False) -> None:
-        cap, current, returned = max(1, int(max_slots)), None, False
+        cap, current, returned = max(0, int(max_slots)), None, False
         with suppress(RuntimeError):
             current = asyncio.current_task()
         while len(self.slots) > cap:
@@ -1527,7 +1540,7 @@ class ExplorerPoolDriver:
                 # Preserve agents holding an active in-flight node across headcount shrinks;
                 # only hand off mid-node when the agent's model was removed (quota == 0) or depleted.
                 sched = self.workflow.agent_scheduler
-                sched_slot = sched.active_agents.get(ag) or sched.dormant_agents.get(ag)
+                sched_slot = sched.active_agents.get(ag)
                 if sched_slot is not None:
                     role_cls, settings = sched_slot
                     limit = sched.slot_quota(role_cls, settings)

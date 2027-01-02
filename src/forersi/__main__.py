@@ -7,6 +7,7 @@ import asyncio
 import signal
 import sys
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from subprocess import CalledProcessError
 from types import FrameType
 from typing import cast
@@ -49,16 +50,19 @@ async def run_with_shutdown_signals(application: Callable[[], Awaitable[None]]) 
     loop = asyncio.get_running_loop()
     task = cast(asyncio.Task[int], asyncio.current_task())
     shutdown_signal: int | None = None
+    cancelled_by_signal = False
 
     def cancel_application(signum: int) -> None:
-        nonlocal shutdown_signal
+        nonlocal shutdown_signal, cancelled_by_signal
         if shutdown_signal is None:
             shutdown_signal = signum
             if not task.cancelling():
+                cancelled_by_signal = True
                 task.cancel()
 
     def request_shutdown(signum: int, _frame: FrameType | None) -> None:
-        loop.call_soon_threadsafe(cancel_application, signum)
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(cancel_application, signum)
 
     termination_signals = [signal.SIGINT, signal.SIGTERM]
     if hasattr(signal, "SIGHUP"):
@@ -73,16 +77,24 @@ async def run_with_shutdown_signals(application: Callable[[], Awaitable[None]]) 
         try:
             await application()
         except asyncio.CancelledError:
-            if shutdown_signal is None:
+            if not cancelled_by_signal:
                 raise
     finally:
         for signum, handler in previous_handlers.items():
             signal.signal(signum, handler)
 
-    if shutdown_signal is not None:
+    if cancelled_by_signal and task.cancelling() > 0:
         task.uncancel()
+    if shutdown_signal is not None:
         return 128 + shutdown_signal
     return 0
+
+
+def _decode_subprocess_stream(stream: str | bytes | None) -> str:
+    """Decode subprocess `stdout`/`stderr` payloads without emitting `b'...'` repr strings."""
+    if isinstance(stream, bytes):
+        return stream.decode("utf-8", errors="replace")
+    return stream or ""
 
 
 def _command_exit_status(
@@ -93,10 +105,10 @@ def _command_exit_status(
         statuses = [_command_exit_status(child) for child in error.exceptions]
         return statuses[0] if len(statuses) == 1 else 1
 
-    if error.stderr:
-        print(error.stderr, end="", file=sys.stderr)
-    elif error.stdout:
-        print(error.stdout, end="", file=sys.stderr)
+    if stderr_text := _decode_subprocess_stream(error.stderr):
+        print(stderr_text, end="", file=sys.stderr)
+    elif stdout_text := _decode_subprocess_stream(error.stdout):
+        print(stdout_text, end="", file=sys.stderr)
     return error.returncode if error.returncode >= 0 else 128 - error.returncode
 
 
@@ -105,7 +117,8 @@ def configure_utf8_stdio() -> None:
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):
-            reconfigure(encoding="utf-8", errors="replace")
+            with suppress(OSError, ValueError):
+                reconfigure(encoding="utf-8", errors="replace")
 
 
 if __name__ == "__main__":

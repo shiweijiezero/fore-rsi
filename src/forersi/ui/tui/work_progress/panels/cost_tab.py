@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from rich.console import Group, RenderableType
@@ -22,6 +25,7 @@ from forersi.agent_runtimes.usage.summary import (
     resolve_model_pricing,
     session_overhead_usage,
 )
+from forersi.config import user_pricing_path
 from forersi.reporting import format_improvement_percent
 from forersi.reporting.task_report import summarize_session_yield
 from forersi.ui.tui.work_progress.i18n import (
@@ -174,8 +178,10 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             )
 
     if summary.unpriced_models:
-        msg = tr("{models} (set rates in ~/.config/forersi/pricing.toml)").format(
-            models=", ".join(summary.unpriced_models)
+        pricing_hint = _format_pricing_path_hint()
+        msg = tr("{models} (set rates in {path})").format(
+            models=", ".join(summary.unpriced_models),
+            path=pricing_hint,
         )
         ul = ProseText()
         ul.append(f"{tr('Unpriced models')}  ", style=COLOR_AMBER)
@@ -348,7 +354,7 @@ def _build_kpi_rows(
             )
         pills.append(_pill(tr("Experiment compute"), wall, COLOR_AMBER))
     pills.append(
-        format_action_button(f"⚙ {tr('Models & budgets')} (b)", action="app.open_budget_settings")
+        format_action_button(f"⚙ {tr('Accounts & budgets')} (b)", action="app.open_budget_settings")
     )
 
     rows: list[RenderableType] = []
@@ -921,6 +927,21 @@ def _share_bar(
         (f"{' ' * max(0, bar_w - full - int(bool(part)))} {lbl}", "dim"),
         no_wrap=True,
     )
+
+
+def _format_pricing_path_hint() -> str:
+    """Format `user_pricing_path()` concisely for POSIX (`~/...`) and Windows (`%APPDATA%\\...`)."""
+    pricing_path = user_pricing_path()
+    if os.name == "nt":
+        if appdata := os.environ.get("APPDATA"):
+            with suppress(ValueError):
+                rel = pricing_path.relative_to(Path(appdata))
+                return f"%APPDATA%\\{rel}"
+        return str(pricing_path)
+    with suppress(OSError, ValueError):
+        rel = pricing_path.relative_to(Path.home())
+        return f"~/{rel.as_posix()}"
+    return str(pricing_path)
 
 
 def _cost_cell(details: ProgressDetails, u: TokenUsage) -> Text:

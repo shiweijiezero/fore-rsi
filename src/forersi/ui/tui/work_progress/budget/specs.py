@@ -17,6 +17,7 @@ from rich.text import Text
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.account_profiles import SavedAccountProfile, format_compact_eta_seconds
 from forersi.agent_runtimes.authentication import (
+    HARNESS_SUPPORTED_EFFORTS,
     default_harness_allocation_model,
     default_harness_effort,
 )
@@ -288,16 +289,26 @@ def resolve_migrated_entry_harness_updates(
 ) -> dict[str, object]:
     if is_running:
         return {}
-    pairs = [
-        (canonical_harness_name(a.harness or default_harness), a.model)
-        for rs in new_roles.values()
+    ordered_roles = (
+        *([("Coordinator", new_roles["Coordinator"])] if "Coordinator" in new_roles else []),
+        *((role, allocs) for role, allocs in new_roles.items() if role != "Coordinator"),
+    )
+    triples = [
+        (canonical_harness_name(a.harness or default_harness), a.model, a.effort)
+        for _, rs in ordered_roles
         for a in rs
         if a.quota != 0
     ]
-    if not pairs or any(h == canonical_harness_name(default_harness) for h, _ in pairs):
+    if not triples or any(h == canonical_harness_name(default_harness) for h, _, _ in triples):
         return {}
-    nh, nm = pairs[0]
-    return {"harness": "agy" if nh == "antigravity" else nh, "entry_model": nm}
+    nh, nm, ne = triples[0]
+    supported = HARNESS_SUPPORTED_EFFORTS[nh]
+    resolved_effort = ne if (ne is not None and ne in supported) else None
+    return {
+        "harness": "agy" if nh == "antigravity" else nh,
+        "entry_model": nm,
+        "entry_effort": resolved_effort,
+    }
 
 
 def infer_active_harness_model(

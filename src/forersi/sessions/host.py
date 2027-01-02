@@ -28,7 +28,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 )
 from forersi.cli.validation import CliUsageError
 from forersi.config import CanonicalHarness, Config, LoggingConfig, WorkflowConfig
-from forersi.logging import setup_logging
+from forersi.logging import setup_logging, validate_log_file_path
 from forersi.sessions.location import (
     cleanup_session_agent_working_directories,
     ensure_saved_session_agent_working_directory,
@@ -108,7 +108,7 @@ async def run_new_workflow(
         config.output_dir = resolve_session_storage(name, config.output_dir)
         config.cache_dir = resolve_project_path(config.cache_dir)
         if config.logging.file is not None:
-            config.logging.file = resolve_project_path(config.logging.file)
+            config.logging.file = validate_log_file_path(resolve_project_path(config.logging.file))
         record = WorkflowRunner.session_record_path(config.output_dir, name)
         if record.exists():
             raise CliUsageError(
@@ -304,6 +304,9 @@ async def resume_existing_workflow(
                 sync_coupled_sessions=True,
             )
 
+        if config.logging.file is not None:
+            config.logging.file = validate_log_file_path(resolve_project_path(config.logging.file))
+
         # Already running: attach directly without restarting the host or terminal panes.
         if observed_state == WorkflowState.RUNNING:
             if activate:
@@ -320,6 +323,20 @@ async def resume_existing_workflow(
                             session.get("harness") or config.workflow.harness_or_default
                         ),
                     )
+            from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS
+
+            applied_live = (
+                frozenset({"--account-profile", "--budget", "--timeout", "--pause-after-cost"})
+                if activate
+                else frozenset()
+            )
+            ignored_flags = sorted(supplied_options & (RESUME_OVERRIDE_OPTIONS - applied_live))
+            if ignored_flags:
+                print(
+                    f"forersi: warning: session {name!r} is already running; "
+                    f"ignoring {', '.join(ignored_flags)}.",
+                    file=sys.stderr,
+                )
             setup_logging(config.logging)
             await terminal.start_server(saved=True)
             bind_session_storage(name, config.output_dir)
@@ -484,8 +501,9 @@ async def start_interactive_host(
 ) -> None:
     """Spawn the detached workflow host subprocess and wait until it publishes `runtime/workflow.json`."""
     session_dir = WorkflowRunner.session_directory(config.output_dir, cast(str, config.session))
-    log_path = safe_expanduser(config.logging.file or WorkflowRunner.host_log_path(session_dir))
-    log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log_path = validate_log_file_path(
+        config.logging.file or WorkflowRunner.host_log_path(session_dir)
+    )
     boot_log_path = log_path.with_name(".workflow-boot.log")
     host_env = detached_session_process_env(
         extra={HOST_CONFIG_ENV_VAR: _serialize_host_config(config)}

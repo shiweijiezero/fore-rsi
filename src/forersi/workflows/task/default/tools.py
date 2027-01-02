@@ -27,6 +27,7 @@ from forersi.workflow_runtimes.coordinator_agent import (
     TaskSubmissionInput,
     build_default_healthy_role_skeleton,
     commit_coordinator_task_submission,
+    default_role_skeleton_quotas,
     record_operator_intent,
     resolve_coordinator_task_submission,
 )
@@ -152,7 +153,8 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         workflow: TaskDefaultWorkflow,
     ) -> dict[str, object]:
         """Publish or revise the task declaration via `task_submission` or `submission_file`."""
-        resolved_submission = resolve_coordinator_task_submission(
+        resolved_submission = await asyncio.to_thread(
+            resolve_coordinator_task_submission,
             task_submission,
             submission_file,
             session_directory=workflow.session_directory,
@@ -162,29 +164,49 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             raise ToolError(
                 "Omit `Coordinator` from `agent_team.roles` (Coordinator uses the entry `--harness`/`--model`)."
             )
-        if not roles:
-            unit_count = len(resolved_submission.constraints.resources.experiment_resources.units)
-            default_quotas: list[tuple[str, int]] = [
-                ("Explorer", max(1, unit_count)),
-                ("Experimenter", max(1, unit_count)),
-                ("Checker", 1),
-                ("Watchdog", 1),
-            ]
-            roles = build_default_healthy_role_skeleton(
-                workflow,
-                role_quotas=default_quotas,
-            )
-            resolved_submission = resolved_submission.model_copy(
-                update={
-                    "agent_team": resolved_submission.agent_team.model_copy(update={"roles": roles})
-                }
-            )
         allowed = {*workflow.agent_roles, *workflow.companion_role_names} - {
             CoordinatorAgent.role_name
         }
         unknown = sorted(set(roles) - allowed)
         if unknown:
             raise ToolError(f"Unknown role(s) {unknown}; allowed roles: {sorted(allowed)}.")
+        prior_task = workflow.task.current_task
+        prior_roles = prior_task.task_submission.agent_team.roles if prior_task is not None else {}
+        if not roles or set(roles) <= workflow.companion_role_names:
+            if prior_roles:
+                inherited_roles = {
+                    role_name: [alloc.model_copy() for alloc in role_allocs]
+                    for role_name, role_allocs in prior_roles.items()
+                }
+            else:
+                inherited_roles = await asyncio.to_thread(
+                    build_default_healthy_role_skeleton,
+                    workflow,
+                    role_quotas=default_role_skeleton_quotas(workflow),
+                )
+            roles = {**inherited_roles, **roles}
+            resolved_submission = resolved_submission.model_copy(
+                update={
+                    "agent_team": resolved_submission.agent_team.model_copy(update={"roles": roles})
+                }
+            )
+        elif prior_roles:
+            preserved_companions = {
+                role_name: [alloc.model_copy() for alloc in prior_allocs]
+                for role_name, prior_allocs in prior_roles.items()
+                if role_name in workflow.companion_role_names
+                and role_name not in roles
+                and prior_allocs
+            }
+            if preserved_companions:
+                roles = {**roles, **preserved_companions}
+                resolved_submission = resolved_submission.model_copy(
+                    update={
+                        "agent_team": resolved_submission.agent_team.model_copy(
+                            update={"roles": roles}
+                        )
+                    }
+                )
         effective_roles = workflow.effective_team_roles(roles)
         for req_role in workflow.required_team_role_names:
             if not any(a.quota != 0 for a in effective_roles.get(req_role, ())):
@@ -224,7 +246,8 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         )
         if not already_claimed and cleaned not in workflow.checkpoint.requested_directions:
             workflow.checkpoint.requested_directions.append(cleaned)
-        record_operator_intent(
+        await asyncio.to_thread(
+            record_operator_intent,
             workflow.session_directory,
             source="User direction request (`Coordinator`)",
             note=cleaned,

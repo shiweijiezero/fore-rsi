@@ -1658,11 +1658,13 @@ class BaseAgent:
             if self.post_submission_quota_error is not None:
                 pending_quota_error = self.post_submission_quota_error
                 self.post_submission_quota_error = None
-                if self.agent_scheduler.has_depleted_quota_shift:
+                harness_key = canonical_harness_name(self.agent_runtime.harness_name)
+                model_slug = self.agent_runtime.agent_config.model
+                if self.agent_scheduler.is_pair_exhausted(harness_key, model_slug):
                     await self.agent_scheduler.reconcile_quota_recovery()
                 pair_still_exhausted = self.agent_scheduler.is_pair_exhausted(
-                    canonical_harness_name(self.agent_runtime.harness_name),
-                    self.agent_runtime.agent_config.model,
+                    harness_key,
+                    model_slug,
                 )
                 if not await self.agent_runtime.try_reload_mid_turn_credentials() and (
                     pair_still_exhausted
@@ -2291,14 +2293,10 @@ class BaseAgent:
         if not cleaned:
             raise ValueError("preempt_and_steer requires a non-empty factual message.")
         async with self.preempt_lock:
-            is_retired = (
-                self.state == AgentState.RETIRED and self not in self.agent_scheduler.dormant_agents
-            )
             if (
                 self.base_workflow.shutting_down
                 or self.agent_runtime.closed
-                or self.state == AgentState.FAILED
-                or is_retired
+                or self.state in (AgentState.FAILED, AgentState.RETIRED)
             ):
                 return False
             sender_label = self.sender_label(sender)
@@ -2373,11 +2371,8 @@ class BaseAgent:
                 )
             can_queue = (
                 not self.base_workflow.shutting_down
-                and self.state != AgentState.FAILED
+                and self.state not in (AgentState.FAILED, AgentState.RETIRED)
                 and not self.agent_runtime.closed
-                and (
-                    self.state != AgentState.RETIRED or self in self.agent_scheduler.dormant_agents
-                )
             )
             if can_queue and queue_if_idle:
                 self.mailbox.nack_messages(claim_token=claim_token)
@@ -2768,10 +2763,7 @@ class BaseAgent:
             return False
         target_profile_id = backup.profile_id
 
-        for member in (
-            *self.agent_scheduler.active_agents,
-            *self.agent_scheduler.dormant_agents,
-        ):
+        for member in tuple(self.agent_scheduler.active_agents):
             if canonical_harness_name(member.agent_runtime.harness_name) == normalized:
                 member.agent_runtime.sync_profile_reload_if_needed()
         had_substantive_work = await asyncio.to_thread(self.has_substantive_work_history)
@@ -3589,6 +3581,8 @@ class BaseAgent:
         allow_operator_chat_reset: bool = False,
         preserve_heritage: bool = True,
         clear_pending_briefing: bool | None = None,
+        rebind_entry_pane: bool = True,
+        before_rebind: Callable[[], Awaitable[None]] | None = None,
     ) -> bool:
         """Archive and reset this member's native conversation."""
         self.pending_tool_refresh = False
@@ -3599,7 +3593,47 @@ class BaseAgent:
         ):
             return False
         await self.cancel_active_ephemeral_subagents()
-        reset = await self.agent_runtime.reset_conversation()
+        pre_reset_files = self.agent_runtime.conversation_files()
+        heritage_persisted = False
+
+        async def _persist_heritage_once() -> None:
+            nonlocal heritage_persisted
+            if (
+                heritage_persisted
+                or not preserve_heritage
+                or self.role_name == "Checker"
+                or self.base_workflow.storage_abandoned
+            ):
+                return
+            heritage_persisted = True
+            from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
+
+            try:
+                await asyncio.to_thread(
+                    persist_rotation_seat_heritage,
+                    self,
+                    extra_transcript_files=pre_reset_files,
+                )
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                logger.debug(
+                    "Failed to persist pre-reset seat heritage for {}: {}",
+                    self.get_full_name(),
+                    exc,
+                )
+
+        async def _atomic_before_rebind() -> None:
+            await _persist_heritage_once()
+            if before_rebind is not None:
+                await before_rebind()
+
+        reset = await self.agent_runtime.reset_conversation(
+            rebind_entry_pane=rebind_entry_pane,
+            before_rebind=(
+                _atomic_before_rebind if (before_rebind is not None or preserve_heritage) else None
+            ),
+        )
+        if reset or pre_reset_files:
+            await _persist_heritage_once()
         self.collect_undelivered_messages()
         should_clear_briefing = (
             (not preserve_heritage) if clear_pending_briefing is None else clear_pending_briefing

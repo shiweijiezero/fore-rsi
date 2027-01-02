@@ -55,6 +55,7 @@ from forersi.workflow_runtimes.coordinator_loop import (
     drain_coordinator_notices,
     enqueue_coordinator_event,
     peek_coordinator_events,
+    run_resident_coordinator_loop,
 )
 from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
@@ -189,6 +190,8 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.coordinator: Any = None
         self.coordinator_wake_event = asyncio.Event()
         self.coordinator_settled_event_ids: list[str] = []
+        self.coordinator_decision_log: list[str] = []
+        self._coordinator_background_tasks: set[asyncio.Task[Any]] = set()
         self.active_event = asyncio.Event()
         self.was_activated = False
         self.awaiting_operator_update = False
@@ -695,6 +698,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         async with self.agent_scheduler.role_quota_update(
             roles_map,
             auto_compact_tokens=team.effective_auto_compact_tokens,
+            elastic_slots=self.config.elastic_slots,
         ):
             pass
         return updated_quotas
@@ -728,7 +732,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Restore `AgentScheduler` role quotas and context thresholds from `revision`."""
         self._reconcile_watchdog_quota_overrides_only(revision)
         still_exhausted = await asyncio.to_thread(self._effective_exhausted_harness_budgets)
-        cleared_harnesses = self.agent_scheduler.reconcile_harness_budget_exhaustion(
+        cleared_harnesses = await self.agent_scheduler.reconcile_harness_budget_exhaustion(
             still_exhausted
         )
         sub = revision.task_submission
@@ -737,6 +741,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         async with self.agent_scheduler.role_quota_update(
             effective,
             auto_compact_tokens=team.effective_auto_compact_tokens,
+            elastic_slots=self.config.elastic_slots,
         ):
             pass
         if cleared_harnesses:
@@ -776,10 +781,30 @@ class TaskPoolWorkflow(BaseWorkflow):
         return build_session_overview(self)
 
     def is_resident_coordinator_enabled(self) -> bool:
-        """Return `True` when this top-level workflow runs the 5-state resident `Coordinator` loop."""
+        """Return `True` when this top-level workflow runs the 4-state resident `Coordinator` loop."""
         return bool(
             self.uses_resident_coordinator and getattr(self, "attached_parent", None) is None
         )
+
+    def spawn_coordinator_background_task(
+        self,
+        coro: Coroutine[Any, Any, Any],
+    ) -> asyncio.Task[Any]:
+        """Spawn a tracked Coordinator subflow task cancelled deterministically by `close_workflow()`."""
+        task = self.subflow_tasks.create_task(coro)
+        self._coordinator_background_tasks.add(task)
+        task.add_done_callback(self._coordinator_background_tasks.discard)
+        return task
+
+    def start_resident_coordinator_loop(self, coordinator: Any) -> asyncio.Task[None]:
+        """Launch `run_resident_coordinator_loop` inside `subflow_tasks` and track its handle for clean cancellation."""
+        return self.spawn_coordinator_background_task(
+            run_resident_coordinator_loop(self, coordinator)
+        )
+
+    def clear_pending_closeout_request(self) -> bool:
+        """Clear any persisted closeout verification request superseded by a task revision."""
+        return False
 
     def emit_coordinator_event(
         self,
@@ -1490,8 +1515,11 @@ class TaskPoolWorkflow(BaseWorkflow):
             self._wake_report_publishers()
             self.after_operator_stop(finish_task=False)
             return "paused"
-        cleaned = reason.strip() or ("Stopped by operator" if finish_task else "Paused by operator")
-        if finish_task and self.task.current_task is not None:
+        effective_finish = finish_task and self.task.current_task is not None
+        cleaned = reason.strip() or (
+            "Stopped by operator" if effective_finish else "Paused by operator"
+        )
+        if effective_finish:
             self.before_finish_operator_stop()
             self.was_activated = True
             stop = self.task.record_operator_stop(cleaned)
@@ -1505,13 +1533,13 @@ class TaskPoolWorkflow(BaseWorkflow):
                 self.stop_reason = self.operator_pause_reason
             mode = "paused"
         self.shutting_down = True
-        self.mark_session_stopping_mode("finish" if finish_task else "pause")
+        self.mark_session_stopping_mode("finish" if effective_finish else "pause")
         self.task.close_submissions()
         self.stop_requested.set()
         self.coordinator_wake_event.set()
         self.active_event.set()
         self._wake_report_publishers()
-        self.after_operator_stop(finish_task=finish_task)
+        self.after_operator_stop(finish_task=effective_finish)
         return mode
 
     def notify_host_cancellation(self) -> None:
@@ -1523,12 +1551,21 @@ class TaskPoolWorkflow(BaseWorkflow):
         self._wake_report_publishers()
 
     async def close_workflow(self) -> None:
-        """Close `Task` submission intake, drain single-flight workspace reclamation, and wake monitors."""
+        """Close `Task` submission intake, cancel resident Coordinator tasks, drain reclamation, and wake monitors."""
         self.task.close_submissions()
         self.stop_requested.set()
         self.coordinator_wake_event.set()
         self.active_event.set()
         self._wake_report_publishers()
+        current_task = asyncio.current_task()
+        coord_tasks = tuple(
+            task
+            for task in tuple(self._coordinator_background_tasks)
+            if task is not current_task and not task.done()
+        )
+        self._coordinator_background_tasks.clear()
+        if coord_tasks:
+            await drain_tasks_uncancelled(coord_tasks, cancel=True)
         self._workspace_reclaim_dirty = False
         if self._workspace_reclaim_task is not None and not self._workspace_reclaim_task.done():
             await drain_tasks_uncancelled((self._workspace_reclaim_task,), cancel=False)
@@ -2305,6 +2342,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 if isinstance(eid, str)
             )
         )
+        self.coordinator_decision_log = list(getattr(checkpoint, "coordinator_decision_log", ()))
         self.agent_scheduler.agent_name_counters.update(checkpoint.agent_name_counters)
         if checkpoint.coordinator_name:
             self.workgroups.global_workgroup.saved_agent_names[coordinator_role_name] = (

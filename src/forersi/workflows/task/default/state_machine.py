@@ -284,14 +284,21 @@ def compute_desired_active_explorers(
     passive_waiting_slots: int = 0,
     elastic_slots: bool = False,
 ) -> int:
-    """Compute the live desired active `Explorer` slot count (`1..authorized_max_slots`).
+    """Compute the live desired active `Explorer` slot count (`0..authorized_max_slots`).
 
     Scaling rules:
-      1. Never exceed `authorized_max_slots` (or `base_role_quota` when `elastic_slots=False`).
-      2. Steady state: honor `base_role_quota`, expanding onto passive waiting headroom strictly
+      1. Return `0` immediately when `authorized_max_slots <= 0` or `base_role_quota <= 0` so
+         dynamically setting `Explorer` quota to `0` pauses exploration cleanly.
+      2. Never exceed `authorized_max_slots` (or `base_role_quota` when `elastic_slots=False`).
+      3. Steady state: honor `base_role_quota`, expanding onto passive waiting headroom strictly
          when `elastic_slots=True`.
     """
-    cap = max(1, int(authorized_max_slots))
+    raw_cap = int(authorized_max_slots)
+    if raw_cap <= 0:
+        return 0
+    if base_role_quota is not None and int(base_role_quota) <= 0:
+        return 0
+    cap = raw_cap
     quota_floor = max(0, int(base_role_quota)) if base_role_quota is not None else 0
     if not elastic_slots and base_role_quota is not None:
         cap = min(cap, max(1, quota_floor))

@@ -335,6 +335,46 @@ def _is_type_checking_expr(expr: ast.expr) -> bool:
     )
 
 
+def _is_valid_lazy_export_target(target_spec: str) -> bool:
+    """Return `True` when `target_spec` has valid `pkg.module:Attr` dotted identifier syntax."""
+    module_part, sep, attr_part = target_spec.partition(":")
+    if not sep or ":" in attr_part or not module_part or not attr_part:
+        return False
+    return all(part.isidentifier() for part in module_part.split(".")) and all(
+        part.isidentifier() for part in attr_part.split(".")
+    )
+
+
+def _extract_lazy_exports_mapping(
+    relative_path: str,
+    expr: ast.expr | None,
+    violations: list[str],
+) -> dict[str, int] | None:
+    """Extract string keys from a top-level `LAZY_EXPORTS` dict literal and validate target syntax."""
+    if not isinstance(expr, ast.Dict):
+        return None
+    mapping: dict[str, int] = {}
+    for key_node, value_node in zip(expr.keys, expr.values, strict=True):
+        if not (isinstance(key_node, ast.Constant) and isinstance(key_node.value, str)):
+            lineno = getattr(key_node or value_node, "lineno", expr.lineno)
+            violations.append(
+                f"`{relative_path}:{lineno}` `LAZY_EXPORTS` must use string literal keys."
+            )
+            continue
+        key = key_node.value
+        mapping[key] = key_node.lineno
+        if not (isinstance(value_node, ast.Constant) and isinstance(value_node.value, str)):
+            violations.append(
+                f"`{relative_path}:{value_node.lineno}` `LAZY_EXPORTS[{key!r}]` must map to a string target."
+            )
+            continue
+        if not _is_valid_lazy_export_target(value_node.value):
+            violations.append(
+                f"`{relative_path}:{value_node.lineno}` `LAZY_EXPORTS[{key!r}]` has invalid target `{value_node.value}`."
+            )
+    return mapping
+
+
 def _check_dunder_all_exports(
     relative_path: str,
     tree: ast.Module,
@@ -342,12 +382,14 @@ def _check_dunder_all_exports(
 ) -> None:
     declared: list[tuple[int, str]] = []
     defined: set[str] = set()
+    has_module_getattr = False
+    lazy_exports: dict[str, int] | None = None
     statement_stack: list[Sequence[ast.stmt]] = [tree.body]
     while statement_stack:
         for node in statement_stack.pop():
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 if node.name == "__getattr__":
-                    return
+                    has_module_getattr = True
                 defined.add(node.name)
             elif isinstance(node, ast.TypeAlias):
                 defined.add(node.name.id)
@@ -362,11 +404,21 @@ def _check_dunder_all_exports(
                     _collect_assigned_names(target, defined)
                     if isinstance(target, ast.Name) and target.id == "__all__":
                         declared.extend(_extract_dunder_all_elements(node.value))
+                    elif isinstance(target, ast.Name) and target.id == "LAZY_EXPORTS":
+                        extracted = _extract_lazy_exports_mapping(
+                            relative_path, node.value, violations
+                        )
+                        if extracted is not None:
+                            lazy_exports = extracted
             elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
                 if node.value is not None:
                     defined.add(node.target.id)
                 if node.target.id == "__all__":
                     declared.extend(_extract_dunder_all_elements(node.value))
+                elif node.target.id == "LAZY_EXPORTS":
+                    extracted = _extract_lazy_exports_mapping(relative_path, node.value, violations)
+                    if extracted is not None:
+                        lazy_exports = extracted
             elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
                 defined.add(node.target.id)
                 if node.target.id == "__all__" and isinstance(node.op, ast.Add):
@@ -399,6 +451,24 @@ def _check_dunder_all_exports(
                     statement_stack.append(handler.body)
                 for item in getattr(node, "items", ()):
                     _collect_assigned_names(item.optional_vars, defined)
+
+    if lazy_exports is not None:
+        declared_names = {symbol for _, symbol in declared}
+        violations.extend(
+            f"`{relative_path}:{lineno}` exports `{symbol}` in `__all__` without a matching `LAZY_EXPORTS` entry."
+            for lineno, symbol in declared
+            if symbol not in lazy_exports
+        )
+        violations.extend(
+            f"`{relative_path}:{lineno}` defines `{symbol}` in `LAZY_EXPORTS` without exporting it in `__all__`."
+            for symbol, lineno in lazy_exports.items()
+            if symbol not in declared_names
+        )
+        return
+
+    if has_module_getattr:
+        return
+
     violations.extend(
         f"`{relative_path}:{lineno}` exports `{symbol}` in `__all__` without a top-level definition or import."
         for lineno, symbol in declared

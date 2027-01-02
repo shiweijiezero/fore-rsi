@@ -23,7 +23,8 @@ import shutil
 import subprocess
 import sys
 import types
-from contextlib import suppress
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib.machinery import ModuleSpec
@@ -429,11 +430,11 @@ def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
     elif spec.endswith(".py"):
         target = load_workflow_class_from_file(Path(spec))
     elif has_class_suffix:
-        ensure_project_import_paths()
-        try:
-            target = resolve_name(spec)
-        except (ImportError, AttributeError, ValueError) as error:
-            raise ValueError(f"Cannot load workflow {workflow_spec!r}: {error}") from error
+        with _temporary_project_import_paths():
+            try:
+                target = resolve_name(spec)
+            except (ImportError, AttributeError, ValueError) as error:
+                raise ValueError(f"Cannot load workflow {workflow_spec!r}: {error}") from error
     elif (decl := builtins.get(spec)) is not None:
         target = resolve_name(decl.target)
     else:
@@ -498,7 +499,6 @@ def load_workflow_class_from_file(
     pkg_name = f"{DYNAMIC_WORKFLOW_PACKAGE_PREFIX}{slug}_{seq}"
     mod_name = f"{pkg_name}.{resolved_file.stem}"
 
-    ensure_project_import_paths()
     init_py = package_dir / "__init__.py"
     try:
         if init_py.is_file() and resolved_file != init_py:
@@ -673,11 +673,22 @@ def available_workflow_names() -> list[str]:
     return sorted({*discover_builtin_workflows(), *plugins})
 
 
-def ensure_project_import_paths() -> None:
-    """Ensure cwd and the ForeRSI checkout root are importable for `module:ClassName` specs."""
+@contextmanager
+def _temporary_project_import_paths() -> Generator[None]:
+    """Temporarily append cwd and the ForeRSI checkout root to `sys.path` for `module:ClassName` specs."""
+    added: list[str] = []
     for raw_path in (str(Path.cwd()), str(resolve_project_path(Path(".")))):
         if raw_path not in sys.path:
-            sys.path.insert(0, raw_path)
+            sys.path.append(raw_path)
+            added.append(raw_path)
+    try:
+        yield
+    finally:
+        for raw_path in reversed(added):
+            for index in range(len(sys.path) - 1, -1, -1):
+                if sys.path[index] == raw_path:
+                    sys.path.pop(index)
+                    break
 
 
 def _workflow_transition_target_key(

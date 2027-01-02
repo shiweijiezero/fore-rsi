@@ -786,10 +786,7 @@ class BaseWorkflow(ABC):
                     if id(member) not in seen:
                         seen.add(id(member))
                         members.append(member)
-        for member in (
-            *tuple(self.agent_scheduler.active_agents),
-            *tuple(self.agent_scheduler.dormant_agents),
-        ):
+        for member in tuple(self.agent_scheduler.active_agents):
             if id(member) not in seen:
                 seen.add(id(member))
                 members.append(member)
@@ -1392,10 +1389,7 @@ class BaseWorkflow(ABC):
     def sync_delegate_subagent_tools(self) -> None:
         """Synchronize `delegate_subagent` mounting across this workflow's members and attached sidecars."""
         seen: set[BaseAgent] = set()
-        for member in (
-            *tuple(self.agent_scheduler.active_agents),
-            *tuple(self.agent_scheduler.dormant_agents),
-        ):
+        for member in tuple(self.agent_scheduler.active_agents):
             seen.add(member)
             member.sync_delegate_subagent_tool()
         for workgroup in tuple(self.workgroups.values()):
@@ -2277,7 +2271,7 @@ class BaseWorkflow(ABC):
         can_queue = (
             agent.state != AgentState.FAILED
             and not agent.agent_runtime.closed
-            and (agent.state != AgentState.RETIRED or agent in self.agent_scheduler.dormant_agents)
+            and agent.state != AgentState.RETIRED
         )
         if can_queue:
             agent.add_to_inbox(
@@ -2408,9 +2402,7 @@ class BaseWorkflow(ABC):
         def _is_dispatchable_live_member(member: BaseAgent) -> bool:
             if member.agent_runtime.closed or member.state == AgentState.FAILED:
                 return False
-            return (
-                member.state != AgentState.RETIRED or member in self.agent_scheduler.dormant_agents
-            )
+            return member.state != AgentState.RETIRED
 
         searchable_groups = iter_searchable_groups()
         target_pair: tuple[BaseWorkflow, BaseAgent] | None = None
@@ -2777,7 +2769,6 @@ class BaseWorkflow(ABC):
         error: AgentQuotaExhaustedError,
         *,
         required_roles: Sequence[type[BaseAgent]],
-        required_family: str | None = None,
         sync_target_scheduler: AgentScheduler | None = None,
         on_pause: Callable[[], None] | None = None,
         before_replace: Callable[[], Awaitable[None] | None] | None = None,
@@ -2788,7 +2779,7 @@ class BaseWorkflow(ABC):
             report_quota_exhausted(agent) (+ optional parent scheduler sync)
                 +-- same `(harness, model)` still healthy in place (account failover succeeded)
                 |     --> reload runtime credentials in place, keep original `agent_name`, return `True`
-                +-- has_healthy_quota(required_roles, required_family=required_family)?
+                +-- has_healthy_quota(required_roles)?
                     +-- False --> run `on_pause()`, keep `agent` & saved member name in place,
                     |             save checkpoint, publish states, return `False`
                     +-- True  --> run `before_replace()`, `discard_member(..., forget_saved_name=True)`,
@@ -2835,10 +2826,7 @@ class BaseWorkflow(ABC):
                     self.save_checkpoint()
                     self.publish_agent_states()
                     return True
-        if not self.agent_scheduler.has_healthy_quota(
-            required_roles,
-            required_family=required_family,
-        ):
+        if not self.agent_scheduler.has_healthy_quota(required_roles):
             if on_pause is not None:
                 on_pause()
             self.save_checkpoint()
@@ -3542,7 +3530,18 @@ class BaseWorkflow(ABC):
                             )
                             rotate_token = None
                         ui_requested = False
-                    await execute_rot()
+                    from forersi.workflow_runtimes.handoffs.turn_errors import (
+                        TURN_RUNTIME_EXCEPTIONS,
+                    )
+
+                    try:
+                        await execute_rot()
+                    except TURN_RUNTIME_EXCEPTIONS as exc:
+                        logger.warning(
+                            "Operator-confirmed rotation failed for {}: {}",
+                            member_key,
+                            exc,
+                        )
         if rotate_token is not None:
             # No Coordinator agent consumed the rotation command yet; return it to PENDING.
             await asyncio.to_thread(
@@ -3707,6 +3706,12 @@ class BaseWorkflow(ABC):
         runner.workflow.enclosing_parent_workflow = self
         if configure_workflow is not None:
             configure_workflow(runner.workflow)
+        shared_exhaustion_ledger = None
+        if (
+            attached_parent := runner.workflow._attached_parent()
+        ) is not None and attached_parent is not runner.workflow:
+            shared_exhaustion_ledger = attached_parent.agent_scheduler.exhaustion_ledger
+            runner.workflow.agent_scheduler.attach_exhaustion_ledger(shared_exhaustion_ledger)
         await _abort_if_parent_stopping()
         runner.workflow.parent_usage_listener = self.refresh_from_subworkflow_usage
         runner.workflow.parent_auth_listener = self.set_harness_auth_required
@@ -3744,6 +3749,8 @@ class BaseWorkflow(ABC):
             if not swallow:
                 raise
         finally:
+            if shared_exhaustion_ledger is not None:
+                shared_exhaustion_ledger.unbind_scheduler(runner.workflow.agent_scheduler)
             self.active_subworkflows.pop(sub_name, None)
             runner.workflow.enclosing_parent_workflow = None
             if self.storage_abandoned:

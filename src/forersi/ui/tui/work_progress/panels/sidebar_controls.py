@@ -525,8 +525,8 @@ def build_coordinator_refresh_modal(
     return CoordinatorRefreshModal(
         title_text=t,
         body_text=body,
-        confirm_label=translate("Refresh now [R]", language),
-        cancel_label=translate("Cancel [Esc]", language),
+        confirm_label=translate("Refresh now (R)", language),
+        cancel_label=translate("Cancel (Esc)", language),
     )
 
 

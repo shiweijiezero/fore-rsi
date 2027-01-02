@@ -330,6 +330,8 @@ def _rebase_relocated_session_directory_status(
             ),
         )
         all_ok &= _reconcile_relocated_harness_storage(session_root)
+        if relocated and not copied_from_existing:
+            _migrate_relocated_operator_pause_state(prior_marker, session_root)
 
     if not all_ok:
         logger.warning(
@@ -512,6 +514,35 @@ def _write_json_checked(path: Path, payload: object, *, compact: bool = False) -
     except OSError as error:
         logger.warning("Failed writing {}: {}", path, error)
         return False
+
+
+def _migrate_relocated_operator_pause_state(
+    prior_marker: str | None,
+    session_root: Path,
+) -> None:
+    """Move `<user_state_dir>/operator_pause/<old_hash>.json` when a session directory moves on this host."""
+    if not prior_marker:
+        return
+    prefix = f"{current_host_name()}:"
+    if not prior_marker.startswith(prefix):
+        return
+    raw_prior = prior_marker.removeprefix(prefix).strip()
+    if not raw_prior or is_foreign_os_path(raw_prior):
+        return
+    with suppress(OSError, ValueError):
+        prior_path = safe_expanduser(raw_prior).resolve()
+        if prior_path == session_root or prior_path.exists():
+            return
+        from forersi.workflow_runtimes.monitoring.budget_pacing import operator_pause_state_path
+
+        old_state = operator_pause_state_path(prior_path)
+        if not old_state.is_file():
+            return
+        new_state = operator_pause_state_path(session_root)
+        if not new_state.is_file():
+            new_state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_private_text(new_state, old_state.read_text(encoding="utf-8"))
+        old_state.unlink(missing_ok=True)
 
 
 def _is_same_machine_copied_session(

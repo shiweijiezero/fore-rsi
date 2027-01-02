@@ -310,6 +310,9 @@ def _open_search_db(db_path: Path) -> sqlite3.Connection:
                 _remove_sqlite_files(db_path)
                 continue
             raise
+        except BaseException:
+            conn.close()
+            raise
     raise RuntimeError(f"Unable to open knowledge search database at {db_path}.")
 
 

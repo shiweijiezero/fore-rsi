@@ -231,24 +231,14 @@ class WorkflowRunner:
             self.workflow.tool_mcp_host = shared_tool_mcp_host
         self.workflow.bind_reference_sessions(self.reference_sessions)
         self.workflow.resume = resume
-        self.workflow.cli_cost_budget = cli_cost_budget
-        self.workflow.cli_time_budget = cli_time_budget
-        if resume:
-            # Break import cycle with workflow_runtimes.task.
-            from forersi.workflow_runtimes.exploration_pool.task import Task
-
-            task_store = getattr(self.workflow, "task", None)
-            if isinstance(task_store, Task) and task_store.current_task is not None:
-                sync_elastic = (
-                    workflow_config.elastic_slots
-                    if (
-                        elastic_slots_configured
-                        or record.get("elastic_slots") != workflow_config.elastic_slots
-                    )
-                    else None
-                )
-                if sync_elastic is not None:
-                    task_store.update_runtime_preferences(elastic_slots=sync_elastic)
+        task_store = getattr(self.workflow, "task", None)
+        has_saved_task = bool(task_store is not None and getattr(task_store, "current_task", None))
+        if not has_saved_task or bool(getattr(self.workflow, "subworkflow_reparse_task", False)):
+            self.workflow.cli_cost_budget = cli_cost_budget
+            self.workflow.cli_time_budget = cli_time_budget
+        else:
+            self.workflow.cli_cost_budget = None
+            self.workflow.cli_time_budget = None
         self.workflow.prior_state = self.prior_state
         self.host_process: psutil.Process | None = None
 
@@ -1860,6 +1850,11 @@ class WorkflowRunner:
                 await runtime_class.remove_workflow_storage(target_dir)
 
         def _finalize_disk_and_git_cleanup() -> None:
+            from forersi.workflow_runtimes.monitoring.budget_pacing import operator_pause_state_path
+
+            for target_dir in cleanup_targets:
+                with suppress(OSError):
+                    operator_pause_state_path(target_dir).unlink(missing_ok=True)
             cleanup_session_agent_working_directories(session_dir)
             remove_directory_tree(session_dir)
             priv_dir = private_eval_directory_for_session(session_dir)
@@ -2146,7 +2141,12 @@ class WorkflowRunner:
         defer_portable_snapshot: bool = False,
     ) -> None:
         """Atomically write `runtime/workflow.json` with immutable `paused_at` + monotonic `pause_seq`."""
+        from forersi.workflow_runtimes.exploration_pool.task import Task
+
         workflow_config = self.workflow.config
+        task_store = getattr(self.workflow, "task", None)
+        if isinstance(task_store, Task):
+            task_store.reload_external_revisions()
 
         record_lock_path = (
             self.session_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow.json.lock"
