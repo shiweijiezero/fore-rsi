@@ -459,7 +459,7 @@ def win_long_path(path: Path) -> Path:
         return path
     abs_raw = os.path.abspath(raw)
     extended = format_windows_extended_path(abs_raw)
-    return Path(extended) if extended != raw else path
+    return Path(extended) if extended != abs_raw else path
 
 
 def backup_sqlite_database(

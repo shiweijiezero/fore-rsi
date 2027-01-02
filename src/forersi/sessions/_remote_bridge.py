@@ -710,6 +710,47 @@ def _refresh_account_pools_snapshot(session_directory: Path, *, background: bool
             _run_once()
 
 
+_MAX_UNIX_SOCKET_PATH_BYTES = 96
+_SHORT_CLIENT_SOCKET_FILENAME_LEN = 28
+
+
+def _normalize_unix_path_bytes(path: Path) -> bytes:
+    """Lexically normalize POSIX path bytes matching `utils/terminal.py` and Rust `session.rs`."""
+    raw = os.fsencode(path)
+    is_abs = raw.startswith(b"/")
+    segments = [segment for segment in raw.split(b"/") if segment and segment != b"."]
+    if not segments:
+        if is_abs:
+            return b"/"
+        return b"." if raw else b""
+    joined = b"/".join(segments)
+    return b"/" + joined if is_abs else joined
+
+
+def _posix_terminal_socket_path(session_name: str) -> Path:
+    """Compute the POSIX `herdr.sock` path using pure stdlib (zero `psutil` / `utils.terminal`)."""
+    natural_dir = user_state_dir() / "sessions" / session_name
+    tag = hashlib.sha256(_normalize_unix_path_bytes(natural_dir)).hexdigest()[:16]
+    filename = f"{tag}.sock"
+    euid = os.geteuid() if hasattr(os, "geteuid") else 0
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    root = Path(f"/tmp/frsi-{euid}")
+    if xdg_runtime.startswith("/"):
+        base = Path(os.fsdecode(_normalize_unix_path_bytes(Path(xdg_runtime))))
+        st: os.stat_result | None = None
+        with suppress(OSError):
+            st = base.stat()
+        if st is not None and base.is_dir() and st.st_uid == euid:
+            candidate_root = base / "frsi"
+            sample_len = max(len(filename), _SHORT_CLIENT_SOCKET_FILENAME_LEN)
+            if (
+                len(_normalize_unix_path_bytes(candidate_root)) + 1 + sample_len
+                <= _MAX_UNIX_SOCKET_PATH_BYTES
+            ):
+                root = candidate_root
+    return root / filename
+
+
 def _send_remote_forersi_command(
     session_name: str,
     command: str,
@@ -734,9 +775,7 @@ def _send_remote_forersi_command(
     if os.name != "nt":
         import socket
 
-        from forersi.utils.terminal import terminal_socket_path
-
-        sock_path = terminal_socket_path(session_name)
+        sock_path = _posix_terminal_socket_path(session_name)
         if sock_path.exists():
             with suppress(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(5.0)
@@ -746,7 +785,7 @@ def _send_remote_forersi_command(
                 if reply:
                     parsed = json.loads(reply.split(b"\n", 1)[0].decode("utf-8", errors="replace"))
                     return isinstance(parsed, dict) and "error" not in parsed
-    with suppress(OSError, subprocess.SubprocessError, FileNotFoundError):
+    with suppress(ImportError, OSError, subprocess.SubprocessError, FileNotFoundError):
         from forersi.utils.terminal import terminal_command
 
         proc = subprocess.run(

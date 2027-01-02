@@ -68,7 +68,7 @@ def snapshot_portable_session_assets(
                         dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
                     )
                 _snapshot_builtin_task_data(source_task, portable_task.parent / "data")
-            except OSError as error:
+            except (OSError, sqlite3.Error) as error:
                 logger.warning("Failed to snapshot task file {}: {}", source_task, error)
                 snapshot_ok = False
 

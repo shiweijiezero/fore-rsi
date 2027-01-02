@@ -741,12 +741,13 @@ class RemoteSessionMirror:
         """Fold `.account-control.jsonl` and direct task-file edits into `.remote-controls.jsonl`."""
         for scope, target_root in workflow_roots:
             # 1. Drain `.account-control.jsonl` (written by `agent_runtimes.account_profiles`).
+            # Fixed lock order: `acct_lock -> remote_controls_lock`; unlink only after all lines are
+            # durably enqueued so a mid-write error can never drop queued account actions.
             acct_outbox = win_long_path(
                 target_root / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_CONTROL_FILENAME
             )
             if acct_outbox.is_file():
                 lock_file = acct_outbox.parent / f".{acct_outbox.name}.lock"
-                drained: list[str] = []
                 with (
                     suppress(OSError, TimeoutError),
                     exclusive_file_lock(lock_file, timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS),
@@ -759,19 +760,34 @@ class RemoteSessionMirror:
                             ).splitlines()
                             if (cleaned := raw.strip())
                         ]
+                        enqueued = 0
+                        try:
+                            for line in drained:
+                                enqueue_remote_control(
+                                    target_root,
+                                    kind="account_control",
+                                    payload={
+                                        "payload_b64": base64.b64encode(
+                                            line.encode("utf-8")
+                                        ).decode("ascii")
+                                    },
+                                )
+                                enqueued += 1
+                        except (OSError, TimeoutError):
+                            if enqueued > 0:
+                                remaining = drained[enqueued:]
+                                write_private_bytes(
+                                    acct_outbox, ("\n".join(remaining) + "\n").encode("utf-8")
+                                )
+                            raise
                         acct_outbox.unlink(missing_ok=True)
-                for line in drained:
-                    enqueue_remote_control(
-                        target_root,
-                        kind="account_control",
-                        payload={
-                            "payload_b64": base64.b64encode(line.encode("utf-8")).decode("ascii")
-                        },
-                    )
 
             # 2. Keep already-queued explicit task controls from being re-ingested.
             queued = read_remote_controls(target_root)
             prefix = _workflow_scope_prefix(scope)
+            stop_key = (
+                f"{prefix}{WorkflowConfig.RUNTIME_DIR_NAME}/{TASK_DIR_NAME}/{TASK_STOP_FILENAME}"
+            )
             queued_revs: set[str] = set()
             has_queued_clear_stop = False
             for entry in queued:
@@ -786,6 +802,7 @@ class RemoteSessionMirror:
                         )
                 elif entry_kind == "clear_task_stop":
                     has_queued_clear_stop = True
+                    self.synced_task_files.pop(stop_key, None)
 
             # 3. Direct task-file edit bridge (`revision_*.json` / `stop.json`) -> explicit queue.
             task_dir = target_root / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
@@ -803,9 +820,6 @@ class RemoteSessionMirror:
                         )
                         self.synced_task_files[rel_key] = None
 
-            stop_key = (
-                f"{prefix}{WorkflowConfig.RUNTIME_DIR_NAME}/{TASK_DIR_NAME}/{TASK_STOP_FILENAME}"
-            )
             if stop_key in self.synced_task_files and not has_queued_clear_stop:
                 local_stop_present = True
                 try:
@@ -1970,15 +1984,16 @@ def _resolve_safe_mirror_path(mirror_directory: Path, relative_posix: str) -> Pa
 def _apply_sqlite_snapshot(destination: Path, raw_sqlite_bytes: bytes) -> None:
     """Validate and install a SQLite snapshot via `sqlite3.backup()` without raw WAL replacement."""
     win_long_path(destination.parent).mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        prefix=".lineage-sync-",
-        suffix=".sqlite3",
-        dir=str(win_long_path(destination.parent)),
-        delete=False,
-    ) as handle:
-        handle.write(raw_sqlite_bytes)
-        temp_path = Path(handle.name)
+    temp_path: Path | None = None
     try:
+        with tempfile.NamedTemporaryFile(
+            prefix=".lineage-sync-",
+            suffix=".sqlite3",
+            dir=str(win_long_path(destination.parent)),
+            delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            handle.write(raw_sqlite_bytes)
         busy_ms = int(SESSION_LOCK_TIMEOUT_SECONDS * 1000)
         with closing(sqlite3.connect(temp_path, timeout=SESSION_LOCK_TIMEOUT_SECONDS)) as src:
             with closing(src.execute("PRAGMA quick_check(1)")) as check_cursor:
@@ -2008,8 +2023,9 @@ def _apply_sqlite_snapshot(destination: Path, raw_sqlite_bytes: bytes) -> None:
                 )
         replace_path(temp_path, destination)
     finally:
-        with suppress(OSError):
-            temp_path.unlink(missing_ok=True)
+        if temp_path is not None:
+            with suppress(OSError):
+                temp_path.unlink(missing_ok=True)
 
 
 def _is_mirrored_workflow_record_path(relative_posix: str) -> bool:
