@@ -306,7 +306,7 @@ fn kern_maxfilesperproc() -> Option<libc::rlim_t> {
     let mut size: libc::size_t = std::mem::size_of::<libc::c_int>();
     let ret = unsafe {
         libc::sysctlbyname(
-            b"kern.maxfilesperproc\0".as_ptr().cast::<libc::c_char>(),
+            c"kern.maxfilesperproc".as_ptr(),
             (&mut value as *mut libc::c_int).cast::<libc::c_void>(),
             &mut size,
             std::ptr::null_mut(),
