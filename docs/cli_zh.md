@@ -110,7 +110,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、短名或分类相对路径按五级优先级挂载一个或多个可选 Agent Skill（依次检索 `local/skills/`、项目 `skills/`、`<user_config_dir>/skills/` 与随包内置 `skills/`），也可在 `--task` 任务书的角色分工中点名可发现技能，由 Coordinator 自动快照。支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在全部四个 CLI 后端上隔离宿主机无关个人技能，且不挂载至独立审查 `Checker` 与 `check` 只读走查 |
 | `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、包名或 `<pkg>/<category>` 子专题切片按五级优先级挂载只读知识包（依次检索 `local/knowledge/`、项目 `knowledge/`、`<user_config_dir>/knowledge/` 与随包内置 `knowledge/`）。校验双形态纯 Markdown 递归 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立审查 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
 | `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）按显式优先顺序限定当前会话启用的 OAuth 账号子集，或独立绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定，`<harness>:all` 启用全部已保存账号），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
-| `--account-pool SPEC [...]` | 已保存默认池或全部账号 | 启动 / 恢复 | 从 `<user_state_dir>/account_profiles/<harness>/pools.json` 选择一个或多个命名有序账号池（`[<harness>:]<pool_name>[,...]` 或 `<harness>:all`）；重复传参按顺序合并消耗 |
+| `--account-pool SPEC [...]` | 已保存默认池或全部账号 | 启动 / 恢复 | 从 `<user_state_dir>/account_profiles/account_state.db` 选择一个或多个命名有序账号池（`[<harness>:]<pool_name>[,...]` 或 `<harness>:all`）；重复传参按顺序合并消耗 |
 | `--account-concurrency-cap INT` | `64` | 启动 / 恢复 | 单个账号的加权并发软上限（至少为 `1`），达到上限后新席位溢出到池内下一个健康账号 |
 | `--harness {pi,codex,claude,agy}` | 自动探测 | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（兼容 `antigravity` 全称；省略时自动选择本机首个已安装且已登录的 CLI） |
 | `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（省略时 `agy` 默认使用 `gemini-4-neon`，`codex`、`claude` 与 `pi` 沿用各自 CLI 的原生默认模型） |
@@ -119,7 +119,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--elastic-slots` / `--no-elastic-slots` | `False` | 启动 / 恢复 | 开启或关闭弹性并发槽位（开启时允许角色在前序成员等待下游实验或审查时按需扩展至最高 2 倍并发槽位） |
 | `--drain-on-budget` / `--no-drain-on-budget` | `False` | 启动 / 恢复 | 触达时长、Token 或美元预算上限时，等待当前在途工作回合自然收尾后再暂停，而非立即中断 |
 
-每条 `--account-profile` 或 `--account-pool` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/account_profiles.json`，不改写宿主机全局 `active.json`。命名有序账号池（`--account-pool agy:primary --account-pool agy:backup`）、显式账号顺序列表（`codex:default,acct-99a1b2c3`）、单席位固定绑定（`<seat>=<profile>` 与全局账号池完全正交，不会清空 `--account-pool`，其余席位继续按池顺序调度）、`<seat>=all` 解除单席位绑定以及 `agy:all` 显式启用全部已保存账号（不回退到 `default_pool`）可自由组合：
+每条 `--account-profile` 或 `--account-pool` 参数将当前会话的池配置与席位租约写入 `<user_state_dir>/account_profiles/account_state.db`（`0600` 权限），不改写全局默认激活账号。命名有序账号池（`--account-pool agy:primary --account-pool agy:backup`）、显式账号顺序列表（`codex:default,acct-99a1b2c3`）、单席位固定绑定（`<seat>=<profile>` 与全局账号池完全正交，不会清空 `--account-pool`，其余席位继续按池顺序调度）、`<seat>=all` 解除单席位绑定以及 `agy:all` 显式启用全部已保存账号（不回退到 `default_pool`）可自由组合：
 
 ```bash
 forersi --session multi-acct --harness agy \

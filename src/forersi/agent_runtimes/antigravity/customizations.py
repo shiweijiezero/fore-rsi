@@ -641,7 +641,7 @@ def materialize_agy_member_workspace(
     else:
         mcp_path.unlink(missing_ok=True)
 
-    has_mounted_skills = write_agy_skills_manifest(agents_root, skill_directories)
+    has_mounted_skills, _ = _stage_agy_mounted_skills(agents_root, skill_directories)
     _write_agy_role_rule(
         agents_root,
         effective_prompt,
@@ -701,13 +701,58 @@ def refresh_agy_member_rules_and_skills(
     agents_root = member_workspace / ".agents"
     if not agents_root.is_dir():
         return
-    write_agy_skills_manifest(agents_root, skill_directories)
+    _stage_agy_mounted_skills(agents_root, skill_directories)
     _write_agy_role_rule(
         agents_root,
         effective_prompt,
         has_tools=True,
         freeze_existing=freeze_existing_role_rule,
     )
+
+
+def _stage_agy_mounted_skills(
+    agents_dir: Path,
+    skill_directories: Sequence[Path],
+) -> tuple[bool, list[Path]]:
+    """Stage mounted leaf skills uniformly for member and ephemeral workspaces under `.agents/_mounted_skills/`."""
+    from forersi.agent_runtimes.isolation import (
+        assign_unique_skill_slugs,
+        link_or_copy_skill_directory,
+    )
+
+    staged_root = agents_dir / "_mounted_skills"
+    resolved_skills = tuple(
+        dict.fromkeys(
+            Path(d).expanduser().resolve()
+            for d in skill_directories
+            if (Path(d).expanduser() / "SKILL.md").is_file()
+        )
+    )
+    if not resolved_skills:
+        if staged_root.exists():
+            remove_directory_tree(staged_root, ignore_errors=True)
+        return write_agy_skills_manifest(agents_dir, ()), []
+
+    staged_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    slugs = assign_unique_skill_slugs(resolved_skills)
+    desired_slugs = set(slugs)
+    with suppress(OSError):
+        for existing in list(staged_root.iterdir()):
+            if existing.name not in desired_slugs:
+                if existing.is_dir() and not existing.is_symlink():
+                    remove_directory_tree(existing, ignore_errors=True)
+                else:
+                    existing.unlink(missing_ok=True)
+    staged_leaf_dirs: list[Path] = []
+    skill_access_dirs: list[Path] = []
+    for skill_dir, slug in zip(resolved_skills, slugs, strict=True):
+        staged_dest = staged_root / slug
+        if staged_dest.exists():
+            remove_directory_tree(staged_dest, ignore_errors=True)
+        link_or_copy_skill_directory(skill_dir, staged_dest, dir_mode=0o700)
+        staged_leaf_dirs.append(staged_dest)
+        skill_access_dirs.append(skill_dir)
+    return write_agy_skills_manifest(agents_dir, staged_leaf_dirs), skill_access_dirs
 
 
 def materialize_agy_ephemeral_workspace(
@@ -720,37 +765,8 @@ def materialize_agy_ephemeral_workspace(
     use_gemini_api_key: bool,
 ) -> tuple[bool, list[Path]]:
     """Stage transient `.agents/` hooks/skills and `settings.json` for `run_agy_ephemeral_subagent`."""
-    from forersi.agent_runtimes.isolation import (
-        assign_unique_skill_slugs,
-        link_or_copy_skill_directory,
-    )
-
     agents_dir = _ensure_agy_workspace_agents_dir(ephemeral_workspace)
-    has_mounted_skills = False
-    skill_access_dirs: list[Path] = []
-    if skill_directories:
-        resolved_skills = tuple(
-            dict.fromkeys(
-                Path(d).expanduser().resolve()
-                for d in skill_directories
-                if (Path(d).expanduser() / "SKILL.md").is_file()
-            )
-        )
-        if resolved_skills:
-            # Materialize only the mounted leaf skills as real hardlinked/copied subdirs inside
-            # the private ephemeral workspace so `.agents/skills.json` resolves strictly inside
-            # `ephemeral_workspace` and `--add-dir` never exposes `skill_dir.parent` siblings.
-            staged_root = agents_dir / "_mounted_skills"
-            staged_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            staged_leaf_dirs: list[Path] = []
-            for skill_dir, slug in zip(
-                resolved_skills, assign_unique_skill_slugs(resolved_skills), strict=True
-            ):
-                staged_dest = staged_root / slug
-                link_or_copy_skill_directory(skill_dir, staged_dest, dir_mode=0o700)
-                staged_leaf_dirs.append(staged_dest)
-                skill_access_dirs.append(skill_dir)
-            has_mounted_skills = write_agy_skills_manifest(agents_dir, staged_leaf_dirs)
+    has_mounted_skills, skill_access_dirs = _stage_agy_mounted_skills(agents_dir, skill_directories)
 
     hook_command = agy_python_command("FORERSI_AGY_TURN_HOOK")
     hooks_config = {

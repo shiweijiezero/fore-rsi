@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -229,7 +229,6 @@ class AgentTeamSnapshot:
     oauth_pools: tuple[OAuthPoolSummarySnapshot, ...] = ()
     authored_workgroups: tuple[str, ...] = ()
     observing_candidate_id: str | None = None
-    spot_checking_by_node: tuple[tuple[str, str], ...] = ()
 
 
 def _record_lease(
@@ -486,15 +485,11 @@ def build_agent_team_snapshot(
     comp_notes = dict(companion_bundle.workgroup_notes) if companion_bundle else {}
     comp_deliv = dict(companion_bundle.workgroup_deliveries) if companion_bundle else {}
     live_chk_ids: set[str] = set()
-    spot_checking_nodes: dict[str, str] = {}
     if companion_bundle:
         for cag, cnt in companion_bundle.checker_reviews_by_agent:
             deliv_ck[cag] = max(deliv_ck[cag], cnt)
         for _, cids in companion_bundle.active_checker_items_by_agent:
             live_chk_ids.update(cids)
-        for cag, sids in companion_bundle.active_spot_check_items_by_agent:
-            for sid in sids:
-                spot_checking_nodes.setdefault(sid, cag)
 
     rep_by_ag: dict[str, int] = defaultdict(int)
     for fn in report_names:
@@ -580,14 +575,6 @@ def build_agent_team_snapshot(
                 "check_knowledge",
             ):
                 mids = ()
-            elif step_low in ("spot_check_node", "spot_check"):
-                mids = tuple(
-                    n
-                    for n in lids
-                    if (it := by_id.get(n)) is None or it.status not in ("retired", "rejected")
-                )
-                for sid in mids:
-                    spot_checking_nodes.setdefault(sid, ag)
             elif lids:
                 mids = tuple(
                     n
@@ -807,7 +794,6 @@ def build_agent_team_snapshot(
         tuple(oauth_p),
         tuple(auth_wgs),
         obs_cid,
-        tuple(sorted(spot_checking_nodes.items())),
     )
 
 
@@ -1509,8 +1495,6 @@ class NodeVisualState:
     inactive_label: str | None
     blocker: str | None
     working: bool
-    spot_checking: bool = False
-    spot_checker: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1531,7 +1515,6 @@ class NodeStatusProjection:
     completed: bool = False
     terminal_stopped: bool = False
     language: UiLanguage = "en"
-    spot_checking_node_ids: frozenset[str] = frozenset()
     _index: Mapping[str, NodeVisualState] = field(init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
@@ -1580,7 +1563,6 @@ class NodeStatusProjection:
             self.completed,
             self.terminal_stopped,
             self.language,
-            self.spot_checking_node_ids,
         )
 
 
@@ -1607,21 +1589,10 @@ def item_matches_provisional_seat(
     )
 
 
-def _is_spot_check_member(member: AgentMemberSnapshot) -> bool:
-    if member.workgroup != "checkers" and member.role != "Checker":
-        return False
-    if member.state != "running":
-        return False
-    step = (member.step or "").strip().lower()
-    return "spot_check" in step or "spot-check" in step
-
-
 @dataclass(frozen=True, slots=True)
 class _TeamProjectionIndex:
     checkers: tuple[AgentMemberSnapshot, ...]
     bound_by_node: Mapping[str, tuple[AgentMemberSnapshot, ...]]
-    spot_checking_nodes: frozenset[str]
-    spot_checker_by_node: Mapping[str, str]
     queued_experiment_ids: frozenset[str]
     pending_conclusion_ids: frozenset[str]
     unbound_by_agent: Mapping[str, tuple[AgentMemberSnapshot, ...]]
@@ -1630,17 +1601,13 @@ class _TeamProjectionIndex:
 def _build_team_projection_index(team: AgentTeamSnapshot) -> _TeamProjectionIndex:
     checkers: list[AgentMemberSnapshot] = []
     bound: dict[str, list[AgentMemberSnapshot]] = defaultdict(list)
-    spot_nodes: set[str] = set()
     unbound: dict[str, list[AgentMemberSnapshot]] = defaultdict(list)
     for m in team.members:
         if m.workgroup == "checkers" or m.role == "Checker":
             checkers.append(m)
         if m.item_ids:
-            is_spot = _is_spot_check_member(m)
             for eid in m.item_ids:
                 bound[eid].append(m)
-                if is_spot:
-                    spot_nodes.add(eid)
         elif m.state not in TERMINAL_PANE_STATES:
             unbound[m.agent].append(m)
             for prior in m.prior_agents:
@@ -1648,8 +1615,6 @@ def _build_team_projection_index(team: AgentTeamSnapshot) -> _TeamProjectionInde
     return _TeamProjectionIndex(
         checkers=tuple(checkers),
         bound_by_node={k: tuple(v) for k, v in bound.items()},
-        spot_checking_nodes=frozenset(spot_nodes),
-        spot_checker_by_node=dict(team.spot_checking_by_node),
         queued_experiment_ids=frozenset(team.queued_experiment_ids),
         pending_conclusion_ids=frozenset(team.pending_conclusion_ids),
         unbound_by_agent={k: tuple(v) for k, v in unbound.items()},
@@ -1667,7 +1632,6 @@ def _item_visual(
     done: bool,
     term_stop: bool,
     lang: UiLanguage,
-    spot_checking_ids: Collection[str] = (),
     team_index: _TeamProjectionIndex | None = None,
 ) -> NodeVisualState:
     def tr(key: str) -> str:
@@ -1710,22 +1674,6 @@ def _item_visual(
     else:
         st = item.status
 
-    eid = item.exploration_id
-    is_spot_checking = (
-        live
-        and not done
-        and not term_stop
-        and not item.branch_stop_reason
-        and eid is not None
-        and (
-            eid in spot_checking_ids
-            or (
-                eid in team_index.spot_checking_nodes
-                if team_index is not None
-                else any(_is_spot_check_member(m) and eid in m.item_ids for m in team.members)
-            )
-        )
-    )
     sp = _subphase(
         item,
         st,
@@ -1734,7 +1682,6 @@ def _item_visual(
         live,
         done,
         term_stop,
-        spot_checking=is_spot_checking,
         team_index=team_index,
     )
     inact = None
@@ -1784,22 +1731,6 @@ def _item_visual(
         and not item.branch_stop_reason
         and (sp == "reviewing" or (st in ("exploring", "approved", "experimenting") and sp is None))
     )
-    spot_checker = ""
-    if (
-        live
-        and not done
-        and not term_stop
-        and sp != "reviewing"
-        and eid is not None
-        and team.spot_checking_by_node
-    ):
-        if team_index is not None:
-            spot_checker = team_index.spot_checker_by_node.get(eid, "")
-        else:
-            for sid, checker_name in team.spot_checking_by_node:
-                if sid == eid:
-                    spot_checker = checker_name
-                    break
     return NodeVisualState(
         st,
         sp,
@@ -1810,8 +1741,6 @@ def _item_visual(
         inact,
         blocker,
         wrk,
-        spot_checking=bool(spot_checker),
-        spot_checker=spot_checker,
     )
 
 
@@ -1830,7 +1759,6 @@ def _subphase(
     done: bool,
     term_stop: bool,
     *,
-    spot_checking: bool = False,
     team_index: _TeamProjectionIndex | None = None,
 ) -> _i18n.LiveItemSubphase | None:
     if item.exploration_id is None or item.branch_stop_reason or done or term_stop:
@@ -1844,12 +1772,7 @@ def _subphase(
     if st == "pending_confirmation":
         if live and (
             any(p == "reviewing" for p, _ in tctx.live_turn_starts_by_node.get(eid, ()))
-            or any(
-                m.state == "running"
-                and eid in m.item_ids
-                and (m.step or "").strip().lower() not in ("spot_check_node", "spot_check")
-                for m in chks
-            )
+            or any(m.state == "running" and eid in m.item_ids for m in chks)
         ):
             return "reviewing"
         if chks and not any(m.state == "running" for m in chks):
@@ -1877,16 +1800,10 @@ def _subphase(
         exps = [m for m in bound if m.workgroup == "experimenters" or m.role == "Experimenter"]
         return _alert_sp(exps) if (exps and not any(m.state == "running" for m in exps)) else None
     if live and st in ("exploring", "approved"):
-        has_blocking_checker = any(
-            (m.workgroup == "checkers" or m.role == "Checker")
-            and m.state == "running"
-            and not _is_spot_check_member(m)
+        if any(p == "reviewing" for p, _ in tctx.live_turn_starts_by_node.get(eid, ())) or any(
+            (m.workgroup == "checkers" or m.role == "Checker") and m.state == "running"
             for m in bound
-        )
-        if (
-            not spot_checking
-            and any(p == "reviewing" for p, _ in tctx.live_turn_starts_by_node.get(eid, ()))
-        ) or has_blocking_checker:
+        ):
             return "reviewing"
         if any(m.slot_stage == "blind_check" or m.step == "blind_check" for m in bound):
             if (
@@ -2130,10 +2047,8 @@ def build_node_status_projection(
     completed: bool,
     terminal_stopped: bool,
     language: UiLanguage,
-    spot_checking_node_ids: Collection[str] = (),
 ) -> NodeStatusProjection:
     by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
-    spot_set = frozenset(spot_checking_node_ids)
     team_idx = _build_team_projection_index(team_snapshot)
     prov = _provisional_nodes(team_snapshot, items, phase_timing_context, live, completed)
     vis = tuple(
@@ -2150,14 +2065,13 @@ def build_node_status_projection(
                 completed,
                 terminal_stopped,
                 language,
-                spot_set,
                 team_idx,
             ),
         )
         for it in items
         if it.exploration_id is not None
     )
-    return NodeStatusProjection(prov, vis, live, completed, terminal_stopped, language, spot_set)
+    return NodeStatusProjection(prov, vis, live, completed, terminal_stopped, language)
 
 
 def build_active_nodes_timing_signature(
@@ -2178,7 +2092,7 @@ def build_active_nodes_timing_signature(
         v = vmap.get(eid) or node_projection.visual_for(
             it, phase_timing_context=phase_timing_context
         )
-        if it.status in _SETTLED and v.subphase is None and not v.spot_checking:
+        if it.status in _SETTLED and v.subphase is None:
             continue
         t = _nt.resolve_node_phase_timings(
             it,
@@ -2192,14 +2106,13 @@ def build_active_nodes_timing_signature(
         )
         est = t.estimated_experiment_seconds
         out.append(
-            (eid, v.status, v.subphase, v.label, v.spot_checking, t.display_signature())
+            (eid, v.status, v.subphase, v.label, t.display_signature())
             if include_minutes
             else (
                 eid,
                 v.status,
                 v.subphase,
                 v.label,
-                v.spot_checking,
                 t.active_phase,
                 t.co_lease_standby,
                 _nt.minute_display_bucket(est) if est is not None else None,

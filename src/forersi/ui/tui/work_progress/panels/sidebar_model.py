@@ -199,7 +199,7 @@ def _serialize_member(
     zh_tiers: list[str] = [member.status_zh or zh_3]
     allow_slack_expand = False
     if (
-        member.state in ("waiting", "queued", "sleeping", "spot_checking")
+        member.state in ("waiting", "queued", "sleeping")
         and wait_target
         and (wt_tiers := canonical_wait_target_tiers(wait_target))
     ):
@@ -369,7 +369,7 @@ def _overlay_view_state_entries(
     entries_by_scope: dict[str, list[dict[str, Any]]],
     view_state: ViewStateSnapshot | None,
 ) -> None:
-    """Overlay canonical `runtime/view_state.json` states (e.g. `spot_checking`) onto pane rows."""
+    """Overlay canonical `runtime/view_state.json` fields onto pane rows."""
     if view_state is None:
         return
     lookup: dict[tuple[str, str, str], ViewMemberSnapshot] = {}
@@ -393,10 +393,6 @@ def _overlay_view_state_entries(
                 continue
             if hit.role and not row.get("role"):
                 row["role"] = hit.role
-            if hit.state == "spot_checking" and str(row.get("state") or "") == "running":
-                row["step"] = "spot_check"
-            if hit.spot_checking_node_ids:
-                row["item_ids"] = list(hit.spot_checking_node_ids)
             if hit.wait_target and not row.get("wait_target"):
                 row["wait_target"] = hit.wait_target
 

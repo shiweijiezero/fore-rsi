@@ -279,8 +279,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 compact=compact,
                 reused_label=self.app.tr("Reused"),
             )
-            spot_tag = self.app.tr("Spot-checking") if (v and v.spot_checking) else ""
-            hdrs[k] = (st, sp, p_st, col, gl, rlbl, slbl, stot, res, tm, spot_tag)
+            hdrs[k] = (st, sp, p_st, col, gl, rlbl, slbl, stot, res, tm)
 
         body_map: dict[str, tuple[Text, ...]] = {}
         title_map: dict[str, tuple[str, ...]] = {}
@@ -291,12 +290,11 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             own = (
                 compact_node_owner_badge(self.app, it, max_cells=max(12, max_w - 12)) if it else ""
             )
-            status_for_width = f"{h[8]} · {h[10]}" if h[10] else h[8]
             return measure_card_natural_width(
                 id_prefix="",
                 title=it.name if it else "",
                 status_glyph=h[4],
-                status_label=status_for_width,
+                status_label=h[8],
                 lineage_tag=ltag,
                 owner_tag=own,
                 body_rows=self._zoom_body_rows(it, h[0], h[9], max_w),
@@ -334,7 +332,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             if not isinstance(k, str):
                 continue
             it, h, cw = by_id.get(k), heights[k], col_w[depths[k]]
-            st, sp, p_st, col, gl, rlbl, slbl, stot, res, tm, spot_tag = hdrs[k]
+            st, sp, p_st, col, gl, rlbl, slbl, stot, res, tm = hdrs[k]
             ltag, lst = self._lineage_badge(k, it, res, gl, cw)
             hl, hr, hrs = f"#{k}", "", "dim"
             if mini:
@@ -365,7 +363,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     title_lines=title_map.get(k, (it.name if it else "",)),
                     raw_status_label=rlbl,
                     status_total_label=stot,
-                    spot_checking_tag=spot_tag,
                     display_status=st,
                     active_status_for_label=p_st,
                     subphase=sp,
@@ -1392,7 +1389,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 card.title,
                 card.status_label,
                 card.status_total_label,
-                card.spot_checking_tag,
                 card.status_glyph,
                 card.lineage_tag,
                 card.lineage_style,

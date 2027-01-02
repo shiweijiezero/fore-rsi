@@ -10,7 +10,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from forersi.agent_runtimes.account_profiles import QUOTA_RESET_ETA_RE, compact_reset_eta
+from forersi.agent_runtimes.account_profiles import extract_quota_reset_hint
+from forersi.reporting.number_format import format_catalog_metric_value
 from forersi.utils.math_text import contains_cjk
 from forersi.workflow_runtimes.evaluation.metrics import (
     BASELINE_ID,
@@ -265,13 +266,6 @@ def format_catalog_unbeaten_streak(
     )
 
 
-def format_catalog_metric_value(value: object) -> str:
-    """Format a catalog metric scalar cleanly via `format_landmark_number` when numeric."""
-    if isinstance(value, int | float) and not isinstance(value, bool):
-        return format_landmark_number(float(value))
-    return str(value)
-
-
 def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
     """Clean and localize runtime pause/stop messages for `report.md` and `exploration_map.md`."""
     if outcome is None or not (cleaned := " ".join(outcome.split())):
@@ -296,8 +290,8 @@ def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
         return f"系统磁盘 / I/O 故障：{cleaned}"
     if "per-harness budget reached" in lower or any(k in lower for k in ROLLING_QUOTA_KEYWORDS):
         _, model_name = parse_quota_stop_actor_and_model(cleaned)
-        eta_m = QUOTA_RESET_ETA_RE.search(cleaned)
-        eta_note = f"（预计 {compact_reset_eta(eta_m.group(1))} 后重置）" if eta_m else ""
+        eta_hint = extract_quota_reset_hint(cleaned)
+        eta_note = f"（预计 {eta_hint} 后重置）" if eta_hint else ""
         prefix = f"{model_name} 模型额度已用尽" if model_name else "当前模型额度已用尽"
         return (
             f"{prefix}{eta_note}，检查点已保存，额度恢复或切换模型后可运行 `forersi resume` 继续。"

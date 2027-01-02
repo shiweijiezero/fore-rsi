@@ -1570,7 +1570,6 @@ class ExplorerAgent(BaseAgent):
                     ) from error
                 except DOMAIN_TOOL_ERRORS as error:
                     raise ToolError(str(error)) from error
-                await self.workflow.checker_sidecar.cancel_spot_check_for_nodes((eid,))
                 await self.workflow.resources.broker.release_leases_for_seat(
                     self.agent_name,
                     reason=f"Fast-retired #{eid} (zero code diff)",

@@ -42,7 +42,6 @@ from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from forersi.reporting.chart_layout import (
     FONT_SEMIBOLD,
-    VALID_DOT,
     ChartPalette,
     chart_palette,
     clip_by_visual_units,
@@ -67,6 +66,7 @@ CHART_WORKER_MAX_JOBS = 200
 _BASELINE_CORAL = "#e05263"
 _PEAK_RING_CYAN = "#0ea5e9"
 _MAX_PLOTTABLE_Y = 1e100
+_MAX_DISQUALIFIED_MARKERS = 8
 
 
 def _clamp_plottable(val: float) -> float:
@@ -283,54 +283,68 @@ def _create_figure(
         )
     else:
         title_txt = str(job.get("title") or "")
-    max_units = 52.0 if wide else 34.0
+    max_units = 46.0 if wide else 28.0
     if visual_text_units(title_txt) > max_units:
         title_txt = clip_by_visual_units(title_txt, max_units)
 
     if timeline is None:
-        h = 4.1 if wide else 4.8
+        h = 4.2 if wide else 4.9
         w = (
             round(min(18.5, max(10.5, h * aspect)), 2)
             if (wide and aspect and aspect > 0)
-            else (12.8 if wide else 8.6)
+            else (12.8 if wide else 8.8)
         )
         fig = Figure(figsize=(w, h), dpi=dpi, facecolor=pal.canvas_bg)
         canvas = FigureCanvasAgg(fig)
         fig.subplots_adjust(
-            left=0.075 if wide else 0.115, right=0.975 if wide else 0.96, bottom=0.14, top=0.86
+            left=0.08 if wide else 0.115,
+            right=0.975 if wide else 0.96,
+            bottom=0.14,
+            top=0.84,
         )
         ax = fig.add_subplot(1, 1, 1)
         ax.set_facecolor(pal.canvas_bg)
         ax.set_title(
             title_txt,
             loc="left",
-            pad=12.0 if wide else 18.0,
-            fontsize=12.2,
+            pad=16.0 if wide else 21.0,
+            fontsize=12.0,
             fontweight=FONT_SEMIBOLD,
             color=pal.ink_dark,
         )
         return fig, canvas, ax, None
 
-    lanes_count = max(1, len(timeline.get("lanes") or ()))
-    score_h = 2.35 if wide else 3.1
+    raw_lanes = timeline.get("lanes") or ()
+    lanes_count = max(1, len(raw_lanes))
+    score_h = 2.45 if wide else 3.2
     extra_rows = (
-        2.2 if timeline.get("pause_seams") else (1.1 if timeline.get("is_two_layer") else 0.8)
+        2.2 if timeline.get("pause_seams") else (1.1 if timeline.get("is_two_layer") else 0.85)
     )
-    lanes_h = max(0.95, (0.22 if wide else 0.26) * (lanes_count + extra_rows))
-    fig_h = 0.55 + score_h + 0.35 + lanes_h + 0.55
+    lanes_h = max(1.0, (0.24 if wide else 0.28) * (lanes_count + extra_rows))
+    fig_h = 0.62 + score_h + 0.44 + lanes_h + 0.56
     fig_w = (
         round(min(20.5, max(11.6, fig_h * aspect)), 2)
         if (wide and aspect and aspect > 0)
-        else (14.5 if wide else 9.4)
+        else (14.5 if wide else 9.8)
     )
+    max_left_units = max(
+        (visual_text_units(str(ln.get("label") or "")) for ln in raw_lanes),
+        default=8.0,
+    )
+    max_right_units = max(
+        (visual_text_units(_format_lane_summary(ln, is_zh=is_zh)) for ln in raw_lanes),
+        default=8.0,
+    )
+    left_margin = min(0.26, max(0.115 if wide else 0.135, (max_left_units * 0.118 + 0.34) / fig_w))
+    right_pad = min(0.27, max(0.12 if wide else 0.145, (max_right_units * 0.114 + 0.32) / fig_w))
     fig = Figure(figsize=(fig_w, fig_h), dpi=dpi, facecolor=pal.canvas_bg)
     canvas = FigureCanvasAgg(fig)
-    gs = fig.add_gridspec(2, 1, height_ratios=[score_h, lanes_h], hspace=0.22)
+    gs = fig.add_gridspec(2, 1, height_ratios=[score_h, lanes_h], hspace=0.28)
     fig.subplots_adjust(
-        left=0.12 if wide else 0.15,
-        right=0.87 if wide else 0.83,
-        bottom=0.52 / fig_h,
-        top=1.0 - (0.50 / fig_h),
+        left=left_margin,
+        right=1.0 - right_pad,
+        bottom=0.54 / fig_h,
+        top=1.0 - (0.62 / fig_h),
     )
     ax = fig.add_subplot(gs[0])
     lanes_ax = fig.add_subplot(gs[1], sharex=ax)
@@ -339,8 +353,8 @@ def _create_figure(
     ax.set_title(
         title_txt,
         loc="left",
-        pad=12.0 if wide else 18.0,
-        fontsize=12.2,
+        pad=16.0 if wide else 21.0,
+        fontsize=12.0,
         fontweight=FONT_SEMIBOLD,
         color=pal.ink_dark,
     )
@@ -398,7 +412,7 @@ def _draw_references_and_ylim(
     ys: Sequence[float],
     x_left: float,
     x_right: float,
-) -> None:
+) -> list[tuple[float, float, float, float]]:
     base_y_raw = job.get("baseline_y")
     base_y = (
         _clamp_plottable(float(base_y_raw))
@@ -408,7 +422,7 @@ def _draw_references_and_ylim(
     finite_ys = [_clamp_plottable(float(y)) for y in ys if math.isfinite(float(y))]
     all_y = [*finite_ys, *([base_y] if base_y is not None else [])]
     if not all_y:
-        return
+        return []
     y_min, y_max = min(all_y), max(all_y)
     raw_diff = y_max - y_min
     if not math.isfinite(raw_diff):
@@ -432,10 +446,10 @@ def _draw_references_and_ylim(
         new_diff = y_max - y_min
         if math.isfinite(new_diff):
             span = max(new_diff, span)
-    low = y_min - span * 0.12
+    low = y_min - span * 0.14
     if not math.isfinite(low):
         low = y_min
-    high = y_max + span * 0.25
+    high = y_max + span * 0.34
     if not math.isfinite(high):
         high = y_max
     if job.get("y_mode") in ("raw", "multiple") and y_min >= 0.0 and low < 0.0:
@@ -453,32 +467,53 @@ def _draw_references_and_ylim(
         ax.axhline(
             base_y,
             color=_BASELINE_CORAL,
-            lw=1.2,
+            lw=1.15,
             linestyle=(0, (5, 3)),
-            alpha=0.82,
+            alpha=0.75,
             zorder=1.8,
         )
     halo = [pe.withStroke(linewidth=2.6, foreground=pal.canvas_bg, alpha=0.94)]
     placed_ys: list[float] = []
+    ref_boxes: list[tuple[float, float, float, float]] = []
+    y_lo, y_hi = ax.get_ylim()
+    y_span = max(1e-9, y_hi - y_lo)
     for lbl, ry, badge in visible_refs[:3]:
-        if any(abs(ry - py) < span * 0.10 for py in placed_ys):
+        if any(abs(ry - py) < span * 0.11 for py in placed_ys):
             continue
         placed_ys.append(ry)
         ax.axhline(
-            ry, color=pal.ref_indigo, lw=1.05, linestyle=(0, (4, 2.5)), alpha=0.72, zorder=1.9
+            ry, color=pal.ref_indigo, lw=1.0, linestyle=(0, (4, 2.5)), alpha=0.70, zorder=1.9
         )
+        short_lbl = clip_by_visual_units(lbl, 26.0) if visual_text_units(lbl) > 26.0 else lbl
+        full_txt = f"{short_lbl}  {badge}"
         ax.annotate(
-            f"{clip_by_visual_units(lbl, 28.0) if visual_text_units(lbl) > 28.0 else lbl}  {badge}",
+            full_txt,
             xy=(x_right - (x_right - x_left) * 0.012, ry),
-            xytext=(0, 2.5),
+            xytext=(0, 3.0),
             textcoords="offset points",
             ha="right",
             va="bottom",
-            fontsize=8.0,
+            fontsize=7.9,
             color=pal.ref_text,
             path_effects=halo,
             zorder=5.5,
         )
+        ry_frac = (ry - y_lo) / y_span
+        rw = min(0.46, max(0.12, visual_text_units(full_txt) * 0.0155))
+        ref_boxes.append((max(0.0, 0.99 - rw), ry_frac - 0.02, 1.0, ry_frac + 0.11))
+    return ref_boxes
+
+
+def _boxes_overlap(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    *,
+    pad_x: float = 0.022,
+    pad_y: float = 0.028,
+) -> bool:
+    return not (
+        a[2] + pad_x <= b[0] or b[2] + pad_x <= a[0] or a[3] + pad_y <= b[1] or b[3] + pad_y <= a[1]
+    )
 
 
 def _place_clean_callouts(
@@ -488,8 +523,9 @@ def _place_clean_callouts(
     *,
     x_left: float,
     x_right: float,
+    reserved_boxes: Sequence[tuple[float, float, float, float]] = (),
 ) -> None:
-    """Attach sparse, non-overlapping score + node badges."""
+    """Attach sparse, 2D collision-free score + node badges with a crisp peak highlight."""
     if not points:
         return
     halo = [pe.withStroke(linewidth=2.8, foreground=pal.canvas_bg, alpha=0.94)]
@@ -499,40 +535,88 @@ def _place_clean_callouts(
         step = max(1, len(points) // 4)
         for i in range(step, len(points) - 1, step):
             selected_idx.add(i)
-    # Place endpoints (baseline & peak) first so intermediate callouts never collide with the peak.
-    priority_order: list[int] = [0]
+    # Prioritize the peak first (most important headline number), then baseline, then intermediates.
+    priority_order: list[int] = []
     if len(points) > 1:
         priority_order.append(len(points) - 1)
+    priority_order.append(0)
     priority_order.extend(idx for idx in sorted(selected_idx) if idx not in (0, len(points) - 1))
 
     y_lo, y_hi = ax.get_ylim()
     y_span = max(1e-9, y_hi - y_lo)
-    placed_x: list[float] = []
+    placed_boxes: list[tuple[float, float, float, float]] = list(reserved_boxes)
+
     for idx in priority_order:
         px, py, badge, label, is_base = points[idx]
         is_peak = idx == len(points) - 1 and len(points) > 1
-        if not is_peak and idx != 0 and any(abs(px - ox) < x_span * 0.14 for ox in placed_x):
-            continue
-        placed_x.append(px)
         x_frac = (px - x_left) / x_span
         y_frac = (py - y_lo) / y_span
-        ha = "right" if x_frac > 0.82 else ("left" if x_frac < 0.12 else "center")
-        dy = -13.0 if (y_frac > 0.86 and not is_peak) else 10.0
-        va = "bottom" if dy > 0 else "top"
         text = f"{badge}\n{label}" if (label and not is_base) else badge
-        ax.annotate(
-            text,
-            xy=(px, py),
-            xytext=(0, dy),
-            textcoords="offset points",
-            ha=ha,
-            va=va,
-            fontsize=9.2 if is_peak else 8.4,
-            fontweight=FONT_SEMIBOLD if is_peak else 500,
-            color=pal.ink_muted if is_base else (pal.curve_blue if is_peak else pal.ink_dark),
-            path_effects=halo,
-            zorder=6.0,
-        )
+        lines = text.splitlines()
+        max_line_u = max((visual_text_units(ln) for ln in lines), default=4.0)
+        bw = min(0.32, max(0.065, max_line_u * (0.016 if is_peak else 0.0145) + 0.02))
+        bh = (0.145 if len(lines) >= 2 else 0.085) + (0.02 if is_peak else 0.0)
+
+        default_ha = "right" if x_frac > 0.78 else ("left" if x_frac < 0.16 else "center")
+        candidates: list[tuple[float, float, str, str]] = [
+            (0.0, 11.0, default_ha, "bottom"),
+            (-10.0, 9.0, "right", "bottom"),
+            (-10.0, -14.0, "right", "top"),
+            (0.0, -14.0, default_ha, "top"),
+            (10.0, 9.0, "left", "bottom"),
+            (10.0, -14.0, "left", "top"),
+        ]
+        chosen: tuple[float, float, str, str, tuple[float, float, float, float]] | None = None
+        for dx, dy, ha, va in candidates:
+            cx = x_frac + (dx * 0.0022)
+            x0 = cx - bw if ha == "right" else (cx if ha == "left" else cx - bw / 2.0)
+            x1 = x0 + bw
+            y0 = y_frac + (0.032 if dy > 0 else -(bh + 0.032))
+            y1 = y0 + bh
+            if x0 < -0.01 or x1 > 1.01 or y0 < 0.01 or y1 > 0.99:
+                continue
+            box = (x0, y0, x1, y1)
+            if not any(_boxes_overlap(box, prev) for prev in placed_boxes):
+                chosen = (dx, dy, ha, va, box)
+                break
+        if chosen is None:
+            if not is_peak and idx != 0:
+                continue
+            dy = -14.0 if y_frac > 0.80 else 11.0
+            va = "bottom" if dy > 0 else "top"
+            cx = x_frac
+            x0 = (
+                cx - bw
+                if default_ha == "right"
+                else (cx if default_ha == "left" else cx - bw / 2.0)
+            )
+            y0 = y_frac + (0.032 if dy > 0 else -(bh + 0.032))
+            chosen = (0.0, dy, default_ha, va, (x0, y0, x0 + bw, y0 + bh))
+
+        dx, dy, ha, va, box = chosen
+        placed_boxes.append(box)
+        annotate_kwargs: dict[str, Any] = {
+            "xy": (px, py),
+            "xytext": (dx, dy),
+            "textcoords": "offset points",
+            "ha": ha,
+            "va": va,
+            "fontsize": 9.0 if is_peak else 8.2,
+            "fontweight": FONT_SEMIBOLD if is_peak else 500,
+            "color": pal.ink_muted if is_base else (pal.curve_blue if is_peak else pal.ink_dark),
+            "zorder": 6.2 if is_peak else 6.0,
+        }
+        if is_peak:
+            annotate_kwargs["bbox"] = {
+                "boxstyle": "round,pad=0.22",
+                "facecolor": pal.peak_badge_bg,
+                "edgecolor": pal.curve_blue,
+                "linewidth": 0.85,
+                "alpha": 0.95,
+            }
+        else:
+            annotate_kwargs["path_effects"] = halo
+        ax.annotate(text, **annotate_kwargs)
 
 
 def _draw_milestones(
@@ -568,7 +652,7 @@ def _draw_milestones(
     else:
         x_left, x_right = -0.42, max(0.6, (len(stops) - 1) + 0.48)
     ax.set_xlim(x_left, x_right)
-    _draw_references_and_ylim(ax, pal, job, ys, x_left, x_right)
+    ref_boxes = _draw_references_and_ylim(ax, pal, job, ys, x_left, x_right)
     _style_axes(
         ax,
         pal,
@@ -632,10 +716,9 @@ def _draw_milestones(
         ],
         x_left=x_left,
         x_right=x_right,
+        reserved_boxes=ref_boxes,
     )
-    _attach_legend(
-        ax, pal, has_baseline=job.get("baseline_y") is not None, has_trials=False, is_zh=is_zh
-    )
+    _attach_legend(ax, pal, has_baseline=job.get("baseline_y") is not None, is_zh=is_zh)
     if lanes_ax is not None and isinstance(tl := job.get("activity_timeline"), Mapping):
         _draw_activity_lanes(
             lanes_ax,
@@ -667,15 +750,20 @@ def _draw_search(
     ]
     step_xs = [x for x, _ in step_pairs]
     step_ys = [y for _, y in step_pairs]
-    trial_pts: list[tuple[float, float, bool]] = []
+    trial_pts: list[tuple[float, float, bool, bool]] = []
     for t in job.get("trials") or ():
         if len(t) >= 2:
             tx, ty = float(t[0]), float(t[1])
             is_disq = bool(t[2]) if len(t) >= 3 else False
+            is_ref = bool(t[3]) if len(t) >= 4 else False
             if math.isfinite(tx) and math.isfinite(ty):
-                trial_pts.append((tx, _clamp_plottable(ty), is_disq))
-    scale_ys = [*step_ys, *(ty for _, ty, is_disq in trial_pts if not is_disq)]
-    all_ys = scale_ys or [ty for _, ty, _ in trial_pts]
+                trial_pts.append((tx, _clamp_plottable(ty), is_disq, is_ref))
+    valid_pts = [(tx, ty) for tx, ty, is_disq, is_ref in trial_pts if not is_disq and not is_ref]
+    ref_pts = [(tx, ty) for tx, ty, is_disq, is_ref in trial_pts if not is_disq and is_ref]
+    disq_pts = [(tx, ty) for tx, ty, is_disq, _ in trial_pts if is_disq]
+
+    scale_ys = [*step_ys, *(ty for _, ty in valid_pts), *(ty for _, ty in ref_pts)]
+    all_ys = scale_ys or [ty for _, ty in disq_pts]
     if not all_ys:
         if lanes_ax is not None:
             lanes_ax.set_visible(False)
@@ -695,14 +783,16 @@ def _draw_search(
     end_x_raw = float(job.get("end_x") or 1.0)
     all_xs = [
         *step_xs,
-        *(tx for tx, _, _ in trial_pts),
+        *(tx for tx, _ in valid_pts),
+        *(tx for tx, _ in ref_pts),
+        *(tx for tx, _ in disq_pts),
         *([end_x_raw] if math.isfinite(end_x_raw) else []),
     ]
     min_x, max_x = min(0.0, min(all_xs)), max(all_xs)
     x_span = max(max_x - min_x, 0.25 if is_cont else 1.0)
     x_left, x_right = min_x - x_span * 0.035, max_x + x_span * 0.05
     ax.set_xlim(x_left, x_right)
-    _draw_references_and_ylim(ax, pal, job, all_ys, x_left, x_right)
+    ref_boxes = _draw_references_and_ylim(ax, pal, job, all_ys, x_left, x_right)
     _style_axes(
         ax,
         pal,
@@ -723,22 +813,51 @@ def _draw_search(
                 step_ys,
                 step="post",
                 color=pal.curve_glow,
-                alpha=0.14,
+                alpha=0.12,
                 zorder=1.6,
             )
         ax.step(
-            step_xs, step_ys, where="post", color=pal.curve_glow, lw=5.5, alpha=0.20, zorder=3.8
+            step_xs, step_ys, where="post", color=pal.curve_glow, lw=5.5, alpha=0.18, zorder=3.8
         )
         ax.step(step_xs, step_ys, where="post", color=pal.curve_blue, lw=2.3, zorder=4.1)
-    if trial_pts:
+
+    # Never plot disqualified/invalidated scores as valid dots; show only in-bounds muted `×`
+    # markers when below the clutter threshold so invalidated cheating spikes never mislead readers.
+    y_lo, y_hi = ax.get_ylim()
+    visible_disq = [(tx, ty) for tx, ty in disq_pts if y_lo <= ty <= y_hi]
+    plot_disq = visible_disq if len(visible_disq) <= _MAX_DISQUALIFIED_MARKERS else []
+    if plot_disq:
         ax.scatter(
-            [tx for tx, _, _ in trial_pts],
-            [ty for _, ty, _ in trial_pts],
-            s=24,
-            facecolor=VALID_DOT,
-            alpha=0.48,
-            edgecolors="none",
+            [tx for tx, _ in plot_disq],
+            [ty for _, ty in plot_disq],
+            s=26,
+            marker="x",
+            color=pal.disq_cross,
+            linewidths=1.25,
+            alpha=0.60,
+            zorder=2.5,
+        )
+    if ref_pts:
+        ax.scatter(
+            [tx for tx, _ in ref_pts],
+            [ty for _, ty in ref_pts],
+            s=30,
+            facecolor=pal.canvas_bg,
+            edgecolor=pal.ref_dot,
+            linewidths=1.35,
+            alpha=0.85,
             zorder=3.0,
+        )
+    if valid_pts:
+        ax.scatter(
+            [tx for tx, _ in valid_pts],
+            [ty for _, ty in valid_pts],
+            s=30,
+            facecolor=pal.valid_dot,
+            edgecolor=pal.canvas_bg,
+            linewidths=0.6,
+            alpha=0.78,
+            zorder=4.3,
         )
     if jumps:
         jxs = [float(j["x"]) for j in jumps]
@@ -785,13 +904,16 @@ def _draw_search(
             ],
             x_left=x_left,
             x_right=x_right,
+            reserved_boxes=ref_boxes,
         )
     _attach_legend(
         ax,
         pal,
         has_baseline=job.get("baseline_y") is not None and math.isfinite(float(job["baseline_y"])),
         has_best=bool(step_xs),
-        has_trials=bool(trial_pts),
+        has_valid_trials=bool(valid_pts),
+        has_ref_trials=bool(ref_pts),
+        has_disq_trials=bool(plot_disq),
         is_zh=is_zh,
     )
     if lanes_ax is not None and isinstance(tl := job.get("activity_timeline"), Mapping):
@@ -813,19 +935,21 @@ def _attach_legend(
     pal: ChartPalette,
     *,
     has_baseline: bool,
-    has_trials: bool,
     is_zh: bool,
     has_best: bool = True,
+    has_valid_trials: bool = False,
+    has_ref_trials: bool = False,
+    has_disq_trials: bool = False,
 ) -> None:
     handles: list[Any] = []
     labels: list[str] = []
     if has_baseline:
-        handles.append(Line2D([0], [0], color=_BASELINE_CORAL, lw=1.3, linestyle=(0, (5, 3))))
+        handles.append(Line2D([0], [0], color=_BASELINE_CORAL, lw=1.25, linestyle=(0, (5, 3))))
         labels.append("基线" if is_zh else "Baseline")
     if has_best:
         handles.append(Line2D([0], [0], color=pal.curve_blue, lw=2.2))
         labels.append("当前最优" if is_zh else "Best")
-    if has_trials:
+    if has_valid_trials:
         handles.append(
             Line2D(
                 [0],
@@ -833,25 +957,79 @@ def _attach_legend(
                 linestyle="none",
                 marker="o",
                 markersize=4.8,
-                markerfacecolor=VALID_DOT,
+                markerfacecolor=pal.valid_dot,
                 markeredgecolor="none",
-                alpha=0.55,
+                alpha=0.72,
             )
         )
-        labels.append("实验点" if is_zh else "Trials")
+        labels.append("正式评测" if is_zh else "Valid")
+    if has_ref_trials:
+        handles.append(
+            Line2D(
+                [0],
+                [0],
+                linestyle="none",
+                marker="o",
+                markersize=4.8,
+                markerfacecolor=pal.canvas_bg,
+                markeredgecolor=pal.ref_dot,
+                markeredgewidth=1.35,
+                alpha=0.9,
+            )
+        )
+        labels.append("快筛参考" if is_zh else "Fast-screen")
+    if has_disq_trials:
+        handles.append(
+            Line2D(
+                [0],
+                [0],
+                linestyle="none",
+                marker="x",
+                markersize=4.8,
+                markeredgecolor=pal.disq_cross,
+                markeredgewidth=1.25,
+                alpha=0.75,
+            )
+        )
+        labels.append("无效/退役" if is_zh else "Invalidated")
     if not handles:
         return
     ax.legend(
         handles,
         labels,
         loc="lower right",
-        bbox_to_anchor=(1.0, 1.025),
+        bbox_to_anchor=(1.0, 1.02),
         ncol=len(labels),
         frameon=False,
-        fontsize=8.8,
+        fontsize=8.2,
         labelcolor=pal.ink_secondary,
-        handlelength=1.5,
+        handlelength=1.3,
+        columnspacing=1.0,
+        handletextpad=0.4,
+        borderaxespad=0.0,
     )
+
+
+def _format_lane_summary(lane: Mapping[str, Any], *, is_zh: bool) -> str:
+    """Format the right-hand lane duration + cost text, distinguishing folded seat-time honestly."""
+    spans = lane.get("spans") or ()
+    work_s = float(lane.get("active_work_seconds") or 0.0)
+    if work_s <= 0.0 and spans and not lane.get("is_configured_idle"):
+        work_s = sum(
+            max(0.0, float(sp["end_seconds"]) - float(sp["start_seconds"])) for sp in spans
+        )
+    folded_seats = int(lane.get("folded_seat_count") or 1)
+    if work_s <= 0.0:
+        dur_lbl = "未运行" if is_zh else "Idle"
+    elif folded_seats > 1:
+        dur_txt = _fmt_dur(work_s, is_zh=is_zh)
+        dur_lbl = f"{dur_txt}席位时" if is_zh else f"{dur_txt} seat-time"
+    else:
+        dur_lbl = _fmt_dur(work_s, is_zh=is_zh)
+    cost = float(lane.get("cost_usd") or 0.0)
+    if lane.get("has_cost") and cost > 0:
+        return f"{dur_lbl}  ${cost:.2f}" if cost < 10 else f"{dur_lbl}  ${cost:.1f}"
+    return dur_lbl
 
 
 def _draw_activity_lanes(
@@ -928,18 +1106,9 @@ def _draw_activity_lanes(
             color=pal.ink_slate,
             clip_on=False,
         )
-        spans = lane.get("spans") or ()
-        work_s = float(lane.get("active_work_seconds") or 0.0)
-        if work_s <= 0.0 and spans and not lane.get("is_configured_idle"):
-            work_s = sum(
-                max(0.0, float(sp["end_seconds"]) - float(sp["start_seconds"])) for sp in spans
-            )
-        cost = float(lane.get("cost_usd") or 0.0)
-        r_lbl = _fmt_dur(work_s, is_zh=is_zh) if work_s > 0 else ("未运行" if is_zh else "Idle")
-        if lane.get("has_cost") and cost > 0:
-            r_lbl = f"{r_lbl}  ${cost:.2f}" if cost < 10 else f"{r_lbl}  ${cost:.1f}"
+        r_lbl = _format_lane_summary(lane, is_zh=is_zh)
         lanes_ax.text(
-            1.01,
+            1.012,
             ry,
             r_lbl,
             transform=lanes_ax.get_yaxis_transform(),
@@ -1146,19 +1315,38 @@ def _run_serve_loop(
         if not stripped:
             continue
         batch_count = 0
+        succeeded: list[str] = []
+        errors: list[dict[str, str]] = []
         try:
             payload = json.loads(stripped)
             jobs = payload.get("jobs") if isinstance(payload, dict) else []
             if isinstance(jobs, list):
                 for job in jobs:
-                    if isinstance(job, Mapping):
+                    if not isinstance(job, Mapping):
+                        continue
+                    batch_count += 1
+                    try:
                         render_worker_job(job, has_cjk_font=has_cjk_font)
-                        batch_count += 1
+                        if out_png := job.get("output_png"):
+                            succeeded.append(str(out_png))
+                    except Exception as job_error:
+                        errors.append(
+                            {
+                                "output_png": str(job.get("output_png") or ""),
+                                "error": f"{type(job_error).__name__}: {job_error}",
+                            }
+                        )
             jobs_rendered += max(1, batch_count)
             recycled = max_jobs > 0 and jobs_rendered >= max_jobs
-            sys.stdout.write(
-                json.dumps({"ok": True, "recycled": recycled}, separators=(",", ":")) + "\n"
-            )
+            reply_payload: dict[str, Any] = {
+                "ok": not errors,
+                "succeeded": succeeded,
+                "recycled": recycled,
+            }
+            if errors:
+                reply_payload["errors"] = errors
+                reply_payload["error"] = errors[0]["error"]
+            sys.stdout.write(json.dumps(reply_payload, separators=(",", ":")) + "\n")
             sys.stdout.flush()
             if recycled:
                 return 0
@@ -1169,6 +1357,7 @@ def _run_serve_loop(
                 json.dumps(
                     {
                         "ok": False,
+                        "succeeded": succeeded,
                         "error": f"{type(error).__name__}: {error}",
                         "recycled": recycled,
                     },

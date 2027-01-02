@@ -90,15 +90,26 @@ class WindowsProcessJob:
             if not kernel32.AssignProcessToJobObject(self.handle, process):
                 raise ctypes.WinError(ctypes.get_last_error())
             threads = psutil.Process(pid).threads()
-            if len(threads) != 1:
+            if not threads:
+                raise OSError(f"No threads found in suspended headless CLI process {pid}.")
+            resumed = 0
+            last_error: OSError | None = None
+            for thread_info in threads:
+                raw_handle = kernel32.OpenThread(THREAD_SUSPEND_RESUME, False, thread_info.id)
+                if not raw_handle:
+                    last_error = ctypes.WinError(ctypes.get_last_error())
+                    continue
+                with owned_handle(raw_handle) as thread:
+                    if kernel32.ResumeThread(thread) == RESUME_THREAD_FAILED:
+                        last_error = ctypes.WinError(ctypes.get_last_error())
+                    else:
+                        resumed += 1
+            if resumed == 0:
+                if last_error is not None:
+                    raise last_error
                 raise OSError(
-                    f"Expected one primary thread in suspended headless CLI process {pid}."
+                    f"Failed to resume any thread in suspended headless CLI process {pid}."
                 )
-            with owned_handle(
-                kernel32.OpenThread(THREAD_SUSPEND_RESUME, False, threads[0].id)
-            ) as thread:
-                if kernel32.ResumeThread(thread) == RESUME_THREAD_FAILED:
-                    raise ctypes.WinError(ctypes.get_last_error())
 
     def close(self) -> None:
         """Release the job handle and terminate any members still running."""

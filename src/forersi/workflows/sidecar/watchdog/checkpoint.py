@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Minimal `SidecarWatchdogCheckpoint` and reversible invalidation log."""
+"""Minimal `SidecarWatchdogCheckpoint`, overdue-node watermarks, and self-telemetry."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.agent_runtimes.usage.summary import TokenUsage, format_token_count, format_usd
 from forersi.workflow_runtimes.lead_checker_workflow import (
@@ -25,13 +26,14 @@ WATCHDOGS_WORKGROUP_NAME = "watchdogs"
 DEFAULT_PATROL_INTERVAL_SECONDS = 1800
 MIN_PATROL_INTERVAL_SECONDS = 60
 MAX_PATROL_INTERVAL_SECONDS = 3600
+OVERDUE_EXPLORING_NODE_STEP_SECONDS = 1800
 _MAX_CHECKIN_HISTORY_SAMPLES = 24
 
 type WatchdogActionKind = Literal[
     "observe",
     "message",
     "urgent_message",
-    "restart_seat",
+    "retire_node",
     "repair_pool",
     "pause_session",
     "policy_update",
@@ -42,6 +44,7 @@ __all__ = [
     "DEFAULT_PATROL_INTERVAL_SECONDS",
     "MAX_PATROL_INTERVAL_SECONDS",
     "MIN_PATROL_INTERVAL_SECONDS",
+    "OVERDUE_EXPLORING_NODE_STEP_SECONDS",
     "WATCHDOGS_WORKGROUP_NAME",
     "SidecarWatchdogCheckpoint",
     "WatchdogActionKind",
@@ -65,7 +68,6 @@ class WatchdogCheckinSample(BaseModel):
 
     review_number: int
     wall_epoch: float
-    is_reflection: bool = False
     had_intervention: bool = False
     action_kind: WatchdogActionKind = "observe"
     report_published: bool = False
@@ -83,16 +85,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
 
     watchdog_name: str | None = None
     target_session: str | None = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def _migrate_legacy_auditor_name(cls, value: object) -> object:
-        if isinstance(value, Mapping) and "watchdog_name" not in value and "auditor_name" in value:
-            migrated = dict(value)
-            migrated["watchdog_name"] = migrated.get("auditor_name")
-            return migrated
-        return value
-
     review_number: int = 0
     opening_reality_check_done: bool = False
     next_check_after_seconds: int | None = None
@@ -100,9 +92,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     fault_backoff_until_epoch: float | None = None
     last_summary: str = ""
     last_action_kind: WatchdogActionKind = "observe"
-    observed_node_ids: list[str] = Field(default_factory=list)
-    reflection_count: int = 0
-    last_reflection_review_number: int = 0
+    overdue_node_milestones: dict[str, int] = Field(default_factory=dict)
     checkin_history: list[WatchdogCheckinSample] = Field(default_factory=list)
 
     def record_checkin(
@@ -110,7 +100,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         *,
         review_number: int,
         wall_epoch: float,
-        is_reflection: bool,
         had_intervention: bool,
         report_published: bool,
         next_check_seconds: int,
@@ -120,19 +109,12 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         target_nodes: Sequence[str] = (),
         target_seats: Sequence[str] = (),
     ) -> None:
-        """Append one bounded check-in sample and update reflection and action watermarks."""
+        """Append one bounded check-in sample and update latest action kind."""
         self.last_action_kind = action_kind
-        if is_reflection:
-            self.reflection_count += 1
-            self.last_reflection_review_number = max(
-                self.last_reflection_review_number,
-                review_number,
-            )
         self.checkin_history.append(
             WatchdogCheckinSample(
                 review_number=review_number,
                 wall_epoch=wall_epoch,
-                is_reflection=is_reflection,
                 had_intervention=had_intervention,
                 action_kind=action_kind,
                 report_published=report_published,
@@ -154,12 +136,10 @@ def format_watchdog_self_telemetry(
     sidecar_dir: Path,
     inner_dir: Path | None = None,
     review_number: int,
-    reflection_interval: int,
+    window_size: int = 5,
     now_epoch: float | None = None,
 ) -> str:
-    """Render concise Watchdog spend share and patrol hit-rate for self-audit."""
-    import time
-
+    """Render concise 1-line Watchdog spend share and patrol hit-rate for self-audit."""
     now_ts = now_epoch if now_epoch is not None else time.time()
     target_usage = collect_richer_session_usage(target_dir)
     breakdown = compute_oversight_spend_breakdown(
@@ -188,8 +168,7 @@ def format_watchdog_self_telemetry(
     else:
         wd_share = 0.0
 
-    window_size = max(1, reflection_interval if reflection_interval > 0 else 5)
-    window = checkpoint.checkin_history[-window_size:]
+    window = checkpoint.checkin_history[-max(1, window_size) :]
     interventions = sum(1 for s in window if s.had_intervention)
     reports = sum(1 for s in window if s.report_published)
     gaps = [
@@ -202,7 +181,7 @@ def format_watchdog_self_telemetry(
     avg_gap = f"{round(sum(gaps) / len(gaps))}s" if gaps else "first check-in"
 
     return (
-        f"Watchdog self-audit (check-in #{review_number}): spend {format_usd(watchdog_usage.cost_usd)} "
+        f"Watchdog self-telemetry (check-in #{review_number}): spend {format_usd(watchdog_usage.cost_usd)} "
         f"({format_token_count(watchdog_usage.total_tokens)} tokens, {wd_share}% of session "
         f"{format_usd(total_usage.cost_usd)}); recent {len(window)} check-in(s): avg gap {avg_gap}, "
         f"{interventions} intervention(s), {reports} published report(s)."

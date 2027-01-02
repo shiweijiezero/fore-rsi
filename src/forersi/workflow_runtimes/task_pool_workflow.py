@@ -1565,6 +1565,25 @@ class TaskPoolWorkflow(BaseWorkflow):
                         self.trigger_silent_operator_pause()
                         return
             if not self.shutting_down:
+                if not is_attached and self.active_event.is_set():
+                    from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_WATCHDOG_INNER
+
+                    if await asyncio.to_thread(
+                        self.mailbox.peek_commands,
+                        CONTROL_CHANNEL_WATCHDOG_INNER,
+                    ):
+                        from forersi.workflows.sidecar.watchdog.watchdog_loop import (
+                            consume_cross_process_watchdog_inbox,
+                        )
+
+                        try:
+                            await consume_cross_process_watchdog_inbox(self)
+                        except (OSError, sqlite3.Error, ValueError, RuntimeError) as inbox_err:
+                            logger.opt(exception=True).warning(
+                                "Cross-process watchdog command execution failed on {}: {}",
+                                self.session_directory,
+                                inbox_err,
+                            )
                 if self.is_resident_coordinator_enabled():
                     from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_COORDINATOR
 

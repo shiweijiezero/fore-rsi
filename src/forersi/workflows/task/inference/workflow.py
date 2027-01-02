@@ -9,9 +9,13 @@ strip away general-purpose engine overhead and synthesize one cohesive, verified
 inference implementation.
 """
 
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Literal
 
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflows.task.default import (
     KNOWLEDGE_DIR as DEFAULT_KNOWLEDGE_DIR,
 )
@@ -69,19 +73,70 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
         """Return the session-scoped directory for 1-device sublayer captures."""
         return (self.runtime_directory / "captures").resolve()
 
-    def extra_prompt_context(self) -> dict[str, object]:
-        """Expose session captures, inference knowledge, and persistent inference cache paths."""
-        snap_inf = next(
+    def _ensure_captures_directory(self) -> None:
+        """Create `runtime/captures/` upfront so Turn-1 prompts never reference a missing path."""
+        if not self.storage_abandoned:
+            with suppress(OSError):
+                self.inference_captures_directory.mkdir(
+                    mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
+                )
+
+    def ensure_agent_working_directory(self) -> Path:
+        """Materialize isolated session working directory and `runtime/captures/` on launch."""
+        self._ensure_captures_directory()
+        return super().ensure_agent_working_directory()
+
+    async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
+        """Ensure `runtime/captures/` exists before delegating to `TaskDefaultWorkflow.run_workflow`."""
+        self._ensure_captures_directory()
+        return await super().run_workflow(workspace_id)
+
+    def _default_inference_kb_dir(self) -> Path | None:
+        return next(
             (
                 kb.directory
                 for kb in self.session_knowledge
                 if kb.slug == "inference" or kb.name == "inference"
             ),
-            KNOWLEDGE_DIR.resolve(),
+            None,
         )
+
+    def extra_prompt_context(self) -> dict[str, object]:
+        """Expose session captures, inference knowledge, and persistent inference cache paths."""
         return {
             **super().extra_prompt_context(),
             "inference_cache_dir": self.inference_cache_directory,
             "inference_captures_dir": self.inference_captures_directory,
-            "inference_kb_dir": snap_inf,
+            "inference_kb_dir": self._default_inference_kb_dir(),
         }
+
+    def render_role_prompt(
+        self,
+        template: str,
+        context: Mapping[str, object] | None = None,
+        *,
+        exploration_id: str | None = None,
+    ) -> str:
+        """Resolve seat-scoped `inference_kb_dir` from `mounted_knowledge_slices` when present."""
+        if context is not None and "mounted_knowledge_slices" in context:
+            slices = context.get("mounted_knowledge_slices")
+            if isinstance(slices, Sequence) and not isinstance(slices, str | bytes):
+                if slices:
+                    inf_entries = [
+                        entry
+                        for entry in slices
+                        if isinstance(entry, Mapping)
+                        and (entry.get("slug") == "inference" or entry.get("name") == "inference")
+                    ]
+                    if not inf_entries:
+                        resolved_kb = None
+                    elif len(inf_entries) == 1:
+                        resolved_kb = inf_entries[0].get("focus_directory")
+                    else:
+                        resolved_kb = inf_entries[0].get("directory") or inf_entries[0].get(
+                            "focus_directory"
+                        )
+                    context = {**context, "inference_kb_dir": resolved_kb}
+                else:
+                    context = {**context, "inference_kb_dir": None}
+        return super().render_role_prompt(template, context, exploration_id=exploration_id)

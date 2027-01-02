@@ -14,8 +14,6 @@ if TYPE_CHECKING:
         PublicationCandidateSpec,
         PublicationCheck,
         PublicationVerdict,
-        SpotCheckAction,
-        SpotCheckVerdict,
         TaskStopConfirmation,
     )
     from .workflow import CheckerSeatPriority, SidecarCheckerWorkflow
@@ -35,8 +33,6 @@ __all__ = [
     "PublicationCheck",
     "PublicationVerdict",
     "SidecarCheckerWorkflow",
-    "SpotCheckAction",
-    "SpotCheckVerdict",
     "TaskStopConfirmation",
 ]
 
@@ -57,8 +53,6 @@ def __getattr__(name: str) -> object:
         "PublicationCandidateSpec",
         "PublicationCheck",
         "PublicationVerdict",
-        "SpotCheckAction",
-        "SpotCheckVerdict",
         "TaskStopConfirmation",
     ):
         from . import checker

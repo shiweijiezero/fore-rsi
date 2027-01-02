@@ -109,10 +109,26 @@ _CLAUDE_VERSION_CACHE: OrderedDict[tuple[str, int], bool] = OrderedDict()
 _ON_DEMAND_PROFILE_LOCKS: WeakKeyDictionary[
     asyncio.AbstractEventLoop, OrderedDict[tuple[str, str], asyncio.Lock]
 ] = WeakKeyDictionary()
+_POOL_PROBE_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakKeyDictionary()
+)
 _BACKGROUND_PROBE_TASKS: WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[tuple[str, str, tuple[str, ...]], asyncio.Task[None]]
 ] = WeakKeyDictionary()
+_BACKGROUND_PROBE_PENDING_MIN: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, str, tuple[str, ...]], float]
+] = WeakKeyDictionary()
 _RUNNING_PROBE_TASKS: set[asyncio.Task[None]] = set()
+
+
+def _get_pool_probe_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    with _PROBE_COOLDOWN_LOCK:
+        sem = _POOL_PROBE_SEMAPHORES.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(_POOL_PROBE_CONCURRENCY)
+            _POOL_PROBE_SEMAPHORES[loop] = sem
+        return sem
 
 
 def _discard_running_probe_task(task: asyncio.Task[None]) -> None:
@@ -350,7 +366,7 @@ async def ensure_session_pool_quotas_fresh(
     target_filter = set(only_profile_ids) if only_profile_ids is not None else None
     active_profile_loads = await asyncio.to_thread(active_profile_weighted_loads, normalized)
     active_profile_ids = frozenset(active_profile_loads)
-    probe_semaphore = asyncio.Semaphore(_POOL_PROBE_CONCURRENCY)
+    probe_semaphore = _get_pool_probe_semaphore()
 
     async def _probe_single(profile: SavedAccountProfile, delay_index: int) -> None:
         if target_filter is not None and profile.profile_id not in target_filter:
@@ -471,24 +487,32 @@ def schedule_session_pool_quota_probe(
         if loop_tasks is None:
             loop_tasks = {}
             _BACKGROUND_PROBE_TASKS[loop] = loop_tasks
-    if (
-        (existing := loop_tasks.get(task_key)) is not None
-        and not existing.done()
-        and min_checked_at <= 0.0
-    ):
+        pending_mins = _BACKGROUND_PROBE_PENDING_MIN.get(loop)
+        if pending_mins is None:
+            pending_mins = {}
+            _BACKGROUND_PROBE_PENDING_MIN[loop] = pending_mins
+    if (existing := loop_tasks.get(task_key)) is not None and not existing.done():
+        if min_checked_at > 0.0:
+            pending_mins[task_key] = max(pending_mins.get(task_key, 0.0), min_checked_at)
         return existing
     profile_snapshot = tuple(profiles)
 
     async def _runner() -> None:
+        current_min = min_checked_at
         try:
-            await ensure_session_pool_quotas_fresh(
-                session_directory,
-                normalized,
-                profile_snapshot,
-                model=model,
-                only_profile_ids=filter_tuple if only_profile_ids is not None else None,
-                min_checked_at=min_checked_at,
-            )
+            while True:
+                await ensure_session_pool_quotas_fresh(
+                    session_directory,
+                    normalized,
+                    profile_snapshot,
+                    model=model,
+                    only_profile_ids=filter_tuple if only_profile_ids is not None else None,
+                    min_checked_at=current_min,
+                )
+                follow_up = pending_mins.pop(task_key, 0.0)
+                if follow_up <= current_min or follow_up <= 0.0:
+                    break
+                current_min = follow_up
         except Exception as error:
             logger.debug(
                 "Background quota probe for {} skipped ({}: {})",
@@ -496,15 +520,20 @@ def schedule_session_pool_quota_probe(
                 type(error).__name__,
                 error,
             )
-        finally:
-            if loop_tasks.get(task_key) is task:
-                loop_tasks.pop(task_key, None)
 
     task = loop.create_task(_runner())
+
+    def _on_probe_done(done_task: asyncio.Task[None]) -> None:
+        _discard_running_probe_task(done_task)
+        with _PROBE_COOLDOWN_LOCK:
+            pending_mins.pop(task_key, None)
+            if loop_tasks.get(task_key) is done_task:
+                loop_tasks.pop(task_key, None)
+
     with _PROBE_COOLDOWN_LOCK:
         _RUNNING_PROBE_TASKS.add(task)
-    task.add_done_callback(_discard_running_probe_task)
-    loop_tasks[task_key] = task
+        loop_tasks[task_key] = task
+    task.add_done_callback(_on_probe_done)
     return task
 
 

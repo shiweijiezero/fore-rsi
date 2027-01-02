@@ -264,7 +264,6 @@ class RenderedCard:
     title_lines: tuple[str, ...] = ()
     raw_status_label: str = ""
     status_total_label: str = ""
-    spot_checking_tag: str = ""
     display_status: DisplayStatus | None = None
     active_status_for_label: DisplayStatus | None = None
     subphase: str | None = None
@@ -1481,15 +1480,6 @@ def _format_status_row(card: RenderedCard, spinner: str | None) -> Text:
     right = Text(card.lineage_tag, style=rs, no_wrap=True) if card.lineage_tag else Text()
     iw = max(8, card.width - 4)
     ml = max(8, iw - min(right.cell_len, max(4, iw - 10)) - 2) if right.plain else iw
-    spot_suffix = (
-        Text(
-            f" · {card.spot_checking_tag}",
-            style="dim" if (card.muted and not card.selected) else f"bold {COLOR_SKY}",
-            no_wrap=True,
-        )
-        if card.spot_checking_tag
-        else None
-    )
     if card.status_total_label:
         tot = Text(
             card.status_total_label,
@@ -1498,19 +1488,12 @@ def _format_status_row(card: RenderedCard, spinner: str | None) -> Text:
             else ("bold" if card.selected else ""),
             no_wrap=True,
         )
-        if (
-            spot_suffix is not None
-            and head.cell_len + spot_suffix.cell_len + 2 + tot.cell_len <= ml
-        ):
-            left = Text.assemble(head, spot_suffix, "  ", tot)
-        elif head.cell_len + 2 + tot.cell_len <= ml:
+        if head.cell_len + 2 + tot.cell_len <= ml:
             left = Text.assemble(head, "  ", tot)
         else:
             if head.cell_len + 1 + tot.cell_len > ml and tot.cell_len + 4 <= ml:
                 head.truncate(ml - 1 - tot.cell_len, overflow="ellipsis")
             left = Text.assemble(head, " ", tot)
-    elif spot_suffix is not None and head.cell_len + spot_suffix.cell_len <= ml:
-        left = Text.assemble(head, spot_suffix)
     else:
         left = head
     return format_left_right_card_line(left=left, right=right, width=card.width)

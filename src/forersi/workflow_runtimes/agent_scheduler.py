@@ -225,6 +225,7 @@ class AgentScheduler:
         self.quota_epoch: int = 0
         self.waiting_requests: deque[AgentCreationRequest] = deque()
         self.active_agents: dict[BaseAgent, Slot] = {}
+        self._reserved_slots: Counter[Slot] = Counter()
         self._starting_agents: set[BaseAgent] = set()
         self._wakeup_tasks: set[asyncio.Task[None]] = set()
         self._quota_update_lock = asyncio.Lock()
@@ -394,32 +395,128 @@ class AgentScheduler:
             for s, spec in tuple(self._slots.get(role, {}).items())
         )
 
-    def has_free_cross_family_slot(self, role: type[BaseAgent], excluded_family: str) -> bool:
-        if not self.has_healthy_role_quota(role):
-            return False
+    def _effective_occupied_slots(self) -> Counter[Slot]:
+        """Return active agent slots plus in-flight pre-spawn slot reservations."""
         occupied = Counter(self.active_agents.values())
+        if self._reserved_slots:
+            occupied.update(self._reserved_slots)
+        return occupied
+
+    def _find_free_slot_for_family_unlocked(
+        self,
+        role: type[BaseAgent],
+        *,
+        occupied: Counter[Slot],
+        excluded_family: str | None = None,
+    ) -> ModelSettings | None:
+        """Pick an unexhausted slot with capacity for `role`, preferring cross-family over `excluded_family`."""
+        if not self.has_healthy_role_quota(role):
+            return None
         role_cap = self.max_role_slots(role)
         if (
             role_cap is not None
             and sum(c for (r, _), c in occupied.items() if r is role) >= role_cap
         ):
-            return False
-        for settings, spec in tuple(self._slots.get(role, {}).items()):
-            if (
-                self.is_pair_exhausted(settings[0], settings[1])
-                or infer_model_family(settings[0], settings[1]) == excluded_family
-            ):
+            return None
+        best_settings: ModelSettings | None = None
+        best_key: tuple[int, int, float, int, int] | None = None
+        for idx, (settings, spec) in enumerate(tuple(self._slots.get(role, {}).items())):
+            if self.is_pair_exhausted(settings[0], settings[1]):
                 continue
+            slot_family = infer_model_family(settings[0], settings[1])
+            if excluded_family is not None and slot_family == excluded_family:
+                continue
+            cur = occupied[role, settings]
             if spec.quota == 0:
-                if self.can_borrow_zero_quota_checker_donor(
+                if not self.can_borrow_zero_quota_checker_donor(
                     role, settings, occupied=occupied, excluded_family=excluded_family
                 ):
-                    return True
-                continue
-            slot_cap = self.max_role_slots(role, spec.quota, settings=settings)
-            if slot_cap is None or occupied[role, settings] < slot_cap:
-                return True
-        return False
+                    continue
+                ratio = float(cur)
+            else:
+                slot_cap = self.max_role_slots(role, spec.quota, settings=settings)
+                if slot_cap is not None and cur >= slot_cap:
+                    continue
+                ratio = float(cur) if spec.quota == "unlimited" else (cur / max(1, int(spec.quota)))
+            key = (1 if spec.quota == 0 else 0, cur, ratio, idx, 0)
+            if best_key is None or key < best_key:
+                best_key, best_settings = key, settings
+        return best_settings
+
+    def has_free_cross_family_slot(self, role: type[BaseAgent], excluded_family: str) -> bool:
+        return (
+            self._find_free_slot_for_family_unlocked(
+                role,
+                occupied=self._effective_occupied_slots(),
+                excluded_family=excluded_family,
+            )
+            is not None
+        )
+
+    def can_free_cross_family_slot_by_evicting(
+        self,
+        role: type[BaseAgent],
+        excluded_family: str,
+        evict_agent: BaseAgent,
+    ) -> bool:
+        """Return `True` when evicting `evict_agent` opens a free cross-family slot or borrowable donor."""
+        occupied = self._effective_occupied_slots()
+        evict_slot = self.active_agents.get(evict_agent)
+        if evict_slot is not None and occupied[evict_slot] > 0:
+            occupied[evict_slot] -= 1
+            if occupied[evict_slot] <= 0:
+                del occupied[evict_slot]
+        return (
+            self._find_free_slot_for_family_unlocked(
+                role,
+                occupied=occupied,
+                excluded_family=excluded_family,
+            )
+            is not None
+        )
+
+    async def reserve_cross_family_slot(
+        self,
+        role: type[BaseAgent],
+        *,
+        excluded_family: str | None = None,
+        require_cross_family: bool = False,
+    ) -> ModelSettings | None:
+        """Atomically reserve one concrete `(harness, model, effort)` slot before spawning `role`."""
+        async with self.scheduler_condition:
+            occupied = self._effective_occupied_slots()
+            chosen = self._find_free_slot_for_family_unlocked(
+                role,
+                occupied=occupied,
+                excluded_family=excluded_family,
+            )
+            if chosen is None and not require_cross_family and excluded_family is not None:
+                chosen = self._find_free_slot_for_family_unlocked(
+                    role,
+                    occupied=occupied,
+                    excluded_family=None,
+                )
+            if chosen is not None:
+                self._reserved_slots[role, chosen] += 1
+            return chosen
+
+    async def release_reserved_slot(
+        self,
+        role: type[BaseAgent],
+        settings: ModelSettings,
+    ) -> None:
+        """Release a pre-spawn slot reservation that was not consumed by `create_agent`."""
+        async with self.scheduler_condition:
+            slot = (role, settings)
+            if self._reserved_slots.get(slot, 0) > 1:
+                self._reserved_slots[slot] -= 1
+            else:
+                self._reserved_slots.pop(slot, None)
+            self.scheduler_condition.notify_all()
+
+    def reserved_role_slot_count(self, role: type[BaseAgent]) -> int:
+        """Return total pre-spawn slot reservations currently held for `role`."""
+        return sum(c for (r, _), c in tuple(self._reserved_slots.items()) if r is role)
 
     def is_role_elastic(self, role: type[BaseAgent]) -> bool:
         return any(
@@ -513,7 +610,7 @@ class AgentScheduler:
 
     def select_next_agent_to_start(self) -> tuple[AgentCreationRequest, ModelSettings] | None:
         """Return the earliest waiting request whose role/harness/model/effort slot has capacity."""
-        occupied = Counter(self.active_agents.values())
+        occupied = self._effective_occupied_slots()
         for req in self.waiting_requests:
             role_slots = self._slots.get(req.role, {})
             role_cap = self.max_role_slots(req.role)
@@ -627,6 +724,7 @@ class AgentScheduler:
         preferred_settings: ModelSettings | None = None,
         preferred_profile: AllocationProfileTuple | None = None,
         preferred_exclude_family: str | None = None,
+        reserved_settings: ModelSettings | None = None,
         on_constructed: Callable[[AgentT], None] | None = None,
     ) -> AgentT:
         """Reserve an eligible role slot, construct the agent, and start its native runtime."""
@@ -676,7 +774,23 @@ class AgentScheduler:
             }
             return req_s, hist, h_map
 
-        requested_settings, historical_names, harnesses_by_saved = await asyncio.to_thread(_scan)
+        requested_settings: ModelSettings | None = None
+        historical_names: tuple[str, ...] = ()
+        harnesses_by_saved: dict[str, tuple[CanonicalHarness, ...]] = {}
+        reservation_consumed = False
+        try:
+            requested_settings, historical_names, harnesses_by_saved = await asyncio.to_thread(
+                _scan
+            )
+        except BaseException:
+            if reserved_settings is not None:
+                res_slot = (agent_class, reserved_settings)
+                if self._reserved_slots.get(res_slot, 0) > 1:
+                    self._reserved_slots[res_slot] -= 1
+                else:
+                    self._reserved_slots.pop(res_slot, None)
+                self._schedule_condition_wakeup()
+            raise
         saved_hint = workgroup.resolve_saved_member_name(
             agent_class.role_name,
             explicit_saved_name=saved_agent_name,
@@ -695,105 +809,133 @@ class AgentScheduler:
         )
 
         # Stage 1: reserve an eligible slot and register the agent atomically under the lock.
-        async with self.scheduler_condition:
-            if agent_class not in self._slots:
-                raise ValueError(
-                    f"Agent role {agent_class.role_name!r} is not registered in workflow agent_roles."
-                )
-            self._prepare_request_slots_unlocked(agent_class, request, agent_config, is_entry_agent)
-            self.waiting_requests.append(request)
-            try:
-                while (selected := self.select_next_agent_to_start()) is None or selected[
-                    0
-                ] is not request:
-                    if (
-                        not is_entry_agent
-                        and request.settings is None
-                        and not self.has_healthy_role_quota(agent_class)
-                        and self.transfer_depleted_role_quotas()
-                    ):
-                        self.notify_quota_state_changed()
-                        continue
-                    self._raise_if_request_starved_unlocked(
-                        agent_class, request, is_entry_agent, workflow
-                    )
-                    await self.scheduler_condition.wait()
-
-                _, settings = selected
-                slot_spec = self._slot_spec(agent_class, settings)
-                if slot_spec is not None and slot_spec.subagent_limit is not None:
-                    max_sub = slot_spec.subagent_limit
-                elif agent_config is not None and agent_config.max_subagents is not None:
-                    max_sub = agent_config.max_subagents
-                else:
-                    max_sub = AgentConfig.DEFAULT_MAX_SUBAGENTS
-                specialty, skills, knowledge = self._select_allocation_profile(
-                    (agent_class, settings),
-                    agent_config=agent_config,
-                    preferred_profile=preferred_profile,
-                )
-                config = replace(
-                    agent_config or workflow.default_agent_config,
-                    harness=settings[0],
-                    model=settings[1],
-                    effort=settings[2],
-                    max_subagents=max_sub,
-                    auto_compact_tokens=self.auto_compact_tokens,
-                    specialty=specialty,
-                    skills=skills,
-                    knowledge=knowledge,
-                )
-                active_peers = {
-                    ag
-                    for pg in tuple(workflow.workgroups.values())
-                    for ag, pm in tuple(pg.agents.items())
-                    if pm.state != AgentState.FAILED and not pg.is_member_retired(ag)
-                }
-                for wg_name, pg in tuple(workflow.workgroups.items()):
-                    active_peers.update(
-                        n
-                        for n in workflow.bound_unspawned_member_names(wg_name)
-                        if not pg.is_member_retired(n)
-                    )
-                prior_role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
-                role_prefix = role_seat_prefix(agent_class.role_name)
-                agent_name, wrote_saved, next_counter = workgroup.allocate_member_name_for_role(
-                    agent_class.role_name,
-                    is_entry_agent=is_entry_agent,
-                    role_counter=self.agent_name_counters[role_prefix],
-                    active_peer_names=active_peers,
-                    historical_names=historical_names,
-                    explicit_saved_name=saved_agent_name,
-                    allow_role_saved_fallback=allow_fallback,
-                )
-                self.agent_name_counters[role_prefix] = next_counter
-                agent: AgentT | None = None
+        try:
+            async with self.scheduler_condition:
+                enqueued = False
                 try:
-                    agent = agent_class(agent_name, workgroup, config, workflow=workflow)
-                    if initial_state is not None:
-                        agent.state = initial_state
-                    workgroup.agents[agent_name] = agent
-                    self.active_agents[agent] = (agent_class, settings)
-                    self._starting_agents.add(agent)
-                    if on_constructed is not None:
-                        on_constructed(agent)
-                except BaseException:
-                    if agent is not None:
-                        self._starting_agents.discard(agent)
-                        self.active_agents.pop(agent, None)
-                        if workgroup.agents.get(agent_name) is agent:
-                            workgroup.agents.pop(agent_name, None)
-                        agent.release_inflight_mailbox_claims()
-                    workgroup.restore_saved_role_name(
-                        agent_class.role_name,
-                        agent_name,
-                        prior_role_saved=prior_role_saved,
-                        wrote_role_saved_name=wrote_saved,
+                    if reserved_settings is not None:
+                        res_slot = (agent_class, reserved_settings)
+                        if self._reserved_slots.get(res_slot, 0) > 1:
+                            self._reserved_slots[res_slot] -= 1
+                        else:
+                            self._reserved_slots.pop(res_slot, None)
+                        reservation_consumed = True
+                        request.settings = reserved_settings
+                    if agent_class not in self._slots:
+                        raise ValueError(
+                            f"Agent role {agent_class.role_name!r} is not registered in workflow agent_roles."
+                        )
+                    self._prepare_request_slots_unlocked(
+                        agent_class, request, agent_config, is_entry_agent
                     )
-                    raise
-            finally:
-                self.waiting_requests.remove(request)
-                self.scheduler_condition.notify_all()
+                    if reserved_settings is not None:
+                        # Claim ahead of unreserved waiters so a queued waiter cannot steal or deadlock this slot.
+                        self.waiting_requests.appendleft(request)
+                    else:
+                        self.waiting_requests.append(request)
+                    enqueued = True
+                    while (selected := self.select_next_agent_to_start()) is None or selected[
+                        0
+                    ] is not request:
+                        if (
+                            not is_entry_agent
+                            and request.settings is None
+                            and not self.has_healthy_role_quota(agent_class)
+                            and self.transfer_depleted_role_quotas()
+                        ):
+                            self.notify_quota_state_changed()
+                            continue
+                        self._raise_if_request_starved_unlocked(
+                            agent_class, request, is_entry_agent, workflow
+                        )
+                        await self.scheduler_condition.wait()
+
+                    _, settings = selected
+                    slot_spec = self._slot_spec(agent_class, settings)
+                    if slot_spec is not None and slot_spec.subagent_limit is not None:
+                        max_sub = slot_spec.subagent_limit
+                    elif agent_config is not None and agent_config.max_subagents is not None:
+                        max_sub = agent_config.max_subagents
+                    else:
+                        max_sub = AgentConfig.DEFAULT_MAX_SUBAGENTS
+                    specialty, skills, knowledge = self._select_allocation_profile(
+                        (agent_class, settings),
+                        agent_config=agent_config,
+                        preferred_profile=preferred_profile,
+                    )
+                    config = replace(
+                        agent_config or workflow.default_agent_config,
+                        harness=settings[0],
+                        model=settings[1],
+                        effort=settings[2],
+                        max_subagents=max_sub,
+                        auto_compact_tokens=self.auto_compact_tokens,
+                        specialty=specialty,
+                        skills=skills,
+                        knowledge=knowledge,
+                    )
+                    active_peers = {
+                        ag
+                        for pg in tuple(workflow.workgroups.values())
+                        for ag, pm in tuple(pg.agents.items())
+                        if pm.state != AgentState.FAILED and not pg.is_member_retired(ag)
+                    }
+                    for wg_name, pg in tuple(workflow.workgroups.items()):
+                        active_peers.update(
+                            n
+                            for n in workflow.bound_unspawned_member_names(wg_name)
+                            if not pg.is_member_retired(n)
+                        )
+                    prior_role_saved = workgroup.saved_agent_names.get(agent_class.role_name)
+                    role_prefix = role_seat_prefix(agent_class.role_name)
+                    agent_name, wrote_saved, next_counter = workgroup.allocate_member_name_for_role(
+                        agent_class.role_name,
+                        is_entry_agent=is_entry_agent,
+                        role_counter=self.agent_name_counters[role_prefix],
+                        active_peer_names=active_peers,
+                        historical_names=historical_names,
+                        explicit_saved_name=saved_agent_name,
+                        allow_role_saved_fallback=allow_fallback,
+                    )
+                    self.agent_name_counters[role_prefix] = next_counter
+                    agent: AgentT | None = None
+                    try:
+                        agent = agent_class(agent_name, workgroup, config, workflow=workflow)
+                        if initial_state is not None:
+                            agent.state = initial_state
+                        workgroup.agents[agent_name] = agent
+                        self.active_agents[agent] = (agent_class, settings)
+                        self._starting_agents.add(agent)
+                        if on_constructed is not None:
+                            on_constructed(agent)
+                    except BaseException:
+                        if agent is not None:
+                            self._starting_agents.discard(agent)
+                            self.active_agents.pop(agent, None)
+                            if workgroup.agents.get(agent_name) is agent:
+                                workgroup.agents.pop(agent_name, None)
+                            agent.release_inflight_mailbox_claims()
+                        workgroup.restore_saved_role_name(
+                            agent_class.role_name,
+                            agent_name,
+                            prior_role_saved=prior_role_saved,
+                            wrote_role_saved_name=wrote_saved,
+                        )
+                        raise
+                finally:
+                    if enqueued:
+                        with suppress(ValueError):
+                            self.waiting_requests.remove(request)
+                    self.scheduler_condition.notify_all()
+        except BaseException:
+            if reserved_settings is not None and not reservation_consumed:
+                res_slot = (agent_class, reserved_settings)
+                if self._reserved_slots.get(res_slot, 0) > 1:
+                    self._reserved_slots[res_slot] -= 1
+                else:
+                    self._reserved_slots.pop(res_slot, None)
+                self._schedule_condition_wakeup()
+            raise
 
         # Publish reserved seat state outside `scheduler_condition`, coalescing 30+ seat bursts.
         workflow.schedule_publish_agent_states(delay_seconds=0.0)

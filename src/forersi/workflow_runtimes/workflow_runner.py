@@ -656,6 +656,7 @@ class WorkflowRunner:
                     return "rsi-default"
                 if (
                     "opening_pioneer_done" in checkpoint
+                    or "seen_settled_node_ids" in checkpoint
                     or "last_seen_settled_count" in checkpoint
                     or "processed_node_ids" in checkpoint
                 ) and "knowledge_name" in checkpoint:

@@ -10,7 +10,7 @@ Direct note:
 {% endif -%}
 {% if batch_review_feedback %}
 Independent batch blind review requested one revision pass before final review (any card still failing final review will be dropped cleanly):
-- Review summary: {{ batch_review_feedback.summary }}
+- Review report: {{ batch_review_feedback.report }}
 {% if batch_review_feedback.rejected_cards %}- Flagged cards: {{ batch_review_feedback.rejected_cards | human_list(code=true) }}
 {% endif %}{% if batch_review_feedback.issues %}- Concrete issues to resolve in one pass (re-verify primary sources as needed):
 {% for issue in batch_review_feedback.issues %}  - {{ issue }}

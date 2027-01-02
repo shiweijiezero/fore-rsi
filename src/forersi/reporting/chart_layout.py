@@ -18,6 +18,11 @@ from forersi.utils.math_text import contains_cjk
 
 from . import BASELINE_ID, MeasuredBaseline, Observation
 from .activity_lanes import SessionActivityTimeline, extract_session_activity_timeline
+from .number_format import (
+    format_compact_number,
+    format_mathtext_scientific,
+    format_plain_axis_number,
+)
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.usage.summary import SessionUsageSummary
@@ -34,7 +39,6 @@ __all__ = [
     "CHART_Y_MODES",
     "CONTINUOUS_X_AXES",
     "FONT_SEMIBOLD",
-    "VALID_DOT",
     "ChartPalette",
     "ChartScale",
     "ChartSessionMeta",
@@ -68,7 +72,6 @@ __all__ = [
     "visual_text_units",
 ]
 
-VALID_DOT = "#94a3b8"
 FONT_SEMIBOLD = 600
 
 _UPPER_TOKENS = frozenset(
@@ -220,6 +223,10 @@ class ChartPalette:
     rail_alt_bg: str = "#e9eff6"
     pause_pill_bg: str = "#f8fafc"
     coordinating: str = "#334155"
+    valid_dot: str = "#64748b"
+    ref_dot: str = "#0d9488"
+    disq_cross: str = "#94a3b8"
+    peak_badge_bg: str = "#eff6ff"
 
 
 _LIGHT_PALETTE = ChartPalette()
@@ -243,6 +250,10 @@ _DARK_PALETTE = ChartPalette(
     rail_alt_bg="#202a3a",
     pause_pill_bg="#1e293b",
     coordinating="#64748b",
+    valid_dot="#94a3b8",
+    ref_dot="#2dd4bf",
+    disq_cross="#64748b",
+    peak_badge_bg="#172554",
 )
 
 
@@ -673,30 +684,13 @@ def select_milestone_chain(
         eps = max(1e-15, 1e-9 * max(abs(a), abs(b)))
         return (a > b + eps) if scale.direction == "higher" else (a < b - eps)
 
-    flat_streak = 0
     for row in valid:
         assert row.measurement.value is not None
         cand = float(row.measurement.value)
         if (cand_y := scale.transform(cand)) is None:
             continue
         if best_raw is None or _better(cand, best_raw):
-            accept = True
-            flat_streak = 0
-        elif (
-            flat_streak < 2
-            and len(row.parent_ids) >= 2
-            and (
-                (cand >= best_raw - abs(best_raw) * 0.002)
-                if scale.direction == "higher"
-                else (cand <= best_raw + abs(best_raw) * 0.002)
-            )
-        ):
-            accept, flat_streak = True, flat_streak + 1
-        else:
-            accept = False
-        if accept:
-            if best_raw is None or _better(cand, best_raw):
-                best_raw = cand
+            best_raw = cand
             stops.append(
                 MilestoneStop(
                     row.exploration_id,
@@ -1074,49 +1068,6 @@ def clip_by_visual_units(text: str, max_units: float) -> str:
     ):
         clipped = clipped[:ls]
     return clipped.rstrip(" 、：:,-—") + "…"
-
-
-def format_mathtext_scientific(value: float, *, max_decimals: int = 2) -> str:
-    if not math.isfinite(value):
-        return ""
-    if abs(value) < 1e-15:
-        return "0"
-    exp = math.floor(math.log10(abs(value)))
-    scale = 10.0**exp
-    if scale == 0.0 or not math.isfinite(scale):
-        return f"{value:.{max_decimals}e}"
-    mant = value / scale
-    if round(abs(mant), max_decimals) >= 10.0:
-        mant, exp = mant / 10.0, exp + 1
-    return f"${f'{mant:.{max_decimals}f}'.rstrip('0').rstrip('.')}\\times 10^{{{exp}}}$"
-
-
-def format_plain_axis_number(val: float) -> str:
-    if not math.isfinite(val):
-        return ""
-    if abs(val) < 1e-12:
-        return "0"
-    if abs(val) >= 1_000_000 or (0.0 < abs(val) < 1e-3):
-        return format_mathtext_scientific(val, max_decimals=2)
-    if abs(val - round(val)) < 1e-5:
-        return f"{round(val):,}"
-    decimals = 4 if abs(val) < 10.0 else 2
-    return f"{val:.{decimals}f}".rstrip("0").rstrip(".")
-
-
-def format_compact_number(value: float) -> str:
-    if not math.isfinite(value):
-        return str(value)
-    a = abs(value)
-    if a < 1e-15:
-        return "0"
-    if a >= 1_000_000:
-        return f"{value:.3g}"
-    if a >= 1000:
-        return f"{value:,.0f}"
-    if a >= 100:
-        return f"{value:.1f}".rstrip("0").rstrip(".")
-    return f"{value:.2f}".rstrip("0").rstrip(".") if a >= 10 else f"{value:.4g}"
 
 
 def _completion_order_key(rec: Observation | NodeResourceEntry) -> tuple[int, float, int, int, int]:

@@ -99,6 +99,7 @@ __all__ = [
     "format_transient_continuation_notice",
     "has_substantive_saved_member_work",
     "infer_member_role_name",
+    "is_non_mcp_inspection_tool",
     "is_transient_continuation_prompt",
     "iter_transcript_tool_calls",
     "list_saved_member_transcript_files",
@@ -2117,9 +2118,49 @@ def transcript_files_have_substantive_work(paths: Sequence[Path]) -> bool:
 _MAX_TRANSCRIPT_TOOL_COUNT_CACHE_ENTRIES = 1024
 _TOOL_COUNT_TAIL = IncrementalTranscriptTail(max_entries=_MAX_TRANSCRIPT_TOOL_COUNT_CACHE_ENTRIES)
 _TOOL_COUNT_CACHE_LOCK = threading.RLock()
-_TRANSCRIPT_TOOL_COUNT_CACHE: OrderedDict[Path, tuple[int, int, int, int, int, int, int]] = (
-    OrderedDict()
-)
+_TRANSCRIPT_TOOL_COUNT_CACHE: OrderedDict[
+    tuple[Path, frozenset[str]], tuple[int, int, int, int, int, int, int]
+] = OrderedDict()
+
+
+def is_non_mcp_inspection_tool(
+    name: str,
+    *,
+    args: object = None,
+    mcp_tool_names: Collection[str] = (),
+) -> bool:
+    """Return `True` when a tool call is a real non-MCP inspection/action tool or `delegate_subagent`.
+
+    ForeRSI MCP submission/messaging/search tools (whether prefixed with `mcp__`/`mcp_frsi_`/
+    `forersi`, wrapped in Antigravity `call_mcp_tool`, or exposed bare on Pi / `observe_tool_submission`)
+    return `False` so they never bypass firsthand inspection guards.
+    """
+    lowered = name.strip().lower()
+    if not lowered:
+        return False
+    if lowered == "delegate_subagent" or lowered.endswith(
+        ("__delegate_subagent", "_delegate_subagent", ":delegate_subagent", "/delegate_subagent")
+    ):
+        return True
+    if lowered == "call_mcp_tool":
+        payload = args
+        if isinstance(payload, str):
+            with suppress(ValueError):
+                payload = json.loads(payload)
+        if isinstance(payload, dict):
+            nested = (
+                str(
+                    payload.get("ToolName") or payload.get("tool_name") or payload.get("name") or ""
+                )
+                .strip()
+                .lower()
+            )
+            if nested == "delegate_subagent":
+                return True
+        return False
+    if lowered.startswith(("mcp__", "mcp_frsi_", "forersi", "submit_")):
+        return False
+    return lowered not in mcp_tool_names
 
 
 def _iter_line_tool_calls(lines: Sequence[str]) -> Iterator[tuple[str, object]]:
@@ -2193,56 +2234,62 @@ def iter_transcript_tool_calls(
         yield from _iter_line_tool_calls(text.splitlines())
 
 
-def _count_tool_calls_in_text(text: str) -> tuple[int, int]:
+def _count_tool_calls_in_text(
+    text: str,
+    *,
+    mcp_tool_names: frozenset[str] = frozenset(),
+) -> tuple[int, int]:
     total = 0
     non_mcp = 0
-    for name, _ in _iter_line_tool_calls(text.splitlines()):
+    for name, args in _iter_line_tool_calls(text.splitlines()):
         total += 1
-        lowered = name.lower()
-        if lowered != "call_mcp_tool" and not lowered.startswith(("mcp__", "mcp_frsi_", "forersi")):
+        if is_non_mcp_inspection_tool(name, args=args, mcp_tool_names=mcp_tool_names):
             non_mcp += 1
     return total, non_mcp
 
 
-def _count_transcript_file_tool_breakdown(resolved: Path) -> tuple[int, int]:
+def _count_transcript_file_tool_breakdown(
+    resolved: Path,
+    *,
+    mcp_tool_names: frozenset[str] = frozenset(),
+) -> tuple[int, int]:
     """Incrementally count `(total, non_mcp)` tool calls per JSONL file via `IncrementalTranscriptTail`."""
+    cache_key = (resolved, mcp_tool_names)
     try:
         st = resolved.stat()
     except OSError:
         with _TOOL_COUNT_CACHE_LOCK:
-            _TRANSCRIPT_TOOL_COUNT_CACHE.pop(resolved, None)
-        _TOOL_COUNT_TAIL.forget(resolved)
+            _TRANSCRIPT_TOOL_COUNT_CACHE.pop(cache_key, None)
+        _TOOL_COUNT_TAIL.forget(resolved, key=mcp_tool_names)
         return 0, 0
 
     with _TOOL_COUNT_CACHE_LOCK:
-        cached = _TRANSCRIPT_TOOL_COUNT_CACHE.get(resolved)
+        cached = _TRANSCRIPT_TOOL_COUNT_CACHE.get(cache_key)
         if (
             cached is not None
             and cached[0] == st.st_ino
             and cached[1] == st.st_mtime_ns
             and cached[2] == st.st_size
         ):
-            _TRANSCRIPT_TOOL_COUNT_CACHE.move_to_end(resolved)
+            _TRANSCRIPT_TOOL_COUNT_CACHE.move_to_end(cache_key)
             return cached[5], cached[6]
 
-    with _TOOL_COUNT_TAIL.stripe_lock_for((resolved, None)):
+    with _TOOL_COUNT_TAIL.stripe_lock_for(cache_key):
         with _TOOL_COUNT_CACHE_LOCK:
-            prior_cached = _TRANSCRIPT_TOOL_COUNT_CACHE.get(resolved)
+            prior_cached = _TRANSCRIPT_TOOL_COUNT_CACHE.get(cache_key)
             if (
                 prior_cached is not None
                 and prior_cached[0] == st.st_ino
                 and prior_cached[1] == st.st_mtime_ns
                 and prior_cached[2] == st.st_size
             ):
-                _TRANSCRIPT_TOOL_COUNT_CACHE.move_to_end(resolved)
+                _TRANSCRIPT_TOOL_COUNT_CACHE.move_to_end(cache_key)
                 return prior_cached[5], prior_cached[6]
 
-        # Hold `prior_cached` locally across `read_delta` so concurrent eviction on another stripe
-        # cannot wipe base counts; if absent, forget the tail cursor to force a clean byte-0 replay.
         if prior_cached is None:
-            _TOOL_COUNT_TAIL.forget(resolved)
+            _TOOL_COUNT_TAIL.forget(resolved, key=mcp_tool_names)
 
-        delta = _TOOL_COUNT_TAIL.read_delta(resolved)
+        delta = _TOOL_COUNT_TAIL.read_delta(resolved, key=mcp_tool_names)
         if delta.ino == 0 and delta.size == 0 and delta.unchanged:
             return 0, 0
 
@@ -2253,12 +2300,16 @@ def _count_transcript_file_tool_breakdown(resolved: Path) -> tuple[int, int]:
 
         if delta.complete_bytes:
             dt, dn = _count_tool_calls_in_text(
-                delta.complete_bytes.decode("utf-8", errors="replace")
+                delta.complete_bytes.decode("utf-8", errors="replace"),
+                mcp_tool_names=mcp_tool_names,
             )
             base_total += dt
             base_non_mcp += dn
         tt, tn = (
-            _count_tool_calls_in_text(delta.trailing_bytes.decode("utf-8", errors="replace"))
+            _count_tool_calls_in_text(
+                delta.trailing_bytes.decode("utf-8", errors="replace"),
+                mcp_tool_names=mcp_tool_names,
+            )
             if delta.trailing_bytes
             else (0, 0)
         )
@@ -2266,7 +2317,7 @@ def _count_transcript_file_tool_breakdown(resolved: Path) -> tuple[int, int]:
         non_mcp = base_non_mcp + tn
 
         with _TOOL_COUNT_CACHE_LOCK:
-            _TRANSCRIPT_TOOL_COUNT_CACHE[resolved] = (
+            _TRANSCRIPT_TOOL_COUNT_CACHE[cache_key] = (
                 delta.ino,
                 delta.mtime_ns,
                 delta.size,
@@ -2275,10 +2326,10 @@ def _count_transcript_file_tool_breakdown(resolved: Path) -> tuple[int, int]:
                 total,
                 non_mcp,
             )
-            _TRANSCRIPT_TOOL_COUNT_CACHE.move_to_end(resolved)
+            _TRANSCRIPT_TOOL_COUNT_CACHE.move_to_end(cache_key)
             while len(_TRANSCRIPT_TOOL_COUNT_CACHE) > _MAX_TRANSCRIPT_TOOL_COUNT_CACHE_ENTRIES:
-                evicted_path, _ = _TRANSCRIPT_TOOL_COUNT_CACHE.popitem(last=False)
-                _TOOL_COUNT_TAIL.forget(evicted_path)
+                evicted_key, _ = _TRANSCRIPT_TOOL_COUNT_CACHE.popitem(last=False)
+                _TOOL_COUNT_TAIL.forget(evicted_key[0], key=evicted_key[1])
         return total, non_mcp
 
 
@@ -2288,8 +2339,14 @@ def count_member_tool_breakdown(
     agent_name: str,
     *,
     active_files: Sequence[Path] = (),
+    mcp_tool_names: Collection[str] = (),
 ) -> tuple[int, int]:
     """Count `(total_tool_calls, non_mcp_tool_calls)` across saved and active JSONL transcripts."""
+    normalized_mcp = (
+        mcp_tool_names
+        if isinstance(mcp_tool_names, frozenset)
+        else frozenset(n.strip().lower() for n in mcp_tool_names if n and n.strip())
+    )
     seen_files: list[Path] = []
     seen_set: set[Path] = set()
     for raw in (
@@ -2304,7 +2361,7 @@ def count_member_tool_breakdown(
     total = 0
     non_mcp = 0
     for path in seen_files:
-        ft, fn = _count_transcript_file_tool_breakdown(path)
+        ft, fn = _count_transcript_file_tool_breakdown(path, mcp_tool_names=normalized_mcp)
         total += ft
         non_mcp += fn
     return total, non_mcp

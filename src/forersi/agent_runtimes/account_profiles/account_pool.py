@@ -1,19 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Atomic multi-account ordered pool, waterfall quota drain, cross-session occupancy, and leases.
-
-Single state owner for:
-  - User-defined named ordered pools in `<state_root>/account_profiles/<harness>/pools.json`.
-  - Orthogonal session routing in `<session>/runtime/harnesses/<harness>/account_profiles.json`:
-    `pool_order`, `explicit_all`, `enabled_profiles`, `assignments` (per-seat pins), and local
-    `seat_leases`, plus per-session `account_concurrency_cap` (default 64) in `workflow.json`.
-  - Per-process exclusive `<state_root>/account_profiles/<harness>/leases/<host>--<pid>--<session_hash>.json`
-    lease files with dead-PID pruning and immediate slot release on member retirement (`#71/#94`).
-  - Pure functional drain ranking: user-specified `pool_order` first, within-pool waterfall by
-    `min(weekly_reset_at, membership_expires_at)`, symmetric `projected_load <= concurrency_cap`
-    packing/spillover (protecting `0.25`-weight control seats), and smooth overload spreading.
-"""
+"""Atomic multi-account ordered pool, waterfall quota drain, and SQLite WAL seat leases."""
 
 from __future__ import annotations
 
@@ -23,23 +11,17 @@ import math
 import os
 import re
 import socket
-import threading
+import sqlite3
 import time
 import zlib
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
-from hashlib import sha256
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
-
-from loguru import logger
-from pydantic import BaseModel, ConfigDict
+from typing import Literal
 
 from forersi.agent_runtimes.isolation import PAYG_API_KEY_ENV_VARS
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import exclusive_file_lock, write_private_text
-from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .adapters import HARNESS_ORDER, short_harness_name
@@ -47,30 +29,21 @@ from .profile_store import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     SavedAccountProfile,
-    account_profile_lock_path,
     active_account_profile_id,
     active_account_profile_stamp,
-    harness_profiles_root,
-    invalidate_stat_cached_json,
     list_account_profiles,
-    quota_state_path,
     read_stat_cached_json,
-    state_root_for_home,
 )
 from .quota_ledger import (
-    AccountLockTimeoutError,
     ProfileRunwayAssessment,
-    _leases_directory,
+    active_profile_weighted_loads,
     evaluate_profile_runway_slack,
     is_profile_quota_healthy,
     normalize_quota_model_key,
-    profile_burst_cooldown_until,
-    read_live_occupancy_entries,
     seat_load_weight,
 )
 from .session_keys import (
     SESSION_API_KEYS_FILENAME,
-    SESSION_OAUTH_PROFILES_FILENAME,
     CredentialMode,
     candidate_session_harness_dirs,
     configure_session_oauth_mode,
@@ -79,8 +52,27 @@ from .session_keys import (
     match_seat_assignment,
     mutate_locked_private_json,
     normalize_member_base_seat,
-    resolve_owning_pool_session_dir,
     session_harness_dir,
+)
+from .state_store import (
+    account_state_db_path,
+    account_state_version,
+    clear_pid_occupancy,
+    clear_session_occupancy,
+    delete_named_pool,
+    fetch_one,
+    get_live_occupancy_loads_in_tx,
+    get_named_pools,
+    get_session_pool_rows,
+    get_session_seat_leases,
+    has_explicit_session_oauth_policy,
+    immediate_account_tx,
+    prune_dead_occupancy_in_tx,
+    read_session_seat_leases_in_tx,
+    refresh_pid_heartbeats,
+    upsert_named_pool,
+    upsert_seat_lease_in_tx,
+    upsert_session_pool_row_in_tx,
 )
 
 __all__ = [
@@ -116,9 +108,6 @@ __all__ = [
     "validate_cli_account_profile_specs",
 ]
 
-_SESSION_OAUTH_PROFILES_FILENAME = SESSION_OAUTH_PROFILES_FILENAME
-_NAMED_POOLS_FILENAME = "pools.json"
-_HARNESS_ORDER = HARNESS_ORDER
 SHORT_HARNESS = {harness: short_harness_name(harness) for harness in HARNESS_ORDER}
 _MAX_SIBLING_COUPLED_SCAN = 128
 _SPEC_HARNESS_ALIASES = {
@@ -130,15 +119,10 @@ _SPEC_HARNESS_ALIASES = {
     "pi": "pi",
 }
 _POOL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_SAFE_HOST_RE = re.compile(r"[^A-Za-z0-9._-]+")
-_PROCESS_LEASE_LOCK = threading.Lock()
-# Keyed by (normalized_harness, resolved_session_dir, resolved_home_or_none) -> {seat: {profile_id, weight, model_key}}
-_PROCESS_LEASES: dict[tuple[str, Path, Path | None], dict[str, dict[str, object]]] = {}
 
 
-class _SeatProfileLease(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
+@dataclass(frozen=True, slots=True)
+class _SeatProfileLease:
     profile_id: str
     model_key: str = "*"
     pinned_at: float = 0.0
@@ -171,43 +155,17 @@ class SessionOAuthPoolSnapshot:
 
 
 # -------------------------------------------------------------------------
-# Named ordered account pools (`pools.json`) & concurrency cap
+# Named ordered account pools (`named_pools`) & concurrency cap
 # -------------------------------------------------------------------------
-
-
-def _named_pools_path(harness_key: str, *, home: Path | None = None) -> Path:
-    return harness_profiles_root(harness_key, home=home) / _NAMED_POOLS_FILENAME
-
-
-def _read_named_pools_doc(
-    harness_key: str, *, home: Path | None = None
-) -> tuple[dict[str, tuple[str, ...]], str | None, float]:
-    normalized = normalize_budget_harness_key(harness_key)
-    if normalized not in ISOLATED_PROFILE_HARNESSES:
-        return ({}, None, 0.0)
-    raw = read_stat_cached_json(_named_pools_path(normalized, home=home))
-    if not isinstance(raw, Mapping):
-        return ({}, None, 0.0)
-    raw_pools = raw.get("pools")
-    pools: dict[str, tuple[str, ...]] = {}
-    if isinstance(raw_pools, Mapping):
-        for raw_name, raw_members in raw_pools.items():
-            if not isinstance(raw_name, str) or not (clean_name := raw_name.strip()):
-                continue
-            members = _parse_str_list(raw_members)
-            if members:
-                pools[clean_name] = tuple(dict.fromkeys(members))
-    raw_default = str(raw.get("default_pool") or "").strip()
-    default_pool = raw_default if raw_default in pools else None
-    updated_at = opt_float(raw.get("updated_at")) or 0.0
-    return (pools, default_pool, updated_at)
 
 
 def list_named_account_pools(
     harness_key: str, *, home: Path | None = None
 ) -> tuple[dict[str, tuple[str, ...]], str | None]:
-    """Return `(named_pools, default_pool_name)` from `<state_root>/account_profiles/<h>/pools.json`."""
-    pools, default_pool, _ = _read_named_pools_doc(harness_key, home=home)
+    normalized = normalize_budget_harness_key(harness_key)
+    if normalized not in ISOLATED_PROFILE_HARNESSES:
+        return ({}, None)
+    pools, default_pool, _ = get_named_pools(normalized, home=home)
     return (pools, default_pool)
 
 
@@ -219,7 +177,6 @@ def save_named_account_pool(
     set_default: bool = False,
     home: Path | None = None,
 ) -> tuple[dict[str, tuple[str, ...]], str | None]:
-    """Create or update a named ordered pool in `pools.json`."""
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         raise ValueError(f"Unsupported harness {harness_key!r}.")
@@ -238,66 +195,30 @@ def save_named_account_pool(
             resolved_ids.append(matched.profile_id)
     if not resolved_ids:
         raise ValueError("A named account pool must include at least one saved account profile.")
-    pools_file = _named_pools_path(normalized, home=home)
-    now = time.time()
-    with mutate_locked_private_json(pools_file) as payload:
-        existing_pools = payload.get("pools")
-        pools_map: dict[str, list[str]] = (
-            {
-                k: list(v)
-                for k, v in existing_pools.items()
-                if isinstance(k, str) and isinstance(v, list)
-            }
-            if isinstance(existing_pools, Mapping)
-            else {}
-        )
-        pools_map[clean_name] = resolved_ids
-        payload["pools"] = pools_map
-        if set_default:
-            payload["default_pool"] = clean_name
-        payload["updated_at"] = now
+    upsert_named_pool(normalized, clean_name, resolved_ids, set_default=set_default, home=home)
     return list_named_account_pools(normalized, home=home)
 
 
 def delete_named_account_pool(
-    harness_key: str,
-    pool_name: str,
-    *,
-    home: Path | None = None,
+    harness_key: str, pool_name: str, *, home: Path | None = None
 ) -> tuple[dict[str, tuple[str, ...]], str | None]:
-    """Delete a named pool from `pools.json`, clearing `default_pool` if it referenced `pool_name`."""
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return ({}, None)
-    clean_name = pool_name.strip()
-    pools_file = _named_pools_path(normalized, home=home)
-    if not pools_file.is_file():
-        return ({}, None)
-    now = time.time()
-    with mutate_locked_private_json(pools_file) as payload:
-        existing_pools = payload.get("pools")
-        if isinstance(existing_pools, Mapping):
-            pools_map = {
-                k: list(v)
-                for k, v in existing_pools.items()
-                if isinstance(k, str) and k != clean_name and isinstance(v, list)
-            }
-            payload["pools"] = pools_map
-        if str(payload.get("default_pool") or "").strip() == clean_name:
-            payload.pop("default_pool", None)
-        payload["updated_at"] = now
+    if clean_name := pool_name.strip():
+        delete_named_pool(normalized, clean_name, home=home)
     return list_named_account_pools(normalized, home=home)
 
 
 def _candidate_workflow_roots(session_directory: Path | None) -> list[Path]:
     if session_directory is None:
         return []
-    roots: list[Path] = []
-    for harness_dir in candidate_session_harness_dirs("antigravity", session_directory):
-        root = harness_dir.parent.parent.parent
-        if root not in roots:
-            roots.append(root)
-    return roots
+    return list(
+        dict.fromkeys(
+            d.parent.parent.parent
+            for d in candidate_session_harness_dirs("antigravity", session_directory)
+        )
+    )
 
 
 def _effective_concurrency_cap_limit(session_directory: Path | None) -> float:
@@ -324,17 +245,12 @@ def effective_account_concurrency_cap(session_directory: Path | None) -> int:
 
 
 def set_session_account_concurrency_cap(
-    session_directory: Path,
-    cap: int,
-    *,
-    sync_coupled_sessions: bool = True,
+    session_directory: Path, cap: int, *, sync_coupled_sessions: bool = True
 ) -> int:
-    """Persist `account_concurrency_cap` (>= 1) to `workflow.json` across `session_directory` and coupled RSI sessions."""
     if type(cap) is not int or cap < 1:
         raise ValueError("--account-concurrency-cap must be at least 1.")
-    owning_dir = owning_session_dir("antigravity", session_directory)
     targets = (
-        coupled_session_dirs(owning_dir)
+        coupled_session_dirs(owning_session_dir("antigravity", session_directory))
         if sync_coupled_sessions
         else (session_directory.expanduser().resolve(),)
     )
@@ -342,243 +258,41 @@ def set_session_account_concurrency_cap(
         record_path = (
             target_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
         )
-        if not record_path.is_file():
-            continue
-        with suppress(OSError, TimeoutError), mutate_locked_private_json(record_path) as payload:
-            payload["account_concurrency_cap"] = cap
+        if record_path.is_file():
+            with (
+                suppress(OSError, TimeoutError),
+                mutate_locked_private_json(record_path) as payload,
+            ):
+                payload["account_concurrency_cap"] = cap
     return cap
 
 
 # -------------------------------------------------------------------------
-# Cross-session `active_occupancy.json` & immediate retirement release (#71/#94)
+# Cross-session occupancy heartbeats & immediate retirement release
 # -------------------------------------------------------------------------
 
 
-def _safe_host_token() -> str:
-    cleaned = _SAFE_HOST_RE.sub("_", socket.gethostname().strip() or "local").strip("._-")
-    return (cleaned or "local")[:48]
-
-
-def _session_hash_token(session_dir: Path) -> str:
-    return sha256(str(session_dir.expanduser().resolve()).encode("utf-8")).hexdigest()[:12]
-
-
-def _process_lease_path(
-    normalized: str,
-    session_dir: Path,
-    *,
-    pid: int | None = None,
-    home: Path | None = None,
-) -> Path:
-    effective_pid = os.getpid() if pid is None else pid
-    filename = f"{_safe_host_token()}--{effective_pid}--{_session_hash_token(session_dir)}.json"
-    return _leases_directory(normalized, home=home) / filename
-
-
-def _write_process_lease_file(
-    normalized: str,
-    resolved_session: Path,
-    seats: Mapping[str, Mapping[str, object]],
-    *,
-    home: Path | None,
-    timestamp: float,
-) -> None:
-    lease_path = _process_lease_path(normalized, resolved_session, home=home)
-    if not seats:
-        with suppress(OSError):
-            lease_path.unlink(missing_ok=True)
-        invalidate_stat_cached_json(lease_path)
-        return
-    doc: dict[str, object] = {
-        "host": socket.gethostname(),
-        "pid": os.getpid(),
-        "session_dir": str(resolved_session),
-        "heartbeat_at": timestamp,
-        "seats": {seat: dict(info) for seat, info in sorted(seats.items())},
-    }
-    with suppress(OSError):
-        write_private_text(
-            lease_path,
-            json.dumps(doc, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n",
-        )
-        invalidate_stat_cached_json(lease_path)
-
-
-def _sync_seat_occupancy(
-    normalized: str,
-    *,
-    session_dir: Path,
-    base_full_seat: str,
-    workgroup_name: str,
-    agent_name: str,
-    profile: SavedAccountProfile | None,
-    model_key: str = "*",
-    home: Path | None = None,
-    now: float | None = None,
-) -> None:
-    if normalized not in ISOLATED_PROFILE_HARNESSES:
-        return
-    timestamp = time.time() if now is None else now
-    resolved_session = session_dir.expanduser().resolve()
-    resolved_home = home.expanduser().resolve() if home is not None else None
-    key = (normalized, resolved_session, resolved_home)
-    with _PROCESS_LEASE_LOCK:
-        seats = _PROCESS_LEASES.setdefault(key, {})
-        if profile is not None:
-            seats[base_full_seat] = {
-                "profile_id": profile.profile_id,
-                "weight": seat_load_weight(workgroup_name, agent_name),
-                "model_key": model_key or "*",
-            }
-        else:
-            seats.pop(base_full_seat, None)
-            if not seats:
-                _PROCESS_LEASES.pop(key, None)
-        _write_process_lease_file(
-            normalized, resolved_session, dict(seats), home=resolved_home, timestamp=timestamp
-        )
-
-
-def _session_matches_root(candidate: Path, root: Path) -> bool:
-    return candidate == root or candidate.is_relative_to(
-        root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-    )
-
-
 def refresh_process_oauth_lease_heartbeats(
-    session_directory: Path | None = None,
-    *,
-    home: Path | None = None,
-    now: float | None = None,
+    session_directory: Path | None = None, *, home: Path | None = None, now: float | None = None
 ) -> int:
-    """Refresh `heartbeat_at` on this process's exclusive lease files (called every 60s)."""
-    timestamp = time.time() if now is None else now
-    target_root = (
-        session_directory.expanduser().resolve() if session_directory is not None else None
-    )
-    target_home = home.expanduser().resolve() if home is not None else None
-    refreshed = 0
-    with _PROCESS_LEASE_LOCK:
-        for (normalized, sess_dir, lease_home), seats in _PROCESS_LEASES.items():
-            if (
-                seats
-                and (target_root is None or _session_matches_root(sess_dir, target_root))
-                and (target_home is None or lease_home == target_home)
-            ):
-                _write_process_lease_file(
-                    normalized, sess_dir, dict(seats), home=lease_home, timestamp=timestamp
-                )
-                refreshed += 1
-    return refreshed
+    return refresh_pid_heartbeats(session_root=session_directory, now=now, home=home)
 
 
 def unlink_process_oauth_leases(
-    session_directory: Path | None = None,
-    *,
-    home: Path | None = None,
+    session_directory: Path | None = None, *, home: Path | None = None
 ) -> int:
-    """Unlink this process's exclusive lease files on normal exit or workflow shutdown."""
-    target_root = (
-        session_directory.expanduser().resolve() if session_directory is not None else None
-    )
-    target_home = home.expanduser().resolve() if home is not None else None
-    removed = 0
-    with _PROCESS_LEASE_LOCK:
-        to_remove = [
-            key
-            for key in list(_PROCESS_LEASES)
-            if (target_root is None or _session_matches_root(key[1], target_root))
-            and (target_home is None or key[2] == target_home)
-        ]
-        for key in to_remove:
-            _PROCESS_LEASES.pop(key, None)
-            normalized, sess_dir, lease_home = key
-            lease_path = _process_lease_path(normalized, sess_dir, home=lease_home)
-            with suppress(OSError):
-                if lease_path.exists():
-                    removed += 1
-                lease_path.unlink(missing_ok=True)
-            invalidate_stat_cached_json(lease_path)
-    return removed
+    return clear_pid_occupancy(session_root=session_directory, home=home)
 
 
 def unlink_session_process_oauth_leases(
-    session_directory: Path,
-    *,
-    pids: Collection[int] = (),
-    home: Path | None = None,
+    session_directory: Path, *, pids: Collection[int] = (), home: Path | None = None
 ) -> int:
-    """Unlink lease files belonging to `session_directory` (and nested subworkflows) on stop."""
-    target_root = session_directory.expanduser().resolve()
-    target_pids = {int(p) for p in pids if isinstance(p, int) and p > 0}
-    current_host = socket.gethostname()
-    removed = unlink_process_oauth_leases(target_root, home=home)
-    for harness in _HARNESS_ORDER:
-        leases_dir = _leases_directory(harness, home=home)
-        if not leases_dir.is_dir():
-            continue
-        with suppress(OSError), os.scandir(leases_dir) as entries:
-            for entry in entries:
-                if not entry.name.endswith(".json") or not entry.is_file():
-                    continue
-                lease_path = Path(entry.path)
-                doc = read_stat_cached_json(lease_path)
-                if not isinstance(doc, Mapping):
-                    continue
-                raw_sess = str(doc.get("session_dir") or "").strip()
-                if not raw_sess:
-                    continue
-                with suppress(OSError):
-                    doc_sess = Path(raw_sess).expanduser().resolve()
-                    if not _session_matches_root(doc_sess, target_root):
-                        continue
-                    entry_host = str(doc.get("host") or "").strip()
-                    raw_pid = doc.get("pid")
-                    same_host = not entry_host or entry_host == current_host
-                    should_unlink = not target_pids or (
-                        isinstance(raw_pid, int)
-                        and (raw_pid in target_pids or (same_host and not is_pid_alive(raw_pid)))
-                    )
-                    if should_unlink:
-                        lease_path.unlink(missing_ok=True)
-                        invalidate_stat_cached_json(lease_path)
-                        removed += 1
-    return removed
+    return clear_pid_occupancy(session_root=session_directory, home=home) + clear_session_occupancy(
+        session_directory, pids=pids, home=home
+    )
 
 
 atexit.register(unlink_process_oauth_leases)
-
-
-def _prune_occupancy_keys(
-    normalized: str,
-    occupancy_keys: Collection[str],
-    *,
-    home: Path | None = None,
-    now: float | None = None,
-) -> None:
-    """Remove specific `session_dir::seat` entries from this process's own lease cache (never creates TUI ghost leases)."""
-    if not occupancy_keys or normalized not in ISOLATED_PROFILE_HARNESSES:
-        return
-    timestamp = time.time() if now is None else now
-    resolved_home = home.expanduser().resolve() if home is not None else None
-    drop_set = set(occupancy_keys)
-    with _PROCESS_LEASE_LOCK:
-        for key in list(_PROCESS_LEASES):
-            k_norm, k_sess, k_home = key
-            if k_norm != normalized or k_home != resolved_home:
-                continue
-            seats = _PROCESS_LEASES[key]
-            mutated = False
-            for seat in list(seats):
-                if f"{k_sess}::{seat}" in drop_set:
-                    seats.pop(seat, None)
-                    mutated = True
-            if mutated:
-                if not seats:
-                    _PROCESS_LEASES.pop(key, None)
-                _write_process_lease_file(
-                    normalized, k_sess, dict(seats), home=resolved_home, timestamp=timestamp
-                )
 
 
 def release_member_session_oauth_lease(
@@ -590,49 +304,32 @@ def release_member_session_oauth_lease(
     keep_exhausted_lease: bool = False,
     home: Path | None = None,
 ) -> None:
-    """Immediately drop active occupancy (and seat lease unless `keep_exhausted_lease=True`) (#71/#94)."""
     normalized = normalize_budget_harness_key(harness_key)
-    if normalized not in ISOLATED_PROFILE_HARNESSES or workflow_directory is None:
+    if (
+        normalized not in ISOLATED_PROFILE_HARNESSES
+        or workflow_directory is None
+        or not account_state_db_path(home).is_file()
+    ):
         return
-    lease_dir = workflow_directory.expanduser().resolve()
+    resolved_dir = str(workflow_directory.expanduser().resolve())
     _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
-    _sync_seat_occupancy(
-        normalized,
-        session_dir=lease_dir,
-        base_full_seat=base_full,
-        workgroup_name=workgroup_name,
-        agent_name=agent_name,
-        profile=None,
-        home=home,
-    )
-    pool_file = session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
-    if not pool_file.is_file():
-        return
-    with suppress(OSError, TimeoutError), mutate_locked_private_json(pool_file) as payload:
-        leases = _parse_leases(payload.get("seat_leases"))
-        existing = leases.get(base_full)
-        if existing is None:
-            return
+    with immediate_account_tx(home=home) as conn:
         if keep_exhausted_lease:
-            leases[base_full] = existing.model_copy(update={"lease_state": "quota_exhausted"})
+            conn.execute(
+                "UPDATE seat_leases SET lease_state = 'quota_exhausted', pid = 0, heartbeat_at = 0.0 "
+                "WHERE harness = ? AND session_dir = ? AND seat = ?",
+                (normalized, resolved_dir, base_full),
+            )
         else:
-            leases.pop(base_full, None)
-        _write_leases(payload, leases)
+            conn.execute(
+                "DELETE FROM seat_leases WHERE harness = ? AND session_dir = ? AND seat = ?",
+                (normalized, resolved_dir, base_full),
+            )
 
 
 # -------------------------------------------------------------------------
-# Pool discovery, read-only queries, functional ranking & lease lifecycle
+# Pool discovery, read-only queries, functional ranking & atomic lease lifecycle
 # -------------------------------------------------------------------------
-
-
-def _extract_pool_order(raw_policy: Mapping[str, object] | None) -> tuple[str, ...]:
-    if not isinstance(raw_policy, Mapping):
-        return ()
-    raw_order = _parse_str_list(raw_policy.get("pool_order"))
-    if raw_order:
-        return tuple(dict.fromkeys(raw_order))
-    legacy_name = str(raw_policy.get("pool_name") or "").strip()
-    return (legacy_name,) if legacy_name else ()
 
 
 def _expand_named_pools(
@@ -645,12 +342,122 @@ def _expand_named_pools(
     ranks: dict[str, int] = {}
     for pool_idx, pool_name in enumerate(pool_order):
         for pid in named_pools.get(pool_name, ()):
-            if pid not in ordered_ids:
+            if pid not in ranks:
                 ordered_ids.append(pid)
                 ranks[pid] = pool_idx
                 if pid in by_id:
                     enabled.append(by_id[pid])
     return (tuple(ordered_ids), tuple(enabled), ranks)
+
+
+def _rows_to_leases(rows: Sequence[Mapping[str, object]]) -> dict[str, _SeatProfileLease]:
+    leases: dict[str, _SeatProfileLease] = {}
+    for row in rows:
+        seat_key = str(row.get("seat") or "").strip().lower()
+        profile_id = str(row.get("profile_id") or "").strip()
+        if not seat_key or not profile_id:
+            continue
+        anchor_raw = row.get("anchor_long_reset_at")
+        leases[seat_key] = _SeatProfileLease(
+            profile_id=profile_id,
+            model_key=str(row.get("model_key") or "*"),
+            pinned_at=opt_float(row.get("pinned_at")) or 0.0,
+            fingerprint=str(row.get("fingerprint") or ""),
+            organization_id=str(row.get("organization_id") or ""),
+            lease_state=(
+                "quota_exhausted"
+                if str(row.get("lease_state") or "") == "quota_exhausted"
+                else "active"
+            ),
+            anchor_long_reset_at=(
+                int(anchor_raw)
+                if isinstance(anchor_raw, int) and not isinstance(anchor_raw, bool)
+                else None
+            ),
+            last_turn_at=opt_float(row.get("last_turn_at")),
+        )
+    return leases
+
+
+def _decode_pool_row(
+    row: Mapping[str, object] | None,
+) -> tuple[bool, tuple[str, ...], list[str] | None, dict[str, str], float, float]:
+    if row is None:
+        return (False, (), None, {}, 0.0, 0.0)
+    pool_order: tuple[str, ...] = ()
+    if isinstance(raw_order := row.get("pool_order_json"), str) and raw_order:
+        with suppress(json.JSONDecodeError):
+            if parsed := _parse_str_list(json.loads(raw_order)):
+                pool_order = tuple(dict.fromkeys(parsed))
+    enabled_ids: list[str] | None = None
+    if isinstance(raw_enabled := row.get("enabled_profiles_json"), str):
+        with suppress(json.JSONDecodeError):
+            enabled_ids = _parse_str_list(json.loads(raw_enabled))
+    assignments: dict[str, str] = {}
+    if isinstance(raw_assign := row.get("assignments_json"), str) and raw_assign:
+        with suppress(json.JSONDecodeError):
+            if isinstance(parsed_map := json.loads(raw_assign), Mapping):
+                assignments = {
+                    k: v
+                    for raw_k, raw_v in parsed_map.items()
+                    if isinstance(raw_k, str)
+                    and isinstance(raw_v, str)
+                    and (k := raw_k.strip().lower())
+                    and (v := raw_v.strip())
+                }
+    return (
+        bool(row.get("explicit_all")),
+        pool_order,
+        enabled_ids,
+        assignments,
+        opt_float(row.get("updated_at")) or 0.0,
+        opt_float(row.get("pool_configured_at")) or 0.0,
+    )
+
+
+def _locate_pool_rows(
+    normalized: str, session_directory: Path, *, home: Path | None = None
+) -> tuple[Mapping[str, object] | None, Mapping[str, object] | None, dict[str, _SeatProfileLease]]:
+    candidate_dirs = [
+        d.parent.parent.parent
+        for d in candidate_session_harness_dirs(normalized, session_directory)
+    ]
+    if not candidate_dirs:
+        return (None, None, {})
+    rows_by_dir = get_session_pool_rows(normalized, candidate_dirs, home=home)
+    primary_key = str(candidate_dirs[0].expanduser().resolve())
+    enclosing_key = str(_enclosing_session_dir(session_directory).expanduser().resolve())
+    raw_assignments = rows_by_dir.get(enclosing_key)
+    if (
+        (raw_assignments is None or raw_assignments.get("assignments_json") in (None, "", "{}"))
+        and primary_key != enclosing_key
+        and (primary_row := rows_by_dir.get(primary_key)) is not None
+        and primary_row.get("assignments_json") not in (None, "", "{}")
+    ):
+        raw_assignments = primary_row
+
+    ordered_docs = [
+        rows_by_dir[k]
+        for d in candidate_dirs
+        if (k := str(d.expanduser().resolve())) in rows_by_dir
+    ]
+    policy_docs = [
+        (idx, doc)
+        for idx, doc in enumerate(ordered_docs)
+        if doc.get("explicit_all")
+        or doc.get("pool_order_json") not in (None, "", "[]")
+        or doc.get("enabled_profiles_json") is not None
+    ]
+    raw_policy = (
+        max(
+            policy_docs,
+            key=lambda item: (opt_float(item[1].get("pool_configured_at")) or 0.0, item[0]),
+        )[1]
+        if policy_docs
+        else (ordered_docs[-1] if ordered_docs else None)
+    )
+    leases = _rows_to_leases(get_session_seat_leases(normalized, candidate_dirs[0], home=home))
+    return (raw_policy, raw_assignments, leases)
 
 
 def describe_session_oauth_pool(
@@ -659,132 +466,82 @@ def describe_session_oauth_pool(
     *,
     home: Path | None = None,
     now: float | None = None,
+    saved_profiles_override: Sequence[SavedAccountProfile] | None = None,
 ) -> SessionOAuthPoolSnapshot:
-    """Resolve the effective session OAuth pool snapshot cleanly across orthogonal routing fields."""
+    """Resolve the effective session OAuth pool snapshot across orthogonal routing fields."""
     normalized = normalize_budget_harness_key(harness_key)
-    saved = (
-        list_account_profiles(normalized, home=home, now=now)
-        if normalized in ISOLATED_PROFILE_HARNESSES
-        else ()
-    )
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return SessionOAuthPoolSnapshot(normalized, False, (), (), {}, {})
-    by_id = {profile.profile_id: profile for profile in saved}
-    named_pools, default_pool, pools_updated_at = _read_named_pools_doc(normalized, home=home)
-
-    raw_policy, raw_assignments, raw_leases = (
-        _locate_pool_payloads(normalized, session_directory)
-        if session_directory is not None
-        else (None, None, None)
+    saved = (
+        tuple(saved_profiles_override)
+        if saved_profiles_override is not None
+        else list_account_profiles(normalized, home=home, now=now)
     )
-    assignments = _parse_str_map((raw_assignments or {}).get("assignments"))
-    seat_leases = _parse_leases((raw_leases or {}).get("seat_leases"))
-    updated_at = opt_float((raw_policy or raw_assignments or {}).get("updated_at")) or 0.0
-    pool_configured_at = opt_float((raw_policy or {}).get("pool_configured_at")) or 0.0
+    by_id = {p.profile_id: p for p in saved}
+    named_pools, default_pool, pools_updated_at = get_named_pools(normalized, home=home)
+    raw_policy, raw_assignments, seat_leases = (
+        _locate_pool_rows(normalized, session_directory, home=home)
+        if session_directory is not None
+        else (None, None, {})
+    )
+    explicit_all, pool_order, enabled_ids, _, policy_updated, pool_configured_at = _decode_pool_row(
+        raw_policy
+    )
+    _, _, _, assignments, assign_updated, _ = _decode_pool_row(raw_assignments)
+    updated_at = max(policy_updated, assign_updated)
+    all_ids = tuple(p.profile_id for p in saved)
 
-    explicit_all = bool((raw_policy or {}).get("explicit_all") is True)
-    pool_order = _extract_pool_order(raw_policy)
-    enabled_ids = _parse_str_list((raw_policy or {}).get("enabled_profiles"))
+    restrict = False
+    configured_ids = all_ids
+    enabled_profiles = saved
+    eff_order: tuple[str, ...] = ()
+    ranks = {pid: 0 for pid in all_ids}
 
-    # 1. Explicit `<harness>:all` ALWAYS enables all saved profiles and NEVER falls back to `default_pool`.
     if explicit_all:
-        all_ids = tuple(profile.profile_id for profile in saved)
-        return SessionOAuthPoolSnapshot(
-            harness=normalized,
-            restrict_profiles=False,
-            configured_profile_ids=all_ids,
-            enabled_profiles=saved,
-            assignments=assignments,
-            seat_leases=seat_leases,
-            pool_order=(),
-            explicit_all=True,
-            profile_pool_ranks={pid: 0 for pid in all_ids},
-            updated_at=updated_at,
-            pool_configured_at=pool_configured_at,
+        pass  # Explicit `<harness>:all` always enables all saved profiles and skips `default_pool`.
+    elif pool_order and (exp := _expand_named_pools(pool_order, named_pools, by_id))[0]:
+        restrict, configured_ids, enabled_profiles, eff_order, ranks = (
+            True,
+            exp[0],
+            exp[1],
+            pool_order,
+            exp[2],
         )
-
-    # 2. Explicit named `pool_order` (from `--account-pool` or TUI selection) drains pools in exact order.
-    if pool_order:
-        expanded_ids, expanded_profiles, ranks = _expand_named_pools(pool_order, named_pools, by_id)
-        if expanded_ids:
-            return SessionOAuthPoolSnapshot(
-                harness=normalized,
-                restrict_profiles=True,
-                configured_profile_ids=expanded_ids,
-                enabled_profiles=expanded_profiles,
-                assignments=assignments,
-                seat_leases=seat_leases,
-                pool_order=pool_order,
-                explicit_all=False,
-                profile_pool_ranks=ranks,
-                updated_at=max(updated_at, pools_updated_at),
-                pool_configured_at=max(pool_configured_at, pools_updated_at),
+        updated_at, pool_configured_at = (
+            max(updated_at, pools_updated_at),
+            max(pool_configured_at, pools_updated_at),
+        )
+    elif enabled_ids is not None:
+        restrict = True
+        configured_ids = tuple(enabled_ids)
+        enabled_profiles = tuple(by_id[pid] for pid in enabled_ids if pid in by_id)
+        eff_order = pool_order
+        ranks = {pid: 0 for pid in enabled_ids}
+    elif default_pool is not None and default_pool in named_pools:
+        exp_ids, exp_profiles, exp_ranks = _expand_named_pools((default_pool,), named_pools, by_id)
+        if exp_profiles:
+            restrict, configured_ids, enabled_profiles, eff_order, ranks = (
+                True,
+                exp_ids,
+                exp_profiles,
+                (default_pool,),
+                exp_ranks,
             )
-        # Fallback to persisted `enabled_profiles` snapshot if named pool was later removed from `pools.json`.
-        if enabled_ids is not None:
-            enabled = tuple(by_id[pid] for pid in enabled_ids if pid in by_id)
-            return SessionOAuthPoolSnapshot(
-                harness=normalized,
-                restrict_profiles=True,
-                configured_profile_ids=tuple(enabled_ids),
-                enabled_profiles=enabled,
-                assignments=assignments,
-                seat_leases=seat_leases,
-                pool_order=pool_order,
-                explicit_all=False,
-                profile_pool_ranks={pid: 0 for pid in enabled_ids},
-                updated_at=updated_at,
-                pool_configured_at=pool_configured_at,
+            updated_at, pool_configured_at = (
+                max(updated_at, pools_updated_at),
+                max(pool_configured_at, pools_updated_at),
             )
 
-    # 3. Explicit profile list (from `--account-profile` or TUI toggle/reorder).
-    if enabled_ids is not None:
-        enabled = tuple(by_id[pid] for pid in enabled_ids if pid in by_id)
-        return SessionOAuthPoolSnapshot(
-            harness=normalized,
-            restrict_profiles=True,
-            configured_profile_ids=tuple(enabled_ids),
-            enabled_profiles=enabled,
-            assignments=assignments,
-            seat_leases=seat_leases,
-            pool_order=(),
-            explicit_all=False,
-            profile_pool_ranks={pid: 0 for pid in enabled_ids},
-            updated_at=updated_at,
-            pool_configured_at=pool_configured_at,
-        )
-
-    # 4. Unconfigured session: apply `pools.json` `default_pool` if defined, else all saved profiles.
-    if default_pool is not None and default_pool in named_pools:
-        expanded_ids, expanded_profiles, ranks = _expand_named_pools(
-            (default_pool,), named_pools, by_id
-        )
-        if expanded_profiles:
-            return SessionOAuthPoolSnapshot(
-                harness=normalized,
-                restrict_profiles=True,
-                configured_profile_ids=expanded_ids,
-                enabled_profiles=expanded_profiles,
-                assignments=assignments,
-                seat_leases=seat_leases,
-                pool_order=(default_pool,),
-                explicit_all=False,
-                profile_pool_ranks=ranks,
-                updated_at=max(updated_at, pools_updated_at),
-                pool_configured_at=max(pool_configured_at, pools_updated_at),
-            )
-
-    all_ids = tuple(profile.profile_id for profile in saved)
     return SessionOAuthPoolSnapshot(
         harness=normalized,
-        restrict_profiles=False,
-        configured_profile_ids=all_ids,
-        enabled_profiles=saved,
+        restrict_profiles=restrict,
+        configured_profile_ids=configured_ids,
+        enabled_profiles=enabled_profiles,
         assignments=assignments,
         seat_leases=seat_leases,
-        pool_order=(),
-        explicit_all=False,
-        profile_pool_ranks={pid: 0 for pid in all_ids},
+        pool_order=eff_order,
+        explicit_all=explicit_all,
+        profile_pool_ranks=ranks,
         updated_at=updated_at,
         pool_configured_at=pool_configured_at,
     )
@@ -813,8 +570,8 @@ def has_healthy_session_oauth_profile(
     normalized = normalize_budget_harness_key(harness_key)
     pool = describe_session_oauth_pool(normalized, session_directory, home=home, now=now)
     return any(
-        is_profile_quota_healthy(normalized, profile, model=model, home=home, now=now)
-        for profile in pool.enabled_profiles
+        is_profile_quota_healthy(normalized, p, model=model, home=home, now=now)
+        for p in pool.enabled_profiles
     )
 
 
@@ -832,12 +589,12 @@ def ordered_session_oauth_profiles_for_auth(
     if not pool.enabled_profiles:
         return ((), pool.restrict_profiles)
     healthy = [
-        profile
-        for profile in pool.enabled_profiles
-        if is_profile_quota_healthy(normalized, profile, model=model, home=home)
+        p
+        for p in pool.enabled_profiles
+        if is_profile_quota_healthy(normalized, p, model=model, home=home)
     ]
-    cooling = [profile for profile in pool.enabled_profiles if profile not in healthy]
-    return (tuple([*healthy, *cooling]), pool.restrict_profiles)
+    exhausted = [p for p in pool.enabled_profiles if p not in healthy]
+    return (tuple([*healthy, *exhausted]), pool.restrict_profiles)
 
 
 async def probe_session_oauth_pool_login(
@@ -858,62 +615,6 @@ async def probe_session_oauth_pool_login(
     return False
 
 
-def _weighted_profile_loads(
-    normalized: str,
-    pool: SessionOAuthPoolSnapshot,
-    *,
-    exclude_seat: str = "",
-    exclude_session_dir: Path | None = None,
-    entries_override: Mapping[str, Mapping[str, object]] | None = None,
-    home: Path | None = None,
-    now: float | None = None,
-) -> dict[str, float]:
-    """Compute per-profile weighted seat load.
-
-    Strictly distinguishes `entries_override=None` (read disk) from `entries_override={}`
-    (explicitly empty live occupancy, which NEVER falls back to stale historical `seat_leases`).
-    """
-    loads: dict[str, float] = {}
-    exclude_occupancy_key = (
-        f"{exclude_session_dir.expanduser().resolve()}::{exclude_seat}"
-        if (exclude_seat and exclude_session_dir is not None)
-        else ""
-    )
-    if entries_override is not None:
-        live_entries: Mapping[str, Mapping[str, object]] = entries_override
-        allow_lease_fallback = False
-    else:
-        leases_dir = _leases_directory(normalized, home=home)
-        live_entries = read_live_occupancy_entries(normalized, home=home, now=now)
-        allow_lease_fallback = not leases_dir.is_dir()
-
-    for occ_key, entry in live_entries.items():
-        if exclude_occupancy_key and occ_key == exclude_occupancy_key:
-            continue
-        profile_id = str(entry.get("profile_id") or "").strip()
-        if not profile_id:
-            continue
-        weight = opt_float(entry.get("weight")) or 1.0
-        loads[profile_id] = loads.get(profile_id, 0.0) + max(0.0, weight)
-
-    if allow_lease_fallback:
-        healthy_ids = {
-            p.profile_id
-            for p in pool.enabled_profiles
-            if is_profile_quota_healthy(normalized, p, home=home, now=now)
-        }
-        for seat, lease in pool.seat_leases.items():
-            if (
-                seat != exclude_seat
-                and lease.lease_state != "quota_exhausted"
-                and lease.profile_id in healthy_ids
-            ):
-                loads[lease.profile_id] = loads.get(lease.profile_id, 0.0) + seat_load_weight(
-                    "", seat
-                )
-    return loads
-
-
 def _rank_candidates(
     normalized: str,
     candidates: Sequence[SavedAccountProfile],
@@ -925,13 +626,14 @@ def _rank_candidates(
     concurrency_cap: float,
     home: Path | None,
     now: float,
+    exclude_burst_cooling: bool = False,
 ) -> list[ProfileRunwayAssessment]:
-    """Pure deterministic ranking: user-specified `pool_order`, within-pool waterfall by `min(weekly_reset, membership_expires_at)`, symmetric concurrency-cap spillover."""
+    """Deterministic drain ranking: non-cooling healthy first, cap spillover, `pool_order`, waterfall deadline."""
     assessed = [
-        assessment
+        item
         for profile in candidates
         if (
-            assessment := evaluate_profile_runway_slack(
+            item := evaluate_profile_runway_slack(
                 normalized,
                 profile,
                 model=model,
@@ -941,6 +643,7 @@ def _rank_candidates(
             )
         )
         is not None
+        and (not exclude_burst_cooling or item.burst_cooldown_until is None)
     ]
     if not assessed:
         return []
@@ -961,6 +664,7 @@ def _rank_candidates(
         )
         return (
             item.pi_tier,
+            1 if item.burst_cooldown_until is not None else 0,
             over_cap,
             overflow_tier,
             projected if over_cap else 0.0,
@@ -985,11 +689,10 @@ def _desired_seat_profile(
     now: float,
     exclude_ids: Collection[str] = (),
     allow_switch: bool = False,
-    entries_override: Mapping[str, Mapping[str, object]] | None = None,
+    loads_override: Mapping[str, float] | None = None,
     concurrency_cap: int | float | None = None,
-    saved_profiles: Sequence[SavedAccountProfile] | None = None,
+    saved_profiles_override: Sequence[SavedAccountProfile] | None = None,
 ) -> tuple[SavedAccountProfile | None, ProfileRunwayAssessment | None, bool]:
-    """Select the target profile for a seat, preserving healthy warm leases unless explicitly pinned or `allow_switch=True`."""
     clean_group, clean_agent, base_agent, base_full = normalize_member_base_seat(
         workgroup_name, agent_name
     )
@@ -1002,30 +705,29 @@ def _desired_seat_profile(
         session_scope=session_dir.name if session_dir is not None else "",
         node_label=default_node_label(),
     )
-    by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
-    lease = pool.seat_leases.get(base_full)
+    by_id = {p.profile_id: p for p in pool.enabled_profiles}
     excluded = set(exclude_ids)
 
-    # Explicit seat pin is strictly orthogonal to enabled pool: allow pinning a standby saved profile too.
     if explicit and explicit not in excluded:
         pinned = by_id.get(explicit)
         if pinned is None:
-            saved_source = (
-                saved_profiles
-                if saved_profiles is not None
+            all_saved = (
+                saved_profiles_override
+                if saved_profiles_override is not None
                 else list_account_profiles(normalized, home=home, now=now)
             )
-            pinned = next((p for p in saved_source if p.profile_id == explicit), None)
-        if pinned is not None:
-            pinned_assessment = evaluate_profile_runway_slack(
+            pinned = next((p for p in all_saved if p.profile_id == explicit), None)
+        if pinned is not None and (
+            pinned_assessment := evaluate_profile_runway_slack(
                 normalized, pinned, model=default_model, home=home, now=now
             )
-            if pinned_assessment is not None:
-                return (pinned, pinned_assessment, True)
+        ):
+            return (pinned, pinned_assessment, True)
 
     if not pool.enabled_profiles:
         return (None, None, False)
 
+    lease = pool.seat_leases.get(base_full)
     if (
         not allow_switch
         and lease is not None
@@ -1038,25 +740,18 @@ def _desired_seat_profile(
     ):
         return (by_id[lease.profile_id], None, False)
 
-    candidates = [
-        profile for profile in pool.enabled_profiles if profile.profile_id not in excluded
-    ]
+    candidates = [p for p in pool.enabled_profiles if p.profile_id not in excluded]
     if not candidates:
         return (None, None, False)
-    seat_weight = seat_load_weight(workgroup_name, agent_name)
-    cap = float(
-        concurrency_cap
-        if concurrency_cap is not None
-        else _effective_concurrency_cap_limit(session_dir)
+    exclude_key = (
+        f"{session_dir.expanduser().resolve()}::{base_full}"
+        if (base_full and session_dir is not None)
+        else ""
     )
-    loads = _weighted_profile_loads(
-        normalized,
-        pool,
-        exclude_seat=base_full,
-        exclude_session_dir=session_dir,
-        entries_override=entries_override,
-        home=home,
-        now=now,
+    loads = (
+        dict(loads_override)
+        if loads_override is not None
+        else active_profile_weighted_loads(normalized, exclude_key=exclude_key, home=home, now=now)
     )
     ranked = _rank_candidates(
         normalized,
@@ -1064,15 +759,16 @@ def _desired_seat_profile(
         model=default_model,
         loads=loads,
         pool_ranks=pool.profile_pool_ranks or {},
-        seat_weight=seat_weight,
-        concurrency_cap=cap,
+        seat_weight=seat_load_weight(workgroup_name, agent_name),
+        concurrency_cap=float(
+            concurrency_cap
+            if concurrency_cap is not None
+            else _effective_concurrency_cap_limit(session_dir)
+        ),
         home=home,
         now=now,
     )
-    if not ranked:
-        return (None, None, False)
-
-    return (ranked[0].profile, ranked[0], False)
+    return (ranked[0].profile, ranked[0], False) if ranked else (None, None, False)
 
 
 def resolve_member_session_oauth_profile_id(
@@ -1111,18 +807,16 @@ def resolve_member_session_oauth_profile_id(
         session_dir=workflow_directory,
         home=home,
         now=base_now,
-        saved_profiles=saved_profiles,
+        saved_profiles_override=saved_profiles,
     )
     if chosen is not None:
         return chosen.profile_id
+    if resolved_pool.enabled_profiles:
+        return resolved_pool.enabled_profiles[0].profile_id
     return (
-        resolved_pool.enabled_profiles[0].profile_id
-        if resolved_pool.enabled_profiles
-        else (
-            SIGNED_OUT_PROFILE_ID
-            if resolved_pool.restrict_profiles
-            else active_account_profile_id(normalized, home=home)
-        )
+        SIGNED_OUT_PROFILE_ID
+        if resolved_pool.restrict_profiles
+        else active_account_profile_id(normalized, home=home)
     )
 
 
@@ -1142,8 +836,7 @@ def has_pending_seat_assignment_switch(
     base_now = time.time() if now is None else now
     pool = describe_session_oauth_pool(normalized, workflow_directory, home=home, now=base_now)
     _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
-    lease = pool.seat_leases.get(base_full)
-    if lease is None:
+    if (lease := pool.seat_leases.get(base_full)) is None:
         return False
     chosen, _, is_explicit = _desired_seat_profile(
         normalized,
@@ -1162,236 +855,150 @@ def session_oauth_state_signature(
     session_directory: Path, *, include_host_profiles: bool = True, home: Path | None = None
 ) -> tuple[object, ...]:
     signature: list[object] = [os.environ.get(var) for var in PAYG_API_KEY_ENV_VARS]
-    quota_snaps_by_harness: dict[str, list[tuple[str, tuple[int, int, int]]]] = {}
     if include_host_profiles:
-        quota_dir = state_root_for_home(home) / "subscription_quota"
-        with suppress(OSError), os.scandir(quota_dir) as entries:
-            for entry in entries:
-                name = entry.name
-                if not name.endswith(".json"):
-                    continue
-                harness_prefix = name[:-5].split("--", 1)[0]
-                if harness_prefix in _HARNESS_ORDER:
-                    with suppress(OSError):
-                        st = entry.stat()
-                        quota_snaps_by_harness.setdefault(harness_prefix, []).append(
-                            (name, (st.st_ino, st.st_mtime_ns, st.st_size))
-                        )
-    for harness in _HARNESS_ORDER:
-        harness_dir = session_harness_dir(harness, session_directory)
-        for filename in (
-            _SESSION_OAUTH_PROFILES_FILENAME,
-            SESSION_API_KEYS_FILENAME,
-        ):
-            signature.append(_fast_stat(harness_dir / filename))
+        signature.append(account_state_version(home=home))
+    for harness in HARNESS_ORDER:
+        key_file = session_harness_dir(harness, session_directory) / SESSION_API_KEYS_FILENAME
+        try:
+            st = key_file.stat()
+            signature.append((st.st_ino, st.st_mtime_ns, st.st_size))
+        except OSError:
+            signature.append(None)
         if include_host_profiles:
             signature.append(active_account_profile_stamp(harness, home=home))
-            signature.append(_fast_stat(_named_pools_path(harness, home=home)))
-            leases_dir = _leases_directory(harness, home=home)
-            lease_stats: list[tuple[str, tuple[int, int, int]]] = []
-            with suppress(OSError), os.scandir(leases_dir) as entries:
-                for entry in entries:
-                    if entry.name.endswith(".json"):
-                        with suppress(OSError):
-                            st = entry.stat()
-                            lease_stats.append(
-                                (entry.name, (st.st_ino, st.st_mtime_ns, st.st_size))
-                            )
-            signature.append(tuple(sorted(lease_stats)))
-            signature.append(_fast_stat(quota_state_path(harness, home=home)))
-            signature.append(tuple(sorted(quota_snaps_by_harness.get(harness, ()))))
     return tuple(signature)
 
 
-def _any_profile_only_burst_cooling(
-    normalized: str,
-    profiles: Sequence[SavedAccountProfile],
-    *,
-    model: str | None,
-    home: Path | None,
-    now: float,
-) -> bool:
-    return any(
-        profile_burst_cooldown_until(normalized, p.profile_id, model=model, home=home, now=now)
-        is not None
-        for p in profiles
-    )
+@dataclass(frozen=True, slots=True)
+class _SeatTx:
+    conn: sqlite3.Connection
+    normalized: str
+    lease_dir: Path
+    workgroup_name: str
+    agent_name: str
+    base_full: str
+    model: str | None
+    model_key: str
+    weight: float
+    cap: float
+    saved: tuple[SavedAccountProfile, ...]
+    pool: SessionOAuthPoolSnapshot
+    loads: dict[str, float]
+    existing: _SeatProfileLease | None
+    home: Path | None
+    now: float
 
+    def desired(
+        self, *, exclude_ids: Collection[str] = (), allow_switch: bool = False
+    ) -> tuple[SavedAccountProfile | None, ProfileRunwayAssessment | None, bool]:
+        return _desired_seat_profile(
+            self.normalized,
+            self.pool,
+            workgroup_name=self.workgroup_name,
+            agent_name=self.agent_name,
+            default_model=self.model,
+            session_dir=self.lease_dir,
+            home=self.home,
+            now=self.now,
+            exclude_ids=exclude_ids,
+            allow_switch=allow_switch,
+            loads_override=self.loads,
+            concurrency_cap=self.cap,
+            saved_profiles_override=self.saved,
+        )
 
-def _write_updated_seat_lease(
-    payload: dict[str, object],
-    leases: dict[str, _SeatProfileLease],
-    *,
-    base_full_seat: str,
-    model_key: str,
-    chosen: SavedAccountProfile,
-    assessment: ProfileRunwayAssessment | None,
-    now: float,
-    update_last_turn: bool = False,
-) -> None:
-    existing = leases.get(base_full_seat)
-    same_active_lease = bool(
-        existing is not None
-        and existing.profile_id == chosen.profile_id
-        and existing.lease_state == "active"
-    )
-    updated_lease = _SeatProfileLease(
-        profile_id=chosen.profile_id,
-        model_key=model_key,
-        pinned_at=existing.pinned_at if same_active_lease else now,
-        fingerprint=chosen.fingerprint,
-        organization_id=chosen.organization_id,
-        lease_state="active",
-        anchor_long_reset_at=(
+    def save_lease(
+        self,
+        chosen: SavedAccountProfile | None,
+        *,
+        fallback_profile_id: str = "",
+        assessment: ProfileRunwayAssessment | None = None,
+        sync_occupancy: bool = True,
+        lease_state: Literal["active", "quota_exhausted"] = "active",
+        update_last_turn: bool = False,
+    ) -> None:
+        profile_id = chosen.profile_id if chosen is not None else fallback_profile_id
+        is_active = lease_state == "active"
+        ex = self.existing
+        keep_ex = bool(
+            ex is not None
+            and ex.profile_id == profile_id
+            and ((is_active and ex.lease_state == "active") or not is_active)
+        )
+        anchor = (
             assessment.long_resets_at
             if (assessment is not None and assessment.long_resets_at is not None)
-            else (existing.anchor_long_reset_at if same_active_lease else None)
-        ),
-        last_turn_at=now
-        if update_last_turn
-        else (existing.last_turn_at if same_active_lease else None),
-    )
-    if existing != updated_lease:
-        leases[base_full_seat] = updated_lease
-        _write_leases(payload, leases)
-
-
-def _overlay_session_leases_on_occupancy(
-    live_occ: Mapping[str, Mapping[str, object]] | None,
-    leases: Mapping[str, _SeatProfileLease],
-    *,
-    session_dir: Path,
-    healthy_ids: set[str],
-    now: float,
-    occ_file_exists: bool,
-    fresh_lease_window_seconds: float = 120.0,
-) -> dict[str, Mapping[str, object]]:
-    """Overlay freshly locked current-session `seat_leases` onto `live_occ`."""
-    merged: dict[str, Mapping[str, object]] = dict(live_occ) if live_occ is not None else {}
-    prefix = f"{session_dir.expanduser().resolve()}::"
-    for seat, lease in leases.items():
-        if lease.lease_state == "quota_exhausted" or lease.profile_id not in healthy_ids:
-            continue
-        occ_key = f"{prefix}{seat}"
-        recently_bound = (now - lease.pinned_at) <= fresh_lease_window_seconds or (
-            lease.last_turn_at is not None
-            and (now - lease.last_turn_at) <= fresh_lease_window_seconds
+            else (ex.anchor_long_reset_at if (ex and keep_ex) else None)
         )
-        if not occ_file_exists or occ_key in merged or recently_bound:
-            merged[occ_key] = {
-                "profile_id": lease.profile_id,
-                "weight": seat_load_weight("", seat),
-            }
-    return merged
+        upsert_seat_lease_in_tx(
+            self.conn,
+            {
+                "harness": self.normalized,
+                "session_dir": str(self.lease_dir),
+                "seat": self.base_full,
+                "profile_id": profile_id,
+                "model_key": self.model_key,
+                "weight": self.weight,
+                "pinned_at": ex.pinned_at if (ex and keep_ex) else self.now,
+                "fingerprint": chosen.fingerprint
+                if chosen
+                else (ex.fingerprint if (ex and keep_ex) else ""),
+                "organization_id": chosen.organization_id
+                if chosen
+                else (ex.organization_id if (ex and keep_ex) else ""),
+                "lease_state": lease_state,
+                "anchor_long_reset_at": anchor,
+                "last_turn_at": self.now
+                if update_last_turn
+                else (ex.last_turn_at if (ex and keep_ex) else None),
+                "host": socket.gethostname() if (is_active and sync_occupancy) else "",
+                "pid": os.getpid() if (is_active and sync_occupancy) else 0,
+                "heartbeat_at": self.now if (is_active and sync_occupancy) else 0.0,
+            },
+        )
 
 
-def _mutate_seat_lease[T](
+def _prepare_seat_tx(
+    conn: sqlite3.Connection,
     normalized: str,
-    *,
-    lease_dir: Path,
+    workflow_directory: Path,
     workgroup_name: str,
     agent_name: str,
-    model_key: str,
+    *,
+    model: str | None,
+    saved: tuple[SavedAccountProfile, ...],
     home: Path | None,
     now: float,
-    sync_occupancy: bool,
-    mutate: Callable[
-        [
-            dict[str, object],
-            SessionOAuthPoolSnapshot,
-            dict[str, _SeatProfileLease],
-            dict[str, Mapping[str, object]],
-            float,
-        ],
-        tuple[T, SavedAccountProfile | None, bool],
-    ],
-    fast_path: Callable[
-        [dict[str, object], SessionOAuthPoolSnapshot, dict[str, _SeatProfileLease]],
-        tuple[bool, T | None, SavedAccountProfile | None, bool],
-    ]
-    | None = None,
-) -> T:
-    """Execute one atomic seat-lease + global-occupancy mutation under strict lock order.
-
-    Lock hierarchy (0% ABBA deadlock):
-      - Optional `fast_path`: acquires `pool_file` only; if lease is unhealthy/needs reselection,
-        RELEASES `pool_file` FIRST before entering the slow path.
-      - Slow path: acquires `lease_bind` (OUTER) -> reads live occupancy -> acquires `pool_file`
-        (INNER) -> persists `seat_leases` -> releases `pool_file` -> syncs global per-process
-        occupancy (`leases/*.json`) while STILL holding `lease_bind` -> releases `lease_bind`.
-    """
+) -> _SeatTx:
+    lease_dir = workflow_directory.expanduser().resolve()
+    lease_dir_str = str(lease_dir)
     _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
-    pool_file = session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
-
-    if fast_path is not None:
-        fast_hit = False
-        fast_result: T | None = None
-        fast_sync_profile: SavedAccountProfile | None = None
-        fast_should_sync = False
-        with mutate_locked_private_json(pool_file) as payload:
-            pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=now)
-            leases = _parse_leases(payload.get("seat_leases"))
-            fast_hit, fast_result, fast_sync_profile, fast_should_sync = fast_path(
-                payload, pool, leases
-            )
-        if fast_hit:
-            if fast_should_sync and sync_occupancy:
-                _sync_seat_occupancy(
-                    normalized,
-                    session_dir=lease_dir,
-                    base_full_seat=base_full,
-                    workgroup_name=workgroup_name,
-                    agent_name=agent_name,
-                    profile=fast_sync_profile,
-                    model_key=model_key,
-                    home=home,
-                    now=now,
-                )
-            return cast("T", fast_result)
-
-    bind_lock = account_profile_lock_path(normalized, "lease_bind", scope="pool", home=home)
-    with exclusive_file_lock(bind_lock, timeout_seconds=2.5):
-        occ_file_exists = _leases_directory(normalized, home=home).is_dir()
-        live_occ: Mapping[str, Mapping[str, object]] | None = (
-            read_live_occupancy_entries(normalized, home=home, now=now) if occ_file_exists else None
-        )
-        cap = _effective_concurrency_cap_limit(lease_dir)
-        with mutate_locked_private_json(pool_file) as payload:
-            pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=now)
-            leases = _parse_leases(payload.get("seat_leases"))
-            healthy_ids = {
-                p.profile_id
-                for p in pool.enabled_profiles
-                if is_profile_quota_healthy(
-                    normalized,
-                    p,
-                    model=None if model_key == "*" else model_key,
-                    home=home,
-                    now=now,
-                )
-            }
-            effective_occ = _overlay_session_leases_on_occupancy(
-                live_occ,
-                leases,
-                session_dir=lease_dir,
-                healthy_ids=healthy_ids,
-                now=now,
-                occ_file_exists=occ_file_exists,
-            )
-            result, sync_profile, should_sync = mutate(payload, pool, leases, effective_occ, cap)
-        if should_sync and sync_occupancy:
-            _sync_seat_occupancy(
-                normalized,
-                session_dir=lease_dir,
-                base_full_seat=base_full,
-                workgroup_name=workgroup_name,
-                agent_name=agent_name,
-                profile=sync_profile,
-                model_key=model_key,
-                home=home,
-                now=now,
-            )
-        return result
+    prune_dead_occupancy_in_tx(conn, normalized, now=now)
+    pool_base = describe_session_oauth_pool(
+        normalized, lease_dir, home=home, now=now, saved_profiles_override=saved
+    )
+    leases = _rows_to_leases(read_session_seat_leases_in_tx(conn, normalized, lease_dir_str))
+    loads = get_live_occupancy_loads_in_tx(
+        conn, normalized, now=now, exclude_session_dir=lease_dir_str, exclude_seat=base_full
+    )
+    return _SeatTx(
+        conn=conn,
+        normalized=normalized,
+        lease_dir=lease_dir,
+        workgroup_name=workgroup_name,
+        agent_name=agent_name,
+        base_full=base_full,
+        model=model,
+        model_key=normalize_quota_model_key(model),
+        weight=seat_load_weight(workgroup_name, agent_name),
+        cap=_effective_concurrency_cap_limit(lease_dir),
+        saved=saved,
+        pool=replace(pool_base, seat_leases=leases),
+        loads=loads,
+        existing=leases.get(base_full),
+        home=home,
+        now=now,
+    )
 
 
 def bind_member_session_oauth_lease(
@@ -1405,7 +1012,7 @@ def bind_member_session_oauth_lease(
     home: Path | None = None,
     now: float | None = None,
 ) -> str:
-    """Bind/refresh a seat lease and cross-session occupancy under strict `lease_bind -> pool_file` order."""
+    """Atomically bind/refresh a seat lease and live occupancy inside one `BEGIN IMMEDIATE` transaction."""
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return "default"
@@ -1420,157 +1027,44 @@ def bind_member_session_oauth_lease(
             home=home,
             now=base_now,
         )
-    lease_dir = workflow_directory.expanduser().resolve()
-    clean_group, clean_agent, base_agent, base_full = normalize_member_base_seat(
-        workgroup_name, agent_name
-    )
-    model_key = normalize_quota_model_key(default_model)
-
-    def _fast_bind(
-        payload: dict[str, object],
-        pool: SessionOAuthPoolSnapshot,
-        leases: dict[str, _SeatProfileLease],
-    ) -> tuple[bool, str | None, SavedAccountProfile | None, bool]:
-        if not pool.enabled_profiles and not pool.assignments:
-            fallback = (
-                SIGNED_OUT_PROFILE_ID
-                if pool.restrict_profiles
-                else active_account_profile_id(normalized, home=home)
-            )
-            return True, fallback, None, False
-        by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
-        existing = leases.get(base_full)
-        explicit = match_seat_assignment(
-            pool.assignments,
-            clean_group=clean_group,
-            clean_agent=clean_agent,
-            base_agent=base_agent,
-            base_full_seat=base_full,
-            session_scope=lease_dir.name,
-            node_label=default_node_label(),
-        )
-        if (
-            existing is not None
-            and existing.lease_state != "quota_exhausted"
-            and existing.profile_id in by_id
-            and (not explicit or explicit == existing.profile_id)
-            and is_profile_quota_healthy(
-                normalized,
-                by_id[existing.profile_id],
-                model=default_model,
-                home=home,
-                now=base_now,
-            )
-        ):
-            chosen = by_id[existing.profile_id]
-            _write_updated_seat_lease(
-                payload,
-                leases,
-                base_full_seat=base_full,
-                model_key=model_key,
-                chosen=chosen,
-                assessment=None,
-                now=base_now,
-            )
-            return True, chosen.profile_id, chosen, True
-        return False, None, None, False
-
-    def _slow_bind(
-        payload: dict[str, object],
-        pool: SessionOAuthPoolSnapshot,
-        leases: dict[str, _SeatProfileLease],
-        effective_occ: dict[str, Mapping[str, object]],
-        cap: float,
-    ) -> tuple[str, SavedAccountProfile | None, bool]:
-        if not pool.enabled_profiles and not pool.assignments:
-            fallback = (
-                SIGNED_OUT_PROFILE_ID
-                if pool.restrict_profiles
-                else active_account_profile_id(normalized, home=home)
-            )
-            return fallback, None, False
-        chosen, assessment, _ = _desired_seat_profile(
+    saved = list_account_profiles(normalized, home=home, now=base_now)
+    with immediate_account_tx(home=home) as conn:
+        tx = _prepare_seat_tx(
+            conn,
             normalized,
-            pool,
-            workgroup_name=workgroup_name,
-            agent_name=agent_name,
-            default_model=default_model,
-            session_dir=lease_dir,
-            home=home,
-            now=base_now,
-            entries_override=effective_occ,
-            concurrency_cap=cap,
-        )
-        old_lease = leases.get(base_full)
-        by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
-        if chosen is None:
-            should_sync = False
-            if not _any_profile_only_burst_cooling(
-                normalized,
-                pool.enabled_profiles,
-                model=default_model,
-                home=home,
-                now=base_now,
-            ):
-                if old_lease is not None:
-                    leases[base_full] = old_lease.model_copy(
-                        update={"model_key": model_key, "lease_state": "quota_exhausted"}
-                    )
-                    _write_leases(payload, leases)
-                should_sync = True
-            fallback_id = (
-                old_lease.profile_id
-                if (old_lease and old_lease.profile_id in by_id)
-                else (
-                    pool.enabled_profiles[0].profile_id
-                    if pool.enabled_profiles
-                    else SIGNED_OUT_PROFILE_ID
-                )
-            )
-            return fallback_id, None, should_sync
-        _write_updated_seat_lease(
-            payload,
-            leases,
-            base_full_seat=base_full,
-            model_key=model_key,
-            chosen=chosen,
-            assessment=assessment,
-            now=base_now,
-        )
-        return chosen.profile_id, chosen, True
-
-    try:
-        return (
-            _mutate_seat_lease(
-                normalized,
-                lease_dir=lease_dir,
-                workgroup_name=workgroup_name,
-                agent_name=agent_name,
-                model_key=model_key,
-                home=home,
-                now=base_now,
-                sync_occupancy=sync_occupancy,
-                mutate=_slow_bind,
-                fast_path=_fast_bind,
-            )
-            or SIGNED_OUT_PROFILE_ID
-        )
-    except (AccountLockTimeoutError, TimeoutError) as exc:
-        logger.warning(
-            "Lock contention binding {} OAuth lease for {}: {}; using read-only fallback.",
-            normalized,
-            base_full,
-            exc,
-        )
-        return resolve_member_session_oauth_profile_id(
-            normalized,
-            lease_dir,
+            workflow_directory,
             workgroup_name,
             agent_name,
-            default_model=default_model,
+            model=default_model,
+            saved=saved,
             home=home,
             now=base_now,
         )
+        if not tx.pool.enabled_profiles and not tx.pool.assignments:
+            return (
+                SIGNED_OUT_PROFILE_ID
+                if tx.pool.restrict_profiles
+                else active_account_profile_id(normalized, home=home)
+            )
+        chosen, assessment, _ = tx.desired()
+        if chosen is None:
+            if tx.existing is not None:
+                tx.save_lease(
+                    None,
+                    fallback_profile_id=tx.existing.profile_id,
+                    sync_occupancy=False,
+                    lease_state="quota_exhausted",
+                )
+            by_id = {p.profile_id: p for p in tx.pool.enabled_profiles}
+            if tx.existing and tx.existing.profile_id in by_id:
+                return tx.existing.profile_id
+            return (
+                tx.pool.enabled_profiles[0].profile_id
+                if tx.pool.enabled_profiles
+                else SIGNED_OUT_PROFILE_ID
+            )
+        tx.save_lease(chosen, assessment=assessment, sync_occupancy=sync_occupancy)
+        return chosen.profile_id
 
 
 def reconcile_seat_oauth_lease_after_turn(
@@ -1585,71 +1079,43 @@ def reconcile_seat_oauth_lease_after_turn(
     allow_conversation_switch: bool = False,
     home: Path | None = None,
 ) -> str | None:
-    """Refresh turn timestamp and yield on concurrency overflow or clean fresh-conversation boundaries."""
+    """Atomically refresh turn timestamp and yield on explicit pin or clean conversation boundary."""
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES or workflow_directory is None:
         return None
     now = time.time() if turn_completed_at is None else turn_completed_at
-    lease_dir = workflow_directory.expanduser().resolve()
-    _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
-    model_key = normalize_quota_model_key(model)
-
-    def _reconcile(
-        payload: dict[str, object],
-        pool: SessionOAuthPoolSnapshot,
-        leases: dict[str, _SeatProfileLease],
-        effective_occ: dict[str, Mapping[str, object]],
-        cap: float,
-    ) -> tuple[str | None, SavedAccountProfile | None, bool]:
-        if not pool.enabled_profiles and not pool.assignments:
-            return None, None, False
-        by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
-        existing = leases.get(base_full)
-        current_profile = by_id.get(profile_id)
-        if current_profile is None:
-            current_profile = next(
-                (
-                    p
-                    for p in list_account_profiles(normalized, home=home, now=now)
-                    if p.profile_id == profile_id
-                ),
-                None,
-            )
-        desired, assessment, is_explicit = _desired_seat_profile(
+    saved = list_account_profiles(normalized, home=home, now=now)
+    with immediate_account_tx(home=home) as conn:
+        tx = _prepare_seat_tx(
+            conn,
             normalized,
-            pool,
-            workgroup_name=workgroup_name,
-            agent_name=agent_name,
-            default_model=model,
-            session_dir=lease_dir,
-            home=home,
-            now=now,
-            allow_switch=allow_conversation_switch,
-            entries_override=effective_occ,
-            concurrency_cap=cap,
-        )
-        loads = _weighted_profile_loads(
-            normalized,
-            pool,
-            exclude_seat=base_full,
-            exclude_session_dir=lease_dir,
-            entries_override=effective_occ,
+            workflow_directory,
+            workgroup_name,
+            agent_name,
+            model=model,
+            saved=saved,
             home=home,
             now=now,
         )
+        if not tx.pool.enabled_profiles and not tx.pool.assignments:
+            return None
+        current_profile = next(
+            (p for p in (*tx.pool.enabled_profiles, *saved) if p.profile_id == profile_id), None
+        )
+        desired, assessment, is_explicit = tx.desired(allow_switch=allow_conversation_switch)
         current_assessment = (
             evaluate_profile_runway_slack(
                 normalized,
                 current_profile,
                 model=model,
-                active_seat_count=loads.get(current_profile.profile_id, 0.0),
+                active_seat_count=tx.loads.get(current_profile.profile_id, 0.0),
                 home=home,
                 now=now,
             )
             if current_profile is not None
             else None
         )
-        should_switch = (
+        if (
             desired is not None
             and desired.profile_id != profile_id
             and (
@@ -1657,73 +1123,19 @@ def reconcile_seat_oauth_lease_after_turn(
                 or allow_conversation_switch
                 or current_profile is None
                 or current_assessment is None
-                or not is_profile_quota_healthy(
-                    normalized, current_profile, model=model, home=home, now=now
-                )
             )
-        )
-        if should_switch and desired is not None:
-            _write_updated_seat_lease(
-                payload,
-                leases,
-                base_full_seat=base_full,
-                model_key=model_key,
-                chosen=desired,
-                assessment=assessment,
-                now=now,
-            )
-            return desired.profile_id, desired, True
+        ):
+            tx.save_lease(desired, assessment=assessment, sync_occupancy=True)
+            return desired.profile_id
         if current_profile is not None:
-            burst_only = current_assessment is None and (
-                profile_burst_cooldown_until(
-                    normalized, current_profile.profile_id, model=model, home=home, now=now
-                )
-                is not None
+            tx.save_lease(
+                current_profile,
+                assessment=current_assessment,
+                sync_occupancy=True,
+                lease_state="active" if current_assessment is not None else "quota_exhausted",
+                update_last_turn=True,
             )
-            lease_state: Literal["active", "quota_exhausted"] = (
-                "active" if (current_assessment is not None or burst_only) else "quota_exhausted"
-            )
-            leases[base_full] = _SeatProfileLease(
-                profile_id=current_profile.profile_id,
-                model_key=model_key,
-                pinned_at=existing.pinned_at if existing else now,
-                fingerprint=current_profile.fingerprint,
-                organization_id=current_profile.organization_id,
-                lease_state=lease_state,
-                anchor_long_reset_at=(
-                    current_assessment.long_resets_at
-                    if (
-                        current_assessment is not None
-                        and current_assessment.long_resets_at is not None
-                    )
-                    else (existing.anchor_long_reset_at if existing else None)
-                ),
-                last_turn_at=now,
-            )
-            _write_leases(payload, leases)
-            return None, (current_profile if lease_state == "active" else None), True
-        return None, None, False
-
-    try:
-        return _mutate_seat_lease(
-            normalized,
-            lease_dir=lease_dir,
-            workgroup_name=workgroup_name,
-            agent_name=agent_name,
-            model_key=model_key,
-            home=home,
-            now=now,
-            sync_occupancy=True,
-            mutate=_reconcile,
-        )
-    except (AccountLockTimeoutError, TimeoutError) as exc:
-        logger.warning(
-            "Lock contention reconciling {} OAuth lease for {}: {}; keeping current lease.",
-            normalized,
-            base_full,
-            exc,
-        )
-        return None
+    return None
 
 
 def failover_member_oauth_profile(
@@ -1737,85 +1149,38 @@ def failover_member_oauth_profile(
     home: Path | None = None,
     now: float | None = None,
 ) -> SavedAccountProfile | None:
-    """Atomically fail over to next healthy account under `lease_bind -> pool_file`, preventing 429 stampedes."""
+    """Atomically failover to the next healthy under-cap account inside `BEGIN IMMEDIATE`."""
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES or workflow_directory is None:
         return None
     base_now = time.time() if now is None else now
-    lease_dir = workflow_directory.expanduser().resolve()
-    _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
-    model_key = normalize_quota_model_key(model)
-
-    def _failover(
-        payload: dict[str, object],
-        pool: SessionOAuthPoolSnapshot,
-        leases: dict[str, _SeatProfileLease],
-        effective_occ: dict[str, Mapping[str, object]],
-        cap: float,
-    ) -> tuple[SavedAccountProfile | None, SavedAccountProfile | None, bool]:
-        by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
-        old_profile = by_id.get(exhausted_profile_id)
-        chosen, assessment, _ = _desired_seat_profile(
+    saved = list_account_profiles(normalized, home=home, now=base_now)
+    with immediate_account_tx(home=home) as conn:
+        tx = _prepare_seat_tx(
+            conn,
             normalized,
-            pool,
-            workgroup_name=workgroup_name,
-            agent_name=agent_name,
-            default_model=model,
-            session_dir=lease_dir,
+            workflow_directory,
+            workgroup_name,
+            agent_name,
+            model=model,
+            saved=saved,
             home=home,
             now=base_now,
-            exclude_ids={exhausted_profile_id},
-            allow_switch=True,
-            entries_override=effective_occ,
-            concurrency_cap=cap,
         )
+        chosen, assessment, _ = tx.desired(exclude_ids={exhausted_profile_id}, allow_switch=True)
         if chosen is None:
-            if not _any_profile_only_burst_cooling(
-                normalized, pool.enabled_profiles, model=model, home=home, now=base_now
-            ):
-                previous = leases.get(base_full)
-                leases[base_full] = _SeatProfileLease(
-                    profile_id=exhausted_profile_id,
-                    model_key=model_key,
-                    pinned_at=previous.pinned_at if previous else base_now,
-                    fingerprint=old_profile.fingerprint if old_profile else "",
-                    organization_id=old_profile.organization_id if old_profile else "",
-                    lease_state="quota_exhausted",
-                )
-                _write_leases(payload, leases)
-                return None, None, True
-            return None, None, False
-        _write_updated_seat_lease(
-            payload,
-            leases,
-            base_full_seat=base_full,
-            model_key=model_key,
-            chosen=chosen,
-            assessment=assessment,
-            now=base_now,
-        )
-        return chosen, chosen, True
-
-    try:
-        return _mutate_seat_lease(
-            normalized,
-            lease_dir=lease_dir,
-            workgroup_name=workgroup_name,
-            agent_name=agent_name,
-            model_key=model_key,
-            home=home,
-            now=base_now,
-            sync_occupancy=True,
-            mutate=_failover,
-        )
-    except (AccountLockTimeoutError, TimeoutError) as exc:
-        logger.warning(
-            "Lock contention during {} OAuth failover for {}: {}; skipping failover write.",
-            normalized,
-            base_full,
-            exc,
-        )
-        return None
+            old = next(
+                (p for p in tx.pool.enabled_profiles if p.profile_id == exhausted_profile_id), None
+            )
+            tx.save_lease(
+                old,
+                fallback_profile_id=exhausted_profile_id,
+                sync_occupancy=False,
+                lease_state="quota_exhausted",
+            )
+            return None
+        tx.save_lease(chosen, assessment=assessment, sync_occupancy=True)
+        return chosen
 
 
 def select_ephemeral_session_oauth_profile(
@@ -1826,6 +1191,7 @@ def select_ephemeral_session_oauth_profile(
     default_model: str | None = None,
     exclude_profile_ids: Collection[str] = (),
     allow_unassessed_fallback: bool = True,
+    exclude_burst_cooling: bool = False,
     home: Path | None = None,
     now: float | None = None,
     session_dir: Path | None = None,
@@ -1841,9 +1207,7 @@ def select_ephemeral_session_oauth_profile(
         return ("default", resolved_session)
     pool = describe_session_oauth_pool(normalized, resolved_session, home=home, now=base_now)
     excluded = set(exclude_profile_ids)
-    candidates = [
-        profile for profile in pool.enabled_profiles if profile.profile_id not in excluded
-    ]
+    candidates = [p for p in pool.enabled_profiles if p.profile_id not in excluded]
     if not candidates:
         fallback = (
             SIGNED_OUT_PROFILE_ID
@@ -1855,12 +1219,13 @@ def select_ephemeral_session_oauth_profile(
         normalized,
         candidates,
         model=default_model,
-        loads=_weighted_profile_loads(normalized, pool, home=home, now=base_now),
+        loads=active_profile_weighted_loads(normalized, home=home, now=base_now),
         pool_ranks=pool.profile_pool_ranks or {},
         seat_weight=1.0,
         concurrency_cap=float(effective_account_concurrency_cap(resolved_session)),
         home=home,
         now=base_now,
+        exclude_burst_cooling=exclude_burst_cooling,
     )
     if ranked:
         return (ranked[0].profile.profile_id, resolved_session)
@@ -1891,146 +1256,126 @@ def configure_session_oauth_profiles(
     sync_coupled_sessions: bool = True,
     home: Path | None = None,
 ) -> SessionOAuthPoolSnapshot:
-    """Mutate orthogonal pool routing fields (`pool_order`, `explicit_all`, `enabled_profiles`, `assignments`)."""
+    """Atomically mutate orthogonal pool routing fields in `account_state.db`."""
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return describe_session_oauth_pool(normalized, session_directory, home=home)
     enclosing_dir = _enclosing_session_dir(session_directory)
-    touches_pool_policy = (
+    touches_policy = (
         enabled_profile_ids is not None
         or pool_order is not None
         or clear_pool_order
         or explicit_all is not None
     )
     owning_dir = (
-        owning_session_dir(normalized, session_directory)
-        if (touches_pool_policy and sync_coupled_sessions)
+        owning_session_dir(normalized, session_directory, home=home)
+        if (touches_policy and sync_coupled_sessions)
         else enclosing_dir
     )
     saved = list_account_profiles(normalized, home=home)
-    by_id = {profile.profile_id: profile for profile in saved}
+    by_id = {p.profile_id: p for p in saved}
+    named_pools, _, _ = get_named_pools(normalized, home=home)
     now = time.time()
-    pool_file = session_harness_dir(normalized, owning_dir) / _SESSION_OAUTH_PROFILES_FILENAME
-    pruned_occ_keys: list[str] = []
+    deferred_set = set(defer_lease_rebind_seats)
+    cleaned_assign = (
+        {
+            k: matched.profile_id
+            for raw_k, raw_v in assignments.items()
+            if (k := raw_k.strip().lower()) and (matched := _match_profile(saved, raw_v))
+        }
+        if assignments is not None
+        else None
+    )
 
-    def _clean_assignments(raw_assignments: Mapping[str, str]) -> dict[str, str]:
-        cleaned: dict[str, str] = {}
-        for raw_key, raw_value in raw_assignments.items():
-            if (clean_key := raw_key.strip().lower()) and (
-                matched := _match_profile(saved, raw_value)
-            ):
-                cleaned[clean_key] = matched.profile_id
-        return cleaned
+    targets: list[tuple[Path, bool, dict[str, str] | None, set[str]]] = [
+        (owning_dir, True, cleaned_assign if enclosing_dir == owning_dir else None, deferred_set)
+    ]
+    if cleaned_assign is not None and enclosing_dir != owning_dir:
+        targets.append((enclosing_dir, False, cleaned_assign, set()))
+    if sync_coupled_sessions and touches_policy:
+        targets.extend(
+            (sibling, True, None, set())
+            for sibling in coupled_session_dirs(owning_dir)
+            if sibling != owning_dir
+        )
 
-    def _apply_policy_fields(
-        target_payload: dict[str, object],
-        *,
-        target_dir: Path,
-        deferred_seats: set[str],
-    ) -> None:
-        if explicit_all is True:
-            target_payload["explicit_all"] = True
-            target_payload.pop("enabled_profiles", None)
-            target_payload.pop("pool_order", None)
-            target_payload.pop("pool_name", None)
-            target_payload["pool_configured_at"] = now
-        else:
-            if explicit_all is False:
-                target_payload.pop("explicit_all", None)
-            if pool_order is not None:
-                clean_order = list(dict.fromkeys(p.strip() for p in pool_order if p.strip()))
-                if clean_order:
-                    target_payload["pool_order"] = clean_order
-                    target_payload.pop("pool_name", None)
-                    target_payload.pop("explicit_all", None)
+    with immediate_account_tx(home=home) as conn:
+        for target_dir, apply_policy, new_assign, deferred in targets:
+            resolved_str = str(target_dir.expanduser().resolve())
+            row = fetch_one(
+                conn,
+                "SELECT * FROM session_pools WHERE harness = ? AND session_dir = ?",
+                (normalized, resolved_str),
+            )
+            next_all, cur_order, next_enabled, cur_assign, _, next_cfg_at = _decode_pool_row(
+                dict(row) if row is not None else None
+            )
+            next_order: tuple[str, ...] | None = cur_order or None
+            next_assign = cur_assign if new_assign is None else new_assign
+
+            if apply_policy:
+                if explicit_all is True:
+                    next_all, next_enabled, next_order, next_cfg_at = True, None, None, now
                 else:
-                    target_payload.pop("pool_order", None)
-                    target_payload.pop("pool_name", None)
-                target_payload["pool_configured_at"] = now
-            elif clear_pool_order:
-                target_payload.pop("pool_order", None)
-                target_payload.pop("pool_name", None)
-            if enabled_profile_ids is not None:
-                resolved = [
-                    matched.profile_id
-                    for token in enabled_profile_ids
-                    if (matched := _match_profile(saved, token))
-                ]
-                target_payload["enabled_profiles"] = list(dict.fromkeys(resolved))
-                target_payload.pop("explicit_all", None)
-                target_payload["pool_configured_at"] = now
+                    if explicit_all is False:
+                        next_all = False
+                    if pool_order is not None:
+                        clean_order = tuple(
+                            dict.fromkeys(p.strip() for p in pool_order if p.strip())
+                        )
+                        next_order = clean_order or None
+                        if clean_order:
+                            next_all = False
+                        next_cfg_at = now
+                    elif clear_pool_order:
+                        next_order = None
+                    if enabled_profile_ids is not None:
+                        next_enabled = list(
+                            dict.fromkeys(
+                                m.profile_id
+                                for tok in enabled_profile_ids
+                                if (m := _match_profile(saved, tok))
+                            )
+                        )
+                        next_all, next_cfg_at = False, now
 
-        # Compute allowed profile IDs for lease pruning (preserving pinned seats too).
-        if target_payload.get("explicit_all") is True:
-            allowed: set[str] = set(by_id)
-        else:
-            active_order = _extract_pool_order(target_payload)
-            enabled_list = _parse_str_list(target_payload.get("enabled_profiles"))
-            if active_order:
-                named_pools, _, _ = _read_named_pools_doc(normalized, home=home)
-                expanded_ids, _, _ = _expand_named_pools(active_order, named_pools, by_id)
-                allowed = (
-                    set(expanded_ids)
-                    if expanded_ids
-                    else (set(enabled_list) if enabled_list is not None else set(by_id))
-                )
-            else:
-                allowed = set(enabled_list) if enabled_list is not None else set(by_id)
-        pinned_ids = set(_parse_str_map(target_payload.get("assignments")).values())
-        leases = _parse_leases(target_payload.get("seat_leases"))
-        resolved_target = str(target_dir.expanduser().resolve())
-        for seat, lease in list(leases.items()):
-            if seat in deferred_seats:
+            upsert_session_pool_row_in_tx(
+                conn,
+                normalized,
+                target_dir,
+                explicit_all=next_all,
+                pool_order=next_order,
+                enabled_profiles=next_enabled,
+                assignments=next_assign,
+                updated_at=now,
+                pool_configured_at=next_cfg_at,
+            )
+            if not apply_policy:
                 continue
-            if (lease.profile_id not in allowed and lease.profile_id not in pinned_ids) or (
-                not preserve_healthy_leases and lease.profile_id not in by_id
-            ):
-                leases.pop(seat, None)
-                pruned_occ_keys.append(f"{resolved_target}::{seat}")
-        _write_leases(target_payload, leases)
-        target_payload["updated_at"] = now
-
-    with mutate_locked_private_json(pool_file) as payload:
-        if assignments is not None and enclosing_dir == owning_dir:
-            cleaned_assignments = _clean_assignments(assignments)
-            if cleaned_assignments:
-                payload["assignments"] = cleaned_assignments
-            else:
-                payload.pop("assignments", None)
-        _apply_policy_fields(
-            payload, target_dir=owning_dir, deferred_seats=set(defer_lease_rebind_seats)
-        )
-
-    if assignments is not None and enclosing_dir != owning_dir:
-        local_pool_file = (
-            session_harness_dir(normalized, enclosing_dir) / _SESSION_OAUTH_PROFILES_FILENAME
-        )
-        with mutate_locked_private_json(local_pool_file) as local_payload:
-            cleaned_assignments = _clean_assignments(assignments)
-            if cleaned_assignments:
-                local_payload["assignments"] = cleaned_assignments
-            else:
-                local_payload.pop("assignments", None)
-            local_payload["updated_at"] = now
-
-    if sync_coupled_sessions and touches_pool_policy:
-        for sibling_dir in coupled_session_dirs(owning_dir):
-            if sibling_dir != owning_dir:
-                sibling_file = (
-                    session_harness_dir(normalized, sibling_dir) / _SESSION_OAUTH_PROFILES_FILENAME
+            if next_all:
+                allowed = set(by_id)
+            elif next_order:
+                exp_ids, _, _ = _expand_named_pools(next_order, named_pools, by_id)
+                allowed = (
+                    set(exp_ids)
+                    if exp_ids
+                    else (set(next_enabled) if next_enabled is not None else set(by_id))
                 )
-                with (
-                    suppress(OSError, TimeoutError),
-                    mutate_locked_private_json(sibling_file) as sibling_payload,
+            else:
+                allowed = set(next_enabled) if next_enabled is not None else set(by_id)
+            pinned_ids = set(next_assign.values())
+            for seat, lease in _rows_to_leases(
+                read_session_seat_leases_in_tx(conn, normalized, resolved_str)
+            ).items():
+                if seat in deferred:
+                    continue
+                if (lease.profile_id not in allowed and lease.profile_id not in pinned_ids) or (
+                    not preserve_healthy_leases and lease.profile_id not in by_id
                 ):
-                    _apply_policy_fields(
-                        sibling_payload, target_dir=sibling_dir, deferred_seats=set()
+                    conn.execute(
+                        "DELETE FROM seat_leases WHERE harness = ? AND session_dir = ? AND seat = ?",
+                        (normalized, resolved_str, seat),
                     )
-
-    # Prune stale occupancy entries strictly outside `pool_file` locks.
-    if pruned_occ_keys:
-        _prune_occupancy_keys(normalized, pruned_occ_keys, home=home, now=now)
-
     return describe_session_oauth_pool(normalized, enclosing_dir, home=home)
 
 
@@ -2043,12 +1388,13 @@ def set_session_profile_enabled(
     home: Path | None = None,
 ) -> SessionOAuthPoolSnapshot:
     normalized = normalize_budget_harness_key(harness_key)
-    pool = describe_session_oauth_pool(normalized, session_directory, home=home)
-    current = list(pool.configured_profile_ids)
+    current = list(
+        describe_session_oauth_pool(normalized, session_directory, home=home).configured_profile_ids
+    )
     if enabled and profile_id not in current:
         current.append(profile_id)
     elif not enabled:
-        current = [existing_id for existing_id in current if existing_id != profile_id]
+        current = [pid for pid in current if pid != profile_id]
         if not current:
             raise ValueError("Keep at least one account profile enabled in the session pool.")
     return configure_session_oauth_profiles(
@@ -2109,7 +1455,7 @@ def set_session_seat_assignment(
     if profile_id is None:
         scope_prefix = f"{enclosing_dir.name.lower()}:"
         exact_full = f"{clean_group}/{clean_agent}" if clean_group else clean_agent
-        for candidate_key in (
+        for key in (
             selector,
             base_full,
             exact_full,
@@ -2119,7 +1465,7 @@ def set_session_seat_assignment(
             f"{scope_prefix}{exact_full}",
             f"{scope_prefix}{selector}",
         ):
-            assignments.pop(candidate_key, None)
+            assignments.pop(key, None)
     else:
         assignments[selector] = profile_id
     deferred = bool(defer_if_mid_conversation and base_full in pool.seat_leases)
@@ -2148,62 +1494,60 @@ def set_session_seat_assignment(
 def _split_harness_prefixed_chunks(
     specs: Sequence[str], *, default_harness: str
 ) -> list[tuple[str, str, str]]:
-    """Shared parser splitting specs into `(harness, body, raw_chunk)` carrying active harness across comma chunks."""
-    default_normalized = _SPEC_HARNESS_ALIASES.get(
+    default_norm = _SPEC_HARNESS_ALIASES.get(
         default_harness.strip().lower(), normalize_budget_harness_key(default_harness)
     )
     results: list[tuple[str, str, str]] = []
     for raw in specs:
         for group in raw.split(";"):
-            active_harness = default_normalized
+            active_harness = default_norm
             for chunk in re.split(r"[\s,]+", group.strip()):
                 if not chunk:
                     continue
                 body = chunk
                 if ":" in chunk:
                     prefix, remainder = chunk.split(":", 1)
-                    if prefix.strip().lower() in _SPEC_HARNESS_ALIASES:
-                        active_harness = _SPEC_HARNESS_ALIASES[prefix.strip().lower()]
-                        body = remainder.strip()
+                    if (mapped := _SPEC_HARNESS_ALIASES.get(prefix.strip().lower())) is not None:
+                        active_harness, body = mapped, remainder.strip()
                 results.append((active_harness, body, chunk))
     return results
+
+
+def _append_cli_item(items: list[str], body: str) -> None:
+    if body.lower() == "all":
+        items[:] = ["all"]
+    else:
+        if "all" in items:
+            items.remove("all")
+        if body not in items:
+            items.append(body)
 
 
 def parse_cli_account_pool_specs(
     specs: Sequence[str], *, default_harness: str = "pi"
 ) -> dict[str, tuple[str, ...]]:
-    """Parse `--account-pool` specs preserving explicit pool order per harness (`all` clears restriction)."""
     parsed: dict[str, list[str]] = {}
     for harness, body, chunk in _split_harness_prefixed_chunks(
         specs, default_harness=default_harness
     ):
         if not body or "=" in body:
             raise ValueError(f"Invalid --account-pool spec: {chunk!r}")
-        pool_list = parsed.setdefault(harness, [])
-        if body.lower() == "all":
-            pool_list.clear()
-            pool_list.append("all")
-        else:
-            if "all" in pool_list:
-                pool_list.remove("all")
-            if body not in pool_list:
-                pool_list.append(body)
-    return {harness: tuple(names) for harness, names in parsed.items() if names}
+        _append_cli_item(parsed.setdefault(harness, []), body)
+    return {h: tuple(names) for h, names in parsed.items() if names}
 
 
 def validate_cli_account_pool_specs(
     specs: Sequence[str], *, default_harness: str = "pi", home: Path | None = None
 ) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
-    """Validate `--account-pool` specs against `pools.json`, returning `{harness: (pool_order, resolved_ids)}`."""
-    parsed = parse_cli_account_pool_specs(specs, default_harness=default_harness)
     resolved: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
-    for harness, pool_names in parsed.items():
+    for harness, pool_names in parse_cli_account_pool_specs(
+        specs, default_harness=default_harness
+    ).items():
+        saved = list_account_profiles(harness, home=home)
         if pool_names == ("all",):
-            saved = list_account_profiles(harness, home=home)
             resolved[harness] = (("all",), tuple(p.profile_id for p in saved))
             continue
         named_pools, _ = list_named_account_pools(harness, home=home)
-        saved = list_account_profiles(harness, home=home)
         by_id = {p.profile_id: p for p in saved}
         resolved_ids: list[str] = []
         for pool_name in pool_names:
@@ -2230,33 +1574,24 @@ def apply_cli_session_account_pools(
     default_harness: str = "pi",
     home: Path | None = None,
 ) -> None:
-    """Apply validated `--account-pool` specs preserving explicit pool order or `<harness>:all`."""
     for harness, (pool_names, resolved_ids) in validate_cli_account_pool_specs(
         specs, default_harness=default_harness, home=home
     ).items():
-        if pool_names == ("all",):
-            configure_session_oauth_profiles(
-                harness,
-                session_directory,
-                explicit_all=True,
-                home=home,
-            )
-        else:
-            configure_session_oauth_profiles(
-                harness,
-                session_directory,
-                pool_order=pool_names,
-                enabled_profile_ids=resolved_ids,
-                explicit_all=False,
-                home=home,
-            )
+        is_all = pool_names == ("all",)
+        configure_session_oauth_profiles(
+            harness,
+            session_directory,
+            pool_order=None if is_all else pool_names,
+            enabled_profile_ids=None if is_all else resolved_ids,
+            explicit_all=is_all,
+            home=home,
+        )
         configure_session_oauth_mode(harness, session_directory)
 
 
 def parse_cli_account_profile_specs(
     specs: Sequence[str], *, default_harness: str = "pi"
 ) -> dict[str, tuple[list[str], dict[str, str]]]:
-    """Parse `--account-profile` specs keeping bare profile order strictly orthogonal to `<seat>=<profile>` pins."""
     parsed: dict[str, tuple[list[str], dict[str, str]]] = {}
     for harness, body, chunk in _split_harness_prefixed_chunks(
         specs, default_harness=default_harness
@@ -2269,23 +1604,18 @@ def parse_cli_account_profile_specs(
             if not seat or not profile_token:
                 raise ValueError(f"Invalid --account-profile spec: {chunk!r}")
             assignments[seat.lower()] = "" if profile_token.lower() == "all" else profile_token
-        elif body.lower() == "all":
-            profile_ids.clear()
-            profile_ids.append("all")
         else:
-            if "all" in profile_ids:
-                profile_ids.remove("all")
-            if body not in profile_ids:
-                profile_ids.append(body)
+            _append_cli_item(profile_ids, body)
     return parsed
 
 
 def validate_cli_account_profile_specs(
     specs: Sequence[str], *, default_harness: str = "pi", home: Path | None = None
 ) -> dict[str, tuple[list[str], dict[str, str]]]:
-    parsed = parse_cli_account_profile_specs(specs, default_harness=default_harness)
     resolved: dict[str, tuple[list[str], dict[str, str]]] = {}
-    for harness, (profile_ids, assignments) in parsed.items():
+    for harness, (profile_ids, assignments) in parse_cli_account_profile_specs(
+        specs, default_harness=default_harness
+    ).items():
         saved = list_account_profiles(harness, home=home)
         if profile_ids == ["all"]:
             resolved_ids = ["all"]
@@ -2294,8 +1624,7 @@ def validate_cli_account_profile_specs(
                 raise ValueError(f"No saved account profiles found for harness {harness!r}.")
             resolved_ids = []
             for token in profile_ids:
-                matched = _match_profile(saved, token)
-                if matched is None:
+                if (matched := _match_profile(saved, token)) is None:
                     raise ValueError(f"Unknown {harness} account profile {token!r}.")
                 if matched.profile_id not in resolved_ids:
                     resolved_ids.append(matched.profile_id)
@@ -2304,8 +1633,7 @@ def validate_cli_account_profile_specs(
             if not token:
                 resolved_assignments[seat] = ""
                 continue
-            matched = _match_profile(saved, token)
-            if matched is None:
+            if (matched := _match_profile(saved, token)) is None:
                 raise ValueError(f"Unknown {harness} account profile {token!r} for seat {seat!r}.")
             resolved_assignments[seat] = matched.profile_id
         resolved[harness] = (resolved_ids, resolved_assignments)
@@ -2319,14 +1647,14 @@ def apply_cli_session_account_profiles(
     default_harness: str = "pi",
     home: Path | None = None,
 ) -> None:
-    """Apply `--account-profile` specs without letting seat pins wipe `--account-pool` or enabled profiles."""
     for harness, (profile_ids, assignments) in validate_cli_account_profile_specs(
         specs, default_harness=default_harness, home=home
     ).items():
-        existing_pool = describe_session_oauth_pool(harness, session_directory, home=home)
         merged_assignments: dict[str, str] | None = None
         if assignments:
-            merged_assignments = dict(existing_pool.assignments)
+            merged_assignments = dict(
+                describe_session_oauth_pool(harness, session_directory, home=home).assignments
+            )
             for seat, pid in assignments.items():
                 if pid:
                     merged_assignments[seat] = pid
@@ -2344,7 +1672,7 @@ def apply_cli_session_account_profiles(
             configure_session_oauth_profiles(
                 harness,
                 session_directory,
-                enabled_profile_ids=profile_ids if profile_ids else None,
+                enabled_profile_ids=profile_ids or None,
                 clear_pool_order=bool(profile_ids),
                 explicit_all=False if profile_ids else None,
                 assignments=merged_assignments,
@@ -2353,18 +1681,17 @@ def apply_cli_session_account_profiles(
         configure_session_oauth_mode(harness, session_directory)
 
 
-def _has_persisted_session_oauth_config(session_directory: Path) -> bool:
-    """Return `True` when any harness has persisted session pool or profile routing on disk."""
-    policy_keys = ("enabled_profiles", "pool_order", "pool_name", "explicit_all")
-    for harness in _HARNESS_ORDER:
-        raw_policy, raw_assignments, _ = _locate_pool_payloads(harness, session_directory)
-        if isinstance(raw_policy, Mapping) and any(k in raw_policy for k in policy_keys):
-            return True
-        if isinstance(raw_assignments, Mapping) and bool(
-            _parse_str_map(raw_assignments.get("assignments"))
-        ):
-            return True
-    return False
+def _has_persisted_session_oauth_config(
+    session_directory: Path, *, home: Path | None = None
+) -> bool:
+    """Return `True` when any harness has persisted session pool or profile routing in SQLite."""
+    candidate_dirs = _candidate_workflow_roots(session_directory)
+    if not candidate_dirs:
+        return False
+    return any(
+        has_explicit_session_oauth_policy(harness, candidate_dirs, home=home)
+        for harness in HARNESS_ORDER
+    )
 
 
 def _normalize_exported_specs(
@@ -2387,23 +1714,18 @@ def _normalize_exported_specs(
 
 
 def export_session_account_pool_specs(
-    session_directory: Path,
-    *,
-    fallback_specs: Sequence[str] = (),
-    home: Path | None = None,
+    session_directory: Path, *, fallback_specs: Sequence[str] = (), home: Path | None = None
 ) -> tuple[str, ...]:
-    """Export `--account-pool` specs preserving named `pool_order` or explicit `all`."""
     output: list[str] = []
-    for harness in _HARNESS_ORDER:
+    for harness in HARNESS_ORDER:
         pool = describe_session_oauth_pool(harness, session_directory, home=home)
-        short_name = SHORT_HARNESS[harness]
         if pool.explicit_all:
-            output.append(f"{short_name}:all")
+            output.append(f"{SHORT_HARNESS[harness]}:all")
         elif pool.pool_order:
-            output.append(f"{short_name}:{','.join(pool.pool_order)}")
+            output.append(f"{SHORT_HARNESS[harness]}:{','.join(pool.pool_order)}")
     if output:
         return _normalize_exported_specs(output)
-    if _has_persisted_session_oauth_config(session_directory):
+    if _has_persisted_session_oauth_config(session_directory, home=home):
         return ()
     return _normalize_exported_specs(fallback_specs)
 
@@ -2415,20 +1737,17 @@ def export_session_account_profile_specs(
     include_assignments: bool = True,
     home: Path | None = None,
 ) -> tuple[str, ...]:
-    """Export `--account-profile` specs (skipping profile lists already carried by named `pool_order`)."""
     output: list[str] = []
-    for harness in _HARNESS_ORDER:
+    for harness in HARNESS_ORDER:
         pool = describe_session_oauth_pool(harness, session_directory, home=home)
-        short_name = SHORT_HARNESS[harness]
+        short = SHORT_HARNESS[harness]
         if pool.restrict_profiles and not pool.pool_order:
-            for profile_id in pool.configured_profile_ids:
-                output.append(f"{short_name}:{profile_id}")
+            output.extend(f"{short}:{pid}" for pid in pool.configured_profile_ids)
         if include_assignments:
-            for seat, profile_id in sorted(pool.assignments.items()):
-                output.append(f"{short_name}:{seat}={profile_id}")
+            output.extend(f"{short}:{seat}={pid}" for seat, pid in sorted(pool.assignments.items()))
     if output:
         return _normalize_exported_specs(output, include_assignments=include_assignments)
-    if _has_persisted_session_oauth_config(session_directory):
+    if _has_persisted_session_oauth_config(session_directory, home=home):
         return ()
     return _normalize_exported_specs(fallback_specs, include_assignments=include_assignments)
 
@@ -2443,91 +1762,64 @@ def seed_child_session_oauth_profiles(
     account_concurrency_cap: int | None = None,
     home: Path | None = None,
 ) -> dict[str, tuple[str, ...]]:
-    """Propagate outer session pool routing (`pool_order`, `explicit_all`, profiles, scoped pins, concurrency cap) to a child session."""
+    """Propagate outer session pool routing and concurrency cap to a child session."""
     seeded: dict[str, tuple[str, ...]] = {}
-    protected_harnesses: set[str] = set()
+    protected: set[str] = set()
     child_prefix = f"{child_session_directory.expanduser().resolve().name.lower()}:"
-    for harness in _HARNESS_ORDER:
-        parent_auth = describe_session_auth(harness, parent_session_directory)
-        if parent_auth.mode == CredentialMode.API_KEY:
-            protected_harnesses.add(harness)
+    for harness in HARNESS_ORDER:
+        if describe_session_auth(harness, parent_session_directory).mode == CredentialMode.API_KEY:
+            protected.add(harness)
             continue
         parent_pool = describe_session_oauth_pool(harness, parent_session_directory, home=home)
-        scoped_child_assignments = {
-            stripped: profile_id
-            for key, profile_id in parent_pool.assignments.items()
+        scoped_assign = {
+            stripped: pid
+            for key, pid in parent_pool.assignments.items()
             if key.startswith(child_prefix) and (stripped := key.removeprefix(child_prefix).strip())
         }
         if (
             parent_pool.explicit_all
             or parent_pool.pool_order
             or parent_pool.restrict_profiles
-            or scoped_child_assignments
+            or scoped_assign
         ):
             configure_session_oauth_profiles(
                 harness,
                 child_session_directory,
-                pool_order=parent_pool.pool_order if parent_pool.pool_order else None,
+                pool_order=parent_pool.pool_order or None,
                 enabled_profile_ids=(
                     parent_pool.configured_profile_ids
                     if (parent_pool.restrict_profiles and not parent_pool.explicit_all)
                     else None
                 ),
                 explicit_all=True if parent_pool.explicit_all else None,
-                assignments=scoped_child_assignments or None,
+                assignments=scoped_assign or None,
                 sync_coupled_sessions=False,
                 home=home,
             )
             seeded[harness] = parent_pool.configured_profile_ids
-            protected_harnesses.add(harness)
-    if fallback_pool_specs:
-        filtered_pool_specs = [
-            f"{short_harness_name(harness)}:{body}"
-            for harness, body, _ in _split_harness_prefixed_chunks(
-                fallback_pool_specs, default_harness=default_harness
-            )
-            if harness not in protected_harnesses and body
+            protected.add(harness)
+
+    for specs, is_pool_spec in ((fallback_pool_specs, True), (fallback_specs, False)):
+        if not specs:
+            continue
+        filtered = [
+            f"{short_harness_name(h)}:{body}"
+            for h, body, _ in _split_harness_prefixed_chunks(specs, default_harness=default_harness)
+            if h not in protected and body and (is_pool_spec or h not in seeded or "=" in body)
         ]
-        if filtered_pool_specs:
-            apply_cli_session_account_pools(
-                child_session_directory,
-                filtered_pool_specs,
-                default_harness=default_harness,
-                home=home,
-            )
-            for harness in _HARNESS_ORDER:
-                if harness in protected_harnesses:
-                    continue
-                child_pool = describe_session_oauth_pool(
-                    harness, child_session_directory, home=home
-                )
-                if child_pool.pool_order or child_pool.explicit_all:
-                    seeded[harness] = child_pool.configured_profile_ids
-    if fallback_specs:
-        filtered_profile_specs = [
-            f"{short_harness_name(harness)}:{body}"
-            for harness, body, _ in _split_harness_prefixed_chunks(
-                fallback_specs, default_harness=default_harness
-            )
-            if harness not in protected_harnesses
-            and body
-            and (harness not in seeded or "=" in body)
-        ]
-        if filtered_profile_specs:
-            apply_cli_session_account_profiles(
-                child_session_directory,
-                filtered_profile_specs,
-                default_harness=default_harness,
-                home=home,
-            )
-            for harness in _HARNESS_ORDER:
-                if harness in protected_harnesses:
-                    continue
-                child_pool = describe_session_oauth_pool(
-                    harness, child_session_directory, home=home
-                )
-                if child_pool.restrict_profiles or child_pool.explicit_all:
-                    seeded[harness] = child_pool.configured_profile_ids
+        if not filtered:
+            continue
+        (apply_cli_session_account_pools if is_pool_spec else apply_cli_session_account_profiles)(
+            child_session_directory, filtered, default_harness=default_harness, home=home
+        )
+        for harness in HARNESS_ORDER:
+            if harness in protected:
+                continue
+            child_pool = describe_session_oauth_pool(harness, child_session_directory, home=home)
+            if child_pool.explicit_all or (
+                child_pool.pool_order if is_pool_spec else child_pool.restrict_profiles
+            ):
+                seeded[harness] = child_pool.configured_profile_ids
 
     effective_cap = (
         account_concurrency_cap
@@ -2552,7 +1844,6 @@ def seed_child_session_oauth_profiles(
 
 
 def _enclosing_session_dir(session_directory: Path) -> Path:
-    """Return the enclosing session root walking up `subworkflows/` without crossing outer RSI links."""
     current = session_directory.expanduser().resolve()
     for _ in range(4):
         if current.parent.name != WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
@@ -2561,13 +1852,20 @@ def _enclosing_session_dir(session_directory: Path) -> Path:
     return current
 
 
-def owning_session_dir(normalized: str, session_directory: Path) -> Path:
-    return resolve_owning_pool_session_dir(
-        normalized,
-        session_directory,
-        filenames=(_SESSION_OAUTH_PROFILES_FILENAME,),
-        prefer_enclosing_root=True,
-    )
+def owning_session_dir(
+    normalized: str, session_directory: Path, *, home: Path | None = None
+) -> Path:
+    candidates = [
+        d.parent.parent.parent
+        for d in candidate_session_harness_dirs(normalized, session_directory)
+    ]
+    if not candidates:
+        return session_directory.expanduser().resolve()
+    rows = get_session_pool_rows(normalized, candidates, home=home)
+    for candidate in reversed(candidates):
+        if str(candidate.expanduser().resolve()) in rows:
+            return candidate
+    return candidates[-1]
 
 
 def coupled_session_dirs(session_directory: Path) -> tuple[Path, ...]:
@@ -2589,87 +1887,26 @@ def coupled_session_dirs(session_directory: Path) -> tuple[Path, ...]:
             ordered.append(resolved)
 
     add(root)
-    for harness_dir in candidate_session_harness_dirs("antigravity", root):
-        add(harness_dir.parent.parent.parent)
+    for d in candidate_session_harness_dirs("antigravity", root):
+        add(d.parent.parent.parent)
     if (parent_outer := read_parent_outer_session_dir(root)) is not None:
         add(parent_outer)
 
     for candidate_outer in list(ordered):
         for managed_inner in find_managed_inner_directories(candidate_outer):
             add(managed_inner)
-        parent_container = candidate_outer.parent
-        if parent_container.is_dir():
-            with suppress(OSError):
-                scanned = 0
-                for sibling in sorted(parent_container.iterdir()):
-                    if scanned >= _MAX_SIBLING_COUPLED_SCAN:
-                        break
-                    if not sibling.is_dir():
-                        continue
-                    scanned += 1
-                    pointer = (
-                        sibling / WorkflowConfig.RUNTIME_DIR_NAME / PARENT_OUTER_SESSION_FILENAME
-                    )
-                    if (
-                        pointer.is_file()
-                        and read_parent_outer_session_dir(sibling) == candidate_outer
-                    ):
-                        add(sibling)
+        if not candidate_outer.parent.is_dir():
+            continue
+        with suppress(OSError):
+            for scanned, sibling in enumerate(
+                s for s in sorted(candidate_outer.parent.iterdir()) if s.is_dir()
+            ):
+                if scanned >= _MAX_SIBLING_COUPLED_SCAN:
+                    break
+                pointer = sibling / WorkflowConfig.RUNTIME_DIR_NAME / PARENT_OUTER_SESSION_FILENAME
+                if pointer.is_file() and read_parent_outer_session_dir(sibling) == candidate_outer:
+                    add(sibling)
     return tuple(ordered)
-
-
-def _locate_pool_payloads(
-    normalized: str, session_directory: Path
-) -> tuple[Mapping[str, object] | None, Mapping[str, object] | None, Mapping[str, object] | None]:
-    candidates = candidate_session_harness_dirs(normalized, session_directory)
-    raw_leases = (
-        doc
-        if candidates
-        and isinstance(
-            doc := read_stat_cached_json(candidates[0] / _SESSION_OAUTH_PROFILES_FILENAME),
-            Mapping,
-        )
-        else None
-    )
-    enclosing_harness_dir = session_harness_dir(
-        normalized, _enclosing_session_dir(session_directory)
-    )
-    raw_assignments = (
-        enclosing_doc
-        if isinstance(
-            enclosing_doc := read_stat_cached_json(
-                enclosing_harness_dir / _SESSION_OAUTH_PROFILES_FILENAME
-            ),
-            Mapping,
-        )
-        else None
-    )
-    if (
-        (raw_assignments is None or "assignments" not in raw_assignments)
-        and candidates
-        and candidates[0] != enclosing_harness_dir
-        and raw_leases is not None
-        and "assignments" in raw_leases
-    ):
-        raw_assignments = raw_leases
-    docs = [
-        doc
-        for harness_dir in candidates
-        if isinstance(
-            doc := read_stat_cached_json(harness_dir / _SESSION_OAUTH_PROFILES_FILENAME),
-            Mapping,
-        )
-    ]
-    policy_keys = ("enabled_profiles", "pool_order", "pool_name", "explicit_all")
-    policy_docs = [(idx, doc) for idx, doc in enumerate(docs) if any(k in doc for k in policy_keys)]
-    if policy_docs:
-        raw_policy = max(
-            policy_docs,
-            key=lambda item: (opt_float(item[1].get("pool_configured_at")) or 0.0, item[0]),
-        )[1]
-    else:
-        raw_policy = docs[-1] if docs else None
-    return (raw_policy, raw_assignments, raw_leases)
 
 
 def _match_profile(saved: Sequence[SavedAccountProfile], token: str) -> SavedAccountProfile | None:
@@ -2679,7 +1916,7 @@ def _match_profile(saved: Sequence[SavedAccountProfile], token: str) -> SavedAcc
     for profile in saved:
         if profile.profile_id.lower() == needle or profile.label.strip().lower() == needle:
             return profile
-    return next((profile for profile in saved if needle in profile.label.strip().lower()), None)
+    return next((p for p in saved if needle in p.label.strip().lower()), None)
 
 
 def normalize_node_host(raw: str | None) -> str:
@@ -2693,53 +1930,10 @@ def default_node_label() -> str:
     )
 
 
-def _fast_stat(path: Path) -> tuple[int, int, int] | None:
-    try:
-        stat_result = path.stat()
-        return (stat_result.st_ino, stat_result.st_mtime_ns, stat_result.st_size)
-    except OSError:
-        return None
-
-
 def _parse_str_list(raw: object) -> list[str] | None:
     if not isinstance(raw, list):
         return None
     return [cleaned for item in raw if isinstance(item, str) and (cleaned := item.strip())]
-
-
-def _parse_str_map(raw: object) -> dict[str, str]:
-    if not isinstance(raw, Mapping):
-        return {}
-    return {
-        clean_key: clean_value
-        for key, value in raw.items()
-        if isinstance(key, str)
-        and isinstance(value, str)
-        and (clean_key := key.strip().lower())
-        and (clean_value := value.strip())
-    }
-
-
-def _parse_leases(raw: object) -> dict[str, _SeatProfileLease]:
-    leases: dict[str, _SeatProfileLease] = {}
-    if not isinstance(raw, Mapping):
-        return leases
-    for seat, value in raw.items():
-        if isinstance(seat, str) and isinstance(value, Mapping):
-            with suppress(ValueError):
-                lease = _SeatProfileLease.model_validate(value)
-                if lease.profile_id.strip():
-                    leases[seat.strip().lower()] = lease
-    return leases
-
-
-def _write_leases(payload: dict[str, object], leases: Mapping[str, _SeatProfileLease]) -> None:
-    if not leases:
-        payload.pop("seat_leases", None)
-        return
-    payload["seat_leases"] = {
-        seat: lease.model_dump(mode="json") for seat, lease in sorted(leases.items())
-    }
 
 
 def opt_float(value: object) -> float | None:

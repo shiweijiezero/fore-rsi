@@ -398,14 +398,28 @@ class _PersistentChartWorker:
         self._last_activity_at = time.monotonic()
         return proc, resp_queue, True
 
-    def render_job_status(
-        self, job: Mapping[str, object], *, timeout_seconds: float
-    ) -> Literal["ok", "job_error", "worker_crash"]:
-        line = (json.dumps({"jobs": [job]}, separators=(",", ":")) + "\n").encode("utf-8")
+    def render_batch(
+        self,
+        jobs: Sequence[Mapping[str, object]],
+        *,
+        timeout_seconds: float,
+    ) -> tuple[bool, set[str]]:
+        """Dispatch all `jobs` in a single `{"jobs": [...]}` JSONL IPC round-trip."""
+        if not jobs:
+            return True, set()
+        batch_list = list(jobs)
+        line = (json.dumps({"jobs": batch_list}, separators=(",", ":")) + "\n").encode("utf-8")
+        per_job_extra = min(timeout_seconds, 8.0)
+        batch_extra = max(0, len(batch_list) - 1) * per_job_extra
         with self._lock:
             for attempt in range(2):
                 proc, resp_queue, was_cold = self._ensure_started_locked()
-                effective_timeout = max(timeout_seconds, 60.0) if was_cold else timeout_seconds
+                base_timeout = max(timeout_seconds, 60.0) if was_cold else timeout_seconds
+                if len(batch_list) > 1:
+                    max_batch_timeout = max(base_timeout + 120.0, timeout_seconds * 6.0)
+                    effective_timeout = min(base_timeout + batch_extra, max_batch_timeout)
+                else:
+                    effective_timeout = base_timeout
                 try:
                     assert proc.stdin is not None
                     proc.stdin.write(line)
@@ -413,59 +427,74 @@ class _PersistentChartWorker:
                 except OSError as error:
                     if attempt == 0 and not was_cold and self._reap_clean_exit_locked(proc):
                         continue
-                    logger.warning("Failed writing to persistent chart worker: {}", error)
+                    logger.warning("Failed writing batch to persistent chart worker: {}", error)
                     self._terminate_locked()
-                    return "worker_crash"
+                    return False, set()
                 try:
                     reply = resp_queue.get(timeout=effective_timeout)
                 except queue.Empty:
                     stderr_hint = bytes(self._stderr_tail).decode("utf-8", errors="replace").strip()
                     logger.warning(
-                        "Off-process chart worker timed out after {:.0f}s on job {!r}{}; restarting worker.",
+                        "Off-process chart worker timed out after {:.0f}s on batch of {} job(s){}; restarting worker.",
                         effective_timeout,
-                        job.get("output_png"),
+                        len(batch_list),
                         f" ({stderr_hint[-400:]})" if stderr_hint else "",
                     )
                     self._terminate_locked()
-                    return "worker_crash"
+                    return False, set()
                 self._cold_start = False
                 if reply is None:
                     if attempt == 0 and not was_cold and self._reap_clean_exit_locked(proc):
                         continue
                     stderr_hint = bytes(self._stderr_tail).decode("utf-8", errors="replace").strip()
                     logger.warning(
-                        "Persistent chart worker exited unexpectedly{}; restarting on next job.",
+                        "Persistent chart worker exited unexpectedly{}; restarting on next batch.",
                         f": {stderr_hint[-400:]}" if stderr_hint else "",
                     )
                     self._terminate_locked()
-                    return "worker_crash"
+                    return False, set()
                 try:
                     parsed = json.loads(reply.decode("utf-8", errors="replace"))
                 except ValueError:
                     self._terminate_locked()
-                    return "worker_crash"
-                self._jobs_completed += 1
+                    return False, set()
+                self._jobs_completed += len(batch_list)
                 self._last_activity_at = time.monotonic()
                 recycled = (isinstance(parsed, dict) and bool(parsed.get("recycled"))) or (
                     self._max_jobs > 0 and self._jobs_completed >= self._max_jobs
                 )
                 if recycled:
                     self._reap_clean_exit_locked(proc)
-                if not isinstance(parsed, dict) or not parsed.get("ok"):
+                if not isinstance(parsed, dict):
                     logger.warning(
-                        "Off-process chart worker failed on {!r}: {}",
-                        job.get("output_png"),
-                        parsed.get("error") if isinstance(parsed, dict) else reply[:200],
+                        "Off-process chart worker returned invalid payload: {}", reply[:200]
                     )
-                    return "job_error"
-                return "ok"
-            return "worker_crash"
+                    self._terminate_locked()
+                    return False, set()
+                raw_succeeded = parsed.get("succeeded")
+                if isinstance(raw_succeeded, list):
+                    succeeded = {str(p) for p in raw_succeeded if p}
+                elif parsed.get("ok"):
+                    succeeded = {
+                        str(out_png) for j in batch_list if (out_png := j.get("output_png"))
+                    }
+                else:
+                    succeeded = set()
+                if not parsed.get("ok"):
+                    logger.warning(
+                        "Off-process chart worker reported batch errors ({}/{} ok): {}",
+                        len(succeeded),
+                        len(batch_list),
+                        parsed.get("errors") or parsed.get("error") or reply[:200],
+                    )
+                    return False, succeeded
+                return True, succeeded
+            return False, set()
 
 
 _PERSISTENT_CHART_WORKER = _PersistentChartWorker()
 atexit.register(_PERSISTENT_CHART_WORKER.close)
 
-_MAX_CONSECUTIVE_WORKER_CRASHES = 2
 _DISK_MANIFEST_LOCK = threading.Lock()
 
 
@@ -474,34 +503,8 @@ def _render_chart_jobs_with_results(
     *,
     timeout_seconds: float = CHART_WORKER_TIMEOUT_SECONDS,
 ) -> tuple[bool, set[str]]:
-    """Run jobs on the persistent worker, recording succeeded paths and bailing after 2 consecutive crashes."""
-    if not jobs:
-        return True, set()
-    all_ok = True
-    succeeded: set[str] = set()
-    consecutive_crashes = 0
-    for idx, job in enumerate(jobs):
-        status = _PERSISTENT_CHART_WORKER.render_job_status(job, timeout_seconds=timeout_seconds)
-        if status == "ok":
-            consecutive_crashes = 0
-            if out_png := job.get("output_png"):
-                succeeded.add(str(out_png))
-        else:
-            all_ok = False
-            if status == "worker_crash":
-                consecutive_crashes += 1
-                if consecutive_crashes >= _MAX_CONSECUTIVE_WORKER_CRASHES:
-                    remaining = len(jobs) - idx - 1
-                    if remaining > 0:
-                        logger.warning(
-                            "Bailing out of remaining {} chart job(s) after {} consecutive worker crashes.",
-                            remaining,
-                            consecutive_crashes,
-                        )
-                    break
-            else:
-                consecutive_crashes = 0
-    return all_ok, succeeded
+    """Run all `jobs` in one batched IPC dispatch on the persistent worker."""
+    return _PERSISTENT_CHART_WORKER.render_batch(jobs, timeout_seconds=timeout_seconds)
 
 
 def render_chart_jobs_in_subprocess(
@@ -509,11 +512,10 @@ def render_chart_jobs_in_subprocess(
     *,
     timeout_seconds: float = CHART_WORKER_TIMEOUT_SECONDS,
 ) -> bool:
-    """Execute chart jobs sequentially on a persistent off-process `_chart_worker --serve` daemon.
+    """Execute chart jobs in a single batched IPC call on the persistent `_chart_worker --serve` daemon.
 
     Timeout or worker crash terminates/reaps the child and returns `False` cleanly without ever
-    importing `matplotlib` into the main host/TUI process (#59/#69). Bails out after 2 consecutive
-    worker crashes to avoid multi-minute respawn storms.
+    importing `matplotlib` into the main host/TUI process (#59/#69).
     """
     all_ok, _ = _render_chart_jobs_with_results(jobs, timeout_seconds=timeout_seconds)
     return all_ok
@@ -700,7 +702,7 @@ def _pair_digests(
         for o in observations
     )
     base_sig = (
-        "v35",
+        "v36",
         title,
         direction,
         y_mode,
@@ -857,6 +859,7 @@ def _build_worker_job(
                 x_by_row[id(r)],
                 ty,
                 r.exploration_id in disqualified_ids,
+                r.measurement.status == "reference",
             ]
             for r in (*valid_rows, *ref_rows)
             if (

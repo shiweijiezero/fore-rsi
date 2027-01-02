@@ -3,16 +3,17 @@
 
 """Stdlib-only `agy` status-line hook reporting live state and preserving user status bars."""
 
+import importlib.util
 import json
 import os
 import socket
-import stat
 import subprocess
 import sys
 import time
 from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from types import ModuleType
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -22,9 +23,30 @@ MCP_ADDRESS_FILE_ENV = "FORERSI_MCP_ADDRESS_FILE"
 USER_STATUSLINE_ENV = "FORERSI_AGY_USER_STATUSLINE"
 RUNNER_DIR_ENV = "FORERSI_AGY_RUNNER_DIR"
 WINDOWS_RUNNER_NAME = "run_agy_python.cmd"
-# Standalone hook script (`python -I -S`) cannot import `forersi.utils.paths`.
-WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
-WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
+_PATHS_MOD: ModuleType | None = None
+
+
+def _paths_module() -> ModuleType:
+    """Load `forersi.utils.paths` (or the staged sibling `paths.py` under `python -I -S`)."""
+    global _PATHS_MOD
+    if _PATHS_MOD is not None:
+        return _PATHS_MOD
+    try:
+        from forersi.utils import paths as mod
+
+        _PATHS_MOD = mod
+        return mod
+    except ImportError:
+        sibling = Path(__file__).resolve().with_name("paths.py")
+        if not sibling.is_file():
+            sibling = Path(__file__).resolve().parents[2] / "utils" / "paths.py"
+        spec = importlib.util.spec_from_file_location("_forersi_paths", sibling)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _PATHS_MOD = mod
+        return mod
+
 
 __all__ = [
     "ID_FILE_ENV",
@@ -187,12 +209,13 @@ def report_status() -> None:
 
 
 def stage_agy_script(filename: str) -> Path:
-    """Copy stdlib helper `filename` into `user_state_dir()/runtime-assets/antigravity/`."""
+    """Copy stdlib helper `filename` (plus shared `utils/paths.py`) into `runtime-assets/antigravity/`."""
     source = Path(__file__).resolve().with_name(filename)
     try:
-        from forersi.utils.paths import stage_runtime_asset
+        from forersi.utils import paths as paths_mod
 
-        return stage_runtime_asset(source, "antigravity")
+        paths_mod.stage_runtime_asset(Path(paths_mod.__file__).resolve(), "antigravity")
+        return paths_mod.stage_runtime_asset(source, "antigravity")
     except ImportError:
         return source
 
@@ -218,7 +241,7 @@ def stage_windows_runner(directory: Path) -> Path:
             temporary_path = Path(temporary.name)
             temporary.write(content)
         with suppress(PermissionError):
-            _replace_path(temporary_path, runner_path)
+            _paths_module().replace_path(temporary_path, runner_path)
     finally:
         if temporary_path is not None:
             with suppress(OSError):
@@ -300,45 +323,8 @@ def persist_id_file(path: Path, conversation_id: str) -> None:
 
 
 def write_atomic_text(path: Path, text: str) -> None:
-    """Atomically write UTF-8 `text` to `path` with `0700`/`0600` permissions."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    temporary_path: Path | None = None
-    try:
-        with NamedTemporaryFile(
-            dir=path.parent, mode="w", encoding="utf-8", delete=False
-        ) as output:
-            temporary_path = Path(output.name)
-            output.write(text)
-        os.chmod(temporary_path, 0o600)
-        _replace_path(temporary_path, path)
-    finally:
-        if temporary_path is not None:
-            with suppress(OSError):
-                temporary_path.unlink(missing_ok=True)
-
-
-def _replace_path(source: Path, destination: Path) -> None:
-    """Atomically replace `destination` with `source` (stdlib-only retry for standalone `-I -S` hook)."""
-    for retry_delay in (*WINDOWS_REPLACE_RETRY_DELAYS_SECONDS, None):
-        try:
-            source.replace(destination)
-            return
-        except OSError as error:
-            if (
-                os.name != "nt"
-                or getattr(error, "winerror", None) not in WINDOWS_TRANSIENT_REPLACE_WINERRORS
-                or retry_delay is None
-            ):
-                raise
-            try:
-                is_type_mismatch = stat.S_ISDIR(source.stat().st_mode) != stat.S_ISDIR(
-                    destination.stat().st_mode
-                )
-            except OSError:
-                is_type_mismatch = False
-            if is_type_mismatch:
-                raise
-            time.sleep(retry_delay)
+    """Atomically write UTF-8 `text` to `path` with `0700`/`0600` permissions via `utils/paths.py`."""
+    _paths_module().write_private_text(path, text)
 
 
 def _send_windows_named_pipe(

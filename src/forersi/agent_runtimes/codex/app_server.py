@@ -1032,10 +1032,19 @@ class CodexAppServer:
                 not in (None, "userMessage", "agentMessage", "reasoning", "contextCompaction")
                 and self.on_tool_call_started is not None
             ):
-                started_tool_name = (
-                    str(item.get("tool") or item.get("name") or item.get("toolName") or "").strip()
-                    or None
-                )
+                raw_tool = str(
+                    item.get("tool") or item.get("name") or item.get("toolName") or ""
+                ).strip()
+                if item_type == "mcpToolCall":
+                    server = str(item.get("server") or "").strip()
+                    if raw_tool:
+                        started_tool_name: str | None = (
+                            f"mcp__{server}__{raw_tool}" if server else f"mcp__{raw_tool}"
+                        )
+                    else:
+                        started_tool_name = "mcp__tool_call"
+                else:
+                    started_tool_name = raw_tool or (str(item_type).strip() or None)
                 started_tool_id = str(item.get("id") or "").strip() or None
                 self.on_tool_call_started(started_tool_name, started_tool_id)
             client_id = item.get("clientId")
@@ -1280,11 +1289,12 @@ def read_codex_config_toml(
     codex_home: Path,
     *,
     cwd: Path | None = None,
+    ignore_project_config: bool = False,
 ) -> dict[str, Any]:
     """Read Codex `config.toml` directly via stdlib `tomllib.loads` without spawning `app-server`."""
     merged: dict[str, Any] = {}
     candidates: list[Path] = [codex_home.expanduser().resolve() / "config.toml"]
-    if cwd is not None:
+    if cwd is not None and not ignore_project_config:
         resolved_cwd = cwd.expanduser().resolve()
         project_cfg = resolved_cwd / ".codex" / "config.toml"
         if project_cfg.is_file():

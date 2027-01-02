@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 import time
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -25,7 +24,6 @@ from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
-from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_WATCHDOG_INNER
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     is_outer_supervising_session,
     read_parent_outer_session_dir,
@@ -41,7 +39,6 @@ from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .tools import WatchdogAgent
-from .watchdog_loop import consume_cross_process_watchdog_inbox
 from .workflow import SidecarWatchdogWorkflow
 
 if TYPE_CHECKING:
@@ -60,7 +57,6 @@ __all__ = [
 ]
 
 ATTACHED_WATCHDOG_SIDECAR_NAME = "sidecar-watchdog"
-_OUTER_WATCHDOG_INBOX_POLL_SECONDS = 1.5
 _OUTER_SUPERVISION_RECHECK_SECONDS = 3.0
 _OUTER_RESTART_GRACE_SECONDS = 60.0
 _MUTATING_EXTRA_TOOL_PREFIXES: tuple[str, ...] = (
@@ -99,13 +95,7 @@ def resolve_attached_watchdog_extra_tools(
     parent: TaskPoolWorkflow | None,
     agent: BaseAgent,
 ) -> tuple[AgentTool, ...]:
-    """Forward read-only inspection tools exposed by `parent.extra_role_tools(...)` onto attached `Watchdog`.
-
-    Checks `parent.extra_role_tools(agent)` directly first (`role_name == 'Watchdog'`). When empty,
-    falls back to probing `role_name == 'Checker'` so custom workflows that gated read-only
-    sandbox inspection helpers on `'Checker'` also equip `Watchdog` without leaking `'Explorer'`
-    mutation tools.
-    """
+    """Forward read-only inspection tools exposed by `parent.extra_role_tools(...)` onto attached `Watchdog`."""
     if parent is None:
         return ()
     raw_tools: Sequence[AgentTool] = tuple(parent.extra_role_tools(agent))
@@ -117,9 +107,7 @@ def resolve_attached_watchdog_extra_tools(
     selected: list[AgentTool] = []
     seen_names: set[str] = set()
     for tool in raw_tools:
-        if not callable(tool):
-            continue
-        if getattr(tool, "readonly", True) is False:
+        if not callable(tool) or getattr(tool, "readonly", True) is False:
             continue
         name = getattr(tool, "__name__", "")
         if not name or name in seen_names:
@@ -134,14 +122,8 @@ def resolve_attached_watchdog_extra_tools(
 async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
     """Supervise `<session>/subworkflows/sidecar-watchdog/` whenever `parent` allocates `Watchdog` quota.
 
-    Called as a background coroutine by `TaskDefaultWorkflow.run_workflow` and
-    `LeadCheckerPoolWorkflow.run_lead_subflow`. Sleeps at zero tokens whenever `Watchdog` quota is
-    `0` and stops the attached subworkflow cleanly when the parent session pauses or concludes:
-
-        build_watchdog_sidecar_submission(parent, revision)
-            +-- [Watchdog quota == 0] --> 0-token wait on quota_epoch / stop_requested
-            +-> [Watchdog quota >= 1] --> parent.run_subworkflow(SidecarWatchdogWorkflow)
-                                              --> stop cleanly on parent stop or await quota_epoch
+    Cross-process Watchdog commands (`CONTROL_CHANNEL_WATCHDOG_INNER`) are consumed unconditionally
+    inside `TaskPoolWorkflow.watch_session_maintenance()`, independent of whether this sidecar runs.
     """
     while not is_attached_parent_stopping(parent):
         seen_quota_epoch = parent.agent_scheduler.quota_epoch
@@ -149,50 +131,10 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
         submission = (
             build_watchdog_sidecar_submission(parent, revision) if revision is not None else None
         )
-        if submission is None:
-            wd_ch_event = parent.wake_bus.channel_event(CONTROL_CHANNEL_WATCHDOG_INNER)
-            wd_ch_event.clear()
-            if _is_supervised_by_outer_watchdog(parent) or parent.mailbox.peek_commands(
-                CONTROL_CHANNEL_WATCHDOG_INNER
-            ):
-                try:
-                    await consume_cross_process_watchdog_inbox(parent)
-                except (OSError, sqlite3.Error, ValueError, RuntimeError) as inbox_err:
-                    logger.opt(exception=True).warning(
-                        "Cross-process watchdog inbox poll failed on {}: {}",
-                        parent.session_directory,
-                        inbox_err,
-                    )
+        if submission is None or not _watchdog_has_healthy_quota(parent, submission):
             with suppress(TimeoutError):
                 await asyncio.wait_for(
                     parent.wait_for_first_signal(
-                        wd_ch_event.wait(),
-                        parent.agent_scheduler.wait_for_quota_change(seen_quota_epoch),
-                        parent.stop_requested.wait(),
-                        parent.task.wait_for_stop(),
-                    ),
-                    timeout=_OUTER_WATCHDOG_INBOX_POLL_SECONDS,
-                )
-            continue
-
-        if not _watchdog_has_healthy_quota(parent, submission):
-            wd_ch_event = parent.wake_bus.channel_event(CONTROL_CHANNEL_WATCHDOG_INNER)
-            wd_ch_event.clear()
-            if _is_supervised_by_outer_watchdog(parent) or parent.mailbox.peek_commands(
-                CONTROL_CHANNEL_WATCHDOG_INNER
-            ):
-                try:
-                    await consume_cross_process_watchdog_inbox(parent)
-                except (OSError, sqlite3.Error, ValueError, RuntimeError) as inbox_err:
-                    logger.opt(exception=True).warning(
-                        "Cross-process watchdog inbox poll failed on {}: {}",
-                        parent.session_directory,
-                        inbox_err,
-                    )
-            with suppress(TimeoutError):
-                await asyncio.wait_for(
-                    parent.wait_for_first_signal(
-                        wd_ch_event.wait(),
                         parent.agent_scheduler.wait_for_quota_change(seen_quota_epoch),
                         parent.stop_requested.wait(),
                         parent.task.wait_for_stop(),
@@ -296,49 +238,19 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                         ),
                     )
                     continue
-                if not is_attached_parent_stopping(parent):
-                    if _is_supervised_by_outer_watchdog(parent):
-                        continue
-                    # Refresh `seen_quota_epoch` after exit so a quota change that caused Watchdog
-                    # to exhaust during `run_task` does not trigger an immediate 0ms respawn loop,
-                    # and ignore unrelated seats' 429 epochs until Watchdog's own quota recovers.
+                if not is_attached_parent_stopping(parent) and not _is_supervised_by_outer_watchdog(
+                    parent
+                ):
                     seen_quota_epoch = parent.agent_scheduler.quota_epoch
-                    if not _watchdog_has_healthy_quota(parent, submission):
-                        while not is_attached_parent_stopping(
-                            parent
-                        ) and not _is_supervised_by_outer_watchdog(parent):
-                            latest_rev = parent.task.current_task
-                            latest_sub = (
-                                build_watchdog_sidecar_submission(parent, latest_rev)
-                                if latest_rev is not None
-                                else None
-                            )
-                            if latest_sub is None or _watchdog_has_healthy_quota(
-                                parent, latest_sub
-                            ):
-                                break
-                            seen_quota_epoch = parent.agent_scheduler.quota_epoch
-                            with suppress(TimeoutError):
-                                await asyncio.wait_for(
-                                    parent.wait_for_first_signal(
-                                        parent.agent_scheduler.wait_for_quota_change(
-                                            seen_quota_epoch
-                                        ),
-                                        parent.stop_requested.wait(),
-                                        parent.task.wait_for_stop(),
-                                    ),
-                                    timeout=_OUTER_SUPERVISION_RECHECK_SECONDS,
-                                )
-                    else:
-                        with suppress(TimeoutError):
-                            await asyncio.wait_for(
-                                parent.wait_for_first_signal(
-                                    parent.agent_scheduler.wait_for_quota_change(seen_quota_epoch),
-                                    parent.stop_requested.wait(),
-                                    parent.task.wait_for_stop(),
-                                ),
-                                timeout=_OUTER_SUPERVISION_RECHECK_SECONDS,
-                            )
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            parent.wait_for_first_signal(
+                                parent.agent_scheduler.wait_for_quota_change(seen_quota_epoch),
+                                parent.stop_requested.wait(),
+                                parent.task.wait_for_stop(),
+                            ),
+                            timeout=_OUTER_SUPERVISION_RECHECK_SECONDS,
+                        )
         except asyncio.CancelledError:
             await stop_attached_subworkflow_task(
                 mounted[0] if mounted else None,
@@ -364,7 +276,6 @@ def _watchdog_has_healthy_quota(
     parent: TaskPoolWorkflow,
     submission: TaskSubmission,
 ) -> bool:
-    """Return whether at least one Watchdog allocation in `submission` has unexhausted quota."""
     allocs = submission.agent_team.roles.get(WatchdogAgent.role_name, ())
     if not allocs:
         return False
@@ -379,34 +290,31 @@ def _watchdog_has_healthy_quota(
 
 
 def _outer_record_recently_active(outer_dir: Path, outer_rec: dict[str, Any] | None) -> bool:
-    """Return whether `outer_dir` was updated or paused within `_OUTER_RESTART_GRACE_SECONDS`."""
     now_epoch = time.time()
     if isinstance(outer_rec, dict):
         for key in ("updated_at", "paused_at", "started_at"):
             raw_ts = outer_rec.get(key)
             if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool):
-                age = now_epoch - float(raw_ts)
-                if 0.0 <= age <= _OUTER_RESTART_GRACE_SECONDS:
+                if 0.0 <= (now_epoch - float(raw_ts)) <= _OUTER_RESTART_GRACE_SECONDS:
                     return True
             elif isinstance(raw_ts, str) and raw_ts.strip():
                 with suppress(ValueError):
                     parsed = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
                     if parsed.tzinfo is None:
                         parsed = parsed.replace(tzinfo=UTC)
-                    age = now_epoch - parsed.timestamp()
-                    if 0.0 <= age <= _OUTER_RESTART_GRACE_SECONDS:
+                    if 0.0 <= (now_epoch - parsed.timestamp()) <= _OUTER_RESTART_GRACE_SECONDS:
                         return True
     record_path = outer_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
     with suppress(OSError):
-        if record_path.is_file():
-            age = now_epoch - record_path.stat().st_mtime
-            if 0.0 <= age <= _OUTER_RESTART_GRACE_SECONDS:
-                return True
+        if (
+            record_path.is_file()
+            and 0.0 <= (now_epoch - record_path.stat().st_mtime) <= _OUTER_RESTART_GRACE_SECONDS
+        ):
+            return True
     return False
 
 
 def _is_supervised_by_outer_watchdog(parent: TaskPoolWorkflow) -> bool:
-    """Return `True` when an enclosing Layer-2 `rsi-default` session owns Watchdog (including brief restarts)."""
     outer_dir = read_parent_outer_session_dir(parent.session_directory)
     if outer_dir is None or outer_dir.resolve() == parent.session_directory.resolve():
         return False
@@ -417,7 +325,6 @@ def _is_supervised_by_outer_watchdog(parent: TaskPoolWorkflow) -> bool:
         return False
     outer_rec = WorkflowRunner.read_workflow_session(outer_dir)
     if not isinstance(outer_rec, dict):
-        # Transient mid-write or startup window for a real enclosing RSI session.
         return _outer_record_recently_active(outer_dir, None)
     state = str(outer_rec.get("state") or "").strip().lower()
     if state in (WorkflowState.COMPLETED.value, WorkflowState.FAILED.value):
@@ -426,7 +333,6 @@ def _is_supervised_by_outer_watchdog(parent: TaskPoolWorkflow) -> bool:
         outer_rec.get("pid"), outer_rec.get("process_created_at")
     ):
         return True
-    # Hold off spawning a duplicate inner Watchdog across brief outer RSI restart/resume windows.
     return _outer_record_recently_active(outer_dir, outer_rec)
 
 
@@ -436,13 +342,7 @@ def build_watchdog_sidecar_submission(
     *,
     allow_zero_quota: bool = False,
 ) -> TaskSubmission | None:
-    """Derive a budget-neutral `TaskSubmission` for `SidecarWatchdogWorkflow`, or `None` if disabled.
-
-    Enforces cross-family `Watchdog` oversight when 2+ healthy model families exist even when
-    `Coordinator` explicitly passes `agent_team.roles`, and skips spawning a duplicate inner
-    Watchdog when an enclosing Layer-2 `rsi-default` session already supervises both layers with
-    one unified Watchdog.
-    """
+    """Derive a budget-neutral single-seat `TaskSubmission` for `SidecarWatchdogWorkflow` (at most 1 active seat)."""
     if _is_supervised_by_outer_watchdog(parent) and not allow_zero_quota:
         return None
     parent_sub = revision.task_submission
@@ -492,27 +392,25 @@ def build_watchdog_sidecar_submission(
         for alloc in effective_roles.get(donor_role, ())
         if alloc.quota != 0
     ]
-    eligible_donors = authorized_donors
     author_families = list(
-        dict.fromkeys(_alloc_family(alloc) for alloc in (author_allocs or eligible_donors))
+        dict.fromkeys(_alloc_family(alloc) for alloc in (author_allocs or authorized_donors))
     )
 
-    active_watchdogs = [
-        _strip_alloc(alloc, quota=1) for alloc in raw_watchdog_allocs if alloc.quota != 0
-    ]
+    # Strictly enforce at most ONE active Watchdog seat; extra declared entries stay `quota=0` failover backups.
+    nonzero_watchdogs = [alloc for alloc in raw_watchdog_allocs if alloc.quota != 0]
+    active_watchdogs = [_strip_alloc(nonzero_watchdogs[0], quota=1)] if nonzero_watchdogs else []
     backup_watchdogs = [
-        _strip_alloc(alloc, quota=0) for alloc in raw_watchdog_allocs if alloc.quota == 0
+        *(_strip_alloc(alloc, quota=0) for alloc in nonzero_watchdogs[1:]),
+        *(_strip_alloc(alloc, quota=0) for alloc in raw_watchdog_allocs if alloc.quota == 0),
     ]
 
-    # Enforce cross-family oversight when all active Watchdogs match the sole author family and
-    # another healthy model family is authorized on the team.
     if had_nonzero_watchdog and len(author_families) == 1 and active_watchdogs:
         only_author_family = author_families[0]
-        if all(_alloc_family(alloc) == only_author_family for alloc in active_watchdogs):
+        if _alloc_family(active_watchdogs[0]) == only_author_family:
             cross = next(
                 (
                     alloc
-                    for alloc in eligible_donors
+                    for alloc in (*backup_watchdogs, *authorized_donors)
                     if _alloc_family(alloc) != only_author_family
                     and not parent.agent_scheduler.is_pair_exhausted(
                         canonical_harness_name(alloc.harness)
@@ -524,10 +422,7 @@ def build_watchdog_sidecar_submission(
                 None,
             )
             if cross is not None:
-                backup_watchdogs = [
-                    *(_strip_alloc(alloc, quota=0) for alloc in active_watchdogs),
-                    *backup_watchdogs,
-                ]
+                backup_watchdogs = [_strip_alloc(active_watchdogs[0], quota=0), *backup_watchdogs]
                 active_watchdogs = [_strip_alloc(cross, quota=1)]
 
     watchdog_allocs: list[AgentAllocation] = []
@@ -567,11 +462,7 @@ def build_watchdog_sidecar_submission(
             )
         )
     sidecar_team = parent_sub.agent_team.model_copy(
-        update={
-            "roles": {
-                WatchdogAgent.role_name: watchdog_allocs,
-            },
-        }
+        update={"roles": {WatchdogAgent.role_name: watchdog_allocs}}
     )
     sidecar_constraints = clear_local_budget_constraints(parent_sub.constraints)
     return parent_sub.model_copy(

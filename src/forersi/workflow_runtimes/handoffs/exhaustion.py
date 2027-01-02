@@ -254,7 +254,7 @@ async def run_member_account_failover_io(
     )
     pair: ModelPair = (harness, model)
     target_model = runtime_model or model or (quota_key if quota_key != "*" else None)
-    # Strict non-OAuth isolation: check BEFORE probing OAuth CLI or writing host `quota_state.json`.
+    # Strict non-OAuth isolation: check BEFORE probing OAuth CLI or writing host `account_state.db`.
     if is_non_oauth_auth_mode(agent.agent_runtime.session_auth_mode(), harness):
         return pair, SIGNED_OUT_PROFILE_ID, target_model, None
     now = time.time()

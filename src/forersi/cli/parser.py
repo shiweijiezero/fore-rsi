@@ -573,7 +573,7 @@ def _populate_parser(
                 check_existing_path=False,
                 target_noun="value",
                 metavar="SPEC",
-                help="Named ordered OAuth account pool(s) from pools.json (repeatable).",
+                help="Named ordered OAuth account pool(s) from saved account pools (repeatable).",
             )
             add(
                 wf_group,

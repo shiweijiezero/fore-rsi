@@ -44,7 +44,7 @@
 ## {{ '核心指标进展' if is_zh else 'Metric progress' }}
 {%- if metric_progress %}
 
-{% if has_external_landmarks -%}
+{% if has_metric_external_landmarks -%}
 | {{ '工况与指标' if is_zh else 'Condition and metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '已入树最高' if is_zh else 'Best settled' }} | {{ '外部参考与差距' if is_zh else 'External anchors and gap' }} |
 | --- | ---: | ---: | --- |
 {% for row in metric_progress -%}
@@ -62,7 +62,7 @@
 
 ### {{ '辅助与快筛指标' if is_zh else 'Supporting and fast-screen metrics' }}
 
-{% if has_external_landmarks -%}
+{% if has_scoped_external_landmarks -%}
 | {{ '指标' if is_zh else 'Metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '当前最优' if is_zh else 'Best result' }} | {{ '外部参考与差距' if is_zh else 'External anchors and gap' }} |
 | --- | ---: | ---: | --- |
 {% for row in scoped_ladder_progress -%}
@@ -120,12 +120,8 @@
 {% endif -%}
 | --- | --- | --- | --- | ---: | --- | --- |
 {% for item in explorations -%}
-| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ markdown_cell(item.parents) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.reused_from | default(none) %}, {{ ('复用 ' if is_zh else 'reused ') ~ markdown_cell(item.reused_from) }}{% endif %}{% if item.branch_stop_reason and not item.is_retired %}, {{ '已停止' if is_zh else 'stopped' }}{% endif %} | {{ markdown_cell(item.duration) }} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} |
+| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ markdown_cell(item.parents) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.reused_from | default(none) %}, {{ ('复用 ' if is_zh else 'reused ') ~ markdown_cell(item.reused_from) }}{% endif %} | {{ markdown_cell(item.duration) }} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} |
 {% endfor -%}
-{%- if total_explorations_count is defined and total_explorations_count > (explorations | length) %}
-
-{{ ('以上展示 ' ~ (explorations | length) ~ ' / ' ~ total_explorations_count ~ ' 个节点（保留基线、活跃、领先、成熟与最近节点）；完整记录见 `explorations/lineage.sqlite3`。') if is_zh else ('Showing ' ~ (explorations | length) ~ ' of ' ~ total_explorations_count ~ ' explorations (baseline, active, leading, mature, and recent); see `explorations/lineage.sqlite3` for full history.') }}
-{%- endif %}
 {% set stopped = explorations | selectattr('branch_stop_reason') | list -%}
 {%- if stopped %}
 
@@ -140,7 +136,7 @@
 
 ## {{ '待确认资源清理' if is_zh else 'Experiment cleanup unconfirmed' }}
 
-{{ ('复用相关资源前，请先核对以下实验作业是否已停止并释放设备：' if paused else '以下实验作业正在由场内实验席位收尾释放资源，手动介入或复用外部设备前请先核对进程状态：') if is_zh else ("Verify each experiment's work has stopped before reusing its resources:" if paused else "In-session experiment cleanup is still in flight on these nodes; verify process teardown before manually reusing external resources:") }}
+{{ ('复用相关资源前，请先核对以下实验作业是否已停止并释放设备：' if paused else '以下实验作业的资源清理尚未确认完成，手动介入或复用外部设备前请先核对进程状态：') if is_zh else ("Verify each experiment's work has stopped before reusing its resources:" if paused else "Resource cleanup has not yet been confirmed on these nodes; verify process teardown before manually reusing external resources:") }}
 
 {% for item in pending -%}
 - {{ report_link('#' ~ item.id, item.record_url) }}: {{ markdown_cell(item.name) }}
@@ -180,10 +176,6 @@
 | {{ report_link('#' ~ item.id ~ ' ' ~ (base_title if item.is_baseline else item.name), item.progress_url) }} |{% for group in chunk %}{% set result = group.results.get(item.id) %} {{ measured_cell(group, item, result) }} |{% endfor %}
 {% endfor -%}
 {% endfor -%}
-{% if cond_table.total_rows is defined and cond_table.total_rows > (cond_table.rows | length) %}
-
-{{ ('以上展示 ' ~ (cond_table.rows | length) ~ ' / ' ~ cond_table.total_rows ~ ' 条对比记录（保留基线、领先、采纳与最近节点）；完整数据见 `explorations/lineage.sqlite3`。') if is_zh else ('Showing ' ~ (cond_table.rows | length) ~ ' of ' ~ cond_table.total_rows ~ ' measured explorations (baseline, leading, adopted, and recent); see `explorations/lineage.sqlite3` for full history.') }}
-{% endif -%}
 {% endfor -%}
 {% for group in comparisons %}
 

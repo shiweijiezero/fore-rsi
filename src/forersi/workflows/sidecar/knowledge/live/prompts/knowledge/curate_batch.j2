@@ -9,12 +9,11 @@ Direct note:
 
 {% endif -%}
 Live wiki turn #{{ curation_turn_number }} (woke on {{ (wake_reason | default("periodic_curation")) | human_wake_reasons }}) for `{{ target_session_directory }}` (network: `{{ network_reachability | default("open") }}`).
-- Target knowledge directory: `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; validated and rebuilt atomically on `{{ tool }}`)
-{% if paired_overlay_dir %}- Paired local companion overlay: `{{ paired_overlay_dir }}` (never create `index.md` here)
-{% endif %}- Task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}
+- Target wiki: `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`){% if paired_overlay_dir %}; paired overlay: `{{ paired_overlay_dir }}` (no `index.md`){% endif %}
+- Task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}
 {% if focus_notes %}- Requested focus:
 {% for foc in focus_notes %}  - {{ foc }}
-{% endfor %}{% endif %}{% if active_teammates %}- Active teammates (1-to-1 `send_team_message(target=..., message=...)` for real leads or shared pitfalls): {{ active_teammates | human_list(code=true) }}
+{% endfor %}{% endif %}{% if active_teammates %}- Active teammates (`send_team_message(target=..., message=...)`): {{ active_teammates | human_list(code=true) }}
 {% endif %}
 Primary evidence coordinates (inspect first before reading author summaries):
 - Transcripts: `{{ transcripts_dir }}` | Session research originals (check existing files first to avoid duplicate pulls): repos `{{ repos_cache_dir }}`, literature `{{ literature_cache_dir }}`
@@ -22,14 +21,10 @@ Primary evidence coordinates (inspect first before reading author summaries):
 {% if primary_node_lines %}- Baseline and recent settled workspaces / patches / raw `artifacts/`:
 {% for line in primary_node_lines %}{{ line }}
 {% endfor %}{% endif %}
-1. Inspect primary evidence and current wiki state firsthand: open `{{ operator_intent_path }}`, `{{ exploration_map_path }}`{% if reference_landmarks_path is defined and reference_landmarks_path %}, `{{ reference_landmarks_path }}`{% endif %}, `{{ target_index_path }}`, workspace code on `#0` and `mature`/`reference` nodes, raw `artifacts/`, verified `Checker` conclusions, and selective transcript ranges under `{{ transcripts_dir }}`.
-2. Act on the highest-value updates directly inside `{{ target_knowledge_dir }}/` following your system prompt's wiki craft:
-   - Repair any disproved or narrowed card first, reconcile teammate and `Watchdog` messages, and curate high-signal verified findings, solid domain foundations, or external deep-dives (with honest verification status and source links).
-   - Keep the wiki clean as you edit (merge duplicates, split overgrown cards, retire obsolete ones, fix relative links).
-   - Whenever bottlenecks, consecutive retirements, or unbeaten landmarks leave headroom, {% if (network_reachability | default("open")) == "open" %}check `{{ repos_cache_dir }}/` and `{{ literature_cache_dir }}/` first, then scout heterogeneous external sources and save valuable primary originals there{% elif (network_reachability | default("open")) == "search_only" %}check `{{ repos_cache_dir }}/` and `{{ literature_cache_dir }}/` first, then use native web search across external repos, writeups, specs, and papers (`search_only`){% else %}mine local sources and caches while `{{ network_reachability }}`{% endif %}.
-3. Send a brief one-way 1-to-1 tip via `send_team_message(target="<workgroup>/<member>", message=...)` only after confirming in `exploration_map.md` or active workspaces that the teammate is working on the affected subsystem.
-4. Explain what you verified from primary sources and what you changed, then call `{{ tool }}` in this same turn.
+1. Inspect primary evidence and `{{ target_index_path }}` firsthand, prioritizing premise-bounded repairs of disproved cards, newly verified mechanisms, teammate/Watchdog notes, and gardener upkeep per your system prompt.
+2. When bottlenecks, consecutive retirements, or unbeaten external landmarks leave headroom, {% if (network_reachability | default("open")) == "open" %}check `{{ repos_cache_dir }}/` and `{{ literature_cache_dir }}/` first, then scout heterogeneous external sources and save valuable primary originals there{% elif (network_reachability | default("open")) == "search_only" %}check `{{ repos_cache_dir }}/` and `{{ literature_cache_dir }}/` first, then use native web search across external repos, writeups, specs, and papers (`search_only`){% else %}mine local sources and caches while `{{ network_reachability }}`{% endif %}.
+3. Send a brief one-way 1-to-1 tip via `send_team_message(target="<workgroup>/<member>", message=...)` only when an active teammate is touching the affected subsystem, then call `{{ tool }}(report=...)` in this same turn.
 {% if record_claim_lines %}
-Author `record.md` summaries (unverified claims; inspect only after checking primary code and `artifacts/` above):
+Author `record.md` summaries (inspect only after primary evidence above):
 {% for line in record_claim_lines %}{{ line }}
 {% endfor %}{% endif %}

@@ -334,6 +334,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 str(tool_call.get("id") or "") or None if isinstance(tool_call, dict) else None
             )
             runtime.record_stream_activity(assistant_output=False)
+            runtime.record_tool_call(tool_name or None)
             if runtime.step_completed:
                 runtime.notify_post_completion_tool_call(
                     tool_name=tool_name or None,

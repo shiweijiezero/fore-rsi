@@ -37,14 +37,13 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_mod
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 
 __all__ = [
-    "MAX_ON_DEMAND_PARALLEL_CHECKERS",
     "derive_checker_sidecar_allocations",
     "read_saved_role_quota_caps",
     "reconcile_checkpoint_seat_rosters",
     "resolve_external_session_member_roster",
 ]
 
-MAX_ON_DEMAND_PARALLEL_CHECKERS = 4
+_DEFAULT_UNLIMITED_CHECKER_FANOUT = 4
 
 
 def derive_checker_sidecar_allocations(
@@ -52,13 +51,14 @@ def derive_checker_sidecar_allocations(
     *,
     default_harness: str,
     checker_required: bool = True,
-    max_parallel_checkers: int = MAX_ON_DEMAND_PARALLEL_CHECKERS,
+    max_parallel_checkers: int | None = None,
 ) -> list[AgentAllocation]:
     """Derive `SidecarCheckerWorkflow` `Checker` allocations from parent `effective_roles`.
 
     Shared between live `build_checker_sidecar_submission` and offline/standby
-    `read_saved_role_quota_caps` so attached `sidecar-checker` seat caps never diverge from
-    gentle linear scaling (`max(1, min(4, ceil(parallel_explorers / 6)))`).
+    Shared between live `build_checker_sidecar_submission` and offline/standby
+    `read_saved_role_quota_caps` so attached `sidecar-checker` seat caps scale dynamically
+    with declared `Checker` quota (or `parallel_explorers` when auto-derived).
     """
     canon_default = canonical_harness_name(default_harness)
     source_checker = list(effective_roles.get("Checker", ()))
@@ -81,11 +81,19 @@ def derive_checker_sidecar_allocations(
     explorer_allocs = [a for a in effective_roles.get("Explorer", ()) if a.quota != 0]
     target_parallel = 1
     if explorer_allocs:
-        if any(a.quota == "unlimited" for a in explorer_allocs):
-            target_parallel = max(1, max_parallel_checkers)
-        else:
-            parallel_explorers = max(1, sum(int(a.quota) for a in explorer_allocs))
-            target_parallel = max(1, min(max_parallel_checkers, math.ceil(parallel_explorers / 6)))
+        parallel_explorers = (
+            (max_parallel_checkers or _DEFAULT_UNLIMITED_CHECKER_FANOUT)
+            if any(a.quota == "unlimited" for a in explorer_allocs)
+            else max(1, sum(int(a.quota) for a in explorer_allocs))
+        )
+        scaled = (
+            max(1, math.ceil(parallel_explorers / 6))
+            if parallel_explorers > 4
+            else parallel_explorers
+        )
+        target_parallel = (
+            min(max_parallel_checkers, scaled) if max_parallel_checkers is not None else scaled
+        )
 
     author_allocs = [
         a
@@ -198,7 +206,9 @@ def derive_checker_sidecar_allocations(
                     )
                     target_parallel = max(
                         target_parallel,
-                        min(max_parallel_checkers, len(checker_allocs)),
+                        min(max_parallel_checkers, len(checker_allocs))
+                        if max_parallel_checkers is not None
+                        else len(checker_allocs),
                     )
 
     if (
@@ -910,7 +920,7 @@ def _derive_companion_caps_from_parent(
     )
 
     if sidecar_workflow_name == "sidecar-watchdog":
-        wd_cap = sum(1 for a in effective_roles.get("Watchdog", ()) if a.quota != 0)
+        wd_cap = 1 if any(a.quota != 0 for a in effective_roles.get("Watchdog", ())) else 0
         return {"watchdog": wd_cap}
 
     checker_allocs = derive_checker_sidecar_allocations(

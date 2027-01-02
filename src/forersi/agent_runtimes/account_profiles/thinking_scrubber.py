@@ -1,13 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Cross-organization thinking-signature scrubbing on real Pi and Claude Code JSONL transcripts.
-
-Single owner for sanitizing org-bound `thinking` / `redacted_thinking` blocks and cryptographic
-thinking signature fields when a seat switches between distinct account organizations or API keys
-mid-conversation (`#20/#27`). Runs strictly after the old harness process stops and before
-reconnecting/resuming, under per-file exclusive locking while preserving same-inode hardlinks.
-"""
+"""Cross-organization thinking-signature scrubbing on real Pi and Claude Code JSONL transcripts."""
 
 from __future__ import annotations
 
@@ -25,7 +19,28 @@ from .session_keys import normalize_member_base_seat, session_harness_dir
 
 __all__ = [
     "sanitize_cross_org_thinking_signatures",
+    "strip_codex_encrypted_content_fields",
 ]
+
+
+def strip_codex_encrypted_content_fields(payload: object) -> bool:
+    """Recursively drop OpenAI Workspace-bound `encrypted_content` keys while preserving `summary`."""
+    mutated = False
+    if isinstance(payload, dict):
+        if "encrypted_content" in payload:
+            payload.pop("encrypted_content", None)
+            if payload.get("type") == "reasoning" and not isinstance(payload.get("summary"), list):
+                payload["summary"] = []
+            mutated = True
+        for value in payload.values():
+            if strip_codex_encrypted_content_fields(value):
+                mutated = True
+    elif isinstance(payload, list):
+        for entry in payload:
+            if strip_codex_encrypted_content_fields(entry):
+                mutated = True
+    return mutated
+
 
 _THINKING_SIGNATURE_FIELDS = frozenset(
     {
@@ -60,39 +75,23 @@ def sanitize_cross_org_thinking_signatures(
     force: bool = False,
     raise_on_error: bool = False,
 ) -> int:
-    """Scrub incompatible cross-org thinking blocks and signatures from Pi and Claude JSONL (#20/#27).
-
-    Called by `AgentRuntime` under `self.lifecycle` strictly after the old harness process stops
-    and before resuming on changed credentials.
-    Returns the total number of stripped thinking blocks and signature fields across rewritten files.
-    When `raise_on_error=True`, re-raises the first `(OSError, TimeoutError, UnicodeError)` after
-    attempting all targets so callers can defer advancing their credential-identity marker until
-    scrubbing completes.
-    """
+    """Scrub incompatible cross-org thinking blocks/signatures from Pi and Claude JSONL (#20/#27)."""
     normalized = normalize_budget_harness_key(harness_key)
-    if workflow_directory is None or (
-        not force and not _is_cross_organization_switch(old_profile, new_profile)
+    if (
+        workflow_directory is None
+        or normalized not in ("claude", "pi")
+        or (not force and not _is_cross_organization_switch(old_profile, new_profile))
+        or not (stems := _member_hex_stems(workgroup_name, agent_name))
     ):
         return 0
-    if normalized not in ("claude", "pi"):
-        return 0
-    stems = _member_hex_stems(workgroup_name, agent_name)
-    if not stems:
-        return 0
-
     harness_dir = session_harness_dir(normalized, workflow_directory.expanduser().resolve())
-    if normalized == "pi":
-        targets = [
-            candidate
-            for stem in stems
-            if (candidate := harness_dir / stem / "session.jsonl").is_file()
-        ]
-    else:
-        targets = _collect_claude_scrub_targets(
+    targets = (
+        [c for stem in stems if (c := harness_dir / stem / "session.jsonl").is_file()]
+        if normalized == "pi"
+        else _collect_claude_scrub_targets(
             harness_dir, stems, old_profile=old_profile, raise_on_error=raise_on_error
         )
-
-    drop_all_thinking = normalized == "claude"
+    )
     total_removed = 0
     first_error: Exception | None = None
     seen_paths: set[Path] = set()
@@ -100,8 +99,7 @@ def sanitize_cross_org_thinking_signatures(
         try:
             resolved = path.resolve()
         except OSError as error:
-            if first_error is None:
-                first_error = error
+            first_error = first_error or error
             continue
         if resolved in seen_paths or not resolved.is_file():
             continue
@@ -109,12 +107,11 @@ def sanitize_cross_org_thinking_signatures(
         try:
             total_removed += _scrub_single_jsonl_locked(
                 resolved,
-                drop_all_thinking=drop_all_thinking,
+                drop_all_thinking=(normalized == "claude"),
                 sync_claude_native=(normalized == "claude"),
             )
         except (OSError, TimeoutError, UnicodeError) as error:
-            if first_error is None:
-                first_error = error
+            first_error = first_error or error
     if raise_on_error and first_error is not None:
         raise first_error
     return total_removed
@@ -239,48 +236,35 @@ def _has_nonempty_content_block(blocks: Sequence[object]) -> bool:
 def _scrub_assistant_content_blocks(
     content: list[object], *, drop_all_thinking_blocks: bool
 ) -> tuple[list[object], int]:
-    """Scrub thinking blocks & top-level thinking metadata strictly within an assistant `content` list.
-
-    NEVER descends into `tool_use.input`, `toolCall.arguments`, or `tool_result` payloads so
-    business keys named `"signature"` are 100% preserved. Guarantees Anthropic never receives an
-    empty content list or whitespace-only text block after thinking removal (HTTP 400 prevention).
-    """
+    """Scrub thinking blocks & top-level thinking metadata within assistant `content` (never tool payloads)."""
     cleaned_list: list[object] = []
     removed = 0
     dropped_any_block = False
-
     for item in content:
         if not isinstance(item, Mapping):
             cleaned_list.append(item)
             continue
         block_type = str(item.get("type") or "").strip().lower()
-        if block_type == "redacted_thinking":
+        if block_type == "redacted_thinking" or (
+            block_type == "thinking"
+            and (drop_all_thinking_blocks or any(sig in item for sig in _THINKING_SIGNATURE_FIELDS))
+        ):
             removed += 1
             dropped_any_block = True
             continue
         if block_type == "thinking":
-            if drop_all_thinking_blocks or any(sig in item for sig in _THINKING_SIGNATURE_FIELDS):
-                removed += 1
-                dropped_any_block = True
-                continue
             cleaned_list.append(dict(item))
             continue
         if block_type in ("tool_result", "mcp_tool_result", "toolresult"):
             cleaned_list.append(item)
             continue
-        # Preserve `tool_use.input` / `toolCall.arguments` / text payloads intact; strip only
-        # explicit thinking-signature metadata fields on the block wrapper itself.
-        block_removed = sum(1 for key in item if key in _BLOCK_METADATA_SIGNATURE_FIELDS)
-        if block_removed:
+        if block_removed := sum(1 for key in item if key in _BLOCK_METADATA_SIGNATURE_FIELDS):
             removed += block_removed
             cleaned_list.append(
                 {k: v for k, v in item.items() if k not in _BLOCK_METADATA_SIGNATURE_FIELDS}
             )
         else:
             cleaned_list.append(item)
-
-    # Remove empty/whitespace-only text blocks when dropping thinking blocks left nothing substantive,
-    # substituting a valid placeholder so Anthropic never rejects with HTTP 400.
     if dropped_any_block and not _has_nonempty_content_block(cleaned_list):
         cleaned_list = [
             block
@@ -299,58 +283,54 @@ def _scrub_jsonl_record(record: object, *, drop_all_thinking_blocks: bool) -> tu
     """Scrub incompatible cross-org thinking blocks strictly inside assistant `message.content`."""
     if not isinstance(record, Mapping):
         return record, 0
-
     record_type = str(record.get("type") or "").strip().lower()
-    raw_message = record.get("message")
-    if isinstance(raw_message, Mapping):
-        msg_role = str(raw_message.get("role") or "").strip().lower()
-        is_assistant = msg_role in ("assistant", "agent") or (
-            not msg_role and record_type in ("assistant", "agent")
+    if isinstance(raw_msg := record.get("message"), Mapping):
+        role = str(raw_msg.get("role") or "").strip().lower()
+        is_asst = role in ("assistant", "agent") or (
+            not role and record_type in ("assistant", "agent")
         )
-        raw_content = raw_message.get("content")
-        if is_assistant and isinstance(raw_content, list):
-            cleaned_content, removed = _scrub_assistant_content_blocks(
+        if is_asst and isinstance(raw_content := raw_msg.get("content"), list):
+            cleaned, removed = _scrub_assistant_content_blocks(
                 raw_content, drop_all_thinking_blocks=drop_all_thinking_blocks
             )
             if removed:
-                updated_msg = dict(raw_message)
-                updated_msg["content"] = cleaned_content
-                updated_record = dict(record)
-                updated_record["message"] = updated_msg
-                return updated_record, removed
+                return {**record, "message": {**raw_msg, "content": cleaned}}, removed
         return record, 0
-
-    # Top-level assistant message format (`{"role": "assistant", "content": [...]}`).
-    top_role = str(record.get("role") or "").strip().lower()
-    raw_top_content = record.get("content")
-    if (top_role in ("assistant", "agent") or record_type in ("assistant", "agent")) and isinstance(
-        raw_top_content, list
+    role = str(record.get("role") or "").strip().lower()
+    if (role in ("assistant", "agent") or record_type in ("assistant", "agent")) and isinstance(
+        raw_content := record.get("content"), list
     ):
-        cleaned_content, removed = _scrub_assistant_content_blocks(
-            raw_top_content, drop_all_thinking_blocks=drop_all_thinking_blocks
+        cleaned, removed = _scrub_assistant_content_blocks(
+            raw_content, drop_all_thinking_blocks=drop_all_thinking_blocks
         )
         if removed:
-            updated_record = dict(record)
-            updated_record["content"] = cleaned_content
-            return updated_record, removed
+            return {**record, "content": cleaned}, removed
     return record, 0
 
 
 def _member_hex_stems(workgroup_name: str, agent_name: str) -> tuple[str, ...]:
-    """Build exact hex-encoded `AgentRuntime.member_file_path` stems for `(workgroup, agent)`."""
     clean_group, clean_agent, base_agent, _ = normalize_member_base_seat(workgroup_name, agent_name)
-    pairs = (
-        (workgroup_name.strip(), agent_name.strip()),
-        (clean_group, clean_agent),
-        (clean_group, base_agent),
+    return tuple(
+        dict.fromkeys(
+            f"member-{g.encode().hex()}-{m.encode().hex()}"
+            for g, m in (
+                (workgroup_name.strip(), agent_name.strip()),
+                (clean_group, clean_agent),
+                (clean_group, base_agent),
+            )
+            if g and m
+        )
     )
-    stems: list[str] = []
-    for group_name, member_name in pairs:
-        if group_name and member_name:
-            stem = f"member-{group_name.encode().hex()}-{member_name.encode().hex()}"
-            if stem not in stems:
-                stems.append(stem)
-    return tuple(stems)
+
+
+def _glob_sorted(directory: Path, pattern: str, *, raise_on_error: bool) -> list[Path]:
+    if not directory.is_dir():
+        return []
+    if raise_on_error:
+        return sorted(directory.glob(pattern))
+    with suppress(OSError):
+        return sorted(directory.glob(pattern))
+    return []
 
 
 def _collect_claude_scrub_targets(
@@ -360,7 +340,6 @@ def _collect_claude_scrub_targets(
     old_profile: SavedAccountProfile | None,
     raise_on_error: bool = False,
 ) -> list[Path]:
-    """Collect workflow-owned, unbound Turn-1 native profile, and subagent Claude JSONL files."""
     targets: list[Path] = []
     for stem in stems:
         record_files = [
@@ -370,47 +349,44 @@ def _collect_claude_scrub_targets(
         project_dir = harness_dir / "projects" / "agents" / stem
         matched_for_stem = False
         for record_file in record_files:
-            binding = read_json_object(record_file)
-            if not isinstance(binding, Mapping):
+            if not isinstance(binding := read_json_object(record_file), Mapping):
                 continue
-            conversation_id = str(binding.get("id") or "").strip()
-            if not conversation_id:
+            if not (conversation_id := str(binding.get("id") or "").strip()):
                 continue
-            owned_jsonl = project_dir / f"{conversation_id}.jsonl"
-            if owned_jsonl.is_file():
+            if (owned_jsonl := project_dir / f"{conversation_id}.jsonl").is_file():
                 targets.append(owned_jsonl)
                 matched_for_stem = True
-            owned_subagents = project_dir / conversation_id / "subagents"
-            if owned_subagents.is_dir():
-                if raise_on_error:
-                    targets.extend(sorted(owned_subagents.glob("*.jsonl")))
-                else:
-                    with suppress(OSError):
-                        targets.extend(sorted(owned_subagents.glob("*.jsonl")))
-            native_roots: list[Path] = []
-            raw_native_profile = str(binding.get("native_profile") or "").strip()
-            if raw_native_profile:
-                native_roots.append(Path(raw_native_profile).expanduser())
+            targets.extend(
+                _glob_sorted(
+                    project_dir / conversation_id / "subagents",
+                    "*.jsonl",
+                    raise_on_error=raise_on_error,
+                )
+            )
+            native_roots = [
+                Path(r).expanduser()
+                for r in (str(binding.get("native_profile") or "").strip(),)
+                if r
+            ]
             if old_profile is not None and old_profile.config_directory is not None:
                 native_roots.append(old_profile.config_directory.expanduser())
             for native_root in native_roots:
-                native_projects = native_root / "projects"
-                if not native_projects.is_dir():
-                    continue
-                with suppress(OSError):
-                    for native_jsonl in sorted(native_projects.glob(f"*/{conversation_id}.jsonl")):
-                        if native_jsonl.is_file():
-                            targets.append(native_jsonl)
-                            matched_for_stem = True
-                        native_subagents = native_jsonl.parent / conversation_id / "subagents"
-                        if native_subagents.is_dir():
-                            targets.extend(sorted(native_subagents.glob("*.jsonl")))
-        if not matched_for_stem and project_dir.is_dir():
-            if raise_on_error:
-                targets.extend(sorted(project_dir.glob("*.jsonl")))
-                targets.extend(sorted(project_dir.glob("*/subagents/*.jsonl")))
-            else:
-                with suppress(OSError):
-                    targets.extend(sorted(project_dir.glob("*.jsonl")))
-                    targets.extend(sorted(project_dir.glob("*/subagents/*.jsonl")))
+                for native_jsonl in _glob_sorted(
+                    native_root / "projects", f"*/{conversation_id}.jsonl", raise_on_error=False
+                ):
+                    if native_jsonl.is_file():
+                        targets.append(native_jsonl)
+                        matched_for_stem = True
+                    targets.extend(
+                        _glob_sorted(
+                            native_jsonl.parent / conversation_id / "subagents",
+                            "*.jsonl",
+                            raise_on_error=False,
+                        )
+                    )
+        if not matched_for_stem:
+            targets.extend(_glob_sorted(project_dir, "*.jsonl", raise_on_error=raise_on_error))
+            targets.extend(
+                _glob_sorted(project_dir, "*/subagents/*.jsonl", raise_on_error=raise_on_error)
+            )
     return targets

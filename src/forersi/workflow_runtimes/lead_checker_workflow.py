@@ -115,12 +115,40 @@ __all__ = [
     "CHECKPOINT_FILENAME",
     "LeadCheckerCheckpoint",
     "LeadCheckerPoolWorkflow",
+    "consume_feedback_blocks",
     "load_pool_checkpoint",
     "pool_checkpoint_path",
     "save_pool_checkpoint",
     "steer_lead_member_tool",
     "submit_lead_checker_task",
 ]
+
+
+def consume_feedback_blocks(
+    current_feedback: str | None,
+    consumed_feedback: str | None,
+    *,
+    extra_consumed: Sequence[str] = (),
+) -> str | None:
+    """Subtract consumed paragraph blocks without clobbering concurrent mid-turn steers."""
+    current = (current_feedback or "").strip()
+    if not current:
+        return None
+    consumed_blocks = {
+        part.strip()
+        for raw in (consumed_feedback or "", *extra_consumed)
+        if raw
+        for part in raw.split("\n\n")
+        if part.strip()
+    }
+    if not consumed_blocks:
+        return current_feedback
+    remaining = [
+        part.strip()
+        for part in current.split("\n\n")
+        if part.strip() and part.strip() not in consumed_blocks
+    ]
+    return "\n\n".join(remaining) or None
 
 
 class LeadCheckerCheckpoint(BaseModel):
@@ -2353,8 +2381,29 @@ class LeadCheckerPoolWorkflow[
         _ = use_node_overlay
         parent = getattr(self, "attached_parent", None)
         parent_dirs: tuple[Path, ...] = tuple(getattr(self, "parent_prompts_dirs", ()) or ())
+        standalone_target_dirs: tuple[Path, ...] = ()
         if (
-            (parent is not None or parent_dirs)
+            parent is None
+            and not parent_dirs
+            and not template.startswith("common/")
+            and template.startswith(allowed_prefixes)
+        ):
+            target_fn = getattr(self, "resolve_target_session_dir", None)
+            target_dir = target_fn() if callable(target_fn) else None
+            if (
+                isinstance(target_dir, Path)
+                and target_dir.resolve() != self.session_directory.resolve()
+            ):
+                from forersi.workflow_runtimes.subworkflows import (
+                    resolve_target_session_prompts_dirs,
+                )
+
+                standalone_target_dirs = resolve_target_session_prompts_dirs(
+                    target_dir,
+                    exclude_workflow_name=self.workflow_name,
+                )
+        if (
+            (parent is not None or parent_dirs or standalone_target_dirs)
             and not template.startswith("common/")
             and template.startswith(allowed_prefixes)
         ):
@@ -2391,7 +2440,7 @@ class LeadCheckerPoolWorkflow[
                     merged["shared_docs"] = eff_docs
             if context:
                 merged.update(context)
-            eff_parent_dirs = parent_dirs
+            eff_parent_dirs = parent_dirs or standalone_target_dirs
             if parent is not None and not eff_parent_dirs:
                 active_hook = getattr(parent, "active_prompts_dirs", None)
                 raw_parent_dirs = active_hook() if callable(active_hook) else parent.prompts_dirs

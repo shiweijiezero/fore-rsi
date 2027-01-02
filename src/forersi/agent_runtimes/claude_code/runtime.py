@@ -74,10 +74,8 @@ from forersi.agent_runtimes.ephemeral import (
     EphemeralSubagentResult,
     iter_jsonl_dicts,
     run_headless_cli,
-    spawn_headless_tree,
     stop_headless_runner,
     terminate_ephemeral_tree,
-    wait_for_leader_exit,
 )
 from forersi.agent_runtimes.installation import (
     get_or_install_cli,
@@ -88,6 +86,7 @@ from forersi.agent_runtimes.isolation import (
     isolated_harness_cli_flags,
 )
 from forersi.agent_runtimes.lifecycle.context_window import normalize_model_slug
+from forersi.agent_runtimes.sticky_ndjson import StickyNdjsonProcess
 from forersi.agent_runtimes.tools.tool_mcp import (
     AgentTool,
     ToolMcpHost,
@@ -101,7 +100,6 @@ from forersi.utils.paths import (
     stage_runtime_asset,
     write_private_text,
 )
-from forersi.utils.process import shield_async_cleanup
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.lifecycle.windows_job import WindowsProcessJob
@@ -539,54 +537,48 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     profile_id=self.resolve_member_oauth_profile_id(),
                     extra_overrides=self.launch_environment(),
                 )
-                process, job = await spawn_headless_tree(
+                daemon = await StickyNdjsonProcess.spawn(
                     command,
                     cwd=self.agent_working_directory,
                     env=environment,
-                    stdin_mode=asyncio.subprocess.PIPE,
-                    stdout_mode=asyncio.subprocess.PIPE,
-                    stderr_mode=asyncio.subprocess.PIPE,
                 )
-                merged_steer_ids: set[int] = set()
-                async with self.changed:
-                    self.headless_process = process
-                    self.headless_job = job
-                    if self.headless_preempt_requested:
-                        self.headless_preempt_requested = False
-                        if self.steers:
-                            if dispatched_mode == "queue":
-                                merged_steer_ids = {id(entry) for entry in self.steers}
-                                steered_notes = "\n\n".join(
-                                    entry["message"]
-                                    for entry in self.steers
-                                    if entry.get("message")
-                                )
-                                if steered_notes:
-                                    prompt = f"{prompt}\n\n{steered_notes}"
-                            else:
-                                self.coalesce_steers_for_preempt()
-                                if self.steers:
-                                    prompt = str(self.steers[0].get("message") or prompt)
-                    self.changed.notify_all()
-                assert process.stdout is not None and process.stderr is not None
-                stderr_task = asyncio.create_task(process.stderr.read())
-                err_bytes = b""
+                process, job = daemon.process, daemon.job
                 turn_in_flight = True
                 active_prompt = prompt
                 active_mode: MessageDeliveryMode = dispatched_mode
                 result_error: str | None = None
                 body_aborted = False
                 try:
+                    merged_steer_ids: set[int] = set()
+                    async with self.changed:
+                        self.headless_process = process
+                        self.headless_job = job
+                        if self.headless_preempt_requested:
+                            self.headless_preempt_requested = False
+                            if self.steers:
+                                if dispatched_mode == "queue":
+                                    merged_steer_ids = {id(entry) for entry in self.steers}
+                                    steered_notes = "\n\n".join(
+                                        entry["message"]
+                                        for entry in self.steers
+                                        if entry.get("message")
+                                    )
+                                    if steered_notes:
+                                        prompt = f"{prompt}\n\n{steered_notes}"
+                                else:
+                                    self.coalesce_steers_for_preempt()
+                                    if self.steers:
+                                        prompt = str(self.steers[0].get("message") or prompt)
+                        self.changed.notify_all()
+                    active_prompt = prompt
                     try:
                         await self._write_headless_line(
-                            process,
+                            daemon,
                             _format_claude_stream_user_input(prompt),
                             timeout=self.HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS,
                         )
                         if merged_steer_ids:
                             async with self.changed:
-                                # Remove ONLY the exact merged entries by object identity so
-                                # newly arrived identical steers are never dropped.
                                 accepted_entries = [
                                     entry for entry in self.steers if id(entry) in merged_steer_ids
                                 ]
@@ -600,14 +592,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                                 self._emit_steer_accepted(accepted_entries)
                                 self._sync_headless_steer_sentinel()
                     except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
-                        _close_headless_stdin(process)
+                        daemon.close_stdin()
                     (
                         turn_in_flight,
                         active_prompt,
                         active_mode,
                         result_error,
                     ) = await self._stream_headless_daemon(
-                        process,
+                        daemon,
                         profile=profile,
                         initial_prompt=prompt,
                         initial_mode=dispatched_mode,
@@ -616,52 +608,17 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     body_aborted = True
                     raise
                 finally:
-                    # Close stdin and reap the process tree with bounded timeouts so slots never hang.
                     cleanup_cancelled = False
-                    _close_headless_stdin(process)
                     try:
-                        if not body_aborted:
-                            try:
-                                await asyncio.wait_for(
-                                    wait_for_leader_exit(process),
-                                    timeout=self.HEADLESS_LEADER_EXIT_TIMEOUT_SECONDS,
-                                )
-                            except TimeoutError:
-                                pass
-                            except asyncio.CancelledError:
-                                cleanup_cancelled = True
-                        try:
-                            await shield_async_cleanup(terminate_ephemeral_tree(process, job))
-                        except asyncio.CancelledError:
-                            cleanup_cancelled = True
-                        if not body_aborted and not cleanup_cancelled:
-                            try:
-                                err_bytes = await asyncio.wait_for(
-                                    stderr_task,
-                                    timeout=self.HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
-                                )
-                            except asyncio.CancelledError:
-                                cleanup_cancelled = True
-                                err_bytes = b""
-                            except (TimeoutError, OSError, RuntimeError):
-                                err_bytes = b""
-                        if not stderr_task.done():
-                            stderr_task.cancel()
-                        with suppress(asyncio.CancelledError, OSError, RuntimeError):
-                            await stderr_task
-                        if process.returncode is None and not cleanup_cancelled:
-                            try:
-                                await asyncio.wait_for(
-                                    process.wait(),
-                                    timeout=self.HEADLESS_PROCESS_WAIT_TIMEOUT_SECONDS,
-                                )
-                            except asyncio.CancelledError:
-                                cleanup_cancelled = True
-                            except (TimeoutError, OSError, RuntimeError):
-                                pass
+                        await daemon.shutdown(
+                            body_aborted=body_aborted,
+                            leader_exit_timeout=self.HEADLESS_LEADER_EXIT_TIMEOUT_SECONDS,
+                            stderr_drain_timeout=self.HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                            wait_timeout=self.HEADLESS_PROCESS_WAIT_TIMEOUT_SECONDS,
+                        )
+                    except asyncio.CancelledError:
+                        cleanup_cancelled = True
                     finally:
-                        if not stderr_task.done():
-                            stderr_task.cancel()
                         self.headless_process = None
                         self.headless_job = None
                         self.headless_in_flight_tool_ids.clear()
@@ -720,9 +677,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             if result_error:
                                 self.failure = result_error
                             elif rc != 0:
-                                err_tail = err_bytes.decode("utf-8", errors="replace").strip()[
-                                    -800:
-                                ]
+                                err_tail = daemon.stderr_tail(max_chars=800)
                                 self.failure = (
                                     f"Claude Code headless turn failed: {err_tail}"
                                     if err_tail
@@ -814,22 +769,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     async def _write_headless_line(
         self,
-        process: asyncio.subprocess.Process,
+        daemon: StickyNdjsonProcess,
         payload: str,
         *,
         timeout: float,
     ) -> None:
-        """Write one NDJSON line to `process.stdin` under `_headless_stdin_lock` without closing."""
+        """Write one NDJSON line to `daemon` under `_headless_stdin_lock` without closing."""
         async with self._headless_stdin_lock:
-            if (
-                process.stdin is None
-                or process.stdin.is_closing()
-                or process.returncode is not None
-            ):
-                raise BrokenPipeError("Claude Code headless stdin pipe is closed.")
-            encoded = (payload.rstrip("\r\n") + "\n").encode("utf-8")
-            process.stdin.write(encoded)
-            await asyncio.wait_for(process.stdin.drain(), timeout=timeout)
+            await daemon.write_line(payload, timeout=timeout)
 
     async def _attach_recovery_notice_to_pending_steers(self) -> None:
         """Append the process-tree termination notice to the latest queued steer before tree kill."""
@@ -906,91 +853,70 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     async def _stream_headless_daemon(
         self,
-        process: asyncio.subprocess.Process,
+        daemon: StickyNdjsonProcess,
         *,
         profile: Path,
         initial_prompt: str,
         initial_mode: MessageDeliveryMode,
     ) -> tuple[bool, str, MessageDeliveryMode, str | None]:
-        """Read NDJSON turns from a persistent `claude` daemon, parking at 0 CPU between turns.
-
-        Non-preemptive `STEER_ADVISORY` prompts inject mid-turn via the zero-Python-fast-path
-        `PostToolUse` hook, with the `result` boundary preserved as sequential stdin fallback.
-        """
-        stdout = process.stdout
-        assert stdout is not None
+        """Read NDJSON turns from a persistent `StickyNdjsonProcess`, parking at 0 CPU between turns."""
         active_prompt = initial_prompt
         active_mode: MessageDeliveryMode = initial_mode
         result_error: str | None = None
-        buffer = bytearray()
         last_stdout_mono = time.monotonic()
         post_exit_seen_mono: float | None = None
-        while True:
-            poll_timeout = (
+
+        def _poll_timeout() -> float:
+            return (
                 min(self.HEADLESS_STREAM_POLL_INTERVAL_SECONDS, 5.0)
                 if self.step_completed
                 else self.HEADLESS_STREAM_POLL_INTERVAL_SECONDS
             )
-            try:
-                chunk = await asyncio.wait_for(stdout.read(16384), timeout=poll_timeout)
-            except TimeoutError:
-                if process.returncode is not None:
-                    return True, active_prompt, active_mode, result_error
-                now = time.monotonic()
-                if self.step_completed:
-                    if post_exit_seen_mono is None:
-                        post_exit_seen_mono = now
-                    latest_activity = max(
-                        post_exit_seen_mono,
-                        last_stdout_mono,
-                        self.last_stream_activity_at or 0.0,
-                    )
-                    if (now - latest_activity) >= self.HEADLESS_POST_EXIT_LINGER_SECONDS:
-                        async with self.changed:
-                            self.complete_step_requested = True
-                            self._sync_headless_steer_sentinel()
-                            self.changed.notify_all()
-                        return True, active_prompt, active_mode, None
-                    continue
-                post_exit_seen_mono = None
-                continue
-            if not chunk:
-                if buffer:
-                    tail_line = buffer.decode("utf-8", errors="replace")
-                    saw_result, stream_error = await self._apply_headless_raw_line(tail_line)
-                    if stream_error:
-                        result_error = stream_error
-                    if saw_result:
-                        await self._settle_headless_daemon_result(
-                            profile=profile,
-                            active_prompt=active_prompt,
-                            active_mode=active_mode,
-                            result_error=result_error,
-                        )
-                        return False, active_prompt, active_mode, None
-                return True, active_prompt, active_mode, result_error
+
+        async def _on_timeout() -> bool:
+            nonlocal post_exit_seen_mono
+            now = time.monotonic()
+            if self.step_completed:
+                if post_exit_seen_mono is None:
+                    post_exit_seen_mono = now
+                latest_activity = max(
+                    post_exit_seen_mono,
+                    last_stdout_mono,
+                    self.last_stream_activity_at or 0.0,
+                )
+                if (now - latest_activity) >= self.HEADLESS_POST_EXIT_LINGER_SECONDS:
+                    async with self.changed:
+                        self.complete_step_requested = True
+                        self._sync_headless_steer_sentinel()
+                        self.changed.notify_all()
+                    return False
+                return True
+            post_exit_seen_mono = None
+            return True
+
+        async for raw_line in daemon.iter_lines(
+            poll_timeout_fn=_poll_timeout,
+            on_poll_timeout=_on_timeout,
+        ):
             last_stdout_mono = time.monotonic()
-            buffer.extend(chunk)
-            while (nl := buffer.find(b"\n")) != -1:
-                raw_line = bytes(buffer[:nl]).decode("utf-8", errors="replace")
-                del buffer[: nl + 1]
-                saw_result, stream_error = await self._apply_headless_raw_line(raw_line)
-                if stream_error:
-                    result_error = stream_error
-                if saw_result:
-                    await self._settle_headless_daemon_result(
-                        profile=profile,
-                        active_prompt=active_prompt,
-                        active_mode=active_mode,
-                        result_error=result_error,
-                    )
-                    result_error = None
-                    next_turn = await self._park_and_dispatch_next_headless_turn(process)
-                    if next_turn is None:
-                        return False, active_prompt, active_mode, None
-                    active_prompt, active_mode = next_turn
-                    last_stdout_mono = time.monotonic()
-                    post_exit_seen_mono = None
+            saw_result, stream_error = await self._apply_headless_raw_line(raw_line)
+            if stream_error:
+                result_error = stream_error
+            if saw_result:
+                await self._settle_headless_daemon_result(
+                    profile=profile,
+                    active_prompt=active_prompt,
+                    active_mode=active_mode,
+                    result_error=result_error,
+                )
+                result_error = None
+                next_turn = await self._park_and_dispatch_next_headless_turn(daemon)
+                if next_turn is None:
+                    return False, active_prompt, active_mode, None
+                active_prompt, active_mode = next_turn
+                last_stdout_mono = time.monotonic()
+                post_exit_seen_mono = None
+        return True, active_prompt, active_mode, result_error
 
     async def _settle_headless_daemon_result(
         self,
@@ -1024,7 +950,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     async def _park_and_dispatch_next_headless_turn(
         self,
-        process: asyncio.subprocess.Process,
+        daemon: StickyNdjsonProcess,
     ) -> tuple[str, MessageDeliveryMode] | None:
         """Park the warm daemon purely event-driven (0 CPU, 0 polling) until next prompt or exit."""
         while True:
@@ -1035,11 +961,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 or self.failure is not None
                 or self.config_restart_pending
                 or self.profile_reload_pending
-                or process.returncode is not None
-                or process.stdin is None
-                or process.stdin.is_closing()
+                or not daemon.stdin_open()
             ):
-                _close_headless_stdin(process)
+                daemon.close_stdin()
                 return None
 
             next_prompt: str | None = None
@@ -1047,7 +971,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             wait_needed = False
             async with self.changed:
                 if self.closed or not self.headless_active or self.failure is not None:
-                    _close_headless_stdin(process)
+                    daemon.close_stdin()
                     return None
                 has_pending_steer = bool(self.steers) and not self.step_completed
                 if self.queue or has_pending_steer:
@@ -1058,39 +982,24 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     wait_needed = True
 
             if wait_needed:
-
-                async def _wait_for_state_change() -> None:
-                    async with self.changed:
-                        if (
-                            self.closed
-                            or not self.headless_active
-                            or self.failure is not None
-                            or self.config_restart_pending
-                            or self.profile_reload_pending
-                            or self.queue
-                            or (bool(self.steers) and not self.step_completed)
-                        ):
-                            return
-                        await self.changed.wait()
-
-                change_task = asyncio.create_task(_wait_for_state_change())
-                exit_task = asyncio.create_task(process.wait())
-                try:
-                    await asyncio.wait(
-                        (change_task, exit_task),
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                finally:
-                    for task in (change_task, exit_task):
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(change_task, exit_task, return_exceptions=True)
+                await daemon.park_until_change(
+                    self.changed,
+                    lambda: (
+                        self.closed
+                        or not self.headless_active
+                        or self.failure is not None
+                        or self.config_restart_pending
+                        or self.profile_reload_pending
+                        or bool(self.queue)
+                        or (bool(self.steers) and not self.step_completed)
+                    ),
+                )
                 continue
 
             if next_prompt is not None:
                 try:
                     await self._write_headless_line(
-                        process,
+                        daemon,
                         _format_claude_stream_user_input(next_prompt),
                         timeout=self.HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS,
                     )
@@ -1104,7 +1013,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         self.active_turn = None
                         self.workflow_turn = None
                         self.changed.notify_all()
-                    _close_headless_stdin(process)
+                    daemon.close_stdin()
                     return None
 
     async def _apply_headless_raw_line(self, raw_line: str) -> tuple[bool, str | None]:
@@ -2405,22 +2314,16 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         return parsed
 
 
-_CLAUDE_SUBAGENT_READ_ONLY_HOOK_SCRIPT = (
-    "import json,sys; "
-    "raw=sys.stdin.read(); "
-    "d=json.loads(raw) if raw.lstrip().startswith('{') else {}; "
-    "isinstance(d,dict) and any(d.get(k) for k in "
-    "('agent_id','agentId','is_subagent','isSubagent','subagent_type','agent_type')) "
-    "and print(json.dumps({'hookSpecificOutput':{'hookEventName':'PreToolUse',"
-    "'permissionDecision':'deny',"
-    "'permissionDecisionReason':'Read-only seat subagents cannot execute mutating tool ' "
-    "+ repr(str(d.get('tool_name') or d.get('toolName') or 'mutating tool')) + '.'}}))"
-)
+def _stage_claude_hook_script(filename: str) -> Path:
+    """Stage one static Claude Code hook script into `runtime-assets/claude_code/`."""
+    source = Path(__file__).resolve().with_name("turn_events") / "hooks" / filename
+    return stage_runtime_asset(source, "claude_code")
 
 
 def _inject_claude_read_only_subagent_hook(settings_payload: dict[str, object]) -> None:
     """Inject a native `hooks.PreToolUse` gate denying mutating tools for subagents on read-only seats."""
-    argv = [sys.executable, "-I", "-S", "-c", _CLAUDE_SUBAGENT_READ_ONLY_HOOK_SCRIPT]
+    script_path = _stage_claude_hook_script("read_only_subagent_guard.py")
+    argv = [sys.executable, "-I", "-S", str(script_path)]
     command = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
     hook_entry: dict[str, object] = {
         "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
@@ -2435,33 +2338,10 @@ def _inject_claude_read_only_subagent_hook(settings_payload: dict[str, object]) 
     settings_payload["hooks"] = hooks
 
 
-_CLAUDE_HEADLESS_STEER_HOOK_SCRIPT = (
-    "import json,os,sys;"
-    "from urllib.parse import urlsplit;"
-    "from urllib.request import ProxyHandler,Request,build_opener;"
-    "exec("
-    "'try:\\n'"
-    "' raw=sys.stdin.read()\\n'"
-    "' d=json.loads(raw) if raw.lstrip().startswith(chr(123)) else {}\\n'"
-    "' sub=isinstance(d,dict) and any(d.get(k) for k in "
-    "(\\'agent_id\\',\\'agentId\\',\\'is_subagent\\',\\'isSubagent\\',\\'subagent_type\\',\\'agent_type\\'))\\n'"
-    "' p=os.environ.get(\\'FORERSI_MCP_ADDRESS_FILE\\',\\'\\').strip()\\n'"
-    "' if not sub and p and os.path.isfile(p):\\n'"
-    "'  with open(p,encoding=\\'utf-8\\') as fh: a=urlsplit(fh.read().strip())\\n'"
-    "'  if a.scheme==\\'http\\' and a.hostname==\\'127.0.0.1\\' and a.port:\\n'"
-    "'   u=f\\'http://127.0.0.1:{a.port}{a.path.rsplit(chr(47),1)[0]}/headless-steer\\'\\n'"
-    "'   req=Request(u,data=b\\'{}\\',headers={\\'Content-Type\\':\\'application/json\\'},method=\\'POST\\')\\n'"
-    "'   with build_opener(ProxyHandler({})).open(req,timeout=2.0) as resp: "
-    "body=resp.read().decode(\\'utf-8\\',\\'replace\\').strip()\\n'"
-    "'   if body.startswith(chr(123)): print(body)\\n'"
-    "'except Exception: pass\\n'"
-    ")"
-)
-
-
 def _inject_claude_headless_steer_hook(settings_payload: dict[str, object]) -> None:
     """Inject a zero-Python-fast-path `hooks.PostToolUse` hook for headless advisory steers."""
-    argv = [sys.executable, "-I", "-S", "-c", _CLAUDE_HEADLESS_STEER_HOOK_SCRIPT]
+    script_path = _stage_claude_hook_script("headless_steer_hook.py")
+    argv = [sys.executable, "-I", "-S", str(script_path)]
     if os.name == "nt":
         py_cmd = subprocess.list2cmdline(argv)
         command = (

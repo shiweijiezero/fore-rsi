@@ -42,7 +42,12 @@ from forersi.agent_runtimes.usage.pricing import (
 )
 from forersi.agent_runtimes.usage.summary import TokenUsage
 from forersi.config import ReasoningEffort, WorkflowConfig
-from forersi.utils.paths import exclusive_file_lock, remove_directory_tree, write_private_text
+from forersi.utils.paths import (
+    exclusive_file_lock,
+    read_json_object,
+    remove_directory_tree,
+    write_private_text,
+)
 from forersi.workflow_runtimes.types import RequiredText, WorkflowState
 
 if TYPE_CHECKING:
@@ -73,6 +78,7 @@ __all__ = [
     "resolve_session_sibling_root",
     "resolve_sidecar_target_session_dir",
     "resolve_subworkflow_target",
+    "resolve_target_session_prompts_dirs",
     "stop_and_reclaim_attached_sidecar",
     "stop_attached_subworkflow_task",
     "subworkflow_has_recorded_history",
@@ -454,7 +460,7 @@ def subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:
                         return True
                 if ckpt.get("opening_pioneer_done") is True:
                     return True
-                for list_key in ("processed_node_ids", "retired_records"):
+                for list_key in ("seen_settled_node_ids", "processed_node_ids", "retired_records"):
                     raw_col = ckpt.get(list_key)
                     if raw_col:
                         return True
@@ -1183,6 +1189,44 @@ def resolve_sidecar_target_session_dir(
             ckpt.target_session = str(resolved)
         return resolved
     return own_dir.resolve() if fallback_own_session else None
+
+
+def resolve_target_session_prompts_dirs(
+    target_dir: Path | None,
+    *,
+    exclude_workflow_name: str = "",
+) -> tuple[Path, ...]:
+    """Resolve a trusted built-in target session workflow's `prompts_dirs` from `workflow.json`."""
+    if target_dir is None or not target_dir.is_dir():
+        return ()
+    wf_record = read_json_object(target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow.json")
+    if not isinstance(wf_record, Mapping):
+        return ()
+    import pkgutil
+
+    from forersi.workflow_runtimes.loader import discover_builtin_workflows
+
+    builtins = discover_builtin_workflows()
+    for key in ("workflow_spec", "workflow_name"):
+        raw_spec = str(wf_record.get(key) or "").strip()
+        if not raw_spec or (exclude_workflow_name and raw_spec == exclude_workflow_name):
+            continue
+        decl = builtins.get(raw_spec)
+        if decl is None:
+            continue
+        try:
+            wf_cls = pkgutil.resolve_name(decl.target)
+        except Exception:
+            continue
+        if exclude_workflow_name and getattr(wf_cls, "workflow_name", "") == exclude_workflow_name:
+            continue
+        raw_dirs = getattr(wf_cls, "prompts_dirs", ()) or ()
+        resolved = tuple(
+            dict.fromkeys(Path(path).resolve() for path in raw_dirs if Path(path).is_dir())
+        )
+        if resolved:
+            return resolved
+    return ()
 
 
 def subworkflows_directory(session_directory: Path) -> Path:

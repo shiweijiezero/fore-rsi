@@ -714,8 +714,6 @@ def build_phase_timing_context(
             ):
                 continue
             step_val = str(m.get("step") or "").strip().lower()
-            if step_val in ("spot_check_node", "spot_check"):
-                continue
             kind, role = (
                 str(m.get("activity_kind") or "working").strip().lower(),
                 str(m.get("role") or "").strip().lower(),

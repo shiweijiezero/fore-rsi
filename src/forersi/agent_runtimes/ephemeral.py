@@ -35,6 +35,7 @@ __all__ = [
     "iter_jsonl_dicts",
     "iter_ndjson_objects",
     "merge_ephemeral_results",
+    "resolve_ephemeral_attempt_cost",
     "run_headless_cli",
     "spawn_headless_tree",
     "stop_headless_runner",
@@ -93,7 +94,7 @@ def _has_token_usage(result: EphemeralSubagentResult) -> bool:
     ) > 0
 
 
-def _resolve_attempt_cost(result: EphemeralSubagentResult) -> tuple[float, bool]:
+def resolve_ephemeral_attempt_cost(result: EphemeralSubagentResult) -> tuple[float, bool]:
     """Return `(cost_usd, is_priced)` for one ephemeral attempt using its own model and tier."""
     if not _has_token_usage(result):
         if (
@@ -153,8 +154,8 @@ def merge_ephemeral_results(
         combined_provider if (combined_provider > 0.0 and not missing_provider) else None
     )
 
-    prior_cost, prior_priced = _resolve_attempt_cost(prior)
-    current_cost, current_priced = _resolve_attempt_cost(current)
+    prior_cost, prior_priced = resolve_ephemeral_attempt_cost(prior)
+    current_cost, current_priced = resolve_ephemeral_attempt_cost(current)
     combined_is_priced = prior_priced and current_priced
     combined_acc: float | None = (
         prior_cost + current_cost

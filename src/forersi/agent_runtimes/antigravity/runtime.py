@@ -147,6 +147,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     harness_name = "agy"
     supports_ephemeral_subagent = True
+    supports_ephemeral_budget = True
     START_ACK_TIMEOUT_SECONDS = 60.0
     DISPATCH_READY_TIMEOUT_SECONDS = 150.0
     MCP_WARMUP_RETRY_INTERVAL_SECONDS = 20.0
@@ -1677,6 +1678,23 @@ class AntigravityAgentRuntime(AgentRuntime):
             )
 
     @classmethod
+    async def resolve_ephemeral_model(
+        cls,
+        executable: Path,
+        *,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
+        context_scope_root: Path | None = None,
+        session_dir: Path | None = None,
+    ) -> str | None:
+        """Resolve effective Antigravity model slug for ephemeral USD budget checks."""
+        _ = executable, timeout_seconds, context_scope_root, session_dir
+        model_args = resolve_agy_model_args(model, None)
+        if "--model" in model_args:
+            return model_args[model_args.index("--model") + 1]
+        return model.strip() if model and model.strip() else None
+
+    @classmethod
     async def run_ephemeral_subagent(
         cls,
         executable: Path,
@@ -1689,6 +1707,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         extra_directories: Sequence[Path] = (),
         skill_directories: Sequence[Path] = (),
         read_only: bool = False,
+        max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
@@ -1751,5 +1770,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             extra_directories=extra_directories,
             skill_directories=skill_directories,
             read_only=read_only,
+            max_cost_usd=max_cost_usd,
             context_scope_root=context_scope_root,
         )

@@ -337,11 +337,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         self.knowledge_live_sidecar.run,
                         policy=RestartPolicy.PERMANENT,
                     )
-                    pool_supervisor.spawn(
-                        "checker-spot-check-scheduler",
-                        self.checker_sidecar.run_spot_check_scheduler,
-                        policy=RestartPolicy.PERMANENT,
-                    )
                     for idx, extra_coro in enumerate(
                         self.extra_subflow_workers(workspace_id, revision)
                     ):

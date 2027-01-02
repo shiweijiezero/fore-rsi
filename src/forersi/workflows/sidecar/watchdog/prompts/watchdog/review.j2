@@ -24,17 +24,20 @@ Check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_ses
 {% if is_opening_check -%}
 Opening reality check (`#0` first result):
 
-`#0` just produced its first result. State your healthy expectation first, then verify directly on disk:
+`#0` just produced its first result before full exploration fans out. State your healthy expectation first, then verify directly on disk:
 1. Baseline `#0` authenticity: raw `artifacts/` and complete owning modules show real, non-degenerate outputs and metrics matching Explorer's `submit_result`.
 2. Shared resources & hygiene: if `ResourceManager` is enabled, `runtime/resources/catalog.json`, `<1s` probe script, `runtime/infra/`, and `runtime/profiling/` are cleanly structured and healthy.
 3. Private holdout isolation: if `private_eval_dir` exists, hidden items and per-item logs stay physically outside `<session>` while only aggregate metrics are exposed via `runtime/infra/private_eval_vN/`.
-{% elif is_reflection -%}
-{% include "watchdog/owner_reflection.j2" %}
+{% elif overdue_node_alerts -%}
+### Overdue Active `exploring` Node Alert
+
+Active node(s) crossed a 30m exploring milestone without settling: {{ overdue_node_alerts | join(", ") }}.
+Inspect each overdue node's workspace, raw `artifacts/`, and filtered transcript view firsthand{% if overdue_node_alerts | length > 1 %} (fan out 2–4 parallel read-only subagents across overdue nodes){% endif %}: leave healthy monotone training or deep builds undisturbed, send a direct factual steer via `messages` on recoverable drift, or retire a spinning/looping/cheating non-`#0` branch immediately via `retire_active_nodes`.
 {%- else -%}
-1. State your healthy expectation for this moment before opening files.
-2. Inspect primary originals across the full timeline per your system prompt: selective full-arc transcript views, `exploration_map.md`, complete owning modules, raw `artifacts/`, `runtime/infra/`, `runtime/profiling/`, `runtime/resources/`, `private_eval_dir` (if present), recent `Checker` `review_history/`, and `<session>/knowledge/` cards (via `index.md`, `rg`, and direct reads, checking both primary-evidence fidelity and card self-quality).
-3. Compare reality against expectation across incremental deltas and cumulative `#0` trajectory: verify self-reported `submit_result` entries and `.private_eval/` compliance, confirm prior interventions landed on disk, inspect any long `explore` turn with zero `submit_result` progress firsthand, check resource lease hygiene and lineage/codebase health, and wake teammates with direct factual evidence only when real action is warranted.
+1. State your healthy expectation before opening files, and check your self-telemetry line above (confirm prior interventions landed on disk and no false-positive invalidation lingers).
+2. Inspect primary originals firsthand across the full timeline (`exploration_map.md`, complete owning modules, raw `artifacts/`, `runtime/infra/`, `runtime/profiling/`, `runtime/resources/`, `private_eval_dir`, `review_history/`, `<session>/knowledge/` via `index.md`/`rg`, and filtered full-arc transcript views).
+3. Compare reality against expectation across incremental deltas and cumulative `#0` trajectory: verify self-reported `submit_result` entries and `.private_eval/` compliance, intervene only where firsthand evidence warrants action (or directly fix broken `runtime/`/`infra/`/workspace files if needed to rescue a broken run).
 {%- endif %}
 
-Explain your findings plainly in visible prose matching the task's language, then call `submit_watchdog_audit` listing at least one existing firsthand primary file (source code, raw `artifacts/`, `transcript.jsonl`, or probe/infra script, never summary reports alone) in `inspected_paths` ({% if standalone_readonly_mode %}provide a forensic `summary` with empty action fields{% else %}leave `summary=""` when healthy and choose a calm `next_check_after_seconds`, or apply only needed interventions{% endif %}).
+Explain your findings plainly in visible prose matching the task's language, then call `submit_watchdog_audit` ({% if standalone_readonly_mode %}provide a forensic `report` with empty action fields{% else %}leave `report=""` when healthy and choose a calm `next_check_after_seconds`, or apply only needed interventions{% endif %}).
 {% block extra_review_guidance %}{% endblock %}

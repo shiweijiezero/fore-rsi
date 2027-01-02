@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from .attach import ATTACHED_WATCHDOG_SIDECAR_NAME, run_attached_watchdog_sidecar
     from .checkpoint import SidecarWatchdogCheckpoint
     from .tools import (
+        ActiveNodeRetirement,
         CoordinatorAgent,
         NodeInvalidation,
         WatchdogAgent,
@@ -26,6 +27,7 @@ __all__ = [
     "ATTACHED_WATCHDOG_SIDECAR_NAME",
     "PACKAGE_DIR",
     "PROMPTS_DIR",
+    "ActiveNodeRetirement",
     "CoordinatorAgent",
     "NodeInvalidation",
     "SidecarWatchdogCheckpoint",
@@ -53,6 +55,7 @@ def __getattr__(name: str) -> object:
 
         return checkpoint.SidecarWatchdogCheckpoint
     if name in (
+        "ActiveNodeRetirement",
         "CoordinatorAgent",
         "NodeInvalidation",
         "WatchdogAgent",

@@ -3,18 +3,42 @@
 
 """Replay-safe stdlib launcher starting or resuming a native `agy` TUI conversation."""
 
-import errno
+import importlib.util
 import json
 import os
 import signal
 import subprocess
 import sys
 import time
-from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from types import ModuleType
 from uuid import UUID
+
+_PATHS_MOD: ModuleType | None = None
+
+
+def _paths_module() -> ModuleType:
+    """Load `forersi.utils.paths` (or the staged sibling `paths.py` under `python -I -S`)."""
+    global _PATHS_MOD
+    if _PATHS_MOD is not None:
+        return _PATHS_MOD
+    try:
+        from forersi.utils import paths as mod
+
+        _PATHS_MOD = mod
+        return mod
+    except ImportError:
+        sibling = Path(__file__).resolve().with_name("paths.py")
+        if not sibling.is_file():
+            sibling = Path(__file__).resolve().parents[2] / "utils" / "paths.py"
+        spec = importlib.util.spec_from_file_location("_forersi_paths", sibling)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _PATHS_MOD = mod
+        return mod
+
 
 __all__ = [
     "SHUTDOWN_GRACE_SECONDS",
@@ -230,94 +254,6 @@ def terminate_child_process_group(proc: subprocess.Popen[bytes]) -> None:
             proc.wait()
 
 
-@contextmanager
-def _exclusive_file_lock(lock_path: Path, *, timeout_seconds: float = 5.0) -> Generator[None]:
-    """Acquire a cross-process exclusive OS lock on `lock_path` using stdlib only (`python -I -S`)."""
-    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
-    try:
-        handle = os.fdopen(fd, "r+b", buffering=0)
-    except BaseException:
-        with suppress(OSError):
-            os.close(fd)
-        raise
-    locked = False
-    try:
-        deadline = time.monotonic() + max(0.05, timeout_seconds)
-        backoff = 0.02
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    os.lseek(handle.fileno(), 0, os.SEEK_SET)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
-                break
-            except OSError as error:
-                if os.name != "nt" and error.errno not in (
-                    errno.EACCES,
-                    errno.EAGAIN,
-                    errno.EDEADLK,
-                ):
-                    raise
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out waiting for file lock on {lock_path}") from None
-                time.sleep(backoff)
-                backoff = min(0.2, backoff * 1.5)
-        yield
-    finally:
-        if locked:
-            with suppress(OSError):
-                if os.name == "nt":
-                    import msvcrt
-
-                    os.lseek(handle.fileno(), 0, os.SEEK_SET)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        handle.close()
-
-
-def _atomic_write_private_text(path: Path, text: str) -> None:
-    """Atomically write UTF-8 `text` (`0o600`) with Windows sharing-lock replace retries."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with NamedTemporaryFile(
-            mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False
-        ) as handle:
-            tmp_path = Path(handle.name)
-            if os.name != "nt":
-                with suppress(OSError):
-                    os.chmod(tmp_path, 0o600)
-            handle.write(text)
-        for delay in (0.01, 0.02, 0.04, 0.08, 0.15, 0.25, None):
-            try:
-                tmp_path.replace(path)
-                tmp_path = None
-                return
-            except OSError as error:
-                if (
-                    os.name != "nt"
-                    or getattr(error, "winerror", None) not in {5, 32}
-                    or delay is None
-                ):
-                    raise
-                time.sleep(delay)
-    finally:
-        if tmp_path is not None:
-            with suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
-
-
 def apply_session_api_key_override() -> None:
     """Drop stray `GOOGLE_API_KEY` and align `modelProvider='gemini'` when `GEMINI_API_KEY` is active."""
     os.environ.pop("GOOGLE_API_KEY", None)
@@ -327,14 +263,15 @@ def apply_session_api_key_override() -> None:
     if effective_key and not adc_enabled and raw_settings:
         settings_path = Path(raw_settings)
         lock_path = settings_path.parent / f".{settings_path.name}.lock"
+        paths_mod = _paths_module()
         with suppress(OSError, TimeoutError, UnicodeError, ValueError):
             if settings_path.is_file():
-                with _exclusive_file_lock(lock_path):
+                with paths_mod.exclusive_file_lock(lock_path):
                     if settings_path.is_file():
                         parsed = json.loads(settings_path.read_text(encoding="utf-8"))
                         if isinstance(parsed, dict) and parsed.get("modelProvider") != "gemini":
                             parsed["modelProvider"] = "gemini"
-                            _atomic_write_private_text(
+                            paths_mod.write_private_text(
                                 settings_path,
                                 json.dumps(parsed, ensure_ascii=False) + "\n",
                             )

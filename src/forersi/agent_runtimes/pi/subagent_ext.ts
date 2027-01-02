@@ -728,8 +728,10 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
           buffer = lines.pop() || "";
           for (const line of lines) processLine(line);
         });
+        const MAX_STDERR_CHARS = 8192;
         proc.stderr?.on("data", (data: Buffer) => {
-          currentResult.stderr += data.toString("utf8");
+          const next = currentResult.stderr + data.toString("utf8");
+          currentResult.stderr = next.length > MAX_STDERR_CHARS ? next.slice(-MAX_STDERR_CHARS) : next;
         });
         proc.on("exit", (code, terminationSignal) => {
           exitOutcome = { code, signal: terminationSignal };
