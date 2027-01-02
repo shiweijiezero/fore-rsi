@@ -243,6 +243,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.client_signals = ClientSignalsSnapshot()
         self.view_stack: list[tuple[Path, str | None]] = []
         self.root_inner_sessions: tuple[InnerSessionSummary, ...] = ()
+        self._hidden_inner_stats_cache: dict[Path, Any] = {}
+        self._hidden_inner_sig: object = None
 
         self.refresh_lock = asyncio.Lock()
         self.refresh_pending = False
@@ -1614,6 +1616,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         root_dir = self.root_session_directory
         lang = self.language
         prior_inners = self.root_inner_sessions
+        prior_hidden_sig = self._hidden_inner_sig
+        hidden_stats_cache: ChildSessionStatsCache = self._hidden_inner_stats_cache
 
         def _load_root_lightweight() -> tuple[
             WorkflowState | None,
@@ -1623,6 +1627,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             PauseAlertResolution,
             ViewStateSnapshot | None,
             tuple[InnerSessionSummary, ...],
+            object,
         ]:
             wf = WorkflowRunner.read_workflow_session(root_dir)
             raw_state = str(wf.get("state")) if wf is not None else ""
@@ -1658,31 +1663,69 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 and self.root_ssh_disconnect_error is None
                 and root_stopping is None
             )
+            sub_root = root_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+            db_path = root_dir / "explorations" / "lineage.sqlite3"
+            ckpt_path = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+            sub_entries_sig: list[tuple[str, tuple[int, int] | None, tuple[int, int] | None]] = []
+            if sub_root.is_dir():
+                with suppress(OSError):
+                    for child in sorted(sub_root.iterdir()):
+                        if child.is_dir():
+                            crt = child / WorkflowConfig.RUNTIME_DIR_NAME
+                            sub_entries_sig.append(
+                                (
+                                    child.name,
+                                    file_stat_signature(crt / WorkflowConfig.SESSION_RECORD_NAME),
+                                    file_stat_signature(crt / "task" / "stop.json"),
+                                )
+                            )
+            tracked_child_sigs = tuple(
+                (
+                    str(s.directory),
+                    file_stat_signature(
+                        s.directory
+                        / WorkflowConfig.RUNTIME_DIR_NAME
+                        / WorkflowConfig.SESSION_RECORD_NAME
+                    ),
+                    file_stat_signature(
+                        s.directory / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "stop.json"
+                    ),
+                    file_stat_signature(s.directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME),
+                )
+                for s in prior_inners
+            )
+            hidden_sig: object = (
+                root_dir,
+                file_stat_signature(db_path),
+                file_stat_signature(Path(f"{db_path}-wal")),
+                file_stat_signature(ckpt_path),
+                file_stat_signature(sub_root),
+                tuple(sub_entries_sig),
+                tracked_child_sigs,
+            )
             refreshed_inners = prior_inners
-            with suppress(OSError, sqlite3.Error, ValueError):
-                root_ckpt = read_json_object(
-                    root_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
-                )
-                root_subs = discover_session_subworkflows(root_dir)
-                root_items: list[ExplorationItem] = []
-                if (root_dir / "explorations" / "lineage.sqlite3").is_file():
-                    root_items = ExplorationPool(root_dir, read_only=True).list()
-                local_stats_cache: ChildSessionStatsCache = {}
-                root_node_inner = resolve_node_inner_sessions(
-                    root_dir,
-                    root_items,
-                    root_ckpt,
-                    stats_cache=local_stats_cache,
-                    discovered_subworkflows=root_subs,
-                )
-                refreshed_inners = summarize_inner_sessions(
-                    root_dir,
-                    root_items,
-                    root_ckpt,
-                    root_node_inner,
-                    stats_cache=local_stats_cache,
-                    discovered_subworkflows=root_subs,
-                )
+            if hidden_sig != prior_hidden_sig:
+                with suppress(OSError, sqlite3.Error, ValueError):
+                    root_ckpt = read_json_object(ckpt_path)
+                    root_subs = discover_session_subworkflows(root_dir)
+                    root_items: list[ExplorationItem] = []
+                    if db_path.is_file():
+                        root_items = ExplorationPool(root_dir, read_only=True).list()
+                    root_node_inner = resolve_node_inner_sessions(
+                        root_dir,
+                        root_items,
+                        root_ckpt,
+                        stats_cache=hidden_stats_cache,
+                        discovered_subworkflows=root_subs,
+                    )
+                    refreshed_inners = summarize_inner_sessions(
+                        root_dir,
+                        root_items,
+                        root_ckpt,
+                        root_node_inner,
+                        stats_cache=hidden_stats_cache,
+                        discovered_subworkflows=root_subs,
+                    )
             alerts = resolve_pause_alert_targets(
                 viewed_directory=root_dir,
                 root_directory=root_dir,
@@ -1702,6 +1745,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 alerts,
                 read_view_state_snapshot(root_dir),
                 refreshed_inners,
+                hidden_sig,
             )
 
         (
@@ -1712,12 +1756,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             alerts,
             root_vs,
             refreshed_inners,
+            next_hidden_sig,
         ) = await asyncio.to_thread(_load_root_lightweight)
         self.root_workflow_state = root_state
         self.root_task_stop = root_stop
         self.root_stopping_mode = root_stopping
         self.root_pause_diag = root_diag
         self.root_inner_sessions = refreshed_inners
+        self._hidden_inner_sig = next_hidden_sig
         inners = refreshed_inners
         self.pause_alerts = replace(
             self.pause_alerts,

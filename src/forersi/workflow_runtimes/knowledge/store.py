@@ -319,18 +319,26 @@ class KnowledgeStore:
         return entries
 
     def list_all(self) -> list[KnowledgeEntry]:
-        """Return session entries followed by mounted package entries, deduplicated by `(category, slug)`."""
+        """Return session entries followed by mounted package entries.
+
+        Session entries shadow mounted entries sharing the same logical `(category, slug)` across
+        single-file and page-bundle layouts, while distinct mounted packages keep their own cards
+        deduplicated by `(package_name, category, slug)` and resolved `path`.
+        """
         session_entries = self.list_session()
-        seen_logical: set[tuple[str, str]] = {
+        session_logical: frozenset[tuple[str, str]] = frozenset(
             (entry.category, entry.slug) for entry in session_entries
-        }
+        )
+        seen_packages: set[tuple[str, str, str]] = set()
         seen_paths: set[Path] = {entry.path for entry in session_entries}
         merged: list[KnowledgeEntry] = list(session_entries)
         for entry in self.list_packages():
-            logical_key = (entry.category, entry.slug)
-            if logical_key in seen_logical or entry.path in seen_paths:
+            if (entry.category, entry.slug) in session_logical:
                 continue
-            seen_logical.add(logical_key)
+            pkg_logical = (entry.package_name, entry.category, entry.slug)
+            if pkg_logical in seen_packages or entry.path in seen_paths:
+                continue
+            seen_packages.add(pkg_logical)
             seen_paths.add(entry.path)
             merged.append(entry)
         return merged
@@ -604,7 +612,10 @@ def find_enclosing_companion_card(path: Path, resolved_root: Path) -> Path | Non
             sibling_card = cur.parent / f"{cur.name}.md"
             if sibling_card.is_file() and not sibling_card.is_symlink():
                 enclosing_card = sibling_card.resolve(strict=False)
-            bundle_card = _bundle_card_path(cur)
+            cur_index = cur / INDEX_FILENAME
+            bundle_card = (
+                None if (cur_index.exists() or cur_index.is_symlink()) else _bundle_card_path(cur)
+            )
             if (
                 bundle_card is not None
                 and resolved_path != cur.resolve(strict=False)
@@ -1931,11 +1942,16 @@ def _is_card_rel(rel_posix: str, all_paths: Mapping[str, object] | set[str]) -> 
         return False
     parts = rel_posix.split("/")
     for depth in range(2, len(parts)):
-        ancestor_card = "/".join(parts[:depth]) + ".md"
+        prefix = "/".join(parts[:depth])
+        ancestor_card = f"{prefix}.md"
         if ancestor_card in all_paths:
             return False
-        bundle_card = f"{'/'.join(parts[:depth])}/{parts[depth - 1]}.md"
-        if bundle_card in all_paths and bundle_card != rel_posix:
+        bundle_card = f"{prefix}/{parts[depth - 1]}.md"
+        if (
+            f"{prefix}/{INDEX_FILENAME}" not in all_paths
+            and bundle_card in all_paths
+            and bundle_card != rel_posix
+        ):
             return False
     return True
 

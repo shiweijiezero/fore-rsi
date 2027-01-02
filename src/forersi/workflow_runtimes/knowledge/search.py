@@ -469,15 +469,8 @@ def _is_bundle_card_dir(directory: Path) -> Path | None:
 
 def _is_subtopic_slice_root(root: Path) -> bool:
     """Return `True` when `root` is a focused subtopic slice where cards or bundles live directly under `root`."""
-    with suppress(OSError), os.scandir(root) as it:
-        for entry in it:
-            if (
-                entry.is_file(follow_symlinks=False)
-                and entry.name.endswith(".md")
-                and entry.name != INDEX_FILENAME
-                and not entry.name.startswith(".")
-            ):
-                return True
+    if is_multi_package_collection_dir(root):
+        return False
     parent_idx = root.parent / INDEX_FILENAME
     if (
         root.parent != root
@@ -491,10 +484,25 @@ def _is_subtopic_slice_root(root: Path) -> bool:
         with suppress(OSError, UnicodeError):
             raw = HTML_COMMENT_RE.sub("", root_idx.read_text(encoding="utf-8").lstrip("\ufeff"))
             for raw_line in raw.splitlines():
-                if _BUNDLE_INDEX_BULLET_RE.match(raw_line) or _CATEGORY_INDEX_BULLET_RE.match(
-                    raw_line
-                ):
-                    return True
+                if m_bundle := _BUNDLE_INDEX_BULLET_RE.match(raw_line):
+                    _, dir_slug, fname, _ = m_bundle.groups()
+                    if fname != INDEX_FILENAME and dir_slug == fname.removesuffix(".md"):
+                        return True
+                elif m_cat := _CATEGORY_INDEX_BULLET_RE.match(raw_line):
+                    _, fname, _ = m_cat.groups()
+                    if fname != INDEX_FILENAME:
+                        return True
+        return False
+    with suppress(OSError), os.scandir(root) as it:
+        for entry in it:
+            if (
+                entry.is_file(follow_symlinks=False)
+                and entry.name.endswith(".md")
+                and entry.name != INDEX_FILENAME
+                and not entry.name.upper().startswith("README")
+                and not entry.name.startswith(".")
+            ):
+                return True
     return False
 
 
@@ -687,6 +695,7 @@ def _scan_card_files(
                             can_have_direct_cards
                             and name.endswith(".md")
                             and name != INDEX_FILENAME
+                            and not (is_root and name.upper().startswith("README"))
                         ):
                             st = entry.stat(follow_symlinks=False)
                             md_entries.append((name, entry.path, st))
@@ -938,7 +947,10 @@ def _sync_single_root(
                         candidate_card_rels.add(sub_rel)
                     continue
                 if rel.endswith(".md"):
-                    candidate_card_rels.add(rel)
+                    if (allow_root_bundles or "/" in rel) and not (
+                        "/" not in rel and cand.name.upper().startswith("README")
+                    ):
+                        candidate_card_rels.add(rel)
                 elif not cand.exists():
                     deleted_dir_prefixes.add(rel.strip("/"))
 
