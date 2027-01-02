@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -387,6 +388,7 @@ def format_global_alert_metadata(
 
 
 _GLOBAL_ALERT_BILINGUAL_CACHE: OrderedDict[tuple[object, ...], tuple[str, str, str]] = OrderedDict()
+_GLOBAL_ALERT_BILINGUAL_CACHE_LOCK = threading.Lock()
 _MAX_GLOBAL_ALERT_CACHE = 32
 
 
@@ -419,14 +421,19 @@ def format_global_alert_bilingual(
         target.is_delegated,
         target.exhausted_budget_axes,
         kind,
+        d.title,
+        d.short_masthead,
+        d.reset_eta,
+        d.exhausted_harnesses,
         wf_sig,
         stop_sig,
         ssh_sig,
         op_pause_sig,
     )
-    if (cached := _GLOBAL_ALERT_BILINGUAL_CACHE.get(cache_key)) is not None:
-        _GLOBAL_ALERT_BILINGUAL_CACHE.move_to_end(cache_key)
-        return cached
+    with _GLOBAL_ALERT_BILINGUAL_CACHE_LOCK:
+        if (cached := _GLOBAL_ALERT_BILINGUAL_CACHE.get(cache_key)) is not None:
+            _GLOBAL_ALERT_BILINGUAL_CACHE.move_to_end(cache_key)
+            return cached
     wf = WorkflowRunner.read_workflow_session(sdir) or {}
     stop = read_task_stop(sdir)
     ssh_err = _read_client_ssh_error(sdir)
@@ -451,10 +458,11 @@ def format_global_alert_bilingual(
         head = _headline(localized_target, lang)
         heads[lang] = head if len(head) <= 72 else f"{head[:69]}..."
     result = (kind, heads["en"], heads["zh"])
-    _GLOBAL_ALERT_BILINGUAL_CACHE[cache_key] = result
-    _GLOBAL_ALERT_BILINGUAL_CACHE.move_to_end(cache_key)
-    while len(_GLOBAL_ALERT_BILINGUAL_CACHE) > _MAX_GLOBAL_ALERT_CACHE:
-        _GLOBAL_ALERT_BILINGUAL_CACHE.popitem(last=False)
+    with _GLOBAL_ALERT_BILINGUAL_CACHE_LOCK:
+        _GLOBAL_ALERT_BILINGUAL_CACHE[cache_key] = result
+        _GLOBAL_ALERT_BILINGUAL_CACHE.move_to_end(cache_key)
+        while len(_GLOBAL_ALERT_BILINGUAL_CACHE) > _MAX_GLOBAL_ALERT_CACHE:
+            _GLOBAL_ALERT_BILINGUAL_CACHE.popitem(last=False)
     return result
 
 

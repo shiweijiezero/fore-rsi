@@ -678,6 +678,13 @@ def _pair_digests(
             if e.is_disqualified and e.exploration_id in obs_ids
         )
     )
+    series_eligible_ids = tuple(
+        sorted(
+            e.exploration_id
+            for e in meta.resource_ledger
+            if e.frontier_eligible and e.exploration_id in obs_ids
+        )
+    )
     obs_sig = tuple(
         (
             o.exploration_id,
@@ -693,7 +700,7 @@ def _pair_digests(
         for o in observations
     )
     base_sig = (
-        "v34",
+        "v35",
         title,
         direction,
         y_mode,
@@ -707,6 +714,7 @@ def _pair_digests(
         meta.baseline_name,
         meta.reference_lines,
         series_disqualified_ids,
+        series_eligible_ids,
         write_svg,
         dpi,
         wide_layout,

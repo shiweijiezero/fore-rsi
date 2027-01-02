@@ -1705,19 +1705,6 @@ def _is_process_alive(pid: object, created_at: object = None) -> bool:
         and math.isfinite(float(created_at))
         else None
     )
-    try:
-        import psutil
-
-        from forersi.utils.process import process_create_time
-
-        proc = psutil.Process(pid)
-        if not proc.is_running() or proc.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
-            return False
-        return expected is None or abs(process_create_time(proc) - expected) <= 2.0
-    except ImportError:
-        pass
-    except Exception:
-        return False
 
     if os.name == "nt":
         if _WIN_K32 is None or not (handle := _WIN_K32.OpenProcess(0x1000, False, pid)):
