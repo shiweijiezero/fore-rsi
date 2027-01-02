@@ -98,7 +98,6 @@ from .session_keys import (
 )
 
 __all__ = [
-    "REMOTE_ACCOUNT_CONTROL_FILENAME",
     "REMOTE_ACCOUNT_POOLS_FILENAME",
     "AccountPoolSnapshot",
     "SeatAccountBinding",
@@ -117,7 +116,6 @@ __all__ = [
 ]
 
 REMOTE_ACCOUNT_POOLS_FILENAME = "remote_account_pools.json"
-REMOTE_ACCOUNT_CONTROL_FILENAME = ".account-control.jsonl"
 
 _STOPPED_SESSION_STATES = frozenset({"stopped", "completed", "failed", "cancelled", "canceled"})
 _CANONICAL_ROLE_WORKGROUP: dict[str, tuple[str, str]] = {

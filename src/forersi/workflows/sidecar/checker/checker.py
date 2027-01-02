@@ -742,30 +742,7 @@ class CheckerAgent(BaseAgent):
 
     async def _abort_cancelled_spot_check_turn(self) -> None:
         """Abort an active CLI turn on spot-check cancellation and reset Checker state to idle."""
-        abort_fn = getattr(self, "abort_cancelled_turn", None)
-        if callable(abort_fn):
-            await abort_fn(reason="spot-check cancelled")
-            return
-        self.cancel_active_subagent_tasks(reason="spot-check cancelled")
-        with suppress(Exception):
-            await self.cancel_active_ephemeral_subagents()
-        rt = self.agent_runtime
-        if not rt.closed:
-            async with self.preempt_lock:
-                try:
-                    with suppress(Exception):
-                        await rt.abort_and_archive_turn()
-                finally:
-                    with suppress(Exception):
-                        await self.base_workflow.record_member_turn_usage_async(
-                            self,
-                            node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
-                        )
-                rt.failure = None
-                self.clear_prompt_observation_state()
-        if self.state == AgentState.RUNNING:
-            with suppress(Exception):
-                await self.set_state(self.idle_state)
+        await self.abort_cancelled_turn(reason="spot_check_cancelled")
 
     def build_spot_check_prompt(
         self,

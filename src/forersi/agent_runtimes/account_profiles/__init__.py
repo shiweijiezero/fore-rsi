@@ -52,7 +52,6 @@ if TYPE_CHECKING:
         short_harness_name,
     )
     from .pool_bridge import (
-        REMOTE_ACCOUNT_CONTROL_FILENAME,
         REMOTE_ACCOUNT_POOLS_FILENAME,
         AccountPoolSnapshot,
         SeatAccountBinding,
@@ -225,7 +224,6 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "short_harness_name",
     ),
     "pool_bridge": (
-        "REMOTE_ACCOUNT_CONTROL_FILENAME",
         "REMOTE_ACCOUNT_POOLS_FILENAME",
         "AccountPoolSnapshot",
         "SeatAccountBinding",
@@ -375,7 +373,6 @@ __all__ = [
     "PROFILE_METADATA_FILENAME",
     "QUOTA_EXHAUSTED_RE",
     "QUOTA_RESET_ETA_RE",
-    "REMOTE_ACCOUNT_CONTROL_FILENAME",
     "REMOTE_ACCOUNT_POOLS_FILENAME",
     "SESSION_AUTH_EXPIRED_RE",
     "SIGNED_OUT_PROFILE_ID",
