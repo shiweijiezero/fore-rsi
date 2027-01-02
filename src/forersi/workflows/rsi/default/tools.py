@@ -1,21 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Role agents, schemas, and immutable workflow switching tools for `RsiDefaultWorkflow`."""
+"""Role agents, schemas, subprocess contract checks, and atomic workflow switching for `RsiDefaultWorkflow`."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, ClassVar, Literal
+from uuid import uuid4
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -31,7 +35,12 @@ from forersi.config import AgentConfig, WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS, detached_session_process_env
 from forersi.sessions.snapshots import snapshot_active_workflow_overlay
-from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
+from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
+    prune_covered_directories,
+    remove_directory_tree,
+    write_private_text,
+)
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -40,6 +49,7 @@ from forersi.workflow_runtimes.coordinator_agent import (
     SubmissionFileInput,
     TaskSubmissionInput,
     normalize_and_validate_team_allocations,
+    operator_intent_file_path,
     record_task_submission_intent,
     resolve_coordinator_task_submission,
 )
@@ -77,23 +87,23 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
 from forersi.workflow_runtimes.loader import (
     append_workflow_transition_history,
     archive_prior_session_workflow,
+    collect_workflow_files,
     copy_workflow_tree,
     detect_active_session_workflow_spec,
     discover_builtin_workflows,
     resolve_local_workflow_directory,
     scan_workflow_file_name,
-    validate_candidate_workflow_subprocess,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ensure_inner_session_attachable,
     write_parent_outer_session_pointer,
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
+    collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.standards import PRINCIPLES_DIR, resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText, WorkflowState
-from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
 
@@ -105,27 +115,40 @@ if TYPE_CHECKING:
 type SupervisionAction = Literal["observe", "retire_candidate", "promote_candidate", "finish"]
 type RsiRejectionKind = Literal["premise_or_bloat", "local_defect"]
 
+RSI_CHECKER_TURN_TIMEOUT_SECONDS = 1800.0
+RSI_CHECKER_SOFT_WRAPUP_RATIO = 0.75
+
 __all__ = [
+    "RSI_CHECKER_SOFT_WRAPUP_RATIO",
+    "RSI_CHECKER_TURN_TIMEOUT_SECONDS",
     "CheckerAgent",
     "CoordinatorAgent",
     "InnerRoleAllocation",
+    "ReadonlyReviewSnapshot",
     "RsiRejectionKind",
     "SupervisionAction",
     "SupervisionTurnDecision",
     "SupervisorAgent",
     "WorkflowCheckDecision",
+    "WorkflowSwitchResult",
     "allocate_workflow_candidate",
+    "build_rollback_chain",
+    "cleanup_readonly_review_snapshot",
     "commit_supervision_turn",
     "is_disallowed_inner_workflow_class",
     "is_disallowed_inner_workflow_name",
     "is_outer_workflows_knowledge_spec",
+    "observe_inner_session_state",
     "pause_inner_session",
+    "provision_readonly_review_snapshot",
     "read_inner_previous_workflow_dir",
     "read_inner_workflow_dir",
-    "reload_inner_session_with_workflow",
+    "resolve_inner_builtin_fallback",
     "run_detached_inner_cli",
+    "snapshot_inner_non_baseline_ids",
     "stage_managed_inner_session_files",
     "supervisor_principle_file_paths",
+    "switch_inner_session_workflow_atomic",
     "validate_candidate_workflow_directory",
     "validate_non_recursive_inner_session",
     "validate_workflow_check",
@@ -133,6 +156,96 @@ __all__ = [
 
 _ACTIVE_WORKFLOW_FILE = "active_workflow.json"
 _DISALLOWED_INNER_WORKFLOW_NAMES: frozenset[str] = frozenset({"rsi-default"})
+_PRIVATE_EVAL_TOKENS: tuple[str, ...] = (".private_eval", "runtime/private_eval")
+_CANDIDATE_CONTRACT_TIMEOUT_SECONDS = 45.0
+
+_VERIFY_CANDIDATE_CONTRACTS_SCRIPT = """
+import json
+import sys
+from pathlib import Path
+
+from forersi.workflow_runtimes import loader
+from forersi.workflow_runtimes.workflow_check import verify_workflow_contracts
+from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
+
+cand_dir = Path(sys.argv[1]).resolve()
+require_task_layer = sys.argv[2] == "1"
+check_contracts = sys.argv[3] == "1"
+
+
+def _cleanup_dynamic_modules() -> None:
+    prefix = loader.DYNAMIC_WORKFLOW_PACKAGE_PREFIX
+    for key in [k for k in list(sys.modules) if k.startswith(prefix)]:
+        sys.modules.pop(key, None)
+
+
+try:
+    loaded_cls = None
+    try:
+        loaded_cls = loader.load_workflow_class_from_directory(cand_dir)
+    except Exception as error:
+        print(json.dumps({"stage": "import", "error": str(error)}))
+        raise SystemExit(1)
+
+    wf_name = str(getattr(loaded_cls, "workflow_name", "") or "").strip()
+    if require_task_layer:
+        low = wf_name.lower()
+        if (
+            low == "rsi-default"
+            or low.startswith("sidecar-")
+            or issubclass(loaded_cls, RsiDefaultWorkflow)
+        ):
+            print(
+                json.dumps(
+                    {
+                        "stage": "layer",
+                        "error": f"must be a Task-layer workflow, never `{wf_name}`.",
+                    }
+                )
+            )
+            raise SystemExit(1)
+    _cleanup_dynamic_modules()
+
+    if check_contracts:
+        try:
+            bundle = verify_workflow_contracts(cand_dir)
+        except Exception as error:
+            print(json.dumps({"stage": "import", "error": str(error)}))
+            raise SystemExit(1)
+        if bundle.violations:
+            print(
+                json.dumps(
+                    {
+                        "stage": "contracts",
+                        "violations": list(bundle.violations),
+                    }
+                )
+            )
+            raise SystemExit(1)
+finally:
+    _cleanup_dynamic_modules()
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowSwitchResult:
+    """Outcome of one atomic inner-workflow switch or rollback attempt."""
+
+    ok: bool
+    active_target: str | None
+    rolled_back: bool = False
+    rollback_target: str | None = None
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ReadonlyReviewSnapshot:
+    """Immutable read-only directory snapshot provisioned for one blind `Checker` turn."""
+
+    root_dir: Path
+    candidate_dir: Path | None
+    baseline_dir: Path | None
+    operator_intent_path: Path | None
 
 
 def is_disallowed_inner_workflow_name(name: str) -> bool:
@@ -151,6 +264,77 @@ def is_disallowed_inner_workflow_class(workflow_cls: type[object]) -> bool:
     )
 
 
+def _run_candidate_contract_subprocess(
+    cand_dir: Path,
+    *,
+    label: str,
+    require_task_layer: bool = True,
+    check_contracts: bool = True,
+    timeout_seconds: float = _CANDIDATE_CONTRACT_TIMEOUT_SECONDS,
+) -> None:
+    """Run `verify_workflow_contracts` in an isolated Python subprocess without polluting `sys.modules`."""
+    resolved = cand_dir.expanduser().resolve()
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                _VERIFY_CANDIDATE_CONTRACTS_SCRIPT,
+                str(resolved),
+                "1" if require_task_layer else "0",
+                "1" if check_contracts else "0",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ToolError(
+            f"{label} contract validation timed out after {timeout_seconds:g}s in isolated subprocess."
+        ) from error
+    except OSError as error:
+        raise ToolError(
+            f"{label} failed to start isolated validation subprocess: {error}"
+        ) from error
+
+    if proc.returncode == 0:
+        return
+
+    detail = (proc.stderr or proc.stdout or "").strip()
+    for line in reversed((proc.stdout or "").splitlines()):
+        with suppress(json.JSONDecodeError, TypeError, ValueError):
+            payload = json.loads(line)
+            if isinstance(payload, dict) and "stage" in payload:
+                stage = str(payload["stage"])
+                if stage == "import":
+                    raise ToolError(f"{label} failed syntax/import load: {payload.get('error')}")
+                if stage == "layer":
+                    raise ToolError(f"{label} {payload.get('error')}")
+                if stage == "contracts":
+                    violations = payload.get("violations")
+                    raise ToolError(f"{label} failed workflow contract checks: {violations!r}")
+                raise ToolError(
+                    f"{label} failed validation ({stage}): {payload.get('error') or detail}"
+                )
+    raise ToolError(
+        f"{label} failed syntax/import load: {detail or f'exit code {proc.returncode}'}"
+    )
+
+
+def validate_candidate_workflow_directory(cand_dir: Path, *, label: str) -> None:
+    """Validate candidate directory via `verify_workflow_contracts(cand_dir)` in an isolated subprocess."""
+    _run_candidate_contract_subprocess(
+        cand_dir,
+        label=label,
+        require_task_layer=True,
+        check_contracts=True,
+    )
+
+
 def _reject_disallowed_inner_workflow_spec(spec: str, *, field_name: str) -> None:
     if is_disallowed_inner_workflow_name(spec):
         raise ToolError(f"`{field_name}` must be a Task-layer workflow, never `{spec}`.")
@@ -165,14 +349,15 @@ def _reject_disallowed_inner_workflow_spec(spec: str, *, field_name: str) -> Non
                 f"`{field_name}` must be a Task-layer workflow, never `{scanned_name}`."
             )
         try:
-            validate_candidate_workflow_subprocess(
+            _run_candidate_contract_subprocess(
                 candidate_path.resolve(),
                 label=f"`{field_name}`",
                 require_task_layer=True,
+                check_contracts=False,
             )
-        except ValueError as error:
+        except ToolError as error:
             if "must be a Task-layer workflow" in str(error):
-                raise ToolError(str(error)) from error
+                raise
 
 
 class InnerRoleAllocation(BaseModel):
@@ -198,15 +383,16 @@ class SupervisionTurnDecision(BaseModel):
     confirmed_stop_condition: str | None = None
     finalize_session: bool = False
     continue_immediately: bool = False
-    next_check_after_seconds: int | None = Field(default=None, ge=60)
     wake_after_inner_events: int = Field(
-        default=DEFAULT_OUTER_WAKE_EVENTS, ge=MIN_OUTER_WAKE_EVENTS
+        default=DEFAULT_OUTER_WAKE_EVENTS,
+        ge=MIN_OUTER_WAKE_EVENTS,
+        description="Number of clean settled post-switch inner nodes born under `vN/` before waking Supervisor.",
     )
     first_lap_hypothesis: FirstLapHypothesis | None = None
 
 
 class WorkflowCheckDecision(BaseModel):
-    """Zero-history blind `Checker` verdict comparing candidate against clean `v0` and inner evidence."""
+    """Zero-history read-only blind `Checker` verdict comparing candidate against clean `v0`."""
 
     model_config = ConfigDict(extra="forbid")
     tool_name: ClassVar[str] = "submit_workflow_check"
@@ -508,9 +694,8 @@ class SupervisorAgent(BaseAgent):
         target_mechanism: str = "",
         expected_observable_delta: str = "",
         falsification_signal: str = "",
-        verification_horizon_sec: int | None = None,
     ) -> dict[str, object]:
-        """Validate immutable workflow directory `candidate_id` and switch `<inner>` at a clean step boundary (`0` rolls back to `v0`)."""
+        """Validate candidate via `verify_workflow_contracts` and atomically switch `<inner>` (`0` restores `v0`)."""
         cid = candidate_id.strip().lstrip("#")
         try:
             item = self.workflow.exploration_pool.get(cid)
@@ -532,41 +717,40 @@ class SupervisorAgent(BaseAgent):
             ensure_inner_session_attachable(inner_dir, self.workflow.session_directory)
         except ValueError as error:
             raise ToolError(str(error)) from error
-        prev_dir = read_inner_workflow_dir(inner_dir) or (
-            str(p) if (p := self.workflow.baseline_workspace_path()) else None
+        base_dir = self.workflow.baseline_workspace_path()
+        prev_dir = await asyncio.to_thread(read_inner_workflow_dir, inner_dir) or (
+            str(base_dir) if base_dir else None
+        )
+        rollback_chain = await asyncio.to_thread(
+            build_rollback_chain,
+            inner_dir,
+            disallowed_target=cand_dir,
+            previous_hints=(prev_dir,),
+            baseline_dir=base_dir,
+            builtin_fallback=resolve_inner_builtin_fallback(self.workflow, inner_dir),
         )
         pre_switch_ids = (
             await asyncio.to_thread(snapshot_inner_non_baseline_ids, inner_dir)
             if cid != BASELINE_ID
             else []
         )
-        ok, err = await reload_inner_session_with_workflow(
+        switch_res = await switch_inner_session_workflow_atomic(
             inner_dir,
-            target_workflow_dir=cand_dir,
+            target_workflow=cand_dir,
+            rollback_chain=rollback_chain,
             previous_workflow_dir=Path(prev_dir) if prev_dir else None,
+            action="rollback" if cid == BASELINE_ID else "switch",
         )
-        if not ok:
-            raise ToolError(f"Switch to `{cand_dir}` failed: {err}")
+        if not switch_res.ok:
+            raise ToolError(f"Switch to `{cand_dir}` failed: {switch_res.error}")
         self.workflow.register_managed_inner_session(inner_ref, make_active=True)
         self.workflow.record_candidate_inner_session(cid, inner_ref, register_managed=True)
         elapsed_val, _ = await asyncio.to_thread(read_task_active_windows, inner_dir)
-        elapsed = max(0.0, float(elapsed_val or 0.0))
+        elapsed = round(max(0.0, float(elapsed_val or 0.0)), 3)
         if cid == BASELINE_ID:
-            self.workflow.checkpoint.observing_candidate_id = (
-                self.workflow.checkpoint.first_lap_hypothesis
-            ) = None
+            self.workflow.checkpoint.observing_candidate_id = None
+            self.workflow.checkpoint.first_lap_hypothesis = None
         else:
-            rev = self.workflow.task.current_task
-            time_budget = rev.task_submission.constraints.time_budget if rev is not None else None
-            default_horizon = min(1800, max(60, int(time_budget / 3))) if time_budget else 1800
-            eff_horizon = max(
-                60,
-                int(
-                    verification_horizon_sec
-                    if verification_horizon_sec is not None
-                    else default_horizon
-                ),
-            )
             hyp = FirstLapHypothesis(
                 switched_workflow_dir=str(cand_dir),
                 previous_workflow_dir=prev_dir,
@@ -575,32 +759,25 @@ class SupervisorAgent(BaseAgent):
                 or (item.description or "")[:240],
                 falsification_signal=falsification_signal.strip()
                 or "Expected behavioral delta absent in inner trajectories.",
-                verification_horizon_sec=eff_horizon,
                 switched_at_elapsed=elapsed,
                 pre_switch_node_ids=pre_switch_ids,
+                reviewed_sample_ids=[],
             )
-            (
-                self.workflow.checkpoint.observing_candidate_id,
-                self.workflow.checkpoint.first_lap_hypothesis,
-            ) = cid, hyp
-            cur_next = self.workflow.checkpoint.next_check_after_seconds
-            self.workflow.checkpoint.next_check_after_seconds = (
-                min(cur_next, hyp.verification_horizon_sec)
-                if cur_next is not None
-                else hyp.verification_horizon_sec
-            )
+            self.workflow.checkpoint.observing_candidate_id = cid
+            self.workflow.checkpoint.first_lap_hypothesis = hyp
         self.workflow.save_checkpoint()
         return {
             "switched_inner_session": inner_dir.name,
             "candidate_id": cid,
             "candidate_dir": str(cand_dir),
             "rolled_back_to_v0": cid == BASELINE_ID,
+            "switched_at_elapsed_seconds": elapsed,
         }
 
     async def record_upstream_issue(
         self, location: RequiredText, summary: RequiredText, evidence_path: str = ""
     ) -> dict[str, str]:
-        """Log a verified platform/runtime bug into plain Markdown `<session>/upstream_issues.md` instead of patching around it."""
+        """Log a verified platform/runtime bug into plain Markdown `<session>/upstream_issues.md`."""
         return {
             "upstream_issues_path": str(
                 await asyncio.to_thread(
@@ -631,12 +808,17 @@ def snapshot_inner_non_baseline_ids(inner_dir: Path | None) -> list[str]:
 
 
 class CheckerAgent(BaseAgent):
-    """Fresh zero-history blind `Checker` verifying evolved workflow directories and inner evidence."""
+    """Fresh zero-history read-only blind `Checker` reviewing isolated candidate snapshots."""
 
     role_name = "Checker"
+    writable = False
+    read_only_subagents = True
     mounts_session_skills = False
     mounts_session_knowledge = False
     allows_team_messaging = False
+    turn_timeout_seconds = RSI_CHECKER_TURN_TIMEOUT_SECONDS
+    turn_timeout_retry_limit = 0
+    turn_soft_wrapup_ratio = RSI_CHECKER_SOFT_WRAPUP_RATIO
     activity_kind = "reviewing"
     step_models = (WorkflowCheckDecision,)
 
@@ -648,7 +830,9 @@ class CheckerAgent(BaseAgent):
         *,
         workflow: RsiDefaultWorkflow,
     ) -> None:
-        self.workflow, self.active_candidate_id = workflow, None
+        self.workflow = workflow
+        self.active_candidate_id: str | None = None
+        self.active_review_snapshot_dir: Path | None = None
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow)
         self.system_prompt = merge_prompts(
             [
@@ -660,11 +844,173 @@ class CheckerAgent(BaseAgent):
     def active_usage_node_ids(self) -> tuple[str, ...]:
         return (self.active_candidate_id,) if self.active_candidate_id else ()
 
+    def extra_accessible_directories(self) -> tuple[Path, ...]:
+        """Expose only the isolated read-only snapshot, review metadata, and private-eval-stripped inner dirs."""
+        dirs: list[Path] = []
+        if self.active_review_snapshot_dir is not None and self.active_review_snapshot_dir.is_dir():
+            dirs.append(self.active_review_snapshot_dir.resolve())
+        for safe_sub in (
+            self.workflow.workflow_runtime_directory / "checker_claims",
+            self.workflow.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "task",
+        ):
+            if safe_sub.is_dir():
+                dirs.append(safe_sub.resolve())
+        for principle_path in resolve_principle_paths(("code_review", "code_style")):
+            if principle_path.parent.is_dir():
+                dirs.append(principle_path.parent.resolve())
+        if self.workflow.cache_directory.is_dir():
+            dirs.append(self.workflow.cache_directory.expanduser().resolve())
+        for inner_dir in self.workflow.list_existing_managed_inner_directories(
+            exclude_references=False
+        ):
+            dirs.extend(
+                collect_target_accessible_directories(
+                    inner_dir,
+                    exclude_private_eval=True,
+                )
+            )
+        for reference in self.workflow.reference_sessions:
+            dirs.extend(
+                collect_target_accessible_directories(
+                    reference.directory,
+                    exclude_private_eval=True,
+                )
+            )
+        if not dirs:
+            dirs.append(self.workflow.workflow_runtime_directory.resolve())
+        return prune_covered_directories(dirs)
+
+    def build_soft_timeout_wrapup_message(
+        self,
+        *,
+        step: str,
+        elapsed_seconds: float,
+        timeout_seconds: float,
+    ) -> str | None:
+        """Compose a direct wrap-up notice near the hard blind-review wall-clock limit."""
+        _ = step
+        remaining = max(0, round(timeout_seconds - elapsed_seconds))
+        elapsed_int = max(0, round(elapsed_seconds))
+        timeout_int = max(1, round(timeout_seconds))
+        cid = self.active_candidate_id
+        target_clause = f" for workflow candidate #{cid}" if cid else ""
+        return (
+            f"You have ~{remaining}s left ({elapsed_int}s/{timeout_int}s used): "
+            f"wrap up new reads{target_clause} and converge on the candidate files, `v0` "
+            f"baseline, and raw inner evidence you already verified. If a critical check did not "
+            f"finish, state that gap honestly with approved=false and rejection_kind='local_defect' "
+            f"and call {WorkflowCheckDecision.tool_name} now."
+        )
+
+
+def _set_tree_readonly(root: Path) -> None:
+    """Remove write permission bits recursively on `root` (files first, directories bottom-up)."""
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+        cur = Path(dirpath)
+        for name in filenames:
+            target = cur / name
+            if target.is_symlink():
+                continue
+            with suppress(OSError):
+                mode = stat.S_IMODE(target.stat().st_mode)
+                target.chmod(mode & ~0o222)
+        for name in dirnames:
+            target = cur / name
+            if target.is_symlink():
+                continue
+            with suppress(OSError):
+                mode = stat.S_IMODE(target.stat().st_mode)
+                target.chmod(mode & ~0o222)
+    with suppress(OSError):
+        mode = stat.S_IMODE(root.stat().st_mode)
+        root.chmod(mode & ~0o222)
+
+
+def _set_tree_writable(root: Path) -> None:
+    """Restore owner write/traverse bits recursively on `root` so cleanup works across POSIX/Windows."""
+    if not root.exists():
+        return
+    with suppress(OSError):
+        mode = stat.S_IMODE(root.stat().st_mode)
+        root.chmod(mode | 0o700)
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        cur = Path(dirpath)
+        for name in dirnames:
+            target = cur / name
+            if target.is_symlink():
+                continue
+            with suppress(OSError):
+                mode = stat.S_IMODE(target.stat().st_mode)
+                target.chmod(mode | 0o700)
+        for name in filenames:
+            target = cur / name
+            if target.is_symlink():
+                continue
+            with suppress(OSError):
+                mode = stat.S_IMODE(target.stat().st_mode)
+                target.chmod(mode | 0o600)
+
+
+def provision_readonly_review_snapshot(
+    workflow: RsiDefaultWorkflow,
+    *,
+    candidate_id: str | None,
+    candidate_dir: Path | None,
+    baseline_dir: Path | None,
+) -> ReadonlyReviewSnapshot:
+    """Materialize an immutable read-only copy of candidate, `v0`, and task charter for blind review."""
+    snapshots_root = workflow.workflow_runtime_directory / "checker_snapshots"
+    snapshots_root.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+    slug = (candidate_id or "finish").strip().lstrip("#") or "finish"
+    root_dir = (snapshots_root / f"review-{slug}-{uuid4().hex[:8]}").resolve()
+    root_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+
+    snap_cand: Path | None = None
+    snap_base: Path | None = None
+    snap_intent: Path | None = None
+    try:
+        if candidate_dir is not None and candidate_dir.is_dir():
+            snap_cand = (root_dir / "candidate").resolve()
+            copy_workflow_tree(candidate_dir.resolve(), snap_cand)
+        if baseline_dir is not None and baseline_dir.is_dir():
+            if (
+                candidate_dir is not None
+                and candidate_dir.is_dir()
+                and baseline_dir.resolve() == candidate_dir.resolve()
+                and snap_cand is not None
+            ):
+                snap_base = snap_cand
+            else:
+                snap_base = (root_dir / "v0").resolve()
+                copy_workflow_tree(baseline_dir.resolve(), snap_base)
+        outer_intent = operator_intent_file_path(workflow.session_directory)
+        if outer_intent.is_file():
+            snap_intent = (root_dir / "operator_intent.md").resolve()
+            shutil.copy2(outer_intent, snap_intent)
+        _set_tree_readonly(root_dir)
+    except Exception:
+        cleanup_readonly_review_snapshot(root_dir)
+        raise
+    return ReadonlyReviewSnapshot(
+        root_dir=root_dir,
+        candidate_dir=snap_cand,
+        baseline_dir=snap_base,
+        operator_intent_path=snap_intent,
+    )
+
+
+def cleanup_readonly_review_snapshot(snapshot_root: Path | None) -> None:
+    """Restore write bits and remove an ephemeral blind-review snapshot directory cleanly."""
+    if snapshot_root is None or not snapshot_root.exists():
+        return
+    _set_tree_writable(snapshot_root)
+    remove_directory_tree(snapshot_root, ignore_errors=True)
+
 
 async def commit_supervision_turn(
     supervisor: SupervisorAgent, decision: SupervisionTurnDecision
 ) -> SupervisionTurnDecision:
-    """Validate `Supervisor` turn submission against pool state and candidate syntax/hygiene."""
+    """Validate `Supervisor` turn submission against pool state and candidate static contracts."""
     wf = supervisor.workflow
     if wf.exploration_pool.is_empty():
         raise ToolError("Register `#0` via `create_workflow_candidate` before submitting.")
@@ -720,16 +1066,68 @@ async def commit_supervision_turn(
     return decision
 
 
+def _contains_private_eval_reference(text: str) -> bool:
+    low = text.replace("\\", "/").lower()
+    return any(token in low for token in _PRIVATE_EVAL_TOKENS)
+
+
+def _resolve_inspected_file(raw_entry: str, search_bases: Sequence[Path]) -> Path | None:
+    cleaned = raw_entry.strip()
+    if not cleaned:
+        return None
+    cand_path = Path(cleaned).expanduser()
+    if cand_path.is_absolute():
+        return cand_path if cand_path.exists() else None
+    for base in search_bases:
+        with suppress(OSError, ValueError):
+            joined = (base / cand_path).resolve()
+            if joined.exists():
+                return joined
+    return None
+
+
 def validate_workflow_check(
     workflow: RsiDefaultWorkflow,
     decision: WorkflowCheckDecision,
     *,
     audit_candidate_dir: Path | None,
+    audit_snapshot_dir: Path | None = None,
+    baseline_snapshot_dir: Path | None = None,
+    baseline_dir: Path | None = None,
+    inner_session_dir: Path | None = None,
 ) -> WorkflowCheckDecision:
-    """Validate blind `Checker` verdict files, candidate directory syntax, and stop condition."""
+    """Validate blind `Checker` verdict files (including relative candidate paths), privacy, and contracts."""
+    if _contains_private_eval_reference(decision.reason):
+        raise ToolError("`reason` must not reference `.private_eval` or private holdout paths.")
+    for note in decision.followup_notes:
+        if _contains_private_eval_reference(note):
+            raise ToolError(
+                "`followup_notes` must not reference `.private_eval` or private holdout paths."
+            )
+
+    search_bases: list[Path] = []
+    for base in (
+        audit_snapshot_dir,
+        audit_candidate_dir,
+        baseline_snapshot_dir,
+        baseline_dir,
+        inner_session_dir,
+        workflow.session_directory,
+        workflow.working_directory,
+    ):
+        if base is not None and base.is_dir():
+            resolved = base.resolve()
+            if resolved not in search_bases:
+                search_bases.append(resolved)
+
     for raw in decision.inspected_files:
-        if not Path(raw.strip()).expanduser().exists():
+        if _contains_private_eval_reference(raw):
+            raise ToolError(
+                f"`inspected_files` entry `{raw}` must not reference `.private_eval` paths."
+            )
+        if _resolve_inspected_file(raw, search_bases) is None:
             raise ToolError(f"`inspected_files` entry `{raw}` does not exist on disk.")
+
     if not decision.approved and decision.rejection_kind not in (
         "premise_or_bloat",
         "local_defect",
@@ -739,10 +1137,28 @@ def validate_workflow_check(
             "the inner workflow and retires the candidate) or `'local_defect'` (keeps the candidate "
             "live for rework)."
         )
-    if decision.approved and audit_candidate_dir and audit_candidate_dir.is_dir():
-        validate_candidate_workflow_directory(
-            audit_candidate_dir, label="Audited workflow candidate"
+
+    if decision.approved:
+        effective_dir = (
+            audit_snapshot_dir
+            if (audit_snapshot_dir is not None and audit_snapshot_dir.is_dir())
+            else audit_candidate_dir
         )
+        if effective_dir is not None and effective_dir.is_dir():
+            validate_candidate_workflow_directory(effective_dir, label="Audited workflow candidate")
+        if (
+            audit_snapshot_dir is not None
+            and audit_snapshot_dir.is_dir()
+            and audit_candidate_dir is not None
+            and audit_candidate_dir.is_dir()
+            and collect_workflow_files(audit_snapshot_dir)
+            != collect_workflow_files(audit_candidate_dir)
+        ):
+            raise ToolError(
+                "Candidate workflow directory changed while blind review was in progress; "
+                "re-submit for a fresh blind check."
+            )
+
     if decision.confirmed_stop_condition:
         rev = workflow.task.current_task
         allowed = list(rev.task_submission.constraints.stop_conditions) if rev else []
@@ -874,6 +1290,23 @@ def _scaffold_v0_dir(target_dir: Path, builtin_name: str, builtin_target: str) -
     )
 
 
+def observe_inner_session_state(
+    inner_dir: Path | None,
+) -> tuple[WorkflowState, dict[str, object] | None]:
+    """Read `<inner>/runtime/workflow.json` reconciled through `WorkflowRunner.observe_workflow_state`."""
+    if inner_dir is None or not inner_dir.is_dir():
+        return WorkflowState.UNKNOWN, None
+    with suppress(OSError, ValueError, TypeError, KeyError):
+        rec = WorkflowRunner.read_workflow_session(inner_dir)
+        if isinstance(rec, dict):
+            raw_state = str(rec.get("state") or "").strip().lower()
+            try:
+                return WorkflowState(raw_state), rec
+            except ValueError:
+                return WorkflowState.UNKNOWN, rec
+    return WorkflowState.UNKNOWN, None
+
+
 def read_inner_workflow_dir(inner_dir: Path) -> str | None:
     """Read the active immutable workflow directory path for `inner_dir`, if recorded."""
     spec = detect_active_session_workflow_spec(inner_dir)
@@ -899,16 +1332,86 @@ def read_inner_previous_workflow_dir(inner_dir: Path) -> Path | None:
     return None
 
 
-def _is_inner_session_host_alive(rec: Mapping[str, object] | None) -> bool:
-    """Return `True` if `rec` indicates a live RUNNING host process (not just stale state text)."""
-    if not isinstance(rec, Mapping):
-        return False
-    state = str(rec.get("state") or "").strip().lower()
-    if state != WorkflowState.RUNNING.value:
-        return False
-    return bool(
-        WorkflowRunner.has_valid_process_identity(rec.get("pid"), rec.get("process_created_at"))
-    )
+def resolve_inner_builtin_fallback(workflow: RsiDefaultWorkflow, inner_dir: Path) -> str:
+    """Resolve the safest installed Task-layer built-in fallback name (`task-inference` / `task-default`)."""
+    builtins = discover_builtin_workflows()
+    candidates: list[str] = []
+    _, rec = observe_inner_session_state(inner_dir)
+    if rec is not None:
+        inferred = WorkflowRunner.infer_saved_workflow_name(inner_dir, rec)
+        if inferred:
+            candidates.append(inferred)
+    if workflow.checkpoint.staged_inner_workflow:
+        candidates.append(workflow.checkpoint.staged_inner_workflow)
+    candidates.append(workflow.resolve_live_coupled_inner_workflow_spec())
+    candidates.append(WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK)
+    for raw in candidates:
+        cleaned = raw.strip()
+        if cleaned in builtins and not is_disallowed_inner_workflow_name(cleaned):
+            return cleaned
+    return WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
+
+
+def _normalize_workflow_target(raw: str | Path) -> str:
+    if isinstance(raw, Path):
+        return str(raw.expanduser().resolve())
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if cleaned in discover_builtin_workflows():
+        return cleaned
+    cand = Path(cleaned).expanduser()
+    if cand.exists():
+        return str(cand.resolve())
+    return cleaned
+
+
+def build_rollback_chain(
+    inner_dir: Path,
+    *,
+    disallowed_target: str | Path | None = None,
+    previous_hints: Sequence[str | Path | None] = (),
+    baseline_dir: Path | None = None,
+    builtin_fallback: str | None = None,
+) -> tuple[str, ...]:
+    """Build ordered deduplicated `[prev, v0, builtin]` rollback targets excluding `disallowed_target`."""
+    disallowed = _normalize_workflow_target(disallowed_target) if disallowed_target else ""
+    builtins = discover_builtin_workflows()
+    ordered: list[str] = []
+
+    def _append_dir(raw_dir: str | Path | None) -> None:
+        if raw_dir is None:
+            return
+        text = str(raw_dir).strip()
+        if not text:
+            return
+        with suppress(OSError, ValueError):
+            resolved = Path(text).expanduser().resolve()
+            resolved_str = str(resolved)
+            if resolved.is_dir() and resolved_str != disallowed and resolved_str not in ordered:
+                ordered.append(resolved_str)
+
+    for hint in previous_hints:
+        _append_dir(hint)
+    _append_dir(read_inner_previous_workflow_dir(inner_dir))
+    _append_dir(baseline_dir)
+
+    for raw_builtin in (
+        builtin_fallback or "",
+        WorkflowRunner.infer_saved_workflow_name(inner_dir),
+        WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK,
+    ):
+        cleaned = raw_builtin.strip()
+        if (
+            cleaned
+            and cleaned in builtins
+            and not is_disallowed_inner_workflow_name(cleaned)
+            and cleaned != disallowed
+            and cleaned not in ordered
+        ):
+            ordered.append(cleaned)
+            break
+    return tuple(ordered)
 
 
 async def pause_inner_session(
@@ -922,27 +1425,24 @@ async def pause_inner_session(
     _ = clear_request_on_timeout
     from forersi.utils.terminal import send_forersi_command
 
-    rec = WorkflowRunner.read_workflow_session(inner_dir)
-    if not _is_inner_session_host_alive(rec):
+    state, _ = await asyncio.to_thread(observe_inner_session_state, inner_dir)
+    if state != WorkflowState.RUNNING:
         return True
     cmd = "silent_pause" if silent else "pause"
     await send_forersi_command(inner_dir.name, cmd, session_dir=inner_dir)
     deadline = monotonic() + timeout_seconds
     next_resend_at = monotonic() + 1.5
     while monotonic() < deadline:
-        cur = WorkflowRunner.read_workflow_session(inner_dir)
-        if not _is_inner_session_host_alive(cur):
+        cur_state, cur_rec = await asyncio.to_thread(observe_inner_session_state, inner_dir)
+        if cur_state != WorkflowState.RUNNING:
             return True
         now = monotonic()
-        if cur is not None and not cur.get("stopping_mode") and now >= next_resend_at:
+        if cur_rec is not None and not cur_rec.get("stopping_mode") and now >= next_resend_at:
             next_resend_at = now + 1.5
             await send_forersi_command(inner_dir.name, cmd, session_dir=inner_dir)
         await asyncio.sleep(0.5)
-    final_rec = WorkflowRunner.read_workflow_session(inner_dir)
-    return (
-        final_rec is None
-        or str(final_rec.get("state") or "").strip().lower() != WorkflowState.RUNNING.value
-    )
+    final_state, _ = await asyncio.to_thread(observe_inner_session_state, inner_dir)
+    return final_state != WorkflowState.RUNNING
 
 
 def _read_launch_log_tail(log_path: Path, *, max_bytes: int = 4096) -> str:
@@ -959,20 +1459,23 @@ def _read_launch_log_tail(log_path: Path, *, max_bytes: int = 4096) -> str:
 async def run_detached_inner_cli(
     inner_dir: Path, cmd: Sequence[str], *, cwd: Path
 ) -> tuple[bool, str]:
-    """Spawn detached `forersi run/resume` and wait for `<inner>/runtime/workflow.json` to reach `RUNNING`."""
+    """Spawn detached `forersi run/resume` and wait for observed `workflow.json` state to reach `RUNNING`."""
 
-    def _host_identity(record: Mapping[str, object] | None) -> tuple[object, object, str]:
+    def _launch_identity(
+        state: WorkflowState, record: Mapping[str, object] | None
+    ) -> tuple[WorkflowState, object, object, object, str]:
         if not isinstance(record, Mapping):
-            return (None, None, "")
+            return (state, None, None, None, "")
         return (
+            state,
             record.get("pid"),
             record.get("process_created_at"),
+            record.get("pause_seq"),
             str(record.get("workflow_spec") or "").strip(),
         )
 
-    pre_launch_identity = _host_identity(
-        await asyncio.to_thread(WorkflowRunner.read_workflow_session, inner_dir)
-    )
+    pre_state, pre_rec = await asyncio.to_thread(observe_inner_session_state, inner_dir)
+    pre_identity = _launch_identity(pre_state, pre_rec)
     rt_dir = WorkflowRunner.runtime_directory(inner_dir)
     launch_log_path = rt_dir / "inner_launch.log"
     proc: asyncio.subprocess.Process | None = None
@@ -1012,24 +1515,20 @@ async def run_detached_inner_cli(
 
         deadline = monotonic() + HOST_STARTUP_TIMEOUT_SECONDS
         while monotonic() < deadline:
-            rec = await asyncio.to_thread(WorkflowRunner.read_workflow_session, inner_dir)
-            if isinstance(rec, Mapping):
-                st = str(rec.get("state") or "").strip().lower()
-                has_valid_pid = WorkflowRunner.has_valid_process_identity(
-                    rec.get("pid"), rec.get("process_created_at")
-                )
-                if (
-                    st == WorkflowState.RUNNING.value
-                    and has_valid_pid
-                    and (_host_identity(rec) != pre_launch_identity or proc.returncode == 0)
-                ):
-                    succeeded = True
-                    return True, ""
-                if (
-                    st in (WorkflowState.STOPPED.value, WorkflowState.INTERRUPTED.value, "failed")
-                    and proc.returncode is not None
-                ):
-                    break
+            cur_state, rec = await asyncio.to_thread(observe_inner_session_state, inner_dir)
+            if cur_state == WorkflowState.RUNNING and (
+                pre_state != WorkflowState.RUNNING
+                or _launch_identity(cur_state, rec) != pre_identity
+                or proc.returncode == 0
+            ):
+                succeeded = True
+                return True, ""
+            if (
+                cur_state
+                in (WorkflowState.STOPPED, WorkflowState.INTERRUPTED, WorkflowState.FAILED)
+                and proc.returncode is not None
+            ):
+                break
             if proc.returncode is not None and proc.returncode != 0:
                 break
             await asyncio.sleep(1.0)
@@ -1053,22 +1552,43 @@ async def run_detached_inner_cli(
                     await asyncio.wait_for(proc.wait(), timeout=1.0)
 
 
-async def reload_inner_session_with_workflow(
-    inner_dir: Path, *, target_workflow_dir: Path, previous_workflow_dir: Path | None
-) -> tuple[bool, str]:
-    """Switch `inner_dir` to `target_workflow_dir` at a clean step boundary, rolling back on failure."""
-    target, prev = (
-        target_workflow_dir.resolve(),
-        previous_workflow_dir.resolve() if previous_workflow_dir else None,
+async def switch_inner_session_workflow_atomic(
+    inner_dir: Path,
+    *,
+    target_workflow: str | Path,
+    rollback_chain: Sequence[str | Path] = (),
+    previous_workflow_dir: Path | None = None,
+    action: Literal["switch", "rollback"] = "switch",
+) -> WorkflowSwitchResult:
+    """Atomically switch `inner_dir` at a clean step boundary, falling back through `[prev, v0, builtin]`.
+
+    Switch & rollback flow:
+        pause inner cleanly --> clear PEER inbox --> archive prior workflow
+            --> launch detached inner with `target_workflow`
+                +-- RUNNING   --> write active_workflow.json (`active`) --> return ok=True
+                +-- fault     --> pause orphan if live --> walk `[prev, v0, builtin]` chain
+                                  +-- target RUNNING --> write `rolled_back` --> return rolled_back=True
+                                  +-- all failed     --> write `rollback_failed` --> return ok=False
+    """
+    target_spec = _normalize_workflow_target(target_workflow)
+    prev_resolved = (
+        previous_workflow_dir.expanduser().resolve()
+        if previous_workflow_dir is not None and previous_workflow_dir.expanduser().is_dir()
+        else None
     )
     rt = WorkflowRunner.runtime_directory(inner_dir)
 
     async def read_elapsed_seconds() -> float:
         elapsed_val, _ = await asyncio.to_thread(read_task_active_windows, inner_dir)
-        return max(0.0, float(elapsed_val or 0.0))
+        return round(max(0.0, float(elapsed_val or 0.0)), 3)
 
     def write_rec(
-        status: str, *, elapsed_seconds: float, err: str | None = None, fb: Path | None = None
+        status: str,
+        *,
+        elapsed_seconds: float,
+        err: str | None = None,
+        fb: str | None = None,
+        recorded_prev: str | None = None,
     ) -> None:
         rt.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(
@@ -1076,9 +1596,13 @@ async def reload_inner_session_with_workflow(
             json.dumps(
                 {
                     "status": status,
-                    "workflow_dir": str(target),
-                    "previous_workflow_dir": str(prev) if prev else None,
-                    "fallback_dir": str(fb) if fb else None,
+                    "workflow_dir": target_spec,
+                    "previous_workflow_dir": (
+                        recorded_prev
+                        if recorded_prev is not None
+                        else (str(prev_resolved) if prev_resolved else None)
+                    ),
+                    "fallback_dir": fb,
                     "switched_at_elapsed_seconds": round(elapsed_seconds, 3),
                     "error": err,
                 },
@@ -1092,18 +1616,20 @@ async def reload_inner_session_with_workflow(
     if not (rt / WorkflowConfig.SESSION_RECORD_NAME).is_file():
         initial_elapsed = await read_elapsed_seconds()
         await asyncio.to_thread(write_rec, "active", elapsed_seconds=initial_elapsed)
-        return True, ""
+        return WorkflowSwitchResult(ok=True, active_target=target_spec)
+
     if not await pause_inner_session(inner_dir):
-        # Guard against race where inner paused right at the deadline and transitioned to STOPPED cleanly.
-        post_timeout_rec = await asyncio.to_thread(WorkflowRunner.read_workflow_session, inner_dir)
-        if _is_inner_session_host_alive(post_timeout_rec):
-            return (
-                False,
-                "Timed out waiting for inner session to pause at clean step boundary "
-                "(check inner session status before retrying).",
+        post_state, _ = await asyncio.to_thread(observe_inner_session_state, inner_dir)
+        if post_state == WorkflowState.RUNNING:
+            return WorkflowSwitchResult(
+                ok=False,
+                active_target=None,
+                error=(
+                    "Timed out waiting for inner session to pause at clean step boundary "
+                    "(check inner session status before retrying)."
+                ),
             )
-    # Clear stale routine (`PEER`) inbox chatter from the prior workflow version while preserving
-    # `OVERSIGHT`/`WATCHDOG`/`OPERATOR` directives across the version switch.
+
     from forersi.workflow_runtimes.mailbox import MessagePriority, SessionMailbox
 
     inner_mb = SessionMailbox(inner_dir)
@@ -1111,16 +1637,17 @@ async def reload_inner_session_with_workflow(
         await asyncio.to_thread(inner_mb.clear_pending, None, max_priority=MessagePriority.PEER)
     finally:
         inner_mb.close()
-    # Read fresh post-pause elapsed telemetry after the inner host has flushed its final clock/usage.
+
     elapsed = await read_elapsed_seconds()
     with suppress(OSError):
         await asyncio.to_thread(
             archive_prior_session_workflow,
             inner_dir,
-            target,
-            action="switch",
+            target_spec,
+            action=action,
             switched_at_elapsed_seconds=elapsed,
         )
+
     base_cmd = [
         sys.executable,
         "-m",
@@ -1134,49 +1661,93 @@ async def reload_inner_session_with_workflow(
         "--workflow",
     ]
     ok, err = await run_detached_inner_cli(
-        inner_dir, [*base_cmd, str(target)], cwd=inner_dir.parent.resolve()
+        inner_dir, [*base_cmd, target_spec], cwd=inner_dir.parent.resolve()
     )
     if ok:
         await asyncio.to_thread(write_rec, "active", elapsed_seconds=elapsed)
-        return True, ""
-    # Ensure no late-starting orphan from the failed candidate launch stays alive before rollback.
-    if _is_inner_session_host_alive(
-        await asyncio.to_thread(WorkflowRunner.read_workflow_session, inner_dir)
-    ):
+        return WorkflowSwitchResult(ok=True, active_target=target_spec)
+
+    # Ensure no late-starting orphan from the failed launch stays alive before rollback.
+    cur_state, _ = await asyncio.to_thread(observe_inner_session_state, inner_dir)
+    if cur_state == WorkflowState.RUNNING:
         await pause_inner_session(inner_dir, timeout_seconds=15.0)
-    rb_ok = False
-    rb_err = "No previous workflow directory available for rollback."
-    if prev and prev.is_dir():
+
+    normalized_chain: list[str] = []
+    builtins = discover_builtin_workflows()
+    for raw_fb in rollback_chain:
+        fb_spec = _normalize_workflow_target(raw_fb)
+        if not fb_spec or fb_spec == target_spec or fb_spec in normalized_chain:
+            continue
+        if fb_spec not in builtins and not Path(fb_spec).is_dir():
+            continue
+        normalized_chain.append(fb_spec)
+
+    attempt_errors: list[str] = []
+    last_attempted: str | None = None
+    for fb_spec in normalized_chain:
+        last_attempted = fb_spec
         rb_ok, rb_err = await run_detached_inner_cli(
-            inner_dir, [*base_cmd, str(prev)], cwd=inner_dir.parent.resolve()
+            inner_dir, [*base_cmd, fb_spec], cwd=inner_dir.parent.resolve()
         )
+        if rb_ok:
+            with suppress(OSError):
+                await asyncio.to_thread(
+                    append_workflow_transition_history,
+                    inner_dir,
+                    action="rollback",
+                    previous_workflow_spec=target_spec,
+                    next_workflow_spec=fb_spec,
+                    switched_at_elapsed_seconds=elapsed,
+                )
+            await asyncio.to_thread(
+                write_rec,
+                "rolled_back",
+                elapsed_seconds=elapsed,
+                err=err,
+                fb=fb_spec,
+                recorded_prev=fb_spec,
+            )
+            return WorkflowSwitchResult(
+                ok=False,
+                active_target=fb_spec,
+                rolled_back=True,
+                rollback_target=fb_spec,
+                error=f"{err} (rolled back to `{fb_spec}`)",
+            )
+        attempt_errors.append(f"`{fb_spec}`: {rb_err}")
+        orphan_state, _ = await asyncio.to_thread(observe_inner_session_state, inner_dir)
+        if orphan_state == WorkflowState.RUNNING:
+            await pause_inner_session(inner_dir, timeout_seconds=15.0)
+
+    rollback_summary = (
+        "; ".join(attempt_errors)
+        if attempt_errors
+        else "No fallback workflow target available for rollback."
+    )
     with suppress(OSError):
         await asyncio.to_thread(
             append_workflow_transition_history,
             inner_dir,
-            action="rollback" if rb_ok else "rollback_failed",
-            previous_workflow_spec=str(target),
-            next_workflow_spec=str(prev) if prev else "task-default",
+            action="rollback_failed",
+            previous_workflow_spec=target_spec,
+            next_workflow_spec=last_attempted or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK,
             switched_at_elapsed_seconds=elapsed,
         )
-    if rb_ok:
-        await asyncio.to_thread(write_rec, "rolled_back", elapsed_seconds=elapsed, err=err, fb=prev)
-        return False, f"{err} (rolled back to `{prev}`)"
-    full_err = f"{err} (rollback_failed to `{prev}`: {rb_err})"
+    full_err = f"{err} (rollback_failed across chain: {rollback_summary})"
     await asyncio.to_thread(
-        write_rec, "rollback_failed", elapsed_seconds=elapsed, err=full_err, fb=prev
+        write_rec,
+        "rollback_failed",
+        elapsed_seconds=elapsed,
+        err=full_err,
+        fb=None,
     )
-    return False, full_err
-
-
-def validate_candidate_workflow_directory(cand_dir: Path, *, label: str) -> None:
-    """Verify mechanical hygiene, Python syntax/import load, non-recursive role type, and `.j2` templates in an isolated subprocess."""
-    if (hygiene := check_workflow_hygiene(cand_dir, knowledge_source="builtin")).violations:
-        raise ToolError(f"{label} failed mechanical hygiene: {list(hygiene.violations)}")
-    try:
-        validate_candidate_workflow_subprocess(cand_dir, label=label, require_task_layer=True)
-    except ValueError as error:
-        raise ToolError(str(error)) from error
+    return WorkflowSwitchResult(
+        ok=False,
+        active_target=None,
+        rolled_back=False,
+        rollback_target=None,
+        error=full_err,
+    )
 
 
 def _zero_inner_watchdog_roles(
@@ -1199,7 +1770,6 @@ async def _validate_inner_submission(
     workflow: RsiDefaultWorkflow, inner_submission: TaskSubmission
 ) -> tuple[TaskSubmission, dict[str, list[AgentAllocation]]]:
     raw_roles = _zero_inner_watchdog_roles(inner_submission.agent_team.roles)
-    sub = inner_submission
     scrubbed = await asyncio.to_thread(
         normalize_and_validate_team_allocations,
         workflow,
@@ -1207,11 +1777,10 @@ async def _validate_inner_submission(
         error_prefix="Inner task declaration was not accepted",
     )
     scrubbed = _zero_inner_watchdog_roles(scrubbed)
-    sub = inner_submission
     outer_rev = workflow.task.current_task
     if (
         (outer_rev is not None and outer_rev.task_submission.constraints.cost_budget is not None)
-        or sub.constraints.cost_budget is not None
+        or inner_submission.constraints.cost_budget is not None
     ) and (
         unpriced := find_unpriced_budget_models(
             workflow,
@@ -1224,7 +1793,7 @@ async def _validate_inner_submission(
         )
     if problem := await check_team_backends_ready(workflow, scrubbed):
         raise ToolError(f"Inner task declaration was not accepted: {problem}")
-    return sub, scrubbed
+    return inner_submission, scrubbed
 
 
 def is_outer_workflows_knowledge_spec(
@@ -1232,7 +1801,7 @@ def is_outer_workflows_knowledge_spec(
     *,
     working_directory: Path | None = None,
 ) -> bool:
-    """Return `True` when `raw_spec` targets the outer `workflows` knowledge package (by name or path)."""
+    """Return `True` when `raw_spec` targets the outer `workflows` knowledge package."""
     cleaned = raw_spec.strip()
     if not cleaned:
         return False
@@ -1485,7 +2054,7 @@ async def validate_non_recursive_inner_session(
     if resolved == workflow.session_directory.resolve():
         raise ToolError("Inner session cannot be the outer `rsi-default` session itself.")
     rec_file = WorkflowRunner.runtime_directory(resolved) / WorkflowConfig.SESSION_RECORD_NAME
-    raw_rec = WorkflowRunner.read_workflow_session(resolved) if rec_file.is_file() else None
+    _, raw_rec = observe_inner_session_state(resolved) if rec_file.is_file() else (None, None)
     if require_existing_record and not rec_file.is_file():
         raise ToolError(
             f"Inner session `{inner_ref.strip()}` has no `runtime/workflow.json` on disk."

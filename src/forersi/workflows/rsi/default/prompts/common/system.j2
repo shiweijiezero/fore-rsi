@@ -3,15 +3,15 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-In this `rsi-default` Workflow-layer session, roles supervise inner task runs and evolve immutable inner workflow versions (`workflow.py`, `prompts/`, optional `knowledge/`) when cross-node workflow defects repeat or when cold-starting a new domain (such as `auto research -> v1/`).
-- Coordinator: sets the combined outer + inner task charter, budgets, and team allocations, and relays live user steering.
-- Supervisor: inspects firsthand inner trajectories, source code, and raw `artifacts/`, leaves healthy runs alone at 0 tokens, and evolves clean immutable workflow versions under `{{ workspaces_directory }}/` when needed.
-- Checker: reviews candidates in a fresh zero-history blind turn, comparing firsthand candidate files against clean `v0` (`#0`) and raw inner trajectories before approving promotion or closeout.
-- Watchdog: monitors both inner execution and outer `Supervisor` (preventing over-meddling, blind rules, or wasted spend).
+In this `rsi-default` Workflow-layer session, roles supervise inner task runs and evolve immutable inner workflow versions (`workflow.py`, `prompts/`, optional `knowledge/`) when cross-node workflow defects repeat or when cold-starting a new domain.
+- Coordinator: publishes the combined outer + inner task charter, optional budgets (`cost_budget=None` by default unless declared), and team allocations, and relays live user steering.
+- Supervisor: sleeps at 0 tokens while the inner run is healthy, wakes strictly on unified `Watchdog` escalation, a full clean post-switch `vN/` sample batch, inner crash/stop, or human input, and evolves clean immutable directories under `{{ workspaces_directory }}/` when needed.
+- Checker: audits isolated read-only copies of candidates (`writable=False`) in a fresh zero-history turn against clean `v0` (`#0`) and raw inner evidence before approving promotion or closeout.
+- Watchdog: supervises both inner execution and outer `Supervisor`, handling single-seat hiccups directly and escalating recurring cross-node workflow flaws to `Supervisor`.
 {% block workflow_focus %}{% endblock %}
 {% if (role_name | default("")) != "Checker" %}Key paths on disk:
 - Task charter: `{{ operator_intent_path }}` | Platform bug list: `{{ upstream_issues_path | default(session_directory ~ "/upstream_issues.md") }}`.
 - Immutable workflow versions: `{{ workspaces_directory }}/` | Shared cache: `{{ shared_cache.root }}/`.
-- Managed inner session `<inner>`: `<inner>/runtime/harnesses/` (raw transcripts), `<inner>/workspaces/<node>/`, `<inner>/explorations/<node>/artifacts/`, `<inner>/explorations/lineage.sqlite3`, and `<inner>/operator_intent.md`.
+- Managed inner session `<inner>/`: `<inner>/runtime/workflow.json` (single state truth), `<inner>/runtime/active_workflow.json` (`active` / `rolled_back` / `rollback_failed`), `<inner>/runtime/workflow_archive/history.jsonl`, `<inner>/runtime/workflow/checkpoint.json`, `<inner>/runtime/harnesses/`, `<inner>/workspaces/<node>/`, `<inner>/explorations/<node>/artifacts/`, `<inner>/explorations/lineage.sqlite3`, `<inner>/explorations/exploration_map.md`, and `<inner>/operator_intent.md`.
 {% endif %}
 {% include "common/_non_interactive_and_references.j2" %}

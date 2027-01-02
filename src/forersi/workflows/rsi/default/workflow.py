@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 import sys
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -82,7 +83,10 @@ from .tools import (
     SupervisorAgent,
     is_disallowed_inner_workflow_class,
     is_disallowed_inner_workflow_name,
+    observe_inner_session_state,
     pause_inner_session,
+    read_inner_previous_workflow_dir,
+    read_inner_workflow_dir,
 )
 
 __all__ = [
@@ -96,7 +100,7 @@ __all__ = [
 
 
 class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent, CheckerAgent]):
-    """Orchestrate `Supervisor` workflow evolution, zero-history blind `Checker`, and unified `Watchdog`."""
+    """Orchestrate event-driven `Supervisor` workflow evolution, read-only blind `Checker`, and unified `Watchdog`."""
 
     workflow_name = "rsi-default"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
@@ -147,6 +151,43 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
 
     def clear_inner_resume_grace_window(self) -> None:
         self._inner_resume_grace_until = 0.0
+
+    def live_protected_workspace_ids(self) -> set[str]:
+        """Protect `#0` (`v0`), observed/checked candidates, and active/previous inner workflow dirs (#60)."""
+        protected = super().live_protected_workspace_ids()
+        protected.add(BASELINE_ID)
+        for raw_cid in (
+            self.checkpoint.observing_candidate_id,
+            self.checkpoint.blind_check_candidate_id,
+        ):
+            if isinstance(raw_cid, str) and raw_cid.strip():
+                protected.add(raw_cid.strip())
+
+        protected_dirs: set[Path] = set()
+        if (hyp := self.checkpoint.first_lap_hypothesis) is not None:
+            for raw_path in (hyp.switched_workflow_dir, hyp.previous_workflow_dir):
+                if raw_path and raw_path.strip():
+                    with suppress(OSError, ValueError):
+                        protected_dirs.add(Path(raw_path.strip()).expanduser().resolve())
+
+        for inner_dir in self.list_existing_managed_inner_directories(exclude_references=False):
+            for raw_dir in (
+                read_inner_workflow_dir(inner_dir),
+                read_inner_previous_workflow_dir(inner_dir),
+            ):
+                if raw_dir:
+                    with suppress(OSError, ValueError):
+                        protected_dirs.add(Path(raw_dir).expanduser().resolve())
+
+        if protected_dirs and not self.exploration_pool.is_empty():
+            with suppress(OSError, sqlite3.Error, ValueError):
+                for item in self.exploration_pool.list():
+                    if not item.exploration_id or not item.code_workspace_path:
+                        continue
+                    with suppress(OSError, ValueError):
+                        if Path(item.code_workspace_path).expanduser().resolve() in protected_dirs:
+                            protected.add(item.exploration_id)
+        return protected
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Drive `RSI_STATE_GRAPH` concurrently with unified attached `Watchdog` oversight."""
@@ -235,7 +276,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 ).managed_inner_sessions
         readonly = cls._reference_dirs(outer, extra_refs) if exclude_references else frozenset()
         found: list[Path] = []
-        for raw in raw_refs or ():
+        for raw in tuple(raw_refs or ()):
             if raw.strip():
                 with suppress(OSError, ValueError, RuntimeError):
                     target = resolve_monitored_session_target(outer.parent, raw.strip())[
@@ -267,11 +308,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             session_directory, reason=reason, retire=retire
         )
         for inner_dir in cls._managed_inner_dirs(session_directory):
-            rec = WorkflowRunner.read_workflow_session(inner_dir)
-            state = str(rec.get("state") or "").strip().lower() if rec else ""
-            if not rec or state == WorkflowState.COMPLETED.value:
+            state, rec = observe_inner_session_state(inner_dir)
+            if not rec or state == WorkflowState.COMPLETED:
                 continue
-            if state == WorkflowState.RUNNING.value:
+            if state == WorkflowState.RUNNING:
                 with suppress(OSError, ValueError, RuntimeError):
                     await stop_session(inner_dir.name, inner_dir.parent, honor_binding=False)
             await cls._cleanup_cls(inner_dir, rec).cleanup_stopped_session_resources(
@@ -286,11 +326,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         await super().finalize_paused_session_stop(session_directory, reason)
         for inner_dir in cls._managed_inner_dirs(session_directory):
             with suppress(OSError, ValueError, RuntimeError):
-                rec = WorkflowRunner.read_workflow_session(inner_dir)
-                state = str(rec.get("state") or "").strip().lower() if rec else ""
-                if not rec or state == WorkflowState.COMPLETED.value:
+                state, rec = observe_inner_session_state(inner_dir)
+                if not rec or state == WorkflowState.COMPLETED:
                     continue
-                if state == WorkflowState.RUNNING.value:
+                if state == WorkflowState.RUNNING:
                     await send_forersi_command(inner_dir.name, "finish", session_dir=inner_dir)
                     continue
                 existing_stop = read_task_stop(inner_dir)
@@ -360,9 +399,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
         return {
             "observing_candidate_id": None,
+            "first_lap_hypothesis": None,
             "current_stage": None,
             "blind_check_candidate_id": None,
-            "sleep_started_elapsed_seconds": None,
         }
 
     def upstream_issues_path(self) -> Path:
@@ -384,7 +423,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self, *, exclude_references: bool = True, include_active: bool = True
     ) -> tuple[Path, ...]:
         refs = (
-            (self.checkpoint.active_inner_session or "", *self.checkpoint.managed_inner_sessions)
+            (
+                self.checkpoint.active_inner_session or "",
+                *tuple(self.checkpoint.managed_inner_sessions),
+            )
             if include_active
             else tuple(self.checkpoint.managed_inner_sessions)
         )
@@ -400,15 +442,17 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
 
     def has_live_running_inner_session(self) -> bool:
         return any(
-            (rec := WorkflowRunner.read_workflow_session(d)) is not None
-            and str(rec.get("state") or "").strip().lower() == WorkflowState.RUNNING.value
+            observe_inner_session_state(d)[0] == WorkflowState.RUNNING
             for d in self.list_existing_managed_inner_directories(exclude_references=False)
         )
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         dirs = list(super().workflow_accessible_directories())
         for inner_dir in self.list_existing_managed_inner_directories(exclude_references=False):
-            for extra in collect_target_accessible_directories(inner_dir):
+            for extra in collect_target_accessible_directories(
+                inner_dir,
+                exclude_private_eval=True,
+            ):
                 if extra not in dirs:
                     dirs.append(extra)
         return prune_covered_directories(dirs)
@@ -441,6 +485,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
 
     def extra_retire_cleanup(self) -> None:
         self.checkpoint.observing_candidate_id = None
+        self.checkpoint.first_lap_hypothesis = None
 
     def _apply_combined_usage(
         self,
@@ -722,13 +767,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         resumed: list[str] = []
         for inner_dir in self.list_existing_managed_inner_directories():
             with suppress(OSError, ValueError, RuntimeError):
-                rec = WorkflowRunner.read_workflow_session(inner_dir)
-                state = str(rec.get("state") or "").strip().lower() if rec else ""
+                state, rec = observe_inner_session_state(inner_dir)
                 inferred = WorkflowRunner.infer_saved_workflow_name(inner_dir, rec) if rec else ""
                 if (
                     not rec
                     or is_disallowed_inner_workflow_name(inferred)
-                    or state not in (WorkflowState.STOPPED.value, WorkflowState.INTERRUPTED.value)
+                    or state not in (WorkflowState.STOPPED, WorkflowState.INTERRUPTED)
                 ):
                     continue
                 stop_rec = read_task_stop(inner_dir)
@@ -759,8 +803,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Cooperatively pause (`pause_only=True`, preserving background experiments) or stop inner sessions."""
         for inner_dir in self.list_existing_managed_inner_directories():
             with suppress(OSError, ValueError, RuntimeError):
-                rec = WorkflowRunner.read_workflow_session(inner_dir)
-                state = str(rec.get("state") or "").strip().lower() if rec else ""
+                state, rec = observe_inner_session_state(inner_dir)
                 if not rec:
                     continue
                 if pause_only:
@@ -771,9 +814,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         clear_request_on_timeout=False,
                     )
                 else:
-                    if state == WorkflowState.RUNNING.value:
+                    if state == WorkflowState.RUNNING:
                         await stop_session(inner_dir.name, inner_dir.parent, honor_binding=False)
-                    if state not in (WorkflowState.RUNNING.value, WorkflowState.COMPLETED.value):
+                    if state not in (WorkflowState.RUNNING, WorkflowState.COMPLETED):
                         await self._cleanup_cls(inner_dir, rec).cleanup_stopped_session_resources(
                             inner_dir,
                             reason=f"Outer RSI session {self.session_directory.name!r} concluded",
@@ -790,6 +833,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         from .supervision_loop import _rollback_observing_candidate_if_active
 
         rollback_notes: list[str] = []
+        failed_rollback_ids: set[str] = set()
         target_ids = list(
             dict.fromkeys(
                 cleaned
@@ -798,19 +842,36 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             )
         )
         for nid in target_ids:
-            note = await _rollback_observing_candidate_if_active(self, nid)
+            rb_ok, note = await _rollback_observing_candidate_if_active(self, nid)
             if note:
                 rollback_notes.append(note)
+            if not rb_ok:
+                failed_rollback_ids.add(nid)
+        safe_invalidate = [
+            raw_id
+            for raw_id in invalidate_node_ids
+            if raw_id.strip().lstrip("#") not in failed_rollback_ids
+        ]
+        safe_demote = [
+            raw_id
+            for raw_id in demote_mature_node_ids
+            if raw_id.strip().lstrip("#") not in failed_rollback_ids
+        ]
         result = await self._execute_lead_watchdog_pool_repair(
-            invalidate_node_ids=invalidate_node_ids,
-            demote_mature_node_ids=demote_mature_node_ids,
+            invalidate_node_ids=safe_invalidate,
+            demote_mature_node_ids=safe_demote,
             role_quotas=role_quotas,
             reason=reason,
             active_id_attr="observing_candidate_id",
         )
         if rollback_notes:
-            if "watchdog_invalidated_rolled_back" not in self.checkpoint.pending_wake_reasons:
-                self.checkpoint.pending_wake_reasons.append("watchdog_invalidated_rolled_back")
+            wake_tag = (
+                "watchdog_invalidation_rollback_failed"
+                if failed_rollback_ids
+                else "watchdog_invalidated_rolled_back"
+            )
+            if wake_tag not in self.checkpoint.pending_wake_reasons:
+                self.checkpoint.pending_wake_reasons.append(wake_tag)
             await self.save_checkpoint_async()
             self.operator_interrupt.set()
             result["rollback_notes"] = rollback_notes
