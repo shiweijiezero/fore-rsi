@@ -187,9 +187,7 @@ fn reject_overloaded_connection(mut stream: LocalStream) {
     let response = error_response_json(
         String::new(),
         "server_busy",
-        format!(
-            "api connection limit reached ({MAX_CONCURRENT_API_CONNECTIONS}); retry shortly"
-        ),
+        format!("api connection limit reached ({MAX_CONCURRENT_API_CONNECTIONS}); retry shortly"),
     );
     let payload = format!("{response}\n");
     #[cfg(windows)]

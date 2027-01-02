@@ -1911,7 +1911,9 @@ impl TerminalState {
             agent_label,
             session_ref,
         };
-        if !self.stale_full_lifecycle_hook_sessions.contains_key(&source)
+        if !self
+            .stale_full_lifecycle_hook_sessions
+            .contains_key(&source)
             && self.stale_full_lifecycle_hook_sessions.len()
                 >= MAX_STALE_FULL_LIFECYCLE_HOOK_SOURCES
         {

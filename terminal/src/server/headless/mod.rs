@@ -3383,22 +3383,19 @@ impl HeadlessServer {
                 .iter()
                 .enumerate()
                 .flat_map(|(ws_idx, ws)| {
-                    ws.tabs
-                        .iter()
-                        .enumerate()
-                        .flat_map(move |(tab_idx, tab)| {
-                            tab.panes.iter().filter_map(move |(&pane_id, pane)| {
-                                terminals.get(&pane.attached_terminal_id).map(|terminal| {
-                                    (
-                                        ws_idx,
-                                        tab_idx,
-                                        pane_id,
-                                        terminal.state,
-                                        terminal.effective_agent_label().map(str::to_string),
-                                    )
-                                })
+                    ws.tabs.iter().enumerate().flat_map(move |(tab_idx, tab)| {
+                        tab.panes.iter().filter_map(move |(&pane_id, pane)| {
+                            terminals.get(&pane.attached_terminal_id).map(|terminal| {
+                                (
+                                    ws_idx,
+                                    tab_idx,
+                                    pane_id,
+                                    terminal.state,
+                                    terminal.effective_agent_label().map(str::to_string),
+                                )
                             })
                         })
+                    })
                 })
                 .collect()
         };

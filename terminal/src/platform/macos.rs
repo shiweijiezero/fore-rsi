@@ -1238,7 +1238,10 @@ mod tests {
 
     #[test]
     fn nofile_target_respects_finite_hard_limit() {
-        assert_eq!(target_nofile_soft_limit(256, 4096, 8192, Some(10_240)), Some(4096));
+        assert_eq!(
+            target_nofile_soft_limit(256, 4096, 8192, Some(10_240)),
+            Some(4096)
+        );
     }
 
     #[test]

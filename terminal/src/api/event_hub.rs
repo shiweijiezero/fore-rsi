@@ -91,9 +91,7 @@ impl EventHub {
         if state.next_sequence > sequence {
             return;
         }
-        let _ = condvar.wait_timeout_while(state, timeout, |state| {
-            state.next_sequence <= sequence
-        });
+        let _ = condvar.wait_timeout_while(state, timeout, |state| state.next_sequence <= sequence);
     }
 }
 

@@ -1122,7 +1122,9 @@ fn execute_pane_process_tick_probe(
     let theme_restored = input
         .terminal_for_theme_restore
         .as_ref()
-        .is_some_and(|terminal| terminal.maybe_restore_host_terminal_theme(input.pane_id, input.pid));
+        .is_some_and(|terminal| {
+            terminal.maybe_restore_host_terminal_theme(input.pane_id, input.pid)
+        });
 
     PaneProcessTickProbeOutput {
         self_reported_shell_idle,
@@ -1325,8 +1327,7 @@ fn spawn_basic_detection_task(
                                 probe_output.previous_agent,
                             );
                             if let Some(agent) = agent {
-                                agent_startup_grace_until =
-                                    Some(now + AGENT_STARTUP_GRACE_WINDOW);
+                                agent_startup_grace_until = Some(now + AGENT_STARTUP_GRACE_WINDOW);
                                 state = AgentState::Unknown;
                                 last_visible_idle = false;
                                 last_visible_blocker = false;

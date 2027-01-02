@@ -1530,9 +1530,11 @@ class ExplorerAgent(BaseAgent):
                     cand_ref = git_store.node_ref(latest_item.parent_exploration_ids[0])
                     if git_store.resolve_ref(cand_ref) is not None:
                         fast_parent_ref = cand_ref
-                elif not latest_item.parent_exploration_ids:
-                    if git_store.resolve_ref(git_store.START_REF) is not None:
-                        fast_parent_ref = git_store.START_REF
+                elif (
+                    not latest_item.parent_exploration_ids
+                    and git_store.resolve_ref(git_store.START_REF) is not None
+                ):
+                    fast_parent_ref = git_store.START_REF
             if (
                 ws_path is not None
                 and fast_parent_ref is not None
