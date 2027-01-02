@@ -1909,24 +1909,14 @@ class LeadCheckerPoolWorkflow[
         self,
         agent: BaseAgent | None,
         *,
-        next_reasons: Sequence[str] = (),
         allow_active_worktree_relay: bool = False,
-        force_relay: bool = False,
-        relay_reason: str = "",
-        relay_note: str = "",
     ) -> bool:
         """Rotate `agent` at a settled cycle boundary or active-worktree slice relay."""
-        if (
-            agent is None
-            or self.shutting_down
-            or any(reason.startswith("checker_") for reason in next_reasons)
-        ):
+        if agent is None or self.shutting_down:
             return False
         if not allow_active_worktree_relay:
-            if (
-                self.checkpoint.pending_cycle_state
-                or any(reason.startswith("continue_") for reason in next_reasons)
-                or any(nid != BASELINE_ID for nid in agent.active_usage_node_ids() if nid)
+            if self.checkpoint.pending_cycle_state or any(
+                nid != BASELINE_ID for nid in agent.active_usage_node_ids() if nid
             ):
                 return False
             if self.has_owned_exploration_pool():
@@ -1938,14 +1928,11 @@ class LeadCheckerPoolWorkflow[
                         for item in self.exploration_pool.list()
                     ):
                         return False
-        effective_reason = relay_reason
-        if not force_relay:
-            if not agent.agent_runtime.has_saved_conversation():
-                await agent.apply_pending_seat_account_switch()
-            detected_reason = check_boundary_rotation_due(agent)
-            if detected_reason is None:
-                return False
-            effective_reason = effective_reason or detected_reason
+        if not agent.agent_runtime.has_saved_conversation():
+            await agent.apply_pending_seat_account_switch()
+        detected_reason = check_boundary_rotation_due(agent)
+        if detected_reason is None:
+            return False
 
         prior_name = agent.agent_name
         role_name = agent.role_name
@@ -1963,9 +1950,8 @@ class LeadCheckerPoolWorkflow[
         workgroup = agent.workgroup
         successor_name = await retire_agent_onto_successor_seat(
             agent,
-            reason=effective_reason
+            reason=detected_reason
             or f"after {agent.observed_compaction_events} context compaction(s)",
-            note=relay_note,
         )
         if successor_name not in workgroup.saved_member_names:
             workgroup.saved_member_names.append(successor_name)

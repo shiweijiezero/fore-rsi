@@ -1536,7 +1536,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     last_usage_refresh_mono = now_mono
                     try:
                         refreshed_usage = await asyncio.to_thread(
-                            self.collect_usage,
+                            self.refresh_active_turn_usage,
                             active_seconds=self.task.elapsed_seconds,
                         )
                     except (OSError, ValueError, sqlite3.Error) as usage_err:
@@ -1925,6 +1925,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                         self.session_directory,
                         role_names=role_names,
                         items=items,
+                        prefer_saved_subworkflows=effective_outcome is None
+                        and not self.shutting_down,
                     )
                 )
                 usage = self.usage_ledger.reconcile_collected_components(
@@ -2042,6 +2044,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                         self.session_directory,
                         role_names=role_names,
                         items=items,
+                        prefer_saved_subworkflows=effective_outcome is None
+                        and not self.shutting_down,
                     )
                 )
                 commit_native = effective_outcome is not None or self.shutting_down

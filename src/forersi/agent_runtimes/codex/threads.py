@@ -669,6 +669,9 @@ def register_subagent_thread(
         ),
     ):
         pass
+    canonical_stem = record.name.split(".", 1)[0]
+    with suppress(OSError):
+        append_unique_lines(record.parent / f"{canonical_stem}.subagent-ids", (clean_id,))
 
 
 def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
@@ -1284,6 +1287,9 @@ def open_thread_index(*, write: bool = False) -> Generator[sqlite3.Connection]:
         if write:
             with immediate_sqlite_transaction(index):
                 yield index
+            from forersi.agent_runtimes.codex.usage import invalidate_codex_session_rows_cache
+
+            invalidate_codex_session_rows_cache()
         else:
             yield index
 

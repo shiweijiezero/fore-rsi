@@ -42,6 +42,7 @@ from forersi.agent_runtimes.usage.store import (
     update_incremental_jsonl_ledger,
 )
 from forersi.agent_runtimes.usage.transcript_heritage import is_synthetic_api_error_record
+from forersi.sessions.location import owns_native_harness_storage
 from forersi.utils.paths import write_private_text
 
 __all__ = [
@@ -530,32 +531,13 @@ def find_agy_transcript(
 ) -> Path | None:
     """Locate Antigravity's `transcript.jsonl` in workflow-owned `conversations/` or `~/.gemini`."""
     resolved_agy = agy_dir.resolve() if agy_dir is not None else None
-    mirrored_conv_root = (resolved_agy / "conversations") if resolved_agy is not None else None
-
-    def _is_mirrored_copy(path: Path) -> bool:
-        return mirrored_conv_root is not None and path.is_relative_to(mirrored_conv_root)
-
     cache_key = (resolved_agy, member_stem, conversation_id)
     now_mono = time.monotonic()
     with JSONL_CACHE_LOCK:
         cached = _AGY_TRANSCRIPT_PATH_CACHE.get(cache_key)
-        if (
-            cached is not None
-            and (now_mono - cached[0]) < 120.0
-            and cached[1].is_file()
-            and not _is_mirrored_copy(cached[1])
-        ):
+        if cached is not None and (now_mono - cached[0]) < 120.0 and cached[1].is_file():
             _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(cache_key)
             return cached[1]
-        if member_stem is None and resolved_agy is not None:
-            stem_less = _AGY_TRANSCRIPT_PATH_CACHE.get((resolved_agy, None, conversation_id))
-            if (
-                stem_less is not None
-                and (now_mono - stem_less[0]) < 120.0
-                and stem_less[1].is_file()
-                and not _is_mirrored_copy(stem_less[1])
-            ):
-                return stem_less[1]
 
     rel_log = Path(".system_generated") / "logs" / "transcript.jsonl"
     owned_match: Path | None = None
@@ -578,10 +560,23 @@ def find_agy_transcript(
         *(native_root / store / "brain" / conversation_id for store in AGY_BRAIN_STORES),
         *(brain_root / conversation_id for brain_root in iter_unlinked_agy_profile_brain_dirs()),
     ]
+    # Cache `owned_match` ONLY when it is the canonical backing file (either a native brain
+    # symlink/junction points to it, or this host does not own native storage for `resolved_agy`).
+    # Never pin a mirrored copy on an owned host before its native brain is linked (#646).
+    owned_is_canonical = bool(
+        owned_match is not None
+        and resolved_agy is not None
+        and len(resolved_agy.parents) >= 3
+        and not owns_native_harness_storage(resolved_agy.parents[2])
+    )
+    has_unlinked_native_brain = False
     for native_brain in candidate_brains:
         if not can_use_native_agy_brain(conversation_id, native_brain, agy_dir=resolved_agy):
             continue
         if owned_match is not None and is_link_or_junction(native_brain):
+            with suppress(OSError):
+                if (native_brain / rel_log).resolve() == owned_match:
+                    owned_is_canonical = True
             continue
         candidate = native_brain / rel_log
         if candidate.is_file():
@@ -592,7 +587,13 @@ def find_agy_transcript(
                 if candidate.stat().st_size > owned_match.stat().st_size:
                     chosen = candidate.resolve()
                     break
-    if chosen is not None and not _is_mirrored_copy(chosen):
+            has_unlinked_native_brain = True
+        elif owned_match is not None and native_brain.is_dir():
+            has_unlinked_native_brain = True
+    cacheable = chosen is not None and (
+        chosen != owned_match or (owned_is_canonical and not has_unlinked_native_brain)
+    )
+    if cacheable and chosen is not None:
         with JSONL_CACHE_LOCK:
             _AGY_TRANSCRIPT_PATH_CACHE[cache_key] = (now_mono, chosen)
             _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(cache_key)
