@@ -31,8 +31,9 @@ from forersi.agent_runtimes.usage.transcript_heritage import materialize_transcr
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, exclusive_file_lock, write_private_text
+from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import infer_model_family
-from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.coordinator_agent import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
@@ -40,6 +41,7 @@ from forersi.workflow_runtimes.coordinator_agent import (
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.evaluation.report import (
+    contains_private_eval_reference,
     read_private_eval_hidden_detail_paths,
     resolve_existing_private_eval_directory,
 )
@@ -375,6 +377,7 @@ class CheckerAgent(BaseAgent):
         pub_tool = register_agent_tool(self.submit_publication_check)
         spot_tool = register_agent_tool(self.submit_spot_check)
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=[pub_tool])
+        self.core_tools = (*self.core_tools, spot_tool)
         self._publication_tool_observed = self.core_observed_tools[0]
         self._spot_check_tool_observed = self.observe_tool_submission(spot_tool)
         self.refresh_system_prompt()
@@ -480,7 +483,11 @@ class CheckerAgent(BaseAgent):
             "candidate_ids": (
                 list(self._active_publication_request.specs)
                 if self._active_publication_request is not None
-                else []
+                else (
+                    [self._active_spot_check_request.exploration_id]
+                    if self._active_spot_check_request is not None
+                    else []
+                )
             ),
         }
         payload: dict[str, object] = {
@@ -684,15 +691,58 @@ class CheckerAgent(BaseAgent):
             exploration_id=primary_eid,
         )
 
-    def refresh_spot_check_system_prompt(self, *, exploration_id: str | None = None) -> None:
-        """Render the lightweight (~1.5 KB) spot-check system prompt without final-review rules."""
-        self.update_system_prompt(
-            self.workflow.render_role_prompt(
+    def _apply_blind_system_prompt(
+        self,
+        *,
+        mode: Literal["publication", "spot_check"],
+        exploration_id: str | None = None,
+    ) -> None:
+        """Render and apply the target blind-review system prompt before resetting the conversation."""
+        desired_skill_dirs = self.mounted_skill_directories()
+        if self.agent_runtime.skill_directories != desired_skill_dirs:
+            self.agent_runtime.skill_directories = desired_skill_dirs
+        if mode == "spot_check":
+            rendered = self.workflow.render_role_prompt(
                 "checker/spot_check_system.j2",
                 {"role_name": self.role_name},
                 exploration_id=exploration_id,
             )
-        )
+        else:
+            template_dir = self.system_template_dir or self.role_name.lower()
+            base_ctx: dict[str, Any] = {"role_name": self.role_name}
+            role_ctx: dict[str, Any] = {
+                **base_ctx,
+                "mounted_skills": (),
+                "mounted_knowledge": (),
+                "mounted_knowledge_slices": (),
+                **self.extra_system_prompt_context(),
+            }
+            rendered = merge_prompts(
+                [
+                    self.workflow.render_role_prompt(
+                        "common/system.j2",
+                        base_ctx,
+                        exploration_id=exploration_id,
+                    ),
+                    self.workflow.render_role_prompt(
+                        f"{template_dir}/system.j2",
+                        role_ctx,
+                        exploration_id=exploration_id,
+                    ),
+                ]
+            )
+        if self.system_prompt != rendered or self.agent_runtime.system_prompt_text != rendered:
+            self.system_prompt = rendered
+            self.agent_runtime.system_prompt_text = rendered
+            self.agent_runtime.refresh_agent_config()
+
+    def refresh_spot_check_system_prompt(self, *, exploration_id: str | None = None) -> None:
+        """Render the lightweight (~1.5 KB) spot-check system prompt without final-review rules."""
+        self._apply_blind_system_prompt(mode="spot_check", exploration_id=exploration_id)
+
+    async def _abort_cancelled_spot_check_turn(self) -> None:
+        """Abort an active CLI turn on spot-check cancellation and reset Checker state to idle."""
+        await self.abort_cancelled_turn(reason="spot_check_cancelled")
 
     def build_spot_check_prompt(
         self,
@@ -785,12 +835,12 @@ class CheckerAgent(BaseAgent):
         async with self._review_lock:
             target_dir = self.workflow.resolve_target_session_dir()
             self._set_active_submission_tool("spot_check")
+            self._apply_blind_system_prompt(mode="spot_check", exploration_id=exploration_id)
             await self._prepare_fresh_blind_conversation()
             local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
                 self,
                 target_dir,
             )
-            self.refresh_spot_check_system_prompt(exploration_id=exploration_id)
             self.sync_accessible_directories()
             request = _SpotCheckRequest(exploration_id=exploration_id)
             self._active_spot_check_request = request
@@ -834,6 +884,10 @@ class CheckerAgent(BaseAgent):
                     checker=self,
                 )
                 return request.verdict
+            except asyncio.CancelledError:
+                if self.state == AgentState.RUNNING or self.agent_runtime.turn_active:
+                    await asyncio.shield(self._abort_cancelled_spot_check_turn())
+                raise
             finally:
                 self.temporary_bound_node_ids = prior_bound
                 if self._active_spot_check_request is request:
@@ -867,9 +921,11 @@ class CheckerAgent(BaseAgent):
         except ValidationError as error:
             raise ToolError(str(error)) from error
 
+        private_eval_dir = resolve_existing_private_eval_directory(
+            self.workflow.resolve_target_session_dir()
+        )
         for field_name, text_val in (("message", verdict.message), ("reason", verdict.reason)):
-            lowered_text = text_val.lower()
-            if ".private_eval" in lowered_text or "runtime/private_eval" in lowered_text:
+            if contains_private_eval_reference(text_val, private_eval_dir=private_eval_dir):
                 raise ToolError(
                     f"Spot-check `{field_name}` must not reference `.private_eval` or private holdout paths."
                 )
@@ -919,14 +975,14 @@ class CheckerAgent(BaseAgent):
         """Run a fresh zero-context blind check on one or more candidate submissions."""
         async with self._review_lock:
             target_dir = self.workflow.resolve_target_session_dir()
+            primary_eid = specs[0].exploration_id if len(specs) == 1 else None
             self._set_active_submission_tool("publication")
+            self._apply_blind_system_prompt(mode="publication", exploration_id=primary_eid)
             await self._prepare_fresh_blind_conversation()
             local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
                 self,
                 target_dir,
             )
-            primary_eid = specs[0].exploration_id if len(specs) == 1 else None
-            self.refresh_system_prompt(exploration_id=primary_eid)
             self.sync_accessible_directories()
             request = _PublicationReviewRequest(
                 specs={s.exploration_id: s for s in specs},
@@ -1057,8 +1113,7 @@ class CheckerAgent(BaseAgent):
                 ("feedback", verdict.feedback),
                 ("reason", verdict.reason),
             ):
-                lowered_text = text_val.lower()
-                if ".private_eval" in lowered_text or "runtime/private_eval" in lowered_text:
+                if contains_private_eval_reference(text_val, private_eval_dir=private_eval_dir):
                     raise ToolError(
                         f"Candidate #{cid} `{field_name}` must not reference `.private_eval` or "
                         "private holdout paths (both `feedback` and `reason` are visible to Explorers)."
@@ -1307,7 +1362,7 @@ def append_watchdog_wake_event(
     encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
     try:
         queue_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with exclusive_file_lock(queue_path.with_suffix(".lock")):
+        with exclusive_file_lock(queue_path.with_suffix(".jsonl.lock")):
             fd = os.open(queue_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 os.write(fd, encoded)
@@ -1327,16 +1382,10 @@ def notify_watchdog_review(
     urgent: bool = False,
     source: str = "sidecar-checker",
 ) -> Path | None:
-    """Persist a Watchdog wake event to `watchdog_wake_queue.jsonl` and trigger in-process parent wakeup."""
+    """Trigger in-process parent Watchdog wakeup when attached, or persist to `watchdog_wake_queue.jsonl`."""
     cleaned = reason.strip()
     if not cleaned:
         return None
-    queue_path = append_watchdog_wake_event(
-        target_session_directory,
-        reason=cleaned,
-        urgent=urgent,
-        source=source,
-    )
     notify_fn = (
         getattr(attached_parent, "request_watchdog_review", None)
         if attached_parent is not None
@@ -1344,7 +1393,13 @@ def notify_watchdog_review(
     )
     if callable(notify_fn):
         notify_fn(cleaned, urgent=urgent)
-    return queue_path
+        return None
+    return append_watchdog_wake_event(
+        target_session_directory,
+        reason=cleaned,
+        urgent=urgent,
+        source=source,
+    )
 
 
 def is_verified_zero_code_diff_candidate(

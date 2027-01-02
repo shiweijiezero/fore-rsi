@@ -286,22 +286,27 @@ async def terminate_root_session(
 
 async def request_coordinator_rotation(session_directory: Path, agent_name: str) -> bool:
     """Request an in-place Coordinator conversation refresh over `herdr.sock` (falling back to control queue/mailbox)."""
-    term_session = active_terminal_session_name(session_directory.name)
+    resolved = session_directory.resolve()
+    owner_dir = resolved
+    while (enclosing := resolve_enclosing_parent_session_dir(owner_dir)) is not None:
+        owner_dir = enclosing
+    is_remote = is_remote_ssh_mirror_directory(resolved)
+    term_session = active_terminal_session_name(owner_dir.name) if is_remote else owner_dir.name
     if await send_forersi_command(
         term_session,
         "rotate_coordinator",
         target=agent_name,
-        session_dir=session_directory,
+        session_dir=resolved,
     ):
         return True
-    if is_remote_ssh_mirror_directory(session_directory):
+    if is_remote:
         enqueue_remote_control(
-            session_directory,
+            resolved,
             kind="rotate_coordinator",
             payload={"agent": agent_name},
         )
         return True
-    write_coordinator_rotate_request(session_directory, agent_name)
+    write_coordinator_rotate_request(resolved, agent_name)
     return True
 
 
@@ -638,13 +643,6 @@ def persist_session_budget_revision(
             source="Operator intent update (TUI)",
             note=cleaned_intent,
         )
-        enqueue_coordinator_event(
-            session_directory,
-            kind="intent_notice",
-            summary=cleaned_intent,
-            source="Operator intent update (TUI)",
-            relay_to_team=True,
-        )
         if is_remote_ssh_mirror_directory(resolved_session):
             enqueue_remote_control(
                 resolved_session,
@@ -653,6 +651,14 @@ def persist_session_budget_revision(
                     "source": "Operator intent update (TUI)",
                     "summary": cleaned_intent,
                 },
+            )
+        else:
+            enqueue_coordinator_event(
+                session_directory,
+                kind="intent_notice",
+                summary=cleaned_intent,
+                source="Operator intent update (TUI)",
+                relay_to_team=True,
             )
     return revision
 

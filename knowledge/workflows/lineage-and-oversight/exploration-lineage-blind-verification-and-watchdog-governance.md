@@ -33,7 +33,7 @@ Every candidate settlement resolves to one of four explicit `PublicationVerdict.
 | `retire` | Reclaimed | Confirmed failure, broken code, cosmetic churn, or pure negative-result disproof with no reusable asset |
 | `revise` | Kept writable for author | Fixable defects, messy wins needing cleanup, or branches worth pushing further |
 
-For long-running branches, `sidecar-checker` also supports non-blocking mid-flight spot-checks (`SpotCheckVerdict` with actions `continue`, `message`, or `retire_node`, persisted to `spot_checks/node-<id>.jsonl`) so runaway or fatally broken work is caught early without blocking healthy exploration.
+For long-running branches, `sidecar-checker` also supports non-blocking mid-flight spot-checks (`SpotCheckVerdict` with actions `pass`, `revise` (with an `urgent` flag), or `retire`, persisted to `spot_checks/node-<id>.jsonl`) so runaway or fatally broken work is caught early without blocking healthy exploration.
 
 `Watchdog` exercises reversible, auditable interventions through `submit_watchdog_audit`:
 

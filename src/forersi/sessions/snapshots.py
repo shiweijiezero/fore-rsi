@@ -29,8 +29,6 @@ from forersi.workflow_runtimes.exploration_pool.git_lineage import snapshot_port
 from forersi.workflow_runtimes.exploration_pool.starter_tasks import builtin_task_data_files
 
 __all__ = [
-    "snapshot_active_workflow_overlay",
-    "snapshot_external_baseline_workspace",
     "snapshot_portable_harness_storage",
     "snapshot_portable_session_assets",
 ]
@@ -76,22 +74,6 @@ def snapshot_portable_session_assets(
     snapshot_ok &= snapshot_portable_harness_storage(session_root)
     if snapshot_ok:
         _stamp_host_location_marker(runtime_dir, session_root)
-
-
-def snapshot_active_workflow_overlay(session_directory: Path) -> Path | None:
-    """Compatibility hook retained for callers after removing whole-tree overlay duplication."""
-    _ = session_directory
-    return None
-
-
-def snapshot_external_baseline_workspace(
-    session_directory: Path,
-    *,
-    force: bool = False,
-) -> Path | None:
-    """Compatibility hook retained for callers after removing whole-tree `#0` repo duplication."""
-    _ = (session_directory, force)
-    return None
 
 
 def snapshot_portable_harness_storage(session_directory: Path) -> bool:

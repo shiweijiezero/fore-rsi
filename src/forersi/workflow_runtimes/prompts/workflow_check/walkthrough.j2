@@ -50,8 +50,14 @@ Start by stating what healthy execution requires, then read the complete real Py
 {% endfor %}
 {% endfor %}
 {% endif %}
-{% if not task_file and not reference_sessions %}
-- No `--task` or `--reference` supplied.
+{% if skills is defined and skills %}
+- Mounted `--skill`: {% for skill in skills %}`{{ skill }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}
+{% if knowledge is defined and knowledge %}
+- Mounted `--knowledge`: {% for kb in knowledge %}`{{ kb }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}
+{% if not task_file and not reference_sessions and not (skills is defined and skills) and not (knowledge is defined and knowledge) %}
+- No `--task`, `--reference`, `--skill`, or `--knowledge` supplied.
 {% endif %}
 
 ## Verified Contracts

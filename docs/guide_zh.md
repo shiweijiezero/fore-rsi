@@ -314,7 +314,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 
 四个后端行右侧均提供 `[API Key]` 入口，用于按当前会话配置按量付费密钥池（以 `0600` 权限保存在 `<session>/runtime/harnesses/<agy|codex|claude|pi>/api_keys.json`）：
 
-- 显式人工授权：OAuth 订阅额度耗尽时不会自动滑落到付费密钥池。只有显式填入并启用密钥（或传入 `GEMINI_API_KEYS`、`OPENAI_API_KEYS`、`ANTHROPIC_API_KEYS`、`PI_API_KEYS`）才走按量密钥；点 `[用 OAuth 订阅]` 或 `[用本机账号]` 可在下一轮切回。
+- 显式人工授权：OAuth 订阅额度耗尽时不会自动滑落到付费密钥池。只有显式填入并启用密钥（或传入 `GEMINI_API_KEYS`、`OPENAI_API_KEYS`、`ANTHROPIC_API_KEYS`、`PI_API_KEYS`）才走按量密钥；点 `[用本机账号]` 可在下一轮切回。
 - 按成员槽位固定分流：填入多把以逗号或空格分隔的密钥时（`pi` 后端可写 `deepseek:sk-...`），每个成员槽位跨轮次固定绑定同一把密钥，既保留提示词缓存，又成倍放大单把密钥的速率上限。
 - 1-Token 生成验活与限流隔离：保存密钥或预检时并发向每把密钥发 1-Token 最小生成请求。遇到 `401` 或 `403` 会拦截并提示原因；部分密钥触发 `429` 月度封顶而其余正常时，自动将触顶密钥移入 `disabled_keys` 隔离。
 
@@ -423,9 +423,8 @@ forersi resume --session /data/runs/sglang-round1
 
 已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，各自保存运行状态与轨迹，其中 `sidecar-knowledge-live` 将纯 Markdown 知识卡片直接维护于 `<session>/knowledge/`：
 
-- Watchdog 增量熔断：运行平稳时零 Token 休眠。常规唤醒核对代码差异、退出码、待测队列积压、算力空置下的干磨以及预期对比测量轨迹，健康回合保持 `normal` 免打扰，偏航回合即时同步客观事实纠偏并修正无效池记录。
-- Watchdog 周期反思：每满 `watchdog_reflection_interval` 周期（默认 5 轮，0 为关闭，可动态调整并同步至 `rsi-default` 内层会话），对照头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比做全局反思。
-- 自适应 `WORK` 单次中性自检：每段连续 Explorer `WORK` 到达 `work_checkin_interval_seconds` 时仅发一次不中断进程的双向中性自检提醒（默认初始先验 `1800` 秒，随已结算节点数增加平滑过渡到当前会话自身的截尾均值，设为 `0` 可关闭），既保护稳步推进的模型训练或深度开发，也提示盲搜空转及时止损。
+- Watchdog 增量熔断与周期反思：运行平稳时按自调度巡检节奏零 Token 休眠，健康巡检留空 `summary` 保持静默免打扰。常规巡检核对原始代码差异、退出码、待测队列积压、算力空置下的干磨、预期对比测量轨迹，并周期性审视全局健康度（头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比），在发现偏航或异常时用客观事实纠偏并修正无效池记录。
+- 30 分钟纯 `exploring` 在途 `Checker` 抽检（`spot_check`）：当单个活跃分支累计纯 `exploring` 活跃时长达到 `checker_spot_check_interval_seconds`（默认 `1800` 秒即 30 分钟，设为 `0` 可关闭）时，触发一次非阻塞零上下文盲审抽检（给出 `pass`、`revise` 或 `retire` 结论，不改写未退役节点状态），既保护稳步推进的训练或深度开发，也能及早纠偏或止损空转搜索。
 - 实时知识整理：`sidecar-knowledge-live` 在 `#0` 首次实测后运行首轮整理，随后仅在收到队友 / `Watchdog` / `Coordinator` 直达消息或累计每 `N=5` 个新正向（`mature`/`reference`）节点结算时按事件唤醒（零壁钟定时轮询）。`knowledge-1` 直接在 `<session>/knowledge/` 原地编辑卡片（以 `TL;DR` 开篇并按需跳过空节），校验符号链接、相对链接与 25 KB 单卡上限，原子重建各级 `index.md` 并同步 FTS5 索引，由 `Watchdog` 异步对照原始证据与卡片自身质量抽查卡片。
 - 非阻塞盲区拓荒：`#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后触发一次有界首轮拓荒，并在收到队友 / `Watchdog` / `Coordinator` 直接请求或累计正向结算里程碑时再次拓荒（与 `Explorer` 共享 `runtime/research/manifest.jsonl` 避免重复拉取；`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`）。
 - 外部独立运行：可用 `sidecar-watchdog --reference` 体检任意会话，用 `sidecar-knowledge-distill` 提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文。
@@ -454,7 +453,7 @@ forersi resume --session /data/runs/sglang-round1
 - 状态清晰与带单位步数：活跃席位高亮，等待下游的席位零 Token 静候，暂停待命席位呈钢蓝灰 `‖`，已退出席位淡化为 `○`。左侧边栏只留图标、完整角色名与对齐状态词，右侧团队卡片与成员顶栏在调用工具后显示带单位步数（如 `63 步`）。
 - 多账号徽章与直连查看：多账号并发时，团队卡片、成本与用量页、概览行与节点页首同步显示 `@账号` 徽章，并按在用模型家族展示绿色池内接力状态。首轮零步遇耗尽账号会原地换绑不留空壳；点击休眠成员可从第 1 轮浏览完整记录，点击子会话或 `--ssh` 的 Coordinator 可直接连入交互终端。
 
-切入 `sidecar-*` 子工作流时，上方两页画布会随边车职责切换形态。知识边车绘制按专题分组的知识图谱并标出第 8 节连线与配套脚本，审查边车展示节点审查裁决与报告全文入口，巡检边车则按轮次串联巡检脉络并标出周期战略反思里程碑。
+切入 `sidecar-*` 子工作流时，上方两页画布会随边车职责切换形态。知识边车绘制按专题分组的知识图谱并标出相关工作交叉连线与配套脚本，审查边车展示节点审查裁决与报告全文入口，巡检边车则按轮次串联巡检脉络并标出周期战略反思里程碑。
 
 切到团队页即可查看各边车的上游输入源、在任席位以及下游核验或目标会话连接。点击目标会话卡片可进入只读视图浏览参考会话详情。
 
@@ -462,7 +461,7 @@ forersi resume --session /data/runs/sglang-round1
 
 在任意终端窗格点击告警标题或 `[详情]`，或在 `Work progress` 按 `d`，即可打开完整折行的诊断弹窗，查看未截断原因与 `runtime/workflow.log` 尾部错误摘录，支持一键复制或直跳报错成员窗格。
 
-探索图每张卡片在顶框标注 `#ID`，下方列出探索、排队、实验和审查耗时。被动等待直接写明对象：排队中、已测待结项、观察内层运行（`rsi-default`）、待审查、审查中、待结项确认、待配额或需登录。
+探索图每张卡片在顶框标注 `#ID`，下方列出探索、排队、实验和审查耗时。被动等待直接写明对象：排队中、已测待结项、观察内层运行（`rsi-default`）、待审查、审查中、待配额或需登录。
 
 探索席位在开出新分支前的只读 `STUDY` 或 `REFLECT` 阶段会展示实时临时卡片（显示调研学习或反思复盘及分钟计时）；调用 `open_node` 登记节点后即直接切换为真实 `#ID` 卡片并进入探索中。双击任意活跃卡片，或选中后按 `Enter`，即可切到该席位的实时终端对话窗格。
 

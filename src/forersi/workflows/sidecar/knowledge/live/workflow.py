@@ -282,14 +282,15 @@ class SidecarKnowledgeLiveWorkflow(
         if self.on_operator_interrupt is not None:
             self.on_operator_interrupt()
 
-    def enqueue_focus(self, focus: str) -> bool:
-        """Persist an explicit colleague or Watchdog focus note if not already queued."""
+    async def enqueue_focus(self, focus: str) -> bool:
+        """Persist an explicit colleague or Watchdog focus note atomically under `_steering_lock`."""
         cleaned = normalize_focus_note(focus)
         if not cleaned:
             return False
-        if cleaned not in self.checkpoint.pending_focuses:
-            self.checkpoint.pending_focuses.append(cleaned)
-            self.save_checkpoint()
+        async with self._steering_lock:
+            if cleaned not in self.checkpoint.pending_focuses:
+                self.checkpoint.pending_focuses.append(cleaned)
+                self.save_checkpoint()
         return True
 
     def has_pending_live_message(self) -> bool:
@@ -330,12 +331,13 @@ class SidecarKnowledgeLiveWorkflow(
                 items = await asyncio.to_thread(
                     lambda: ExplorationPool(target_dir, read_only=True).list()
                 )
-            baseline_positive, migrated = resolve_last_positive_settled_count(
-                self.checkpoint,
-                items,
-            )
-            if migrated:
-                self.save_checkpoint()
+            async with self._steering_lock:
+                baseline_positive, migrated = resolve_last_positive_settled_count(
+                    self.checkpoint,
+                    items,
+                )
+                if migrated:
+                    self.save_checkpoint()
             rev = self.task.current_task
             raw_kb_interval = (
                 rev.task_submission.constraints.knowledge_curation_interval
@@ -496,14 +498,8 @@ class SidecarKnowledgeLiveWorkflow(
                 self.checkpoint.pending_wake_reasons.append("team_message_received")
             if baseline_ready:
                 self.checkpoint.opening_pioneer_done = True
-            self.checkpoint.last_seen_settled_count = max(
-                self.checkpoint.last_seen_settled_count,
-                settled_count,
-            )
-            self.checkpoint.last_positive_settled_count = max(
-                self.checkpoint.last_positive_settled_count or 0,
-                positive_settled_count,
-            )
+            self.checkpoint.last_seen_settled_count = settled_count
+            self.checkpoint.last_positive_settled_count = positive_settled_count
             self.checkpoint.last_turn_added = list(outcome.turn_diff.added)
             self.checkpoint.last_turn_modified = list(outcome.turn_diff.modified)
             self.checkpoint.last_turn_removed = list(outcome.turn_diff.removed)

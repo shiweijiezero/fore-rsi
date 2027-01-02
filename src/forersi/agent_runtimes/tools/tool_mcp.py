@@ -271,7 +271,8 @@ class ToolMcpHost:
                         try:
                             if route in self.mcp_router.routes:
                                 self.mcp_router.routes.remove(route)
-                            self.tool_endpoints.pop(server, None)
+                            if self.tool_endpoints.get(server) is endpoint:
+                                self.tool_endpoints.pop(server, None)
                             if address_file is not None:
                                 with suppress(OSError):
                                     if address_file.read_text(encoding="utf-8") == endpoint.url:

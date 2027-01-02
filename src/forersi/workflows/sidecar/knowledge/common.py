@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Shared initialization, prompt-dir, tool-registration, and driver skeleton for `sidecar-knowledge-{live,distill,survey}`."""
+"""Shared checkpoint and reference-evidence helpers for `sidecar-knowledge-{live,distill,survey}`."""
 
 from __future__ import annotations
 
@@ -10,49 +10,13 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
-
 if TYPE_CHECKING:
-    from .agents import KnowledgeAgent, KnowledgeCheckpointBase, KnowledgeWorkflowBase
+    from .agents import KnowledgeCheckpointBase, KnowledgeWorkflowBase
 
 __all__ = [
-    "build_knowledge_agent_tools",
     "collect_reference_evidence_lines",
-    "ensure_rotated_knowledge_lead",
-    "knowledge_sidecar_prompts_dirs",
     "update_knowledge_checkpoint",
 ]
-
-
-def knowledge_sidecar_prompts_dirs(package_file: str | Path) -> tuple[Path, Path]:
-    """Return `(PROMPTS_DIR, COMMON_PROMPTS_DIR)` for a `sidecar/knowledge/<variant>` subpackage."""
-    package_dir = Path(package_file).resolve().parent
-    return package_dir / "prompts", package_dir.parent / "common_prompts"
-
-
-def build_knowledge_agent_tools(
-    agent: KnowledgeAgent,
-    *,
-    extra_tools: Sequence[Any] = (),
-) -> list[Any]:
-    """Register canonical `submit_knowledge_turn` plus variant-specific tools onto `agent`."""
-    return [register_agent_tool(agent.submit_knowledge_turn), *extra_tools]
-
-
-async def ensure_rotated_knowledge_lead[LeadT: KnowledgeAgent](
-    workflow: KnowledgeWorkflowBase[Any, LeadT],
-    workspace_id: str,
-    *,
-    allow_active_worktree_relay: bool = False,
-) -> LeadT:
-    """Ensure the `Knowledge` lead seat exists and rotate proactively if context watermark is due."""
-    agent = await workflow.ensure_lead_member(workspace_id)
-    if await workflow.rotate_lead_if_needed(
-        agent,
-        allow_active_worktree_relay=allow_active_worktree_relay,
-    ):
-        agent = await workflow.ensure_lead_member(workspace_id)
-    return agent
 
 
 async def update_knowledge_checkpoint[CheckpointT: KnowledgeCheckpointBase](

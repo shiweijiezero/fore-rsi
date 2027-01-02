@@ -26,6 +26,7 @@ from forersi.agent_runtimes.account_profiles import (
     AUTH_PROBE_CACHE_FILENAME,
     PROFILE_METADATA_FILENAME,
     SIGNED_OUT_PROFILE_ID,
+    CredentialMode,
     active_account_profile_id,
     apply_harness_profile_environment,
     clear_profile_quota_exhaustion,
@@ -711,11 +712,7 @@ async def run_isolated_or_default_sign_in(
 
 def _is_agy_api_key_mode(session_directory: Path | None = None) -> bool:
     """Return whether Antigravity is running in `GEMINI_API_KEY` mode for `session_directory`."""
-    from forersi.agent_runtimes.account_profiles import is_agy_adc_auth_enabled
-
-    if is_agy_adc_auth_enabled():
-        return False
-    return describe_session_auth("antigravity", session_directory).mode == "api_key"
+    return describe_session_auth("antigravity", session_directory).mode == CredentialMode.API_KEY
 
 
 def _resolve_env_home(base_env: Mapping[str, str] | None) -> Path | None:

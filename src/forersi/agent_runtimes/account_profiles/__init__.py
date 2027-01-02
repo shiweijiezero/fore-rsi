@@ -52,7 +52,6 @@ if TYPE_CHECKING:
         short_harness_name,
     )
     from .pool_bridge import (
-        REMOTE_ACCOUNT_CONTROL_FILENAME,
         REMOTE_ACCOUNT_POOLS_FILENAME,
         AccountPoolSnapshot,
         SeatAccountBinding,
@@ -140,7 +139,6 @@ if TYPE_CHECKING:
         extract_quota_reset_timestamp,
         format_compact_eta_seconds,
         harness_model_matches_quota_key,
-        infer_model_family,
         is_burst_rate_limit_fault,
         is_hard_quota_fault,
         is_lock_timeout_detail,
@@ -226,7 +224,6 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "short_harness_name",
     ),
     "pool_bridge": (
-        "REMOTE_ACCOUNT_CONTROL_FILENAME",
         "REMOTE_ACCOUNT_POOLS_FILENAME",
         "AccountPoolSnapshot",
         "SeatAccountBinding",
@@ -314,7 +311,6 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "extract_quota_reset_timestamp",
         "format_compact_eta_seconds",
         "harness_model_matches_quota_key",
-        "infer_model_family",
         "is_burst_rate_limit_fault",
         "is_hard_quota_fault",
         "is_lock_timeout_detail",
@@ -377,7 +373,6 @@ __all__ = [
     "PROFILE_METADATA_FILENAME",
     "QUOTA_EXHAUSTED_RE",
     "QUOTA_RESET_ETA_RE",
-    "REMOTE_ACCOUNT_CONTROL_FILENAME",
     "REMOTE_ACCOUNT_POOLS_FILENAME",
     "SESSION_AUTH_EXPIRED_RE",
     "SIGNED_OUT_PROFILE_ID",
@@ -446,7 +441,6 @@ __all__ = [
     "import_desktop_agy_account",
     "infer_enclosing_session_dir",
     "infer_harnesses_from_quota_text",
-    "infer_model_family",
     "infer_paused_session_harnesses",
     "inspect_desktop_agy_account",
     "inspect_local_harness_account",

@@ -7,6 +7,7 @@ import asyncio
 import json
 import math
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -93,12 +94,14 @@ from forersi.agent_runtimes.tools.tool_mcp import (
 )
 from forersi.agent_runtimes.usage.pricing import estimate_call_cost, float_field, int_field
 from forersi.config import AgentConfig, ReasoningEffort
+from forersi.sessions.location import is_isolated_session_cwd
 from forersi.utils.paths import (
     agent_accessible_temp_dir,
     append_unique_lines,
     stage_runtime_asset,
     write_private_text,
 )
+from forersi.utils.process import shield_async_cleanup
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.lifecycle.windows_job import WindowsProcessJob
@@ -378,11 +381,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.session_display_name,
         ]
         settings_file = self.get_agent_file_path(".settings.json")
-        if settings_payload := build_claude_isolated_settings_payload(
+        settings_payload = build_claude_isolated_settings_payload(
             profile,
             self.context_scope_root,
             writable=not self.subagent_read_only,
-        ):
+        )
+        if self.subagent_read_only:
+            _inject_claude_read_only_subagent_hook(settings_payload)
+        if settings_payload:
             write_private_text(
                 settings_file,
                 json.dumps(settings_payload, ensure_ascii=False) + "\n",
@@ -499,6 +505,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 --> on restart/reload/failure/close: close `stdin`, reap tree, heal dangling tools only if crashed
         """
         current_task = asyncio.current_task()
+        cancelled = False
         try:
             while not self.closed:
                 async with self.changed:
@@ -615,7 +622,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             except asyncio.CancelledError:
                                 cleanup_cancelled = True
                         try:
-                            await terminate_ephemeral_tree(process, job)
+                            await shield_async_cleanup(terminate_ephemeral_tree(process, job))
                         except asyncio.CancelledError:
                             cleanup_cancelled = True
                         if not body_aborted and not cleanup_cancelled:
@@ -715,6 +722,21 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             elif self.pending_delivery is not None:
                                 self.failure = "Claude Code exited before starting the turn."
                         self.changed.notify_all()
+        except asyncio.CancelledError:
+            cancelled = True
+            async with self.changed:
+                self.pending_delivery = None
+                self.awaiting_start_deadline = None
+                self.active_turn = None
+                self.workflow_turn = None
+                self.complete_step_requested = False
+                self.headless_preempt_requested = False
+                self.headless_in_flight_tool_ids.clear()
+                self.headless_subagent_tool_ids.clear()
+                self.headless_compacting = False
+                self._headless_control_error_ids.clear()
+                self.changed.notify_all()
+            raise
         except Exception as error:
             async with self.changed:
                 if not self.closed and self.failure is None:
@@ -732,7 +754,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.pending_delivery = None
                     self.awaiting_start_deadline = None
                     if (
-                        not self.closed
+                        not cancelled
+                        and not self.closed
                         and self.headless_active
                         and self.failure is None
                         and (self.queue or self.has_ready_steers)
@@ -871,57 +894,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             await self._attach_recovery_notice_to_pending_steers()
         await terminate_ephemeral_tree(process, job)
 
-    async def _flush_headless_advisory_steers(
-        self,
-        process: asyncio.subprocess.Process,
-    ) -> tuple[bool, bool]:
-        """Write queued non-preempt mid-turn `STEER_ADVISORY` lines onto `process.stdin`.
-
-        Returns `(flushed_any, stdin_broken)`. When writing to stdin fails, closes stdin and sets
-        `stdin_broken=True` so the caller never busy-loops against a broken pipe while preserving
-        the undelivered steer in `self.steers`.
-        """
-        flushed = False
-        while True:
-            advisory_text: str | None = None
-            async with self.changed:
-                if (
-                    self.closed
-                    or self.headless_process is not process
-                    or process.returncode is not None
-                    or process.stdin is None
-                    or process.stdin.is_closing()
-                    or self.headless_preempt_requested
-                    or not self.has_ready_steers
-                    or self.next_steer_is_preempt()
-                ):
-                    break
-                if self.pending_delivery is None:
-                    advisory_text = self.begin_prompt("steer")
-                else:
-                    break
-            if advisory_text is None:
-                break
-            try:
-                await self._write_headless_line(
-                    process,
-                    _format_claude_stream_user_input(advisory_text),
-                    timeout=self.HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS,
-                )
-                async with self.changed:
-                    if self.pending_delivery == "steer":
-                        self.accept_prompt()
-                        self.changed.notify_all()
-                flushed = True
-            except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
-                _close_headless_stdin(process)
-                async with self.changed:
-                    if self.pending_delivery == "steer":
-                        self.pending_delivery = None
-                    self.changed.notify_all()
-                return flushed, True
-        return flushed, False
-
     async def _stream_headless_daemon(
         self,
         process: asyncio.subprocess.Process,
@@ -932,8 +904,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     ) -> tuple[bool, str, MessageDeliveryMode, str | None]:
         """Read NDJSON turns from a persistent `claude` daemon, parking at 0 CPU between turns.
 
-        Concurrently wakes on `self.changed` to flush mid-turn non-preempt `STEER_ADVISORY` lines
-        onto `process.stdin` without waiting for turn end.
+        Non-preemptive `STEER_ADVISORY` prompts wait until the active turn's `result` boundary and
+        write sequentially onto `process.stdin`, maintaining strict 1-to-1 turn/result framing.
         """
         stdout = process.stdout
         assert stdout is not None
@@ -943,133 +915,52 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         buffer = bytearray()
         last_activity_mono = time.monotonic()
         last_stdout_mono = last_activity_mono
-        stdin_broken = False
-
-        async def _wait_for_advisory_steer() -> None:
-            async with self.changed:
-                # Wake ONLY when the daemon is live, stdin is open, and a non-preempt advisory
-                # steer is ready. Never return immediately on closed/exited process (which would
-                # spin 100% CPU while stdout drains or stalls).
-                await self.changed.wait_for(
-                    lambda: (
-                        not self.closed
-                        and self.headless_process is process
-                        and process.returncode is None
-                        and process.stdin is not None
-                        and not process.stdin.is_closing()
-                        and not self.headless_preempt_requested
-                        and self.pending_delivery is None
-                        and self.has_ready_steers
-                        and not self.next_steer_is_preempt()
-                    )
-                )
-
-        read_task: asyncio.Task[bytes] | None = None
-        last_activity_mono = time.monotonic()
-        last_stdout_mono = last_activity_mono
         post_exit_seen_mono: float | None = None
-        try:
-            while True:
-                if not stdin_broken:
-                    flushed, stdin_broken = await self._flush_headless_advisory_steers(process)
-                    if flushed:
-                        last_activity_mono = time.monotonic()
-                if read_task is None:
-                    read_task = asyncio.create_task(stdout.read(16384))
-                can_watch_steer = (
-                    not stdin_broken
-                    and not self.closed
-                    and self.headless_process is process
-                    and process.returncode is None
-                    and process.stdin is not None
-                    and not process.stdin.is_closing()
-                )
-                steer_task = (
-                    asyncio.create_task(_wait_for_advisory_steer()) if can_watch_steer else None
-                )
-                wait_set: set[asyncio.Task[object]] = (
-                    {read_task, steer_task} if steer_task is not None else {read_task}
-                )
-                poll_timeout = (
-                    min(self.HEADLESS_STREAM_POLL_INTERVAL_SECONDS, 5.0)
-                    if self.step_completed
-                    else self.HEADLESS_STREAM_POLL_INTERVAL_SECONDS
-                )
-                try:
-                    done, _ = await asyncio.wait(
-                        wait_set,
-                        timeout=poll_timeout,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                finally:
-                    if steer_task is not None:
-                        if not steer_task.done():
-                            steer_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await steer_task
-                if read_task not in done:
-                    if steer_task is not None and steer_task in done:
-                        flushed, stdin_broken = await self._flush_headless_advisory_steers(process)
-                        if flushed:
-                            last_activity_mono = time.monotonic()
-                        continue
-                    now = time.monotonic()
-                    if self.step_completed:
-                        if post_exit_seen_mono is None:
-                            post_exit_seen_mono = now
-                        latest_activity = max(
-                            post_exit_seen_mono,
-                            last_stdout_mono,
-                            self.last_stream_activity_at or 0.0,
-                        )
-                        if (now - latest_activity) >= self.HEADLESS_POST_EXIT_LINGER_SECONDS:
-                            async with self.changed:
-                                self.complete_step_requested = True
-                                self.changed.notify_all()
-                            return True, active_prompt, active_mode, None
-                        continue
-                    post_exit_seen_mono = None
-                    if self.headless_in_flight_tool_ids or self.headless_subagent_tool_ids:
-                        tool_silent = now - last_stdout_mono
-                        if tool_silent >= self.HEADLESS_TOOL_STALL_TIMEOUT_SECONDS:
-                            raise TimeoutError(
-                                f"Claude Code headless turn stalled with silent in-flight "
-                                f"tool/subagent for {tool_silent:.0f}s."
-                            ) from None
-                        last_activity_mono = now
-                        continue
-                    idle_elapsed = now - last_activity_mono
-                    if idle_elapsed >= self.HEADLESS_IDLE_STALL_TIMEOUT_SECONDS:
-                        raise TimeoutError(
-                            f"Claude Code headless turn stalled with no stream or tool "
-                            f"activity for {idle_elapsed:.0f}s."
-                        ) from None
-                    continue
-                chunk = read_task.result()
-                read_task = None
-                if not chunk:
-                    if buffer:
-                        tail_line = buffer.decode("utf-8", errors="replace")
-                        saw_result, stream_error = await self._apply_headless_raw_line(tail_line)
-                        if stream_error:
-                            result_error = stream_error
-                        if saw_result:
-                            await self._settle_headless_daemon_result(
-                                profile=profile,
-                                active_prompt=active_prompt,
-                                active_mode=active_mode,
-                                result_error=result_error,
-                            )
-                            return False, active_prompt, active_mode, None
-                    return True, active_prompt, active_mode, result_error
+        while True:
+            poll_timeout = (
+                min(self.HEADLESS_STREAM_POLL_INTERVAL_SECONDS, 5.0)
+                if self.step_completed
+                else self.HEADLESS_STREAM_POLL_INTERVAL_SECONDS
+            )
+            try:
+                chunk = await asyncio.wait_for(stdout.read(16384), timeout=poll_timeout)
+            except TimeoutError:
                 now = time.monotonic()
-                last_activity_mono = now
-                last_stdout_mono = now
-                buffer.extend(chunk)
-                while (nl := buffer.find(b"\n")) != -1:
-                    raw_line = bytes(buffer[:nl]).decode("utf-8", errors="replace")
-                    del buffer[: nl + 1]
-                    saw_result, stream_error = await self._apply_headless_raw_line(raw_line)
+                if self.step_completed:
+                    if post_exit_seen_mono is None:
+                        post_exit_seen_mono = now
+                    latest_activity = max(
+                        post_exit_seen_mono,
+                        last_stdout_mono,
+                        self.last_stream_activity_at or 0.0,
+                    )
+                    if (now - latest_activity) >= self.HEADLESS_POST_EXIT_LINGER_SECONDS:
+                        async with self.changed:
+                            self.complete_step_requested = True
+                            self.changed.notify_all()
+                        return True, active_prompt, active_mode, None
+                    continue
+                post_exit_seen_mono = None
+                if self.headless_in_flight_tool_ids or self.headless_subagent_tool_ids:
+                    tool_silent = now - last_stdout_mono
+                    if tool_silent >= self.HEADLESS_TOOL_STALL_TIMEOUT_SECONDS:
+                        raise TimeoutError(
+                            f"Claude Code headless turn stalled with silent in-flight "
+                            f"tool/subagent for {tool_silent:.0f}s."
+                        ) from None
+                    last_activity_mono = now
+                    continue
+                idle_elapsed = now - last_activity_mono
+                if idle_elapsed >= self.HEADLESS_IDLE_STALL_TIMEOUT_SECONDS:
+                    raise TimeoutError(
+                        f"Claude Code headless turn stalled with no stream or tool "
+                        f"activity for {idle_elapsed:.0f}s."
+                    ) from None
+                continue
+            if not chunk:
+                if buffer:
+                    tail_line = buffer.decode("utf-8", errors="replace")
+                    saw_result, stream_error = await self._apply_headless_raw_line(tail_line)
                     if stream_error:
                         result_error = stream_error
                     if saw_result:
@@ -1079,20 +970,34 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             active_mode=active_mode,
                             result_error=result_error,
                         )
-                        result_error = None
-                        next_turn = await self._park_and_dispatch_next_headless_turn(process)
-                        if next_turn is None:
-                            return False, active_prompt, active_mode, None
-                        active_prompt, active_mode = next_turn
-                        woke_mono = time.monotonic()
-                        last_activity_mono = woke_mono
-                        last_stdout_mono = woke_mono
-                        post_exit_seen_mono = None
-        finally:
-            if read_task is not None and not read_task.done():
-                read_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await read_task
+                        return False, active_prompt, active_mode, None
+                return True, active_prompt, active_mode, result_error
+            now = time.monotonic()
+            last_activity_mono = now
+            last_stdout_mono = now
+            buffer.extend(chunk)
+            while (nl := buffer.find(b"\n")) != -1:
+                raw_line = bytes(buffer[:nl]).decode("utf-8", errors="replace")
+                del buffer[: nl + 1]
+                saw_result, stream_error = await self._apply_headless_raw_line(raw_line)
+                if stream_error:
+                    result_error = stream_error
+                if saw_result:
+                    await self._settle_headless_daemon_result(
+                        profile=profile,
+                        active_prompt=active_prompt,
+                        active_mode=active_mode,
+                        result_error=result_error,
+                    )
+                    result_error = None
+                    next_turn = await self._park_and_dispatch_next_headless_turn(process)
+                    if next_turn is None:
+                        return False, active_prompt, active_mode, None
+                    active_prompt, active_mode = next_turn
+                    woke_mono = time.monotonic()
+                    last_activity_mono = woke_mono
+                    last_stdout_mono = woke_mono
+                    post_exit_seen_mono = None
 
     async def _settle_headless_daemon_result(
         self,
@@ -1637,6 +1542,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` (unless frozen on a saved session) and flag restart on drift."""
+        super().refresh_agent_config()
         self.sync_profile_reload_if_needed()
         instructions = self.get_agent_file_path(".instructions.md")
         if (
@@ -1678,7 +1584,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "FORERSI_MCP_ADDRESS_FILE": str(self.mcp_address_file()),
             "FORERSI_PYTHON": sys.executable,
             "MCP_TOOL_TIMEOUT": str(LOOPBACK_MCP_TIMEOUT_SECONDS * 1000),
-            "FORERSI_SUBAGENT_READ_ONLY": "1" if self.subagent_read_only else None,
             **(
                 {"CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": str(effective_max_subagents)}
                 if effective_max_subagents > 0
@@ -1708,6 +1613,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         delivery: DeliveryMode,
         *,
         sender: str = "workflow",
+        claim_token: str | None = None,
     ) -> None:
         """Enqueue `message` on `self.steers` or `self.queue`, or preempt an active turn."""
         if delivery is DeliveryMode.STEER_PREEMPT:
@@ -1733,7 +1639,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 raise RuntimeError("Claude Code's input channel is not connected.")
             if mode == "queue":
                 self.failure = None
-            self.enqueue_prompt(message, mode, sender)
+            self.enqueue_prompt(message, mode, sender, claim_token=claim_token)
             if self.headless_active and (
                 self.headless_runner_task is None or self.headless_runner_task.done()
             ):
@@ -2215,6 +2121,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         model: str | None = None,
         timeout_seconds: float | None = None,
         context_scope_root: Path | None = None,
+        session_dir: Path | None = None,
     ) -> str | None:
         """Resolve Claude Code's effective model locally from profile config without spawning a CLI."""
         _ = executable, timeout_seconds
@@ -2227,6 +2134,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             prompt="resolve_ephemeral_model",
             model=model,
             profile_id=None,
+            session_dir=session_dir,
         )
         profile = resolve_profile_config_dir("claude", effective_profile).resolve()
         selected_model, _, _ = resolve_claude_launch_context(
@@ -2330,7 +2238,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 add_dir_args.extend(["--add-dir", str(directory)])
             if skill_plugin_dir is not None:
                 add_dir_args.extend(["--plugin-dir", str(skill_plugin_dir)])
-            if read_only and not resolved_extra_dirs:
+            has_readable_targets = bool(
+                resolved_extra_dirs
+                or skill_plugin_dir is not None
+                or (resolved_cwd.exists() and not is_isolated_session_cwd(resolved_cwd))
+            )
+            if read_only and not has_readable_targets:
                 permission_flags: tuple[str, ...] = ("--permission-mode", "dontAsk", "--tools", "")
             else:
                 permission_flags = role_tool_permission_flags(
@@ -2399,6 +2312,36 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 partial_result=parsed,
             )
         return parsed
+
+
+_CLAUDE_SUBAGENT_READ_ONLY_HOOK_SCRIPT = (
+    "import json,sys; "
+    "raw=sys.stdin.read(); "
+    "d=json.loads(raw) if raw.lstrip().startswith('{') else {}; "
+    "isinstance(d,dict) and any(d.get(k) for k in "
+    "('agent_id','agentId','is_subagent','isSubagent','subagent_type','agent_type')) "
+    "and print(json.dumps({'hookSpecificOutput':{'hookEventName':'PreToolUse',"
+    "'permissionDecision':'deny',"
+    "'permissionDecisionReason':'Read-only seat subagents cannot execute mutating tool ' "
+    "+ repr(str(d.get('tool_name') or d.get('toolName') or 'mutating tool')) + '.'}}))"
+)
+
+
+def _inject_claude_read_only_subagent_hook(settings_payload: dict[str, object]) -> None:
+    """Inject a native `hooks.PreToolUse` gate denying mutating tools for subagents on read-only seats."""
+    argv = [sys.executable, "-I", "-S", "-c", _CLAUDE_SUBAGENT_READ_ONLY_HOOK_SCRIPT]
+    command = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+    hook_entry: dict[str, object] = {
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [{"type": "command", "command": command}],
+    }
+    raw_hooks = settings_payload.get("hooks")
+    hooks: dict[str, object] = dict(raw_hooks) if isinstance(raw_hooks, dict) else {}
+    existing = hooks.get("PreToolUse")
+    pre_tool_use = list(existing) if isinstance(existing, list) else []
+    pre_tool_use.append(hook_entry)
+    hooks["PreToolUse"] = pre_tool_use
+    settings_payload["hooks"] = hooks
 
 
 def _valid_claude_model_name(raw: object) -> str | None:

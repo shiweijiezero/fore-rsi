@@ -58,7 +58,7 @@ EXPLORATIONS_DIR_NAME = "explorations"
 EXPLORATION_DB_FILENAME = "lineage.sqlite3"
 EXPLORATION_RECORD_FILENAME = "record.md"
 _BARE_KNOWLEDGE_REL_RE = re.compile(
-    r"^(?:\.\./)?([A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*|\.[A-Za-z0-9_-]+))$"
+    r"^(?:\.\./)?([A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*)+(?:/[A-Za-z0-9][A-Za-z0-9_.-]*|\.[A-Za-z0-9_-]+))$"
 )
 _NON_KNOWLEDGE_BARE_PREFIXES: frozenset[str] = frozenset(
     {

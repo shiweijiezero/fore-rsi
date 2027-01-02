@@ -227,12 +227,14 @@ def validate_config(config: Config) -> None:
             config.workflow.workflow_name = canonicalize_workflow_spec(
                 config.workflow.workflow_name
             )
-            validate_workflow_spec(config.workflow.workflow_name)
+            if config.session_action != "check":
+                validate_workflow_spec(config.workflow.workflow_name)
         except ValueError as error:
             raise CliUsageError(str(error)) from error
 
     if "--attach-inner" in explicit or config.workflow.attach_inner is not None:
-        if not (config.workflow.attach_inner or "").strip():
+        cleaned_attach_inner = (config.workflow.attach_inner or "").strip()
+        if not cleaned_attach_inner:
             raise CliUsageError("--attach-inner cannot be empty.")
         from contextlib import suppress
 
@@ -250,9 +252,6 @@ def validate_config(config: Config) -> None:
         )
         from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
 
-        cleaned_attach_inner = (config.workflow.attach_inner or "").strip()
-        if not cleaned_attach_inner:
-            raise CliUsageError("--attach-inner cannot be empty.")
         config.workflow.attach_inner = cleaned_attach_inner
 
         try:
@@ -380,6 +379,12 @@ def validate_config(config: Config) -> None:
             )
         except (OSError, ValueError) as error:
             raise CliUsageError(str(error)) from error
+
+    if "--model" in explicit or config.workflow.entry_model is not None:
+        cleaned_model = (config.workflow.entry_model or "").strip()
+        if not cleaned_model:
+            raise CliUsageError("--model cannot be empty.")
+        config.workflow.entry_model = cleaned_model
 
     if config.workflow.harness is not None:
         from forersi.agent_runtimes import canonical_harness_name

@@ -176,9 +176,23 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             continue
 
         if not _watchdog_has_healthy_quota(parent, submission):
+            wd_ch_event = parent.wake_bus.channel_event(CONTROL_CHANNEL_WATCHDOG_INNER)
+            wd_ch_event.clear()
+            if _is_supervised_by_outer_watchdog(parent) or parent.mailbox.peek_commands(
+                CONTROL_CHANNEL_WATCHDOG_INNER
+            ):
+                try:
+                    await consume_cross_process_watchdog_inbox(parent)
+                except (OSError, sqlite3.Error, ValueError, RuntimeError) as inbox_err:
+                    logger.opt(exception=True).warning(
+                        "Cross-process watchdog inbox poll failed on {}: {}",
+                        parent.session_directory,
+                        inbox_err,
+                    )
             with suppress(TimeoutError):
                 await asyncio.wait_for(
                     parent.wait_for_first_signal(
+                        wd_ch_event.wait(),
                         parent.agent_scheduler.wait_for_quota_change(seen_quota_epoch),
                         parent.stop_requested.wait(),
                         parent.task.wait_for_stop(),
@@ -491,36 +505,29 @@ def build_watchdog_sidecar_submission(
 
     # Enforce cross-family oversight when all active Watchdogs match the sole author family and
     # another healthy model family is authorized on the team.
-    if had_nonzero_watchdog:
-        if not active_watchdogs and eligible_donors:
-            primary_author = author_families[0] if author_families else None
+    if had_nonzero_watchdog and len(author_families) == 1 and active_watchdogs:
+        only_author_family = author_families[0]
+        if all(_alloc_family(alloc) == only_author_family for alloc in active_watchdogs):
             cross = next(
                 (
                     alloc
                     for alloc in eligible_donors
-                    if primary_author is None or _alloc_family(alloc) != primary_author
+                    if _alloc_family(alloc) != only_author_family
+                    and not parent.agent_scheduler.is_pair_exhausted(
+                        canonical_harness_name(alloc.harness)
+                        if alloc.harness is not None
+                        else default_harness,
+                        alloc.model,
+                    )
                 ),
                 None,
             )
-            chosen = cross or eligible_donors[0]
-            active_watchdogs = [_strip_alloc(chosen, quota=1)]
-        elif len(author_families) == 1 and active_watchdogs:
-            only_author_family = author_families[0]
-            if all(_alloc_family(alloc) == only_author_family for alloc in active_watchdogs):
-                cross = next(
-                    (
-                        alloc
-                        for alloc in eligible_donors
-                        if _alloc_family(alloc) != only_author_family
-                    ),
-                    None,
-                )
-                if cross is not None:
-                    backup_watchdogs = [
-                        *(_strip_alloc(alloc, quota=0) for alloc in active_watchdogs),
-                        *backup_watchdogs,
-                    ]
-                    active_watchdogs = [_strip_alloc(cross, quota=1)]
+            if cross is not None:
+                backup_watchdogs = [
+                    *(_strip_alloc(alloc, quota=0) for alloc in active_watchdogs),
+                    *backup_watchdogs,
+                ]
+                active_watchdogs = [_strip_alloc(cross, quota=1)]
 
     watchdog_allocs: list[AgentAllocation] = []
     seen_models: set[tuple[str, str | None, str | None]] = set()

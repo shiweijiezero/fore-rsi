@@ -154,6 +154,22 @@ class CodexAppServer:
         if self.on_subagent_thread is not None:
             self.on_subagent_thread(clean)
 
+    def reset_thread_state(self) -> None:
+        """Detach the current thread and clear all per-thread tracking tables on a warm `app-server`."""
+        self.thread_id = None
+        self.pending_inputs.clear()
+        self.active_turn_ids.clear()
+        self.completed_step_turns.clear()
+        self.preempted_turns.clear()
+        self.in_flight_items.clear()
+        self.compacting = False
+        self._active_compaction_notified = False
+        self.reconciled_turns.clear()
+        self.active_subagent_turns.clear()
+        self.collab_running_threads.clear()
+        self.known_subagent_threads.clear()
+        self.turn_failure = None
+
     # -------------------------------------------------------------------------
     # Server startup, thread opening, message submission, and teardown
     # -------------------------------------------------------------------------
@@ -1160,8 +1176,30 @@ class CodexAppServer:
         returning `None` on manual TUI turns so the attached Codex pane handles confirmations.
         Command and file approvals likewise remain interactive on manual TUI turns.
         """
-        if parameters.get("threadId") != self.thread_id:
-            return None
+        raw_tid = parameters.get("threadId")
+        if raw_tid != self.thread_id:
+            is_known_subagent = (
+                isinstance(raw_tid, str)
+                and bool(raw_tid)
+                and (
+                    raw_tid in self.known_subagent_threads
+                    or raw_tid in self.collab_running_threads
+                    or any(tid == raw_tid for tid, _ in self.active_subagent_turns)
+                )
+            )
+            if not is_known_subagent:
+                return None
+            match method:
+                case "item/tool/requestUserInput":
+                    return {"answers": {}}
+                case "mcpServer/elicitation/request":
+                    return {"action": "decline", "content": None, "_meta": None}
+                case "item/commandExecution/requestApproval" | "item/fileChange/requestApproval":
+                    return {"decision": "decline"}
+                case "item/permissions/requestApproval":
+                    return {"permissions": {}, "scope": "turn"}
+                case _:
+                    return None
         turn_id = parameters.get("turnId")
         is_workflow_turn = turn_id is not None and turn_id in self.pending_inputs.values()
         match method:

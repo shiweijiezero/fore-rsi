@@ -26,6 +26,7 @@ from loguru import logger
 
 from forersi.agent_runtimes.account_profiles import (
     SIGNED_OUT_PROFILE_ID,
+    CredentialMode,
     active_account_profile_id,
     agy_profile_credential_paths,
     apply_harness_profile_environment,
@@ -33,6 +34,7 @@ from forersi.agent_runtimes.account_profiles import (
     default_harness_config_dir,
     describe_session_auth,
     invalidate_stat_cached_json,
+    is_agy_adc_auth_enabled,
     is_lock_timeout_detail,
     probe_and_configure_session_api_keys,
     probe_session_api_key_pool,
@@ -246,12 +248,11 @@ async def can_open_agy_standby(
     """Return non-interactively whether `agy` is installed and authenticated for standby."""
     if (exe := find_installed_cli("agy", default_agy_installed_path())) is None:
         return False
-    from forersi.agent_runtimes.account_profiles import is_agy_adc_auth_enabled
-
     try:
-        if is_agy_adc_auth_enabled():
+        snap = describe_session_auth("antigravity", session_dir, default_model=model)
+        if snap.mode == CredentialMode.DEFAULT and is_agy_adc_auth_enabled():
             return await check_auth_method(exe, os.environ, method_id="agent-platform")
-        if describe_session_auth("antigravity", session_dir, default_model=model).mode == "api_key":
+        if snap.mode == CredentialMode.API_KEY:
             rep = await probe_session_api_key_pool(
                 "antigravity",
                 session_dir,
@@ -271,9 +272,8 @@ async def ensure_agy_cli_authenticated(
     executable: Path, *, model: str | None = None, session_dir: Path | None = None
 ) -> None:
     """Verify Antigravity credentials on the foreground TTY before starting or resuming a session."""
-    from forersi.agent_runtimes.account_profiles import is_agy_adc_auth_enabled
-
-    if is_agy_adc_auth_enabled():
+    snap = describe_session_auth("antigravity", session_dir, default_model=model)
+    if snap.mode == CredentialMode.DEFAULT and is_agy_adc_auth_enabled():
         if not await check_auth_method(executable, os.environ, method_id="agent-platform"):
             if (gcloud := resolve_cli_executable("gcloud")) is None:
                 raise SystemExit("forersi: AGY_ADC_AUTH=true requires gcloud ADC login.")
@@ -288,8 +288,7 @@ async def ensure_agy_cli_authenticated(
             ):
                 raise SystemExit(CANCELLED_SIGN_IN)
         return
-    snap = describe_session_auth("antigravity", session_dir, default_model=model)
-    if snap.mode == "api_key":
+    if snap.mode == CredentialMode.API_KEY:
         rep = await probe_session_api_key_pool(
             "antigravity", session_dir, default_model=model, use_cache=True, persist_quarantine=True
         )

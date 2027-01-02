@@ -792,10 +792,11 @@ def find_managed_inner_directories(
 
 
 def _merge_usage_summaries(summaries: Sequence[SessionUsageSummary]) -> SessionUsageSummary:
-    """Sum `total`, `by_role`, and `by_harness` across coupled outer and managed inner sessions."""
+    """Sum `total`, `by_role`, `by_harness`, and `unpriced_models` across coupled outer and inner sessions."""
     merged_total = TokenUsage()
     merged_by_role: dict[str, TokenUsage] = {}
     merged_by_harness: dict[str, TokenUsage] = {}
+    merged_unpriced: set[str] = set()
     max_active_seconds = 0.0
     total_exp_seconds = 0
     total_unit_seconds = 0
@@ -808,6 +809,7 @@ def _merge_usage_summaries(summaries: Sequence[SessionUsageSummary]) -> SessionU
                 harness_name,
                 TokenUsage(),
             ).add(harness_usage)
+        merged_unpriced.update(item.unpriced_models)
         max_active_seconds = max(max_active_seconds, float(item.active_seconds or 0.0))
         total_exp_seconds += int(item.experiment_seconds or 0)
         total_unit_seconds += int(item.experiment_unit_seconds or 0)
@@ -815,6 +817,7 @@ def _merge_usage_summaries(summaries: Sequence[SessionUsageSummary]) -> SessionU
         total=merged_total,
         by_role=merged_by_role,
         by_harness=merged_by_harness,
+        unpriced_models=tuple(sorted(merged_unpriced)),
         active_seconds=max_active_seconds,
         experiment_seconds=total_exp_seconds,
         experiment_unit_seconds=total_unit_seconds,

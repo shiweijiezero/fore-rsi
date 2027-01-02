@@ -49,6 +49,7 @@ from forersi.workflow_runtimes.evaluation.report import (
     classify_experiment_result_metric_status,
     read_private_eval_hidden_detail_paths,
     resolve_existing_private_eval_directory,
+    sanitize_private_eval_text,
 )
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
@@ -585,7 +586,13 @@ def summarize_external_landmarks(
     """Summarize active external landmarks (including unmatched axes) and whether any remain unbeaten."""
     resolved = session_directory.expanduser().resolve()
     active_landmarks = [
-        lm for lm in read_reference_landmarks(resolved) if not lm.falsified_by_checker
+        lm
+        for lm in read_reference_landmarks(resolved)
+        if not lm.falsified_by_checker
+        and (
+            lm.kind not in ("oss_floor", "official_reference")
+            or lm.reproducible_in_env is not False
+        )
     ]
     if not active_landmarks:
         return (), False
@@ -594,7 +601,10 @@ def summarize_external_landmarks(
     best_by_key: dict[ComparisonKey, float] = {}
     for item in resolved_items:
         eid = (item.exploration_id or "").strip()
-        if eid != BASELINE_ID and item.status != "mature":
+        is_settled_or_baseline = item.status in ("mature", "reference") or (
+            eid == BASELINE_ID and item.status not in ("retired", "rejected")
+        )
+        if not is_settled_or_baseline:
             continue
         for meas in item.measurements:
             if meas.status != "valid" or meas.value is None or not math.isfinite(meas.value):
@@ -845,6 +855,12 @@ def format_session_snapshot(
     transcript_text_view_dir: Path | None = None,
 ) -> str:
     """Render a compact 1-2 KB pure-fact index in natural prose for oversight roles and TUI."""
+
+    def _scrub(text: str) -> str:
+        if include_private_eval or not text:
+            return text
+        return sanitize_private_eval_text(text, private_eval_dir=snapshot.private_eval_dir)
+
     baseline_note = "baseline #0 settled" if snapshot.baseline_settled else "baseline #0 pending"
     lines: list[str] = [
         f"Session `{snapshot.session_name}` (`{snapshot.session_directory}`): "
@@ -859,16 +875,16 @@ def format_session_snapshot(
             f"{round(snapshot.usage.active_seconds or 0.0)}s active)."
         )
     if lineage_line := _format_lineage_summary(snapshot.nodes):
-        lines.append(lineage_line)
+        lines.append(_scrub(lineage_line))
     if snapshot.external_landmark_lines:
-        shown_lm = snapshot.external_landmark_lines[:8]
+        shown_lm = [_scrub(line) for line in snapshot.external_landmark_lines[:8]]
         omitted_lm = len(snapshot.external_landmark_lines) - len(shown_lm)
         lm_more = f" (+{omitted_lm} more in `reference_landmarks.json`)" if omitted_lm > 0 else ""
         lines.append("External landmarks: " + "; ".join(shown_lm) + lm_more + ".")
     if fam_line := _format_model_families_summary(snapshot.members):
         lines.append(fam_line)
     if snapshot.pool_read_error:
-        lines.append(f"SQLite pool warning: {snapshot.pool_read_error}")
+        lines.append(f"SQLite pool warning: {_scrub(snapshot.pool_read_error)}")
     if snapshot.eval_workers_dir is not None:
         lines.append(f"Eval workers directory: `{snapshot.eval_workers_dir}`")
     if include_private_eval and snapshot.private_eval_dir is not None:
@@ -1003,7 +1019,7 @@ def format_session_snapshot(
                         f"`{hp}`" for hp in hidden_paths
                     )
                 lines.append(
-                    f"  - `#{node.exploration_id}` {node.name} ({node.status}, from {parents}){ws_clause}{priv_clause}"
+                    f"  - `#{node.exploration_id}` {_scrub(node.name)} ({node.status}, from {parents}){ws_clause}{priv_clause}"
                 )
     return "\n".join(lines)
 
@@ -1019,8 +1035,9 @@ def build_status_header(
     **_unused: object,
 ) -> str:
     """Thin entry point projecting `capture_session_snapshot` into a compact factual header."""
+    snapshot = capture_session_snapshot(session_directory)
     text = format_session_snapshot(
-        capture_session_snapshot(session_directory),
+        snapshot,
         include_spend=include_spend,
         include_private_eval=include_private_eval,
         focus_node_ids=candidate_ids,
@@ -1038,12 +1055,19 @@ def build_status_header(
             raw_lines = raw_summary.get("summary_lines") if isinstance(raw_summary, dict) else None
             if isinstance(raw_lines, list):
                 extra_lines = [str(line).strip() for line in raw_lines if str(line).strip()]
+                if not include_private_eval:
+                    extra_lines = [
+                        sanitize_private_eval_text(line, private_eval_dir=snapshot.private_eval_dir)
+                        for line in extra_lines
+                    ]
                 if extra_lines:
                     text = f"{text}\n" + "\n".join(f"- {line}" for line in extra_lines)
     if isinstance(first_lap_summary, Mapping) and first_lap_summary:
         on_new = first_lap_summary.get("slots_on_active_workflow", 0)
         on_old = first_lap_summary.get("slots_pinned_to_legacy_workflow", 0)
         mech = str(first_lap_summary.get("target_mechanism") or "").strip()
+        if not include_private_eval and mech:
+            mech = sanitize_private_eval_text(mech, private_eval_dir=snapshot.private_eval_dir)
         text = (
             f"{text}\nWorkflow-switch first-lap: {on_new} slot(s) on new workflow, "
             f"{on_old} on prior workflow ({mech})."
@@ -1155,58 +1179,68 @@ def collect_target_accessible_directories(
         return ()
 
     dirs: list[Path] = []
-    needs_split = False
+    private_hits: set[Path] = set()
     if exclude_private_eval:
         if legacy_private.exists() or legacy_private.is_symlink():
-            needs_split = True
-        else:
-            runtime_root = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME
-            scan_dirs = [
-                resolved_target,
-                runtime_root,
-                runtime_root / "eval" / "workers",
-            ]
-            explorations_root = resolved_target / EXPLORATIONS_DIR_NAME
-            if explorations_root.is_dir():
-                with suppress(OSError):
-                    for exp_child in explorations_root.iterdir():
-                        art_dir = exp_child / "artifacts"
-                        if art_dir.is_dir() or art_dir.is_symlink():
-                            scan_dirs.append(art_dir)
-            for scan_dir in scan_dirs:
-                if scan_dir.is_symlink() and _points_to_private_eval(scan_dir):
-                    needs_split = True
-                    break
-                if not scan_dir.is_dir():
-                    continue
-                with suppress(OSError):
-                    for entry in scan_dir.iterdir():
-                        if entry.is_symlink() and _points_to_private_eval(entry):
-                            needs_split = True
-                            break
-                if needs_split:
-                    break
+            private_hits.add(legacy_private)
+        runtime_root = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME
+        workers_root = runtime_root / "eval" / "workers"
+        scan_dirs: list[Path] = [
+            resolved_target,
+            runtime_root,
+            workers_root,
+        ]
+        if workers_root.is_dir() and not workers_root.is_symlink():
+            with suppress(OSError):
+                for worker_child in workers_root.iterdir():
+                    if worker_child.is_dir() or worker_child.is_symlink():
+                        scan_dirs.append(worker_child)
+        explorations_root = resolved_target / EXPLORATIONS_DIR_NAME
+        if explorations_root.is_dir() and not explorations_root.is_symlink():
+            with suppress(OSError):
+                for exp_child in explorations_root.iterdir():
+                    if exp_child.is_symlink():
+                        scan_dirs.append(exp_child)
+                        continue
+                    art_dir = exp_child / "artifacts"
+                    if art_dir.is_dir() or art_dir.is_symlink():
+                        scan_dirs.append(art_dir)
+        for scan_dir in scan_dirs:
+            if scan_dir.is_symlink() and _points_to_private_eval(scan_dir):
+                private_hits.add(scan_dir)
+                continue
+            if not scan_dir.is_dir():
+                continue
+            with suppress(OSError):
+                for entry in scan_dir.iterdir():
+                    if entry.is_symlink() and _points_to_private_eval(entry):
+                        private_hits.add(entry)
 
-    if exclude_private_eval and needs_split:
-        # Session contains legacy `runtime/private_eval` or a symlink targeting `private_eval`;
-        # expose safe non-private subdirectories individually instead of mounting one covering root.
-        with suppress(OSError):
-            for child in sorted(resolved_target.iterdir()):
-                if (
-                    child.is_dir()
-                    and child.name != WorkflowConfig.RUNTIME_DIR_NAME
-                    and not _points_to_private_eval(child)
-                ):
-                    dirs.append(child.resolve())
-            runtime_root = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME
-            if runtime_root.is_dir() and not _points_to_private_eval(runtime_root):
-                for rt_child in sorted(runtime_root.iterdir()):
-                    if (
-                        rt_child.is_dir()
-                        and rt_child.name != "private_eval"
-                        and not _points_to_private_eval(rt_child)
-                    ):
-                        dirs.append(rt_child.resolve())
+    if exclude_private_eval and private_hits:
+        # Session contains legacy `runtime/private_eval` or nested private symlinks;
+        # split strictly along ancestor chains of every hit so safe sibling subtrees stay exposed.
+        split_ancestors: set[Path] = {resolved_target}
+        for hit in private_hits:
+            cursor = hit.parent
+            while cursor != resolved_target and cursor.is_relative_to(resolved_target):
+                split_ancestors.add(cursor)
+                cursor = cursor.parent
+
+        def _append_safe_split_dirs(current: Path) -> None:
+            with suppress(OSError):
+                for child in sorted(current.iterdir()):
+                    if child in private_hits:
+                        continue
+                    if child.is_symlink() and _points_to_private_eval(child):
+                        continue
+                    if not child.is_dir():
+                        continue
+                    if child in split_ancestors:
+                        _append_safe_split_dirs(child)
+                    elif not _points_to_private_eval(child):
+                        dirs.append(child.resolve())
+
+        _append_safe_split_dirs(resolved_target)
     else:
         dirs.append(resolved_target)
 

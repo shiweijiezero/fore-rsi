@@ -1,4 +1,6 @@
-use std::io::{self, Write};
+use std::io;
+#[cfg(any(not(windows), test))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -332,8 +334,13 @@ fn handle_connection_with_stop(
     capabilities: Option<ServerCapabilities>,
     server_stop: Option<&ServerStop>,
 ) -> std::io::Result<()> {
+    #[cfg(not(windows))]
     if let Err(err) = stream.set_send_timeout(Some(STREAM_WRITE_TIMEOUT)) {
         debug!(err = %err, "api connection write timeout unavailable");
+    }
+    #[cfg(windows)]
+    if let Err(err) = stream.set_nonblocking(true) {
+        debug!(err = %err, "api connection nonblocking write mode unavailable");
     }
 
     let mut keepalive = false;
@@ -942,9 +949,19 @@ fn stream_subscriptions(
 }
 
 fn write_text_line(stream: &mut LocalStream, value: &str) -> std::io::Result<()> {
-    stream.write_all(value.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()
+    #[cfg(windows)]
+    {
+        let mut payload = Vec::with_capacity(value.len() + 1);
+        payload.extend_from_slice(value.as_bytes());
+        payload.push(b'\n');
+        crate::platform::write_client_stream_with_timeout(stream, &payload, STREAM_WRITE_TIMEOUT)
+    }
+    #[cfg(not(windows))]
+    {
+        stream.write_all(value.as_bytes())?;
+        stream.write_all(b"\n")?;
+        stream.flush()
+    }
 }
 
 fn write_text_line_allow_disconnect(stream: &mut LocalStream, value: &str) -> std::io::Result<()> {

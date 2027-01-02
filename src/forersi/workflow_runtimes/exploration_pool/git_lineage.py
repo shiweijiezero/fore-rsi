@@ -601,8 +601,7 @@ def sync_external_lineage_bundles(
         return set(), False
 
     bundles_meta: dict[str, Any] = cache.setdefault("bundles", {})
-    failed_meta: dict[str, Any] = cache.setdefault("failed_bundles", {})
-    cache_dirty = False
+    cache_dirty = cache.pop("failed_bundles", None) is not None
     raw_primary = cache.get("primary_common_dir")
     if isinstance(raw_primary, str) and raw_primary.strip():
         primary_common = Path(raw_primary).resolve()
@@ -641,13 +640,6 @@ def sync_external_lineage_bundles(
             and saved_entry.get("refs_digest") == refs_digest
             and saved_entry.get("bundle_path") == str(bundle_path)
         ):
-            if common_key in failed_meta:
-                failed_meta.pop(common_key, None)
-                cache_dirty = True
-            continue
-
-        if failed_meta.get(common_key) == refs_digest:
-            failed_dirs.add(common_dir)
             continue
 
         if export_git_snapshot_bundle(common_dir, bundle_path, namespace=session_namespace):
@@ -655,12 +647,9 @@ def sync_external_lineage_bundles(
                 "refs_digest": refs_digest,
                 "bundle_path": str(bundle_path),
             }
-            failed_meta.pop(common_key, None)
             cache_dirty = True
         else:
-            failed_meta[common_key] = refs_digest
             failed_dirs.add(common_dir)
-            cache_dirty = True
     return failed_dirs, cache_dirty
 
 
@@ -821,7 +810,6 @@ def rotate_isolated_session_lineage_namespace(
     with acquire_session_lineage_lock(resolved_session):
         new_ns = uuid4().hex[:16]
         lineage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(lineage_dir / SESSION_NAMESPACE_FILENAME, f"{new_ns}\n")
 
         if old_ns is not None and old_ns != new_ns:
             primary_local: Path | None = None
@@ -844,6 +832,7 @@ def rotate_isolated_session_lineage_namespace(
                     new_namespace=new_ns,
                 )
 
+        write_private_text(lineage_dir / SESSION_NAMESPACE_FILENAME, f"{new_ns}\n")
         save_snapshot_cache(resolved_session, default_snapshot_cache(namespace=new_ns))
         return new_ns
 
@@ -1034,7 +1023,6 @@ def default_snapshot_cache(*, namespace: str | None = None) -> dict[str, Any]:
         "nodes": {},
         "skipped_nodes": {},
         "bundles": {},
-        "failed_bundles": {},
         "external_common_dirs": [],
     }
 
@@ -1065,11 +1053,6 @@ def load_snapshot_cache(session_root: Path) -> dict[str, Any]:
                 ),
                 "bundles": (
                     dict(parsed["bundles"]) if isinstance(parsed.get("bundles"), dict) else {}
-                ),
-                "failed_bundles": (
-                    dict(parsed["failed_bundles"])
-                    if isinstance(parsed.get("failed_bundles"), dict)
-                    else {}
                 ),
                 "external_common_dirs": (
                     [str(p) for p in parsed["external_common_dirs"] if isinstance(p, str)]

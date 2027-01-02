@@ -416,16 +416,8 @@ pub fn delete_session(name: &str) -> Result<SessionInfo, String> {
     };
     let socket_path = api_socket_path_for(info_target);
     let client_socket_path = client_socket_path_for(info_target);
-    #[cfg(unix)]
-    let agent_socket_path = {
-        let mut agent_path = socket_path.as_os_str().to_os_string();
-        agent_path.push(".agent");
-        PathBuf::from(agent_path)
-    };
     let api_socket_identity = crate::ipc::socket_file_identity(&socket_path).ok();
     let client_socket_identity = crate::ipc::socket_file_identity(&client_socket_path).ok();
-    #[cfg(unix)]
-    let agent_socket_identity = crate::ipc::socket_file_identity(&agent_socket_path).ok();
     if is_running_at(&socket_path) || is_running_at(&client_socket_path) {
         return Err(format!(
             "session {name} is running; stop it before deleting"
@@ -438,10 +430,6 @@ pub fn delete_session(name: &str) -> Result<SessionInfo, String> {
         }
         if let Some(identity) = &client_socket_identity {
             let _ = crate::ipc::remove_socket_file_if_owned(&client_socket_path, identity);
-        }
-        #[cfg(unix)]
-        if let Some(identity) = &agent_socket_identity {
-            let _ = crate::ipc::remove_socket_file_if_owned(&agent_socket_path, identity);
         }
     }
     match std::fs::remove_dir_all(&dir) {

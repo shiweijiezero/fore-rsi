@@ -35,3 +35,11 @@ Every candidate receives a structured `PublicationVerdict`:
 | `outcome` | Settles the node as `mature`, `reference`, `retire`, or returns `revise` |
 | `feedback` | Persists actionable review notes to disk without leaking hidden holdout items or per-item failure logs |
 | `reason` | Records the node's official objective conclusion and expectation check in `record.md` and `exploration_map.md` |
+
+## Mid-flight 30m `spot_check`
+
+Once an active branch accumulates `checker_spot_check_interval_seconds` (default `1800`s = 30m) of pure `exploring` time, `sidecar-checker` runs a non-blocking zero-context `spot_check` using `submit_spot_check` (`SpotCheckVerdict`, persisted to `spot_checks/node-<id>.jsonl`):
+
+- `pass`: Healthy progress; silent pass with no Explorer interruption.
+- `revise`: Delivers direct factual guidance to the owning Explorer (`urgent=false` queues non-preemptively; `urgent=true` steers mid-turn) without mutating node status.
+- `retire`: Retires a genuinely poor, spinning, or cheating non-`#0` branch early.

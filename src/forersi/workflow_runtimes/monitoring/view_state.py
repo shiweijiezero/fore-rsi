@@ -23,7 +23,9 @@ from forersi.agent_runtimes.usage.saved_transcript import workgroup_order
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import read_json_object, write_private_text
-from forersi.workflow_runtimes.monitoring.budget_pacing import is_owned_by_outer_session
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    find_managed_inner_directories,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -529,35 +531,6 @@ def _compute_has_active_agents(
     )
 
 
-def _resolve_managed_inner_dir(
-    raw_ref: str,
-    *,
-    parent_dir: Path,
-) -> Path | None:
-    """Resolve one `active_inner_session` or `managed_inner_sessions` ref under `parent_dir`."""
-    cleaned = raw_ref.strip()
-    if not cleaned:
-        return None
-    raw_path = Path(cleaned).expanduser()
-    candidates: list[Path] = []
-    if raw_path.is_absolute():
-        candidates.append(raw_path)
-    else:
-        sub_root = parent_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-        candidates.append(sub_root / cleaned)
-        candidates.append(parent_dir.parent / cleaned)
-        leaf = cleaned.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
-        if leaf and leaf != cleaned:
-            candidates.append(parent_dir.parent / leaf)
-    for cand in candidates:
-        with suppress(OSError):
-            if cand.is_dir() and not cand.is_symlink():
-                resolved = cand.resolve()
-                if resolved != parent_dir:
-                    return resolved
-    return None
-
-
 def _collect_nested_inner_sessions(
     session_dir: Path,
     *,
@@ -615,11 +588,12 @@ def _collect_nested_inner_sessions(
                 if not child.is_dir() or child.is_symlink():
                     continue
                 resolved_child = child.resolve()
-                if resolved_child in visited or child.name in seen_names:
+                qualified_name = f"{owner_dir.name}/{child.name}" if depth > 0 else child.name
+                if resolved_child in visited or qualified_name in seen_names:
                     continue
                 visited.add(resolved_child)
                 snap, eff_state = _build_child_snapshot(
-                    child.name,
+                    qualified_name,
                     resolved_child,
                     inherited_wf_state=inherited_wf_state,
                 )
@@ -630,30 +604,8 @@ def _collect_nested_inner_sessions(
                         direct_sub_inners.append(snap)
                 _walk(resolved_child, depth=depth + 1, inherited_wf_state=eff_state)
 
-        # Managed inner sessions referenced by outer checkpoint (e.g. `rsi-default` -> `outputs/<inner>`).
-        ckpt = (
-            read_json_object(
-                owner_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
-            )
-            or {}
-        )
-        ordered_refs: list[str] = []
-        active_ref = ckpt.get("active_inner_session")
-        if isinstance(active_ref, str) and active_ref.strip():
-            ordered_refs.append(active_ref.strip())
-        managed_raw = ckpt.get("managed_inner_sessions")
-        if isinstance(managed_raw, list):
-            for item in managed_raw:
-                if isinstance(item, str) and item.strip() and item.strip() not in ordered_refs:
-                    ordered_refs.append(item.strip())
-
-        for raw_ref in ordered_refs:
-            managed_dir = _resolve_managed_inner_dir(raw_ref, parent_dir=owner_dir)
-            if managed_dir is None or managed_dir in visited:
-                continue
-            if managed_dir.parent != sub_root and not is_owned_by_outer_session(
-                managed_dir, owner_dir
-            ):
+        for managed_dir in find_managed_inner_directories(owner_dir):
+            if managed_dir in visited:
                 continue
             visited.add(managed_dir)
             snap, eff_state = _build_child_snapshot(
@@ -765,8 +717,7 @@ def publish_workflow_view_state(
     wait_targets: dict[tuple[str, str], str] = {}
     for group in tuple(workflow.workgroups.values()):
         for agent in tuple(group.agents.values()):
-            eff_state = agent.state.value
-            wt = workflow.effective_sidebar_wait_target(agent, eff_state)
+            wt = workflow.effective_sidebar_wait_target(agent)
             if wt:
                 wait_targets[(group.workgroup_name, agent.agent_name)] = wt
 

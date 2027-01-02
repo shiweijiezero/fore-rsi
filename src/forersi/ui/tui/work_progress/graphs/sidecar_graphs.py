@@ -70,6 +70,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     parse_knowledge_markdown,
     resolve_session_knowledge_directory,
 )
+from forersi.workflow_runtimes.mailbox import mailbox_db_path
 from forersi.workflow_runtimes.monitoring.session_snapshot import resolve_cache_subdirs
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 
@@ -720,7 +721,7 @@ class SidecarGraphPollCache:
                 if (ln or rn)
                 else translate("Multi-source literature & code survey", lang)
             )
-            act = "detail_tab:shared-tab" if (sdir / "runtime" / "messages").is_dir() else ""
+            act = "detail_tab:shared-tab" if mailbox_db_path(sdir).is_file() else ""
 
         kd = resolve_session_knowledge_directory(sdir, ckpt)
         kt = f"{kd.parent.name}/knowledge" if kd.name == KNOWLEDGE_DIR_NAME else kd.name
@@ -1044,9 +1045,7 @@ class SidecarGraphPollCache:
             nodes[-1].review_number if nodes else 0,
             _strict_int(ckpt.get("review_number")) or 0,
         )
-        clean_streak = max(0, _strict_int(ckpt.get("consecutive_clean_patrols")) or 0)
         next_check_s = _strict_int(ckpt.get("next_check_after_seconds"))
-        pending_ivs = [x for x in _list(ckpt, "pending_interventions") if isinstance(x, Mapping)]
         last_action = (
             str(ckpt.get("last_action_kind") or (nodes[-1].action if nodes else "observe")).strip()
             or "observe"
@@ -1091,12 +1090,7 @@ class SidecarGraphPollCache:
         else:
             cad_bits.append(_bi(zh, f"已干预 {iv_n} 次", f"{iv_n} interventions"))
         cad_st = "  ".join(cad_bits)
-        if pending_ivs:
-            cad_r = _bi(zh, f"待跟进 {len(pending_ivs)} 项", f"{len(pending_ivs)} pending")
-        elif clean_streak > 0:
-            cad_r = _bi(zh, f"连续正常 {clean_streak} 轮", f"{clean_streak} clean")
-        else:
-            cad_r = _bi(zh, f"干预 {iv_n}/{len(nodes)}", f"act {iv_n}/{len(nodes)}")
+        cad_r = _bi(zh, f"干预 {iv_n}/{len(nodes)}", f"act {iv_n}/{len(nodes)}")
         action_label = translate(
             {
                 "pause_session": "Session paused",

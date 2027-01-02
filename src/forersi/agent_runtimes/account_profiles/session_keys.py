@@ -49,7 +49,9 @@ from forersi.utils.paths import (
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .profile_store import (
+    SIGNED_OUT_PROFILE_ID,
     SINGLETON_PREFIXES,
+    active_account_profile_id,
     default_agy_installed_path,
     default_harness_config_dir,
     find_claude_cli,
@@ -498,6 +500,15 @@ def has_explicit_env_credentials(harness_key: str) -> bool:
     normalized = normalize_budget_harness_key(harness_key)
     if normalized == "antigravity" and is_agy_adc_auth_enabled():
         return True
+    if normalized == "claude" and any(
+        os.environ.get(flag, "").strip().lower() not in ("", "0", "false", "no", "off")
+        for flag in (
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        )
+    ):
+        return True
     return any(
         bool(os.environ.get(var, "").strip())
         for var in HARNESS_AMBIENT_API_KEYS.get(normalized, ())
@@ -718,8 +729,6 @@ def describe_session_auth(
     default_model: str | None = None,
 ) -> _SessionAuthSnapshot:
     normalized = normalize_budget_harness_key(harness_key)
-    if normalized == "antigravity" and is_agy_adc_auth_enabled():
-        return _SessionAuthSnapshot(normalized, CredentialMode.DEFAULT, (), (), {}, {}, "none")
     pi_provider = _infer_pi_provider(default_model, session_directory) if normalized == "pi" else ""
 
     candidates = candidate_session_harness_dirs(normalized, session_directory)
@@ -803,6 +812,9 @@ def describe_session_auth(
         return _SessionAuthSnapshot(
             normalized, CredentialMode.OAUTH_SUBSCRIPTION, (), (), {}, {}, "file"
         )
+
+    if normalized == "antigravity" and is_agy_adc_auth_enabled():
+        return _SessionAuthSnapshot(normalized, CredentialMode.DEFAULT, (), (), {}, {}, "none")
 
     if env_entries := _load_env_keys(normalized, pi_provider=pi_provider):
         env_disabled_file = _env_disabled_keys_path(normalized, session_directory)
@@ -946,10 +958,12 @@ def materialize_session_key_home(
             write_private_text(config_toml, 'cli_auth_credentials_store = "file"\n')
         desired = json.dumps({"OPENAI_API_KEY": entry.secret}, indent=2) + "\n"
     else:
-        source_dir = resolve_profile_config_dir("pi")
-        sync_isolated_profile_links(
-            "pi", slot_dir, source_dir if source_dir.is_dir() else default_dir
-        )
+        if active_account_profile_id("pi") == SIGNED_OUT_PROFILE_ID:
+            source_dir = default_dir
+        else:
+            resolved_profile_dir = resolve_profile_config_dir("pi")
+            source_dir = resolved_profile_dir if resolved_profile_dir.is_dir() else default_dir
+        sync_isolated_profile_links("pi", slot_dir, source_dir)
         provider_key = "moonshotai" if entry.provider == "moonshot" else entry.provider
         if (
             provider_key == "moonshotai"
@@ -975,6 +989,7 @@ def session_key_launch_overrides(
     entry: SessionApiKeyEntry | None,
     auth_mode: CredentialMode,
     slot_root: Path | None = None,
+    base_env: Mapping[str, str] | None = None,
 ) -> dict[str, str | None]:
     normalized = normalize_budget_harness_key(harness_key)
     effective_mode = "api_key" if entry is not None else auth_mode
@@ -990,10 +1005,11 @@ def session_key_launch_overrides(
         if normalized == "pi"
         else _HARNESS_BASE_URL_VARS.get(normalized, ())
     )
+    env_source = os.environ if base_env is None else base_env
     # Explicitly re-assert the active harness/provider's non-empty `*_BASE_URL` so
     # `apply_harness_profile_environment`'s `profile_id="none"` unsets cannot wipe user gateways.
     preserved_urls: dict[str, str | None] = {
-        var: val for var in keep_urls if (val := os.environ.get(var, "").strip())
+        var: val for var in keep_urls if (val := env_source.get(var, "").strip())
     }
     if normalized == "antigravity":
         return {**overrides, **preserved_urls, "GEMINI_API_KEY": entry.secret}

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -52,6 +53,10 @@ async def prepare_progress_runtime(
         )
         session_dir, running = Path(session["session_dir"]), bool(session["running"])
 
+    return await asyncio.to_thread(_stage_progress_runtime_sync, session_dir, running)
+
+
+def _stage_progress_runtime_sync(session_dir: Path, running: bool) -> Path:
     target, stamp_path = (
         session_dir / PROGRESS_RUNTIME_DIR_NAME,
         session_dir / PROGRESS_RUNTIME_DIR_NAME / PROGRESS_RUNTIME_STAMP_NAME,

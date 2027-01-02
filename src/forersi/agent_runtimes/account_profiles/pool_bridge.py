@@ -30,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import owns_native_harness_storage
-from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     normalize_budget_harness_key,
     read_latest_task_revision,
@@ -98,7 +98,6 @@ from .session_keys import (
 )
 
 __all__ = [
-    "REMOTE_ACCOUNT_CONTROL_FILENAME",
     "REMOTE_ACCOUNT_POOLS_FILENAME",
     "AccountPoolSnapshot",
     "SeatAccountBinding",
@@ -117,7 +116,6 @@ __all__ = [
 ]
 
 REMOTE_ACCOUNT_POOLS_FILENAME = "remote_account_pools.json"
-REMOTE_ACCOUNT_CONTROL_FILENAME = ".account-control.jsonl"
 
 _STOPPED_SESSION_STATES = frozenset({"stopped", "completed", "failed", "cancelled", "canceled"})
 _CANONICAL_ROLE_WORKGROUP: dict[str, tuple[str, str]] = {
@@ -718,7 +716,11 @@ def summarize_session_oauth_pool_health(
             )
         )
         reset = earliest_profile_quota_reset(
-            normalized, candidate_models=family_models, profile_ids=enabled_ids, home=home
+            normalized,
+            candidate_models=family_models,
+            profile_ids=enabled_ids,
+            home=home,
+            now=base_now,
         )
         eta = (
             format_compact_eta_seconds(reset[1] - base_now)
@@ -746,7 +748,7 @@ def summarize_session_oauth_pool_health(
         )
     )
     global_reset = earliest_profile_quota_reset(
-        normalized, candidate_models=models, profile_ids=enabled_ids, home=home
+        normalized, candidate_models=models, profile_ids=enabled_ids, home=home, now=base_now
     )
     global_eta = (
         format_compact_eta_seconds(global_reset[1] - base_now)
@@ -1021,12 +1023,13 @@ def _apply_remote_account_control(
 def _enqueue_remote_account_control(
     session_directory: Path, action_payload: Mapping[str, object]
 ) -> None:
-    outbox = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_CONTROL_FILENAME
-    outbox.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock_file = outbox.parent / f".{outbox.name}.lock"
-    line = json.dumps(dict(action_payload), ensure_ascii=False, separators=(",", ":")) + "\n"
-    with exclusive_file_lock(lock_file), outbox.open("a", encoding="utf-8") as handle:
-        handle.write(line)
+    from forersi.sessions._remote_bridge import enqueue_remote_control
+
+    enqueue_remote_control(
+        session_directory,
+        kind="account_control",
+        payload=action_payload,
+    )
 
 
 def _iter_active_companion_state_dirs(scope_dir: Path) -> list[Path]:
@@ -1876,8 +1879,9 @@ def inspect_paused_session_quota_state(
     from forersi.workflow_runtimes.monitoring.budget_pacing import read_saved_paused_at_epoch
 
     now = time.time() if now_epoch is None else now_epoch
-    remote_mirror = session_directory is not None and is_remote_ssh_mirror_directory(
-        session_directory
+    skip_local_oauth = session_directory is not None and (
+        is_remote_ssh_mirror_directory(session_directory)
+        or not owns_native_harness_storage(session_directory)
     )
     effective_paused_at = (
         paused_at
@@ -1907,14 +1911,14 @@ def inspect_paused_session_quota_state(
         )
         if not candidate_models:
             continue
-        if not remote_mirror and is_non_oauth_session_auth(
+        if not skip_local_oauth and is_non_oauth_session_auth(
             harness,
             session_directory,
             default_model=candidate_models[0],
         ):
             blocked.append(harness)
             continue
-        if not remote_mirror and harness in ISOLATED_PROFILE_HARNESSES:
+        if not skip_local_oauth and harness in ISOLATED_PROFILE_HARNESSES:
             enabled_profiles = list_session_enabled_profiles(
                 harness,
                 session_directory,
@@ -1926,7 +1930,7 @@ def inspect_paused_session_quota_state(
                 continue
         else:
             enabled_profiles = ()
-        if not remote_mirror and _is_active_profile_healthy_after_pause(
+        if not skip_local_oauth and _is_active_profile_healthy_after_pause(
             harness,
             candidate_models,
             session_directory=session_directory,
@@ -1936,7 +1940,7 @@ def inspect_paused_session_quota_state(
             saw_healthy_switch = True
             continue
         blocked.append(harness)
-        if not remote_mirror and effective_paused_at is not None and effective_paused_at > 0.0:
+        if not skip_local_oauth and effective_paused_at is not None and effective_paused_at > 0.0:
             allowed_ids = (
                 [p.profile_id for p in enabled_profiles]
                 if harness in ISOLATED_PROFILE_HARNESSES and enabled_profiles
@@ -1947,6 +1951,7 @@ def inspect_paused_session_quota_state(
                 candidate_models=candidate_models,
                 max_exhausted_at=effective_paused_at,
                 profile_ids=allowed_ids,
+                now=now,
             )
             if found is not None and (earliest_reset is None or found[1] < earliest_reset):
                 earliest_reset = found[1]

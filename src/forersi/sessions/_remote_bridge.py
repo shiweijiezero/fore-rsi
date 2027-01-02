@@ -22,6 +22,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -33,7 +34,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from forersi.config import WorkflowConfig, user_state_dir
+from forersi.config import Config, WorkflowConfig, user_state_dir
 from forersi.sessions.location import (
     SESSION_LOCK_TIMEOUT_SECONDS,
     discover_managed_inner_session_dirs,
@@ -126,7 +127,7 @@ _EXCLUDED_DIRS = frozenset(
         ".mypy_cache",
     }
 )
-_EXCLUDED_RUNTIME_DIRS = frozenset({"research", "registers", "skills"})
+_EXCLUDED_RUNTIME_DIRS = frozenset({"cache", "research", "registers", "skills"})
 _EXCLUDED_WORKFLOW_SUBDIRS = frozenset({"heritage", "briefings"})
 _EXCLUDED_FILES = frozenset(
     {
@@ -464,6 +465,7 @@ def run_remote_bridge(encoded_argument: str | None = None) -> None:
                     deduplicated = True
                 else:
                     if kind == "resume_request" and scope in failed_revision_scopes:
+                        failed_revision_scopes.discard(scope)
                         raise RuntimeError(
                             "Halted resume_request because preceding push_task_revision failed."
                         )
@@ -751,6 +753,40 @@ def _posix_terminal_socket_path(session_name: str) -> Path:
     return root / filename
 
 
+def _find_terminal_executable() -> Path | None:
+    """Locate bundled `forersi-terminal(.exe)` using pure stdlib without `utils.terminal` (`psutil`)."""
+    exe_name = Config.TERMINAL_EXECUTABLE_NAME
+    with suppress(importlib.metadata.PackageNotFoundError, OSError):
+        dist = importlib.metadata.distribution("forersi")
+        for record in dist.files or ():
+            if record.parts[-3:] == ("libexec", "forersi", exe_name):
+                located = Path(str(dist.locate_file(record)))
+                installed = located.parent.resolve() / located.name
+                if installed.is_file():
+                    return installed
+
+    prefixes: list[Path] = [Path(sys.prefix), Path(sys.base_prefix)]
+    if data_path := sysconfig.get_path("data"):
+        prefixes.append(Path(data_path))
+    with suppress(OSError):
+        discovered_py = Path(_discover_forersi_python())
+        prefixes.append(discovered_py.parent.parent)
+        prefixes.append(discovered_py.resolve().parent.parent)
+    seen: set[Path] = set()
+    for prefix in prefixes:
+        with suppress(OSError):
+            resolved = prefix.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            candidate = resolved / "libexec" / "forersi" / exe_name
+            if candidate.is_file():
+                return candidate.parent.resolve() / candidate.name
+    if found := shutil.which(exe_name):
+        return Path(found)
+    return None
+
+
 def _send_remote_forersi_command(
     session_name: str,
     command: str,
@@ -777,31 +813,44 @@ def _send_remote_forersi_command(
 
         sock_path = _posix_terminal_socket_path(session_name)
         if sock_path.exists():
-            with suppress(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            with (
+                suppress(OSError, ValueError),
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock,
+            ):
                 sock.settimeout(5.0)
                 sock.connect(str(sock_path))
                 sock.sendall(payload)
-                reply = sock.recv(65536)
+                chunks: list[bytes] = []
+                total_bytes = 0
+                while total_bytes < 1_048_576:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total_bytes += len(chunk)
+                    if b"\n" in chunk:
+                        break
+                reply = b"".join(chunks)
                 if reply:
                     parsed = json.loads(reply.split(b"\n", 1)[0].decode("utf-8", errors="replace"))
                     return isinstance(parsed, dict) and "error" not in parsed
-    with suppress(ImportError, OSError, subprocess.SubprocessError, FileNotFoundError):
-        from forersi.utils.terminal import terminal_command
-
-        proc = subprocess.run(
-            terminal_command(["api", "call"], session_name),
-            input=payload.decode("utf-8"),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10.0,
-            check=False,
-            creationflags=_SUBPROCESS_FLAGS,
-        )
-        if proc.returncode == 0 and proc.stdout:
-            parsed = json.loads(proc.stdout.splitlines()[0])
-            return isinstance(parsed, dict) and "error" not in parsed
+    exe = _find_terminal_executable()
+    if exe is not None:
+        with suppress(OSError, ValueError, subprocess.SubprocessError):
+            proc = subprocess.run(
+                [str(exe), "--session", session_name, "api", "call"],
+                input=payload.decode("utf-8"),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10.0,
+                check=False,
+                creationflags=_SUBPROCESS_FLAGS,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                parsed = json.loads(proc.stdout.splitlines()[0])
+                return isinstance(parsed, dict) and "error" not in parsed
     return False
 
 
@@ -815,7 +864,12 @@ def _handle_control_command(
     target_dir = _resolve_target_workflow_dir(session_dir, scope)
     if target_dir is None:
         return
-    target_name = session_name if target_dir == session_dir else target_dir.name
+    owner_dir = (
+        target_dir.parent.parent
+        if target_dir.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        else target_dir
+    )
+    target_name = session_name if owner_dir == session_dir else owner_dir.name
     rec_file = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
 
     if kind == "stop_request":
@@ -844,7 +898,7 @@ def _handle_control_command(
                     _build_cli_cmd(
                         "stop",
                         session_name=target_name,
-                        session_directory=target_dir,
+                        session_directory=owner_dir,
                         record=raw_rec,
                     ),
                     cmd_name="stop_request",
@@ -855,7 +909,7 @@ def _handle_control_command(
                 _build_cli_cmd(
                     "stop",
                     session_name=target_name,
-                    session_directory=target_dir,
+                    session_directory=owner_dir,
                     record=raw_rec,
                 ),
                 cmd_name="stop_request",
@@ -865,14 +919,17 @@ def _handle_control_command(
         raw_rec = read_json_object(rec_file) or {}
         _, eff_state = _reconcile_record(raw_rec, session_directory=target_dir)
         if eff_state == "running":
-            _send_remote_forersi_command(target_name, "resume", session_dir=target_dir)
+            if not _send_remote_forersi_command(target_name, "resume", session_dir=target_dir):
+                raise RuntimeError(
+                    f"Failed to deliver resume command to running session {target_name!r}."
+                )
         else:
             _spawn_checked_background(
                 _build_cli_cmd(
                     "resume",
                     "--detach",
                     session_name=target_name,
-                    session_directory=target_dir,
+                    session_directory=owner_dir,
                     record=raw_rec,
                 ),
                 cmd_name="resume_request",
@@ -883,9 +940,12 @@ def _handle_control_command(
         agent = (
             raw_agent.strip() if isinstance(raw_agent, str) and raw_agent.strip() else "coordinator"
         )
-        _send_remote_forersi_command(
+        if not _send_remote_forersi_command(
             target_name, "rotate_coordinator", target=agent, session_dir=target_dir
-        )
+        ):
+            raise RuntimeError(
+                f"Failed to deliver rotate_coordinator command to session {target_name!r}."
+            )
     elif kind == "push_task_revision":
         fname = str(payload.get("filename") or "")
         stem = fname.removeprefix("revision_").removesuffix(".json")
@@ -1222,7 +1282,7 @@ def _collect_session_delta(
             return
         seen_paths.add(rel_key)
 
-        if full.name == "lineage.sqlite3":
+        if full.suffix.lower() == ".sqlite3":
             db_sig = _sqlite_change_sig(rel_key, full, st, sqlite_conns)
             prev_entry = sqlite_state.get(rel_key)
             if prev_entry is not None and prev_entry[0] == db_sig and rel_key in known_sigs:
@@ -1466,7 +1526,11 @@ def _read_append_chunks(
                     while chunk := fh.read(APPEND_STREAM_CHUNK_BYTES):
                         delta_chunks.append(chunk)
                         pos += len(chunk)
-                    return delta_chunks, None, (*sig_head, pos, int(st.st_mtime_ns), head_crc)
+                    new_head_crc = head_crc
+                    if start_offset < 256 and pos > start_offset:
+                        fh.seek(0)
+                        new_head_crc = zlib.crc32(fh.read(min(256, pos)))
+                    return delta_chunks, None, (*sig_head, pos, int(st.st_mtime_ns), new_head_crc)
             fh.seek(0)
             raw = fh.read()
             return (
@@ -1641,19 +1705,6 @@ def _is_process_alive(pid: object, created_at: object = None) -> bool:
         and math.isfinite(float(created_at))
         else None
     )
-    try:
-        import psutil
-
-        from forersi.utils.process import process_create_time
-
-        proc = psutil.Process(pid)
-        if not proc.is_running() or proc.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
-            return False
-        return expected is None or abs(process_create_time(proc) - expected) <= 2.0
-    except ImportError:
-        pass
-    except Exception:
-        return False
 
     if os.name == "nt":
         if _WIN_K32 is None or not (handle := _WIN_K32.OpenProcess(0x1000, False, pid)):

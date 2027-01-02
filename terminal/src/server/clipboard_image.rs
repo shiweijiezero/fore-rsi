@@ -36,7 +36,11 @@ pub(crate) fn stage(
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         };
-        file.write_all(data)?;
+        if let Err(err) = file.write_all(data) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(err);
+        }
         return Ok(StagedClipboardImage {
             paste_text: path.to_string_lossy().into_owned(),
             path,
@@ -81,49 +85,97 @@ fn staging_dir() -> PathBuf {
 
 fn ensure_staging_dir() -> io::Result<PathBuf> {
     let dir = staging_dir();
-    fs::create_dir_all(&dir)?;
-    let metadata = fs::metadata(&dir)?;
+    ensure_staging_dir_at(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn ensure_staging_dir_at(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let euid = unsafe { libc::geteuid() };
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {
+            let dir_file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(dir)?;
+            dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+
+    let symlink_meta = fs::symlink_metadata(dir)?;
+    if symlink_meta.file_type().is_symlink() || !symlink_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "clipboard image staging path is not a private directory: {}",
+                dir.display()
+            ),
+        ));
+    }
+
+    let dir_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    let metadata = dir_file.metadata()?;
+    if metadata.uid() != euid || (metadata.mode() & 0o7777) != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "untrusted clipboard image staging directory: {}",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_staging_dir_at(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let metadata = fs::metadata(dir)?;
     if !metadata.is_dir() {
         return Err(io::Error::other(format!(
             "clipboard image staging path is not a directory: {}",
             dir.display()
         )));
     }
-    restrict_dir_permissions(&dir)?;
-    Ok(dir)
+    Ok(())
 }
 
 #[cfg(unix)]
 fn restrict_file_options(options: &mut fs::OpenOptions) {
     use std::os::unix::fs::OpenOptionsExt;
 
-    options.mode(0o600);
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
 }
 
 #[cfg(windows)]
 fn restrict_file_options(_options: &mut fs::OpenOptions) {}
-
-#[cfg(unix)]
-fn restrict_dir_permissions(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(windows)]
-fn restrict_dir_permissions(_dir: &Path) -> io::Result<()> {
-    Ok(())
-}
 
 fn cleanup_stale(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|name| name.starts_with("client-"))
+        {
+            continue;
+        }
         let path = entry.path();
-        let Ok(metadata) = entry.metadata() else {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
+        if !metadata.file_type().is_file() {
+            continue;
+        }
         let Ok(modified) = metadata.modified() else {
             continue;
         };
@@ -143,5 +195,47 @@ mod tests {
         assert_eq!(sanitize_extension("jpeg"), "jpg");
         assert_eq!(sanitize_extension("webp"), "webp");
         assert_eq!(sanitize_extension("sh"), "png");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_staging_dir_rejects_symlinks_and_loose_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "herdr-clipboard-stage-test-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        let link = root.join("link");
+        symlink(&target, &link).unwrap();
+        assert_eq!(
+            ensure_staging_dir_at(&link).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let loose = root.join("loose");
+        fs::create_dir(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            ensure_staging_dir_at(&loose).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let fresh = root.join("fresh");
+        ensure_staging_dir_at(&fresh).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -118,7 +118,10 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     Task,
     TaskRevision,
 )
-from forersi.workflow_runtimes.exploration_pool.task_state import HarnessBudgetSpec
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    HarnessBudgetSpec,
+    read_task_stop,
+)
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     OperatorPauseState,
     read_operator_pause_state,
@@ -220,6 +223,7 @@ class BudgetModalOutcome:
     saved: bool
     resume_requested: bool
     accounts_mutated: bool = False
+    was_budget_stop: bool = False
     message: str = ""
     target_session_dir: Path | None = None
     switch_session_dir: Path | None = None
@@ -468,6 +472,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         )
         self._remote_pools_timer: Timer | None = None
         self._external_poll_timer: Timer | None = None
+        self._committing = False
         self._pause_state = snap.pause_state
         raw_roles = (
             list(self.latest_revision.task_submission.agent_team.roles)
@@ -1451,17 +1456,15 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self._desktop_agy_fingerprint = ds.fingerprint if ds is not None else ""
             dm = ds.matched_profile_id if (ds is not None and ds.signed_in) else None
             agy_auth = self._session_auth.get("antigravity")
-            with suppress(NoMatches, WrongType):
-                ds = await self.query_one(DesktopAgySyncRow).reload_desktop_status()
-                if not self.is_mounted:
-                    return
-                self._desktop_agy_status, self._desktop_agy_fingerprint = ds, ds.fingerprint
-                dm = ds.matched_profile_id if ds.signed_in else None
-                await self.query_one(DesktopAgySyncRow).apply_desktop_status(
-                    ds,
-                    api_key_mode=bool(agy_auth is not None and agy_auth.mode == "api_key"),
-                    in_session_pool=snap.desktop_in_pool,
-                )
+            if ds is not None:
+                with suppress(NoMatches, WrongType):
+                    await self.query_one(DesktopAgySyncRow).apply_desktop_status(
+                        ds,
+                        api_key_mode=bool(agy_auth is not None and agy_auth.mode == "api_key"),
+                        in_session_pool=snap.desktop_in_pool,
+                    )
+                    if not self.is_mounted:
+                        return
         for row in self.query(SavedProfileRow):
             if not self.is_mounted:
                 return
@@ -1565,59 +1568,79 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         )
         await self._finish_account_mutation(notice=msg, refresh_hk=hk, clear_q=True, force_q=True)
 
-    async def _apply_api_keys(self, hk: str) -> bool:
-        err_w, warn_w = (
-            self.query_one("#budget-error", Static),
-            self.query_one("#budget-warning", Static),
-        )
-        inp, btn = (
-            self.query_one(f"#in-apikeys-{hk}", Input),
-            self.query_one(f"#btn-apply-keys-{hk}", Button),
-        )
-        raw = inp.value.strip()
-        if not raw:
-            err_w.update(
-                "请先填入至少 1 把 API Key。" if self.is_zh else "Enter at least one API key first."
-            )
+    async def _apply_api_keys(self, hk: str, *, _from_commit: bool = False) -> bool:
+        if not self.is_mounted:
             return False
-        err_w.update("")
-        warn_w.update(
-            "正在并发执行 1-Token 生成验活…" if self.is_zh else "Verifying 1-token generation…"
-        )
-        btn.disabled = True
+        if not _from_commit:
+            if self._committing:
+                return False
+            self._committing = True
         try:
-            rep = await probe_and_configure_session_api_keys(
-                hk,
-                self.session_directory,
-                raw,
-                default_model=infer_active_harness_model(
-                    self.latest_revision, hk, default_harness=self.default_harness
-                ),
-                is_zh=self.is_zh,
+            err_w, warn_w = (
+                self.query_one("#budget-error", Static),
+                self.query_one("#budget-warning", Static),
             )
-        except ApiKeyProbeError as exc:
-            warn_w.update("")
-            err_w.update(exc.report.format_failure_summary(is_zh=self.is_zh))
-            return False
-        except (ValueError, OSError) as exc:
-            warn_w.update("")
-            err_w.update(str(exc))
-            return False
+            inp, btn = (
+                self.query_one(f"#in-apikeys-{hk}", Input),
+                self.query_one(f"#btn-apply-keys-{hk}", Button),
+            )
+            raw = inp.value.strip()
+            if not raw:
+                err_w.update(
+                    "请先填入至少 1 把 API Key。"
+                    if self.is_zh
+                    else "Enter at least one API key first."
+                )
+                return False
+            err_w.update("")
+            warn_w.update(
+                "正在并发执行 1-Token 生成验活…" if self.is_zh else "Verifying 1-token generation…"
+            )
+            btn.disabled = True
+            try:
+                rep = await probe_and_configure_session_api_keys(
+                    hk,
+                    self.session_directory,
+                    raw,
+                    default_model=infer_active_harness_model(
+                        self.latest_revision, hk, default_harness=self.default_harness
+                    ),
+                    is_zh=self.is_zh,
+                )
+            except ApiKeyProbeError as exc:
+                if self.is_mounted:
+                    warn_w.update("")
+                    err_w.update(exc.report.format_failure_summary(is_zh=self.is_zh))
+                return False
+            except (ValueError, OSError) as exc:
+                if self.is_mounted:
+                    warn_w.update("")
+                    err_w.update(str(exc))
+                return False
+            finally:
+                if self.is_mounted:
+                    with suppress(NoMatches, WrongType):
+                        btn.disabled = False
+            if not self.is_mounted:
+                return False
+            inp.value, self.account_pool_mutated = "", True
+            q_note = rep.format_quarantine_notice(is_zh=self.is_zh)
+            warn_w.update(q_note)
+            self.clear_account_quota(hk)
+            await self.refresh_account_statuses()
+            if not self.is_mounted:
+                return False
+            badge, cnt = display_harness_badge(hk), len(rep.healthy_entries)
+            msg = q_note or (
+                f"已验活并启用 {cnt} 把 {badge} API Key"
+                if self.is_zh
+                else f"Verified & applied {cnt} {badge} API key(s)"
+            )
+            self.app.notify(msg, timeout=4.5, markup=False)
+            return True
         finally:
-            btn.disabled = False
-        inp.value, self.account_pool_mutated = "", True
-        q_note = rep.format_quarantine_notice(is_zh=self.is_zh)
-        warn_w.update(q_note)
-        self.clear_account_quota(hk)
-        await self.refresh_account_statuses()
-        badge, cnt = display_harness_badge(hk), len(rep.healthy_entries)
-        msg = q_note or (
-            f"已验活并启用 {cnt} 把 {badge} API Key"
-            if self.is_zh
-            else f"Verified & applied {cnt} {badge} API key(s)"
-        )
-        self.app.notify(msg, timeout=4.5, markup=False)
-        return True
+            if not _from_commit:
+                self._committing = False
 
     def _adjust_role(self, idx: int, delta: int) -> None:
         if self.latest_revision is None or not (0 <= idx < len(self.role_keys)):
@@ -1679,18 +1702,23 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         return True
 
     async def commit_changes(self, *, resume_after: bool) -> None:
+        if not self.is_mounted or self._committing:
+            return
         err_w = self.query_one("#budget-error", Static)
         if self.latest_revision is None:
             self._dismiss_without_revision()
             return
+        self._committing = True
         try:
             if self.owns_local_harness_storage:
                 for hk in ALL_HARNESS_KEYS:
+                    raw_key = ""
                     with suppress(NoMatches, WrongType):
-                        if self.query_one(
-                            f"#in-apikeys-{hk}", Input
-                        ).value.strip() and not await self._apply_api_keys(hk):
-                            return
+                        raw_key = self.query_one(f"#in-apikeys-{hk}", Input).value.strip()
+                    if raw_key and not await self._apply_api_keys(hk, _from_commit=True):
+                        return
+                    if not self.is_mounted:
+                        return
             raw_time = self.query_one("#in-time-budget", Input).value
             raw_cost = self.query_one("#in-cost-budget", Input).value
             raw_pause = self.query_one("#in-pause-after-cost", Input).value
@@ -1717,8 +1745,17 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 self.query_one(f"#in-role-{idx}", Input).value
                 for idx in range(len(self.role_groups))
             ]
-            fresh_revision = await asyncio.to_thread(
-                lambda: Task(self.session_directory, auto_start_clock=False).current_task
+            fresh_revision, prior_target_stop = await asyncio.to_thread(
+                lambda: (
+                    Task(self.session_directory, auto_start_clock=False).current_task,
+                    read_task_stop(self.session_directory),
+                )
+            )
+            if not self.is_mounted:
+                return
+            was_budget_stop = bool(
+                (prior_target_stop is not None and prior_target_stop.is_budget_limit)
+                or (self.pause_diag is not None and self.pause_diag.kind in ("budget", "deadline"))
             )
             base_revision = fresh_revision if fresh_revision is not None else self.latest_revision
             is_newer_base = base_revision.revision_number != self.latest_revision.revision_number
@@ -1795,9 +1832,14 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 pause_at_cost_usd=new_pause,
                 intent_note=intent,
             )
+            if not self.is_mounted:
+                return
         except (ValueError, OSError, RuntimeError) as exc:
-            err_w.update(str(exc))
+            if self.is_mounted:
+                err_w.update(str(exc))
             return
+        finally:
+            self._committing = False
         msg = (
             f"已保存 {self._session_label} 第 {rev.revision_number} 版配置"
             if self.is_zh
@@ -1808,6 +1850,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 saved=True,
                 resume_requested=resume_after,
                 accounts_mutated=self.account_pool_mutated,
+                was_budget_stop=was_budget_stop,
                 message=msg,
                 target_session_dir=self.session_directory,
             )

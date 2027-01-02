@@ -48,6 +48,8 @@ __all__ = [
 
 _CONTROL_KEY = "__forersi_hot_cmd__"
 _CUSTOM_AR_ENV = "SGLANG_HOT_HOOK_REGISTERED_CUSTOM_AR"
+_PREFILL_GRAPH_ENABLED_ATTR = "_forersi_had_prefill_cuda_graph"
+_PREFILL_GRAPH_FALLBACK: dict[int, bool] = {}
 _CTRL = HotWorkerController(alias_prefixes=("sglang",))
 _SPEC_ATTRS = (
     "aux_graph_runner",
@@ -160,6 +162,7 @@ def _exec_worker_cmd(scheduler: Any, recv_req: Any, cmd_file: Path) -> Any:
 
 def _apply_policy(scheduler: Any, mr: Any, payload: dict[str, Any]) -> dict[str, Any]:
     tx = HotRebindTransaction()
+    recapture_entered = False
     try:
         if _CTRL.guard.tainted_reason:
             raise ColdRestartRequiredError(_CTRL.guard.tainted_reason)
@@ -173,9 +176,10 @@ def _apply_policy(scheduler: Any, mr: Any, payload: dict[str, Any]) -> dict[str,
                     setattr(tgt, k, v)
                     tx.restorers.append(lambda o=tgt, key=k, val=prev: setattr(o, key, val))
                     applied.append(k)
-        recap = bool(
-            payload.get("recapture_graphs") and mr and recapture_sglang_graphs(mr, scheduler)
-        )
+        recap = False
+        if payload.get("recapture_graphs") and mr is not None:
+            recapture_entered = True
+            recap = bool(recapture_sglang_graphs(mr, scheduler))
         tx_id = str(payload.get("tx_id") or f"tx-{time.time_ns()}")
         _CTRL.guard.verify_process_state()
         _CTRL.transactions.append((tx_id, tx, recap))
@@ -187,13 +191,54 @@ def _apply_policy(scheduler: Any, mr: Any, payload: dict[str, Any]) -> dict[str,
             "graph_recaptured": recap,
             "captured_graphs": _summarize_graphs(mr, scheduler),
         }
-    except ColdRestartRequiredError as exc:
-        tx.rollback()
-        _CTRL.guard.tainted_reason = str(exc)
-        return {"ok": False, "cold_restart_required": True, "error": str(exc)}
     except Exception as exc:
         tx.rollback()
+        if recapture_entered:
+            try:
+                recapture_sglang_graphs(mr, scheduler)
+            except Exception as restore_exc:
+                reason = (
+                    f"Graph recapture failed ({type(exc).__name__}: {exc}) and baseline "
+                    f"graph restoration failed ({type(restore_exc).__name__}: {restore_exc}); "
+                    "cold restart required."
+                )
+                _CTRL.guard.tainted_reason = reason
+                return {
+                    "ok": False,
+                    "cold_restart_required": True,
+                    "tainted_reason": reason,
+                    "error": reason,
+                }
+        if isinstance(exc, ColdRestartRequiredError):
+            _CTRL.guard.tainted_reason = str(exc)
+            return {
+                "ok": False,
+                "cold_restart_required": True,
+                "tainted_reason": _CTRL.guard.tainted_reason,
+                "error": str(exc),
+            }
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _resolve_had_prefill(model_runner: Any, had_prefill_now: bool) -> bool:
+    """Remember whether prefill CUDA graphs were initially active so retries never skip recapture."""
+    cached = getattr(model_runner, _PREFILL_GRAPH_ENABLED_ATTR, None)
+    if isinstance(cached, bool):
+        had_prefill = cached or had_prefill_now
+        if had_prefill_now and not cached:
+            with contextlib.suppress(AttributeError, TypeError):
+                setattr(model_runner, _PREFILL_GRAPH_ENABLED_ATTR, True)
+        return had_prefill
+    if (fb := _PREFILL_GRAPH_FALLBACK.get(id(model_runner))) is not None:
+        had_prefill = fb or had_prefill_now
+        if had_prefill_now and not fb:
+            _PREFILL_GRAPH_FALLBACK[id(model_runner)] = True
+        return had_prefill
+    try:
+        setattr(model_runner, _PREFILL_GRAPH_ENABLED_ATTR, had_prefill_now)
+    except (AttributeError, TypeError):
+        _PREFILL_GRAPH_FALLBACK[id(model_runner)] = had_prefill_now
+    return had_prefill_now
 
 
 def recapture_sglang_graphs(model_runner: Any, scheduler: Any) -> bool:
@@ -207,7 +252,7 @@ def recapture_sglang_graphs(model_runner: Any, scheduler: Any) -> bool:
     draft = getattr(scheduler, "draft_worker", None)
     eager = getattr(model_runner, "eager_runner", None)
     prefill = getattr(model_runner, "prefill_cuda_graph_runner", None)
-    had_prefill = prefill is not None and prefill is not eager
+    had_prefill = _resolve_had_prefill(model_runner, prefill is not None and prefill is not eager)
 
     with _guard_custom_ar(model_runner, scheduler):
         if (

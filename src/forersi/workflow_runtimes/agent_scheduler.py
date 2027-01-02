@@ -226,6 +226,7 @@ class AgentScheduler:
         self.active_agents: dict[BaseAgent, Slot] = {}
         self._starting_agents: set[BaseAgent] = set()
         self._wakeup_tasks: set[asyncio.Task[None]] = set()
+        self._quota_update_lock = asyncio.Lock()
         self.scheduler_condition = asyncio.Condition()
 
     # ------------------------------------------------------------------
@@ -856,66 +857,83 @@ class AgentScheduler:
         elastic_slots: bool | None = None,
     ) -> AsyncGenerator[None]:
         """Validate and normalize `role_allocations` off-lock, yield, then commit quotas atomically."""
-        for role_name in role_allocations:
-            if role_name not in self.role_classes and role_name not in self.companion_role_names:
-                available = ", ".join(sorted({*self.role_classes, *self.companion_role_names}))
-                raise ValueError(f"Unknown agent role {role_name!r}. Available roles: {available}.")
-
-        updated, updated_companions, companion_donors, supported_efforts = await asyncio.to_thread(
-            self._build_updated_slot_tables, role_allocations, elastic_slots
-        )
-
-        yield
-
-        members_to_notify: list[BaseAgent] = []
-        async with self.scheduler_condition:
-            self._declared_slots = {r: dict(rs) for r, rs in updated.items()}
-            next_compact = (
-                auto_compact_tokens if auto_compact_tokens is not None else self.auto_compact_tokens
-            )
-            context_changed = next_compact != self.auto_compact_tokens
-            self.auto_compact_tokens = next_compact
-            companions_changed = self.companion_allocations != updated_companions
-            self.companion_allocations = updated_companions
-            self._companion_donor_settings = companion_donors
-            self._cached_model_efforts.update(supported_efforts)
-            cfg_models, cfg_harnesses = self.exhaustion_ledger.all_configured_targets()
-            ledger_pruned = self.exhaustion_ledger.prune_unconfigured(cfg_models, cfg_harnesses)
-            prior_slots = self._slots
-            self._slots = {r: dict(rs) for r, rs in updated.items()}
-            self.transfer_depleted_role_quotas()
-            self._projected_ledger_version = self.exhaustion_ledger.version
-            for member, (role_cls, slot_settings) in tuple(self.active_agents.items()):
-                if role_cls not in self.entry_roles or role_cls.role_name in role_allocations:
-                    cfg = member.agent_runtime.agent_config
-                    spec = self._slot_spec(role_cls, slot_settings)
-                    new_cap = (
-                        spec.subagent_limit
-                        if (spec is not None and spec.subagent_limit is not None)
-                        else AgentConfig.DEFAULT_MAX_SUBAGENTS
+        async with self._quota_update_lock:
+            for role_name in role_allocations:
+                if (
+                    role_name not in self.role_classes
+                    and role_name not in self.companion_role_names
+                ):
+                    available = ", ".join(sorted({*self.role_classes, *self.companion_role_names}))
+                    raise ValueError(
+                        f"Unknown agent role {role_name!r}. Available roles: {available}."
                     )
-                    cap_changed = cfg.max_subagents != new_cap
-                    if cap_changed or cfg.auto_compact_tokens != next_compact:
-                        cfg.max_subagents = new_cap
-                        cfg.auto_compact_tokens = next_compact
-                        member.agent_runtime.refresh_agent_config()
-                        if cap_changed:
-                            members_to_notify.append(member)
-            synced_workflows: set[int] = set()
-            for member in tuple(self.active_agents):
-                member.sync_delegate_subagent_tool()
-                wf = member.base_workflow
-                if id(wf) not in synced_workflows:
-                    synced_workflows.add(id(wf))
-                    sync_all = getattr(wf, "sync_delegate_subagent_tools", None)
-                    if callable(sync_all):
-                        sync_all()
-            if self._slots != prior_slots or companions_changed or ledger_pruned or context_changed:
-                self.notify_quota_state_changed()
 
-        for member in members_to_notify:
-            async with member.subagent_condition:
-                member.subagent_condition.notify_all()
+            declared_snapshot = {r: dict(rs) for r, rs in self._declared_slots.items()}
+            slots_snapshot = {r: dict(rs) for r, rs in self._slots.items()}
+            entry_roles_snapshot = frozenset(self.entry_roles)
+            (
+                updated,
+                updated_companions,
+                companion_donors,
+                supported_efforts,
+            ) = await asyncio.to_thread(
+                self._build_updated_slot_tables,
+                role_allocations,
+                elastic_slots,
+                declared_snapshot=declared_snapshot,
+                slots_snapshot=slots_snapshot,
+                entry_roles_snapshot=entry_roles_snapshot,
+            )
+
+            yield
+
+            members_to_notify: list[BaseAgent] = []
+            async with self.scheduler_condition:
+                self._declared_slots = {r: dict(rs) for r, rs in updated.items()}
+                next_compact = (
+                    auto_compact_tokens
+                    if auto_compact_tokens is not None
+                    else self.auto_compact_tokens
+                )
+                context_changed = next_compact != self.auto_compact_tokens
+                self.auto_compact_tokens = next_compact
+                companions_changed = self.companion_allocations != updated_companions
+                self.companion_allocations = updated_companions
+                self._companion_donor_settings = companion_donors
+                self._cached_model_efforts.update(supported_efforts)
+                cfg_models, cfg_harnesses = self.exhaustion_ledger.all_configured_targets()
+                ledger_pruned = self.exhaustion_ledger.prune_unconfigured(cfg_models, cfg_harnesses)
+                prior_slots = self._slots
+                self._slots = {r: dict(rs) for r, rs in updated.items()}
+                self.transfer_depleted_role_quotas()
+                self._projected_ledger_version = self.exhaustion_ledger.version
+                for member, (role_cls, slot_settings) in tuple(self.active_agents.items()):
+                    if role_cls not in self.entry_roles or role_cls.role_name in role_allocations:
+                        cfg = member.agent_runtime.agent_config
+                        spec = self._slot_spec(role_cls, slot_settings)
+                        new_cap = (
+                            spec.subagent_limit
+                            if (spec is not None and spec.subagent_limit is not None)
+                            else AgentConfig.DEFAULT_MAX_SUBAGENTS
+                        )
+                        cap_changed = cfg.max_subagents != new_cap
+                        if cap_changed or cfg.auto_compact_tokens != next_compact:
+                            cfg.max_subagents = new_cap
+                            cfg.auto_compact_tokens = next_compact
+                            member.agent_runtime.refresh_agent_config()
+                            if cap_changed:
+                                members_to_notify.append(member)
+                if (
+                    self._slots != prior_slots
+                    or companions_changed
+                    or ledger_pruned
+                    or context_changed
+                ):
+                    self.notify_quota_state_changed()
+
+            for member in members_to_notify:
+                async with member.subagent_condition:
+                    member.subagent_condition.notify_all()
 
     # ------------------------------------------------------------------
     # Quota exhaustion, recovery, failover, and pure slot projection
@@ -976,6 +994,8 @@ class AgentScheduler:
                     role_slots.setdefault(target, _SlotSpec(quota=0))
                     if fallback in adopted and role_slots.get(fallback) == _SlotSpec(quota=0):
                         role_slots.pop(fallback, None)
+                        if fallback in healthy:
+                            healthy.remove(fallback)
                     if target not in healthy:
                         healthy.append(target)
                 if target not in self._slots.get(role, {}):
@@ -1063,7 +1083,8 @@ class AgentScheduler:
                 for role, rs in self._slots.items()
                 if role not in self.entry_roles and any(spec.quota != 0 for spec in rs.values())
             )
-            companions_ok = all(
+            has_healthy_donors = bool(self._healthy_session_donor_settings(self._slots))
+            companions_ok = has_healthy_donors or all(
                 any(
                     not self.is_pair_exhausted(
                         canonical_harness_name(alloc.harness)
@@ -1515,6 +1536,11 @@ class AgentScheduler:
         self,
         role_allocations: Mapping[str, Sequence[AgentAllocation]],
         elastic_slots: bool | None,
+        *,
+        declared_snapshot: Mapping[type[BaseAgent], Mapping[ModelSettings, _SlotSpec]]
+        | None = None,
+        slots_snapshot: Mapping[type[BaseAgent], Mapping[ModelSettings, _SlotSpec]] | None = None,
+        entry_roles_snapshot: Collection[type[BaseAgent]] | None = None,
     ) -> tuple[
         dict[type[BaseAgent], dict[ModelSettings, _SlotSpec]],
         dict[str, tuple[AgentAllocation, ...]],
@@ -1523,6 +1549,9 @@ class AgentScheduler:
     ]:
         from forersi.agent_runtimes.antigravity.customizations import agy_model_supported_efforts
 
+        base_declared = declared_snapshot if declared_snapshot is not None else self._declared_slots
+        base_slots = slots_snapshot if slots_snapshot is not None else self._slots
+        entry_roles = entry_roles_snapshot if entry_roles_snapshot is not None else self.entry_roles
         updated_roles: dict[type[BaseAgent], dict[ModelSettings, _SlotSpec]] = {}
         updated_comps = {
             name: tuple(role_allocations.get(name, ())) for name in self.companion_role_names
@@ -1544,8 +1573,8 @@ class AgentScheduler:
                 comp_donors.append(((nh, alloc.model, eff), alloc.quota != 0))
         available_kbs_lower = {item.lower() for item in self.available_session_knowledge_names}
         for name, role in self.role_classes.items():
-            if name not in role_allocations and role in self.entry_roles:
-                updated_roles[role] = dict(self._declared_slots.get(role) or self._slots[role])
+            if name not in role_allocations and role in entry_roles:
+                updated_roles[role] = dict(base_declared.get(role) or base_slots[role])
                 continue
             merged_q: dict[ModelSettings, Quota] = {}
             merged_cap: dict[ModelSettings, Quota] = {}
@@ -1715,18 +1744,21 @@ class AgentScheduler:
         close_task = asyncio.create_task(agent.agent_runtime.close())
         deadline = time.monotonic() + _CLOSE_CLEANUP_TIMEOUT_SECONDS
         while not close_task.done():
-            if (rem := deadline - time.monotonic()) <= 0:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
                 close_task.cancel()
                 with suppress(BaseException):
-                    await close_task
+                    await asyncio.wait((close_task,), timeout=2.0)
+                if close_task.done() and not close_task.cancelled():
+                    with suppress(BaseException):
+                        close_task.exception()
+                else:
+                    close_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
                 return
             try:
-                async with asyncio.timeout(rem):
-                    await asyncio.shield(close_task)
+                await asyncio.wait((close_task,), timeout=rem)
             except asyncio.CancelledError:
                 continue
-            except BaseException:
-                break
         if close_task.done() and not close_task.cancelled():
             with suppress(BaseException):
                 close_task.exception()
@@ -1767,7 +1799,10 @@ class AgentScheduler:
         else:
             same = [c for c in healthy if infer_model_family(c[0], c[1]) == moved_family]
             cands = same or list(healthy)
-        return next((c for c in cands if role_slots[c].quota != 0), cands[0])
+        return next(
+            (c for c in cands if (spec := role_slots.get(c)) is not None and spec.quota != 0),
+            cands[0],
+        )
 
     def _preserve_transfer_effort(
         self, moved_effort: ReasoningEffort | None, fallback: ModelSettings

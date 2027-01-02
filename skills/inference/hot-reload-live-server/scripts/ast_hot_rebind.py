@@ -390,7 +390,14 @@ class HotWorkerController:
                 return self._apply_code(payload, model, recapture_fn, registry_guards or [], extra)
             return {"ok": False, "error": f"Unknown hot action {action!r}"}
         except ColdRestartRequiredError as exc:
-            return {"ok": False, "cold_restart_required": True, "error": str(exc)}
+            out: dict[str, Any] = {
+                "ok": False,
+                "cold_restart_required": True,
+                "error": str(exc),
+            }
+            if self.guard.tainted_reason:
+                out["tainted_reason"] = self.guard.tainted_reason
+            return out
         except Exception as exc:
             return {
                 "ok": False,
@@ -421,17 +428,27 @@ class HotWorkerController:
             extra_package_prefixes=extra_p,
         )
         recap = False
+        recapture_entered = False
         try:
             self.guard.verify_parameter_layout(model)
             if bool(payload.get("recapture_graphs", True)) and summary["rebound_symbols"]:
+                recapture_entered = True
                 recap = recapture_fn()
                 self.guard.verify_parameter_layout(model)
             self.guard.verify_process_state()
         except Exception as exc:
             tx.rollback()
-            if recap:
-                with contextlib.suppress(Exception):
+            if recapture_entered:
+                try:
                     recapture_fn()
+                except Exception as restore_exc:
+                    reason = (
+                        f"Graph recapture failed ({type(exc).__name__}: {exc}) and baseline "
+                        f"graph restoration failed ({type(restore_exc).__name__}: {restore_exc}); "
+                        "cold restart required."
+                    )
+                    self.guard.tainted_reason = reason
+                    raise ColdRestartRequiredError(reason) from exc
             if isinstance(exc, ColdRestartRequiredError):
                 self.guard.tainted_reason = str(exc)
             raise
@@ -498,13 +515,24 @@ def compile_incremental_diff(original_source: str, new_source: str, filename: st
         ast.parse(original_source, filename=filename),
         ast.parse(new_source, filename=filename),
     )
-    old_map = {_node_id(n): (n, ast.dump(n, include_attributes=False)) for n in before.body}
-    new_ids = {_node_id(n) for n in after.body}
-    for key, (orig_n, _) in old_map.items():
-        if key not in new_ids and not _is_benign_header(orig_n):
+    old_groups: dict[tuple[Any, ...], list[tuple[ast.stmt, str]]] = {}
+    for n in before.body:
+        old_groups.setdefault(_node_id(n), []).append((n, ast.dump(n, include_attributes=False)))
+    new_groups: dict[tuple[Any, ...], list[str]] = {}
+    for n in after.body:
+        new_groups.setdefault(_node_id(n), []).append(ast.dump(n, include_attributes=False))
+    for key, orig_entries in old_groups.items():
+        if key not in new_groups and not all(
+            _is_benign_header(orig_n) for orig_n, _ in orig_entries
+        ):
             raise ColdRestartRequiredError(
                 f"Deleted top-level symbol in {filename} requires restart."
             )
+    unchanged_keys = {
+        key
+        for key, new_dumps in new_groups.items()
+        if key in old_groups and [dump for _, dump in old_groups[key]] == new_dumps
+    }
     allowed = (
         ast.FunctionDef,
         ast.AsyncFunctionDef,
@@ -519,8 +547,7 @@ def compile_incremental_diff(original_source: str, new_source: str, filename: st
         if isinstance(node, ast.ImportFrom) and node.module == "__future__":
             changed.append(node)
             continue
-        prev = old_map.get(_node_id(node))
-        if prev is not None and prev[1] == ast.dump(node, include_attributes=False):
+        if _node_id(node) in unchanged_keys:
             continue
         if not (isinstance(node, allowed) or _is_benign_header(node)):
             raise ColdRestartRequiredError(

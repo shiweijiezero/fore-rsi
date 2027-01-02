@@ -29,7 +29,6 @@ from pathlib import Path
 
 from loguru import logger
 
-from forersi.agent_runtimes.account_profiles import REMOTE_ACCOUNT_CONTROL_FILENAME
 from forersi.agent_runtimes.base_runtime import (
     AGENT_STATE_METADATA_KEY,
     member_pane_key,
@@ -53,14 +52,12 @@ from forersi.sessions._remote_bridge import (
     bridge_bundle_filename,
     bridge_package_version,
     consume_remote_control,
-    enqueue_remote_control,
     read_remote_controls,
 )
 from forersi.sessions.host import MAX_HYDRATED_MEMBER_PANES
 from forersi.sessions.location import (
     SESSION_LOCK_TIMEOUT_SECONDS,
     discover_managed_inner_session_dirs,
-    is_relocated_session_directory,
     session_logical_name,
     win_long_path,
 )
@@ -70,7 +67,6 @@ from forersi.sessions.manager import (
     session_startup,
     unbind_session_storage,
 )
-from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.utils.paths import (
     exclusive_file_lock,
     read_json_object,
@@ -95,7 +91,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     TASK_DIR_NAME,
     TASK_STOP_FILENAME,
     TASK_STOP_LOCK_FILENAME,
-    read_task_stop,
 )
 from forersi.workflow_runtimes.handoffs.roster import resolve_external_session_member_roster
 from forersi.workflow_runtimes.monitoring.budget_pacing import operator_pause_state_path
@@ -139,14 +134,22 @@ _REMOTE_PYTHON_MISSING_MARKERS: tuple[str, ...] = (
 # Preserve local viewer markers, explicit control queue, and live flock locks across reconnects (#64).
 LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
-        REMOTE_ACCOUNT_CONTROL_FILENAME,
-        f".{REMOTE_ACCOUNT_CONTROL_FILENAME}.lock",
         REMOTE_CONTROLS_FILENAME,
         REMOTE_CONTROLS_LOCK_FILENAME,
         ".client-ssh-error",
         ".host-location.json",
         ".viewer.lock",
     }
+)
+_BRIDGE_BUNDLE_RELATIVE_FILES: tuple[str, ...] = (
+    "__init__.py",
+    "config.py",
+    "sessions/__init__.py",
+    "sessions/_remote_bridge.py",
+    "sessions/location.py",
+    "utils/__init__.py",
+    "utils/host_resources.py",
+    "utils/paths.py",
 )
 
 
@@ -242,7 +245,6 @@ class RemoteSessionMirror:
         self.mirror_directory = (self.mirror_output_dir / self.local_session_name).resolve()
         self.process: asyncio.subprocess.Process | None = None
         self._stderr_drain: _StderrTailDrain | None = None
-        self.synced_task_files: dict[str, tuple[str, int] | None] = {}
         self.mounted_workspace_id: str | None = None
         self.entry_archive_path: Path | None = None
         self.member_pane_signatures: dict[tuple[str, str], tuple[object, ...]] = {}
@@ -466,12 +468,9 @@ class RemoteSessionMirror:
         if completed_initial:
             self._mirrored_append_offsets.clear()
             self._resync_required = False
-            self.synced_task_files.clear()
 
         changed_paths: set[str] = set()
-        touched_roots: set[Path] = {self.mirror_directory} if completed_initial else set()
         for rel in staged_removed:
-            self.synced_task_files.pop(rel, None)
             self._mirrored_append_offsets.pop(rel, None)
             if (resolved := self.resolve_mirror_entry(rel)) is None:
                 continue
@@ -500,14 +499,13 @@ class RemoteSessionMirror:
                 continue
             root_dir, local_name, remote_name, local_rel, target = resolved
             win_long_path(root_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
-            touched_roots.add(root_dir)
             raw_bytes = _decode_blob(blob, context=f"update {rel}")
             if raw_bytes is None:
                 self._resync_required = True
                 continue
             if (op_root := _operator_pause_target_root(root_dir, local_rel)) is not None:
                 write_private_bytes(operator_pause_state_path(op_root), raw_bytes)
-            elif target.name == "lineage.sqlite3":
+            elif target.suffix.lower() == ".sqlite3":
                 try:
                     _apply_sqlite_snapshot(target, raw_bytes)
                 except (sqlite3.Error, OSError) as error:
@@ -530,13 +528,7 @@ class RemoteSessionMirror:
                     ),
                 )
             else:
-                if (task_fname := _mirrored_task_filename(local_rel)) is not None:
-                    self.synced_task_files[rel] = (
-                        _parse_task_stop_summary(raw_bytes)
-                        if task_fname == TASK_STOP_FILENAME
-                        else None
-                    )
-                if task_fname == TASK_STOP_FILENAME:
+                if _mirrored_task_filename(local_rel) == TASK_STOP_FILENAME:
                     with exclusive_file_lock(
                         win_long_path(target.with_name(TASK_STOP_LOCK_FILENAME)),
                         timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS,
@@ -605,7 +597,6 @@ class RemoteSessionMirror:
                                 rollback.truncate(expected_offset)
                 self._resync_required = True
                 continue
-            touched_roots.add(root_dir)
             changed_paths.add(rel)
 
         if completed_initial and initial_paths is not None:
@@ -632,11 +623,6 @@ class RemoteSessionMirror:
                     _purge_unlisted_mirror_files(in_root, inner_init.get(iname, set()))
 
         if completed_initial:
-            for root_dir in sorted(touched_roots):
-                if root_dir.is_dir() and is_relocated_session_directory(root_dir):
-                    rebase_relocated_session_directory(
-                        root_dir, output_dir=self.mirror_output_dir, force=False
-                    )
             for scope, target_root in _iter_mirror_workflow_roots(self.mirror_directory):
                 prefix = _workflow_scope_prefix(scope)
                 op_rel = f"{prefix}{REMOTE_OPERATOR_PAUSE_RELATIVE_PATH}"
@@ -662,23 +648,30 @@ class RemoteSessionMirror:
             ignore_broken_pipe=False,
         )
 
-    def _scope_for_session_dir(self, raw_session_dir: object) -> str:
-        if not isinstance(raw_session_dir, str) or not raw_session_dir.strip():
+    def _scope_for_session_dir(self, raw_session_dir: object) -> str | None:
+        if raw_session_dir is None:
+            return ""
+        if not isinstance(raw_session_dir, str):
+            return None
+        cleaned = raw_session_dir.strip()
+        if not cleaned:
             return ""
         try:
-            target = Path(raw_session_dir.strip()).expanduser().resolve()
+            target = Path(cleaned).expanduser().resolve()
         except OSError:
-            return ""
+            return None
         for scope, root_dir in _iter_mirror_workflow_roots(self.mirror_directory):
             if root_dir.resolve() == target:
                 return scope
-        return ""
+        return None
 
     def _enqueue_herdr_command(self, data: Mapping[str, object]) -> None:
         command = str(data.get("command") or "").strip()
         if command not in ("pause", "finish", "resume", "rotate_coordinator"):
             return
         scope = self._scope_for_session_dir(data.get("session_dir"))
+        if scope is None:
+            return
         req_id = uuid.uuid4().hex
         wire_cmd: dict[str, object]
         if command in ("pause", "finish"):
@@ -734,114 +727,10 @@ class RemoteSessionMirror:
                 await asyncio.sleep(backoff)
                 backoff = min(1.5, backoff * 1.5)
 
-    def _ingest_external_outboxes(
-        self,
-        workflow_roots: list[tuple[str, Path]],
-    ) -> None:
-        """Fold `.account-control.jsonl` and direct task-file edits into `.remote-controls.jsonl`."""
-        for scope, target_root in workflow_roots:
-            # 1. Drain `.account-control.jsonl` (written by `agent_runtimes.account_profiles`).
-            # Fixed lock order: `acct_lock -> remote_controls_lock`; unlink only after all lines are
-            # durably enqueued so a mid-write error can never drop queued account actions.
-            acct_outbox = win_long_path(
-                target_root / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_CONTROL_FILENAME
-            )
-            if acct_outbox.is_file():
-                lock_file = acct_outbox.parent / f".{acct_outbox.name}.lock"
-                with (
-                    suppress(OSError, TimeoutError),
-                    exclusive_file_lock(lock_file, timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS),
-                ):
-                    if acct_outbox.is_file():
-                        drained = [
-                            cleaned
-                            for raw in acct_outbox.read_text(
-                                encoding="utf-8", errors="replace"
-                            ).splitlines()
-                            if (cleaned := raw.strip())
-                        ]
-                        enqueued = 0
-                        try:
-                            for line in drained:
-                                enqueue_remote_control(
-                                    target_root,
-                                    kind="account_control",
-                                    payload={
-                                        "payload_b64": base64.b64encode(
-                                            line.encode("utf-8")
-                                        ).decode("ascii")
-                                    },
-                                )
-                                enqueued += 1
-                        except (OSError, TimeoutError):
-                            if enqueued > 0:
-                                remaining = drained[enqueued:]
-                                write_private_bytes(
-                                    acct_outbox, ("\n".join(remaining) + "\n").encode("utf-8")
-                                )
-                            raise
-                        acct_outbox.unlink(missing_ok=True)
-
-            # 2. Keep already-queued explicit task controls from being re-ingested.
-            queued = read_remote_controls(target_root)
-            prefix = _workflow_scope_prefix(scope)
-            stop_key = (
-                f"{prefix}{WorkflowConfig.RUNTIME_DIR_NAME}/{TASK_DIR_NAME}/{TASK_STOP_FILENAME}"
-            )
-            queued_revs: set[str] = set()
-            has_queued_clear_stop = False
-            for entry in queued:
-                entry_kind = str(entry.get("kind") or "")
-                entry_payload = entry.get("payload")
-                if entry_kind == "push_task_revision" and isinstance(entry_payload, Mapping):
-                    if isinstance(fn := entry_payload.get("filename"), str) and fn:
-                        queued_revs.add(fn)
-                        self.synced_task_files.setdefault(
-                            f"{prefix}{WorkflowConfig.RUNTIME_DIR_NAME}/{TASK_DIR_NAME}/{fn}",
-                            None,
-                        )
-                elif entry_kind == "clear_task_stop":
-                    has_queued_clear_stop = True
-                    self.synced_task_files.pop(stop_key, None)
-
-            # 3. Direct task-file edit bridge (`revision_*.json` / `stop.json`) -> explicit queue.
-            task_dir = target_root / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
-            if task_dir.is_dir():
-                for cand in sorted(task_dir.glob("revision_*.json")):
-                    rel_key = f"{prefix}{cand.relative_to(target_root).as_posix()}"
-                    if rel_key in self.synced_task_files or cand.name in queued_revs:
-                        continue
-                    with suppress(OSError):
-                        content_b64 = base64.b64encode(cand.read_bytes()).decode("ascii")
-                        enqueue_remote_control(
-                            target_root,
-                            kind="push_task_revision",
-                            payload={"filename": cand.name, "content_b64": content_b64},
-                        )
-                        self.synced_task_files[rel_key] = None
-
-            if stop_key in self.synced_task_files and not has_queued_clear_stop:
-                local_stop_present = True
-                try:
-                    local_stop_present = read_task_stop(target_root) is not None
-                except (OSError, ValueError, TimeoutError):
-                    local_stop_present = (task_dir / TASK_STOP_FILENAME).is_file()
-                if not local_stop_present:
-                    stop_summary = self.synced_task_files.pop(stop_key, None)
-                    stop_payload: dict[str, object] = {}
-                    if stop_summary is not None:
-                        stop_payload["cause"], stop_payload["revision_number"] = stop_summary
-                    enqueue_remote_control(
-                        target_root,
-                        kind="clear_task_stop",
-                        payload=stop_payload,
-                    )
-
     def _collect_local_control_commands(
         self,
     ) -> list[tuple[str, dict[str, object], Callable[[], None]]]:
         workflow_roots = _iter_mirror_workflow_roots(self.mirror_directory)
-        self._ingest_external_outboxes(workflow_roots)
         commands: list[tuple[str, dict[str, object], Callable[[], None]]] = []
         for scope, target_root in workflow_roots:
             for entry in read_remote_controls(target_root):
@@ -866,7 +755,7 @@ class RemoteSessionMirror:
         return commands
 
     async def forward_local_controls(self) -> None:
-        """Forward explicit `herdr.sock` and `.remote-controls.jsonl` commands with durable `req_id` acks."""
+        """Forward explicit `.remote-controls.jsonl` mutations before `herdr.sock` lifecycle signals."""
         if (
             self.batch_in_progress
             or self.process is None
@@ -874,6 +763,12 @@ class RemoteSessionMirror:
             or self.process.returncode is not None
         ):
             return
+        pending = await asyncio.to_thread(self._collect_local_control_commands)
+        for req_id, wire_cmd, commit in pending:
+            if req_id in self._inflight_commands:
+                continue
+            await self.send_command(wire_cmd)
+            self._inflight_commands[req_id] = (wire_cmd, commit, False)
         while self._pending_herdr_commands:
             wire_cmd = self._pending_herdr_commands[0]
             req_id = str(wire_cmd.get("req_id") or "").strip() or uuid.uuid4().hex
@@ -884,12 +779,6 @@ class RemoteSessionMirror:
             await self.send_command(wire_cmd)
             self._inflight_commands[req_id] = (wire_cmd, lambda: None, True)
             self._pending_herdr_commands.pop(0)
-        pending = await asyncio.to_thread(self._collect_local_control_commands)
-        for req_id, wire_cmd, commit in pending:
-            if req_id in self._inflight_commands:
-                continue
-            await self.send_command(wire_cmd)
-            self._inflight_commands[req_id] = (wire_cmd, commit, False)
 
     async def refresh_member_panes(self, changed_paths: set[str]) -> None:
         """Schedule non-blocking sidebar pane hydration when transcripts or states change."""
@@ -1461,7 +1350,7 @@ def remote_python_shell_command(
     # 2. Fast-path 0ms launch when installed `forersi` matches version + PROTOCOL_VERSION.
     # 3. Otherwise load/cache `~/.cache/forersi/bridge/forersi-<ver>-p<proto>.zip` (pruning older zips).
     bootstrap = (
-        "import base64,json,os,pathlib,shlex,shutil,sys\n"
+        "import base64,json,os,pathlib,shlex,shutil,sys,zipfile\n"
         "p=pathlib.Path;h=p.home()\n"
         f"bn={bundle_name!r};ev={expected_version!r};ep={expected_proto}\n"
         "def _fpy():\n"
@@ -1489,11 +1378,15 @@ def remote_python_shell_command(
         "except Exception: pass\n"
         "if not ok:\n"
         " cd=h/'.cache'/'forersi'/'bridge';cd.mkdir(parents=True,exist_ok=True);zp=cd/bn\n"
-        " if not zp.is_file():\n"
+        " if not (zp.is_file() and zipfile.is_zipfile(zp)):\n"
         f"  sys.stdout.buffer.write(({REMOTE_PROTOCOL_PREFIX!r}+json.dumps({{'type':'need_bundle','bundle':bn}})+'\\n').encode());sys.stdout.buffer.flush()\n"
         "  raw=base64.b64decode(sys.stdin.buffer.readline().strip())\n"
+        "  if not raw: raise RuntimeError('Empty bridge bundle upload')\n"
         "  tp=cd/(bn+'.'+str(os.getpid())+'.tmp')\n"
-        "  try: tp.write_bytes(raw);os.replace(tp,zp)\n"
+        "  try:\n"
+        "   tp.write_bytes(raw)\n"
+        "   if not zipfile.is_zipfile(tp): raise RuntimeError('Invalid bridge bundle zip')\n"
+        "   os.replace(tp,zp)\n"
         "  except BaseException:\n"
         "   try: tp.unlink()\n"
         "   except OSError: pass\n"
@@ -1828,7 +1721,7 @@ async def _read_handshake_frame_serving_bundle(
 
 
 def _encode_bridge_bundle_stdin_line() -> bytes:
-    """Pack pure-Python `forersi/` modules into a versioned zip archive line (ZERO SHA-256 hashes)."""
+    """Pack the 8-file pure-stdlib `_remote_bridge` closure into a versioned zip archive line."""
     global _CACHED_BRIDGE_BUNDLE_LINE
     bundle_name = bridge_bundle_filename()
     if _CACHED_BRIDGE_BUNDLE_LINE is not None and _CACHED_BRIDGE_BUNDLE_LINE[0] == bundle_name:
@@ -1839,12 +1732,9 @@ def _encode_bridge_bundle_stdin_line() -> bytes:
             "forersi/_bridge_version.py",
             f"VERSION = {bridge_package_version()!r}\n",
         )
-        for py_file in sorted(_PACKAGE_ROOT.rglob("*.py")):
-            rel_parts = py_file.relative_to(_PACKAGE_ROOT).parts
-            if "__pycache__" in rel_parts or any(p.startswith(".") for p in rel_parts):
-                continue
-            arcname = f"forersi/{py_file.relative_to(_PACKAGE_ROOT).as_posix()}"
-            zf.writestr(arcname, py_file.read_bytes())
+        for rel_posix in _BRIDGE_BUNDLE_RELATIVE_FILES:
+            py_file = _PACKAGE_ROOT / rel_posix
+            zf.writestr(f"forersi/{rel_posix}", py_file.read_bytes())
     encoded = base64.b64encode(buf.getvalue()) + b"\n"
     _CACHED_BRIDGE_BUNDLE_LINE = (bundle_name, encoded)
     return encoded
@@ -1913,20 +1803,6 @@ def _mirrored_task_filename(relative_posix: str) -> str | None:
     )
 
 
-def _parse_task_stop_summary(raw_bytes: bytes) -> tuple[str, int] | None:
-    with suppress(UnicodeError, json.JSONDecodeError):
-        if isinstance(parsed := json.loads(raw_bytes.decode("utf-8")), dict):
-            cause, rev = parsed.get("cause"), parsed.get("revision_number")
-            if (
-                isinstance(cause, str)
-                and cause
-                and isinstance(rev, int)
-                and not isinstance(rev, bool)
-            ):
-                return (cause, rev)
-    return None
-
-
 def _is_local_viewer_transient_path(parts: tuple[str, ...]) -> bool:
     if parts == ("operator_intent.md",) or (
         len(parts) == 3
@@ -1950,7 +1826,7 @@ def _purge_unlisted_mirror_files(mirror_directory: Path, expected_paths: set[str
     keep_wal = {
         f"{p}{s}"
         for p in expected_paths
-        if p.endswith("/lineage.sqlite3") or p == "explorations/lineage.sqlite3"
+        if p.lower().endswith(".sqlite3")
         for s in ("-wal", "-shm")
     }
     long_root = win_long_path(mirror_directory)

@@ -14,6 +14,7 @@ from forersi.agent_runtimes.account_profiles import (
     CLAUDE_SECRET_SETTINGS,
     default_harness_config_dir,
 )
+from forersi.agent_runtimes.isolation import apply_loopback_no_proxy
 from forersi.agent_runtimes.lifecycle.context_window import (
     infer_model_context_capacity,
     normalize_model_slug,
@@ -102,8 +103,9 @@ def resolve_claude_launch_context(
     if disable_1m:
         desired_window = min(desired_window, 200_000)
 
+    _ = resuming_in_place
     configured_model = requested_model
-    if configured_model is None and not resuming_in_place:
+    if configured_model is None:
         raw_default = (
             effective_env.get("ANTHROPIC_MODEL")
             or settings.get("model")
@@ -477,6 +479,9 @@ _CLAUDE_SECRET_ENV_SUFFIXES: tuple[str, ...] = (
 )
 
 
+_CLAUDE_PROXY_ENV_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"})
+
+
 def _is_claude_secret_env_key(env_key: str) -> bool:
     upper = env_key.strip().upper()
     return (
@@ -518,11 +523,30 @@ def build_claude_isolated_settings_payload(
                 ):
                     continue
                 if key == "env" and isinstance(value, Mapping):
-                    cleaned_env = {
+                    cleaned_env: dict[str, object] = {
                         str(env_k): env_v
                         for env_k, env_v in value.items()
                         if isinstance(env_k, str) and not _is_claude_secret_env_key(env_k)
                     }
+                    if any(
+                        env_k.strip().upper() == "NO_PROXY"
+                        or (
+                            env_k.strip().upper() in _CLAUDE_PROXY_ENV_KEYS
+                            and str(env_v or "").strip()
+                        )
+                        for env_k, env_v in cleaned_env.items()
+                    ):
+                        str_env = {
+                            env_k: str(env_v)
+                            for env_k, env_v in cleaned_env.items()
+                            if env_v is not None
+                        }
+                        apply_loopback_no_proxy(str_env)
+                        for no_proxy_key in ("NO_PROXY", "no_proxy"):
+                            if no_proxy_key in str_env:
+                                cleaned_env[no_proxy_key] = str_env[no_proxy_key]
+                            elif os.name == "nt":
+                                cleaned_env.pop(no_proxy_key, None)
                     if cleaned_env:
                         payload["env"] = cleaned_env
                 else:

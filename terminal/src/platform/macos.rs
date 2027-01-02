@@ -771,15 +771,20 @@ fn show_osascript_notification(
     command: &mut impl FnMut(&str) -> Command,
 ) -> std::io::Result<bool> {
     let mut cmd = command("/usr/bin/osascript");
+    build_osascript_notification_command(&mut cmd, title, body);
+    run_notification_command(cmd)
+}
+
+fn build_osascript_notification_command(cmd: &mut Command, title: &str, body: Option<&str>) {
     cmd.arg("-e")
         .arg("on run argv")
         .arg("-e")
         .arg("display notification (item 2 of argv) with title (item 1 of argv)")
         .arg("-e")
         .arg("end run")
+        .arg("--")
         .arg(title)
         .arg(body.unwrap_or_default());
-    run_notification_command(cmd)
 }
 
 fn verified_terminal_bundle_identifier(
@@ -1378,7 +1383,31 @@ printf '%s\n' "$@" > "$HERDR_NOTIFY_ARGS"
         let _ = std::fs::remove_file(&path);
         assert_eq!(
             args,
-            "-e\non run argv\n-e\ndisplay notification (item 2 of argv) with title (item 1 of argv)\n-e\nend run\ntitle\nbody\n"
+            "-e\non run argv\n-e\ndisplay notification (item 2 of argv) with title (item 1 of argv)\n-e\nend run\n--\ntitle\nbody\n"
+        );
+    }
+
+    #[test]
+    fn osascript_notification_command_separates_dash_prefixed_title_with_double_dash() {
+        let mut cmd = Command::new("/usr/bin/osascript");
+        build_osascript_notification_command(&mut cmd, "-e do shell script \"id\"", Some("-body"));
+        let args = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            vec![
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+                "-e do shell script \"id\"",
+                "-body",
+            ]
         );
     }
 }

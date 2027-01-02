@@ -243,31 +243,6 @@ def _read_pending_coordinator_events(session_directory: Path) -> list[Coordinato
     return events
 
 
-def _prune_malformed_coordinator_events(session_directory: Path) -> list[CoordinatorEvent]:
-    """Atomically rewrite `coordinator_events.jsonl` without malformed rows under the queue lock."""
-    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
-        events, saw_malformed = _read_pending_coordinator_events_with_health(session_directory)
-        if saw_malformed:
-            _write_coordinator_events_atomic(session_directory, events)
-        return events
-
-
-def _write_coordinator_events_atomic(
-    session_directory: Path,
-    events: Sequence[CoordinatorEvent],
-) -> Path | None:
-    """Atomically rewrite or unlink `coordinator_events.jsonl` using a unique temp file."""
-    queue_file = coordinator_events_path(session_directory)
-    if not events:
-        with suppress(OSError):
-            queue_file.unlink(missing_ok=True)
-        return None
-    queue_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    serialized = "".join(event.model_dump_json() + "\n" for event in events)
-    write_private_text(queue_file, serialized)
-    return queue_file
-
-
 def _coordinator_events_lock_path(session_directory: Path) -> Path:
     """Return `<session>/runtime/workflow/coordinator_events.lock`."""
     return coordinator_events_path(session_directory).with_suffix(".lock")
