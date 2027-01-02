@@ -230,6 +230,23 @@ def validate_and_select_parent_anchors(
                 f"Parent exploration `#{pid}` is still unsettled (`status={parent_item.status!r}`); "
                 "wait until it settles or branch from a settled parent node (or `'0'`)."
             )
+        if pid == BASELINE_ID and parent_item.status == "exploring":
+            from forersi.workflow_runtimes.workspaces.provisioning import (
+                is_populated_checkout_directory,
+            )
+            from forersi.workflow_runtimes.workspaces.reclamation import (
+                resolve_parent_checkout_source,
+            )
+
+            has_populated_baseline = is_populated_checkout_directory(
+                parent_item.code_workspace_path
+            ) or (resolve_parent_checkout_source(pool, BASELINE_ID) is not None)
+            if not has_populated_baseline:
+                raise ValueError(
+                    "Baseline `#0` is still `exploring` and does not have a populated code "
+                    "workspace yet; wait until `#0` has code before branching from `'0'`, "
+                    "or open an independent root with `parent_exploration_ids=[]`."
+                )
         parent_items[pid] = parent_item
 
     if require_mature_anchor and not any(

@@ -21,7 +21,7 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.base_agent import AgentState
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     SETTLED_EXPLORATION_STATUSES,
@@ -271,13 +271,14 @@ class ExplorerPoolDriver:
             reason=reason,
             sender=sender,
         )
-        pool.update(
+        updated_retired = pool.update(
             exploration_id,
             status="retired",
             branch_stop_reason=stop_reason,
             checker_conclusion=f"Spot-check retired: {reason}",
             checker_name=sender,
         )
+        await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, updated_retired)
         wf.experiments.remove_from_queue(exploration_id)
         notice = (
             f"Node #{exploration_id} was retired by independent Checker spot-check: "
@@ -437,8 +438,10 @@ class ExplorerPoolDriver:
             if _slot_invalidated_externally():
                 fault_guard.reset()
                 return
+            if initial_state in (ExplorerStep.STUDY, ExplorerStep.REFLECT) and initial_eid is None:
+                self._latch_slot_study_cycle_start(slot, agent=agent)
             prior_bound, eid = agent.temporary_bound_node_ids, slot.active_item_id
-            agent.temporary_bound_node_ids = (eid,) if (eid and eid != BASELINE_ID) else ()
+            agent.temporary_bound_node_ids = (eid,) if eid else ()
             try:
                 submitted = await agent.request_submission(
                     prompt,
@@ -750,21 +753,23 @@ class ExplorerPoolDriver:
                 "status": "mature",
                 "reusable_contributions": verified_reusable_list,
             }
-            pool.update(eid, mature_updates)
+            updated_item = pool.update(eid, mature_updates)
+            await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, updated_item)
             wf.checkpoint.baseline_settled = wf.checkpoint.baseline_settled or is_base
-            closeout_item = live_item
+            closeout_item = updated_item
         elif is_reference:
             reference_updates: dict[str, Any] = {
                 **meta,
                 "status": "reference",
                 "reusable_contributions": verified_reusable_list,
             }
-            pool.update(eid, reference_updates)
+            updated_item = pool.update(eid, reference_updates)
+            await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, updated_item)
         elif is_ret:
-            await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, live_item)
             meta["status"] = "retired"
             meta["reusable_contributions"] = []
-            pool.update(eid, meta)
+            updated_item = pool.update(eid, meta)
+            await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, updated_item)
         else:
             revise_updates: dict[str, Any] = {**meta, "status": "exploring"}
             pool.update(eid, revise_updates)
@@ -1483,6 +1488,102 @@ class ExplorerPoolDriver:
         dirs.insert(0, direction)
         return True
 
+    def _slot_logical_seat(self, slot: ExplorerSlot, *, agent: BaseAgent | None = None) -> str:
+        raw_name = (
+            agent.agent_name
+            if agent is not None
+            else (
+                slot.agent.agent_name
+                if slot.agent is not None
+                else (slot.saved_agent_name or self.resolve_slot_seat_name(slot.slot_index, None))
+            )
+        )
+        return resolve_logical_seat_identity(EXPLORERS_WORKGROUP_NAME, raw_name)[1]
+
+    def _latch_slot_study_cycle_start(
+        self, slot: ExplorerSlot, *, agent: BaseAgent | None = None
+    ) -> None:
+        """Latch pre-node `STUDY` cycle start timestamp once per unbound cycle when a real turn begins."""
+        if slot.active_item_id is not None:
+            return
+        wf = self.workflow
+        logical_seat = self._slot_logical_seat(slot, agent=agent)
+        if logical_seat in wf.checkpoint.slot_cycle_started_at:
+            return
+        elapsed = round(max(0.0, float(wf.task.elapsed_seconds)), 3)
+        wf.checkpoint.slot_cycle_started_at[logical_seat] = elapsed
+        wf.save_checkpoint()
+
+    def consume_slot_prenode_timing(self, slot: ExplorerSlot) -> tuple[float | None, float]:
+        """Pop `(study_started_at_seconds, prenode_work_seconds)` for `slot`'s logical seat and persist."""
+        wf = self.workflow
+        logical_seat = self._slot_logical_seat(slot)
+        raw_started = wf.checkpoint.slot_cycle_started_at.pop(logical_seat, None)
+        raw_work = wf.checkpoint.slot_prenode_work_seconds.pop(logical_seat, 0.0)
+        study_started = (
+            round(max(0.0, float(raw_started)), 3)
+            if isinstance(raw_started, int | float)
+            and not isinstance(raw_started, bool)
+            and float(raw_started) >= 0.0
+            else None
+        )
+        prenode_work = (
+            round(max(0.0, float(raw_work)), 3)
+            if isinstance(raw_work, int | float)
+            and not isinstance(raw_work, bool)
+            and float(raw_work) > 0.0
+            else 0.0
+        )
+        if raw_started is not None or raw_work:
+            wf.save_checkpoint()
+        return study_started, prenode_work
+
+    def record_prenode_work_seconds(self, agent: BaseAgent, duration_seconds: float) -> None:
+        """Accumulate completed unbound Explorer turn seconds into `slot_prenode_work_seconds`."""
+        delta = round(float(duration_seconds), 3)
+        if delta <= 0.0:
+            return
+        slot = getattr(agent, "bound_slot", None)
+        if slot is None:
+            slot = next((s for s in self.slots if s.agent is agent), None)
+        if slot is None or slot.active_item_id is not None:
+            return
+        logical_seat = self._slot_logical_seat(slot, agent=agent)
+        wf = self.workflow
+        prev = float(wf.checkpoint.slot_prenode_work_seconds.get(logical_seat, 0.0))
+        wf.checkpoint.slot_prenode_work_seconds[logical_seat] = round(prev + delta, 3)
+        wf.save_checkpoint()
+
+    def _discard_unbound_slot_prenode_state(
+        self,
+        slot: ExplorerSlot,
+        *,
+        agent_name: str | None = None,
+    ) -> None:
+        """Clear pending pre-node timing/usage and advance watermark when discarding an unbound slot."""
+        if slot.active_item_id is not None:
+            return
+        wf = self.workflow
+        raw_name = (
+            agent_name
+            or (slot.agent.agent_name if slot.agent is not None else None)
+            or slot.saved_agent_name
+            or self.resolve_slot_seat_name(slot.slot_index, None)
+        )
+        logical_seat = resolve_logical_seat_identity(EXPLORERS_WORKGROUP_NAME, raw_name)[1]
+        had_cycle = logical_seat in wf.checkpoint.slot_cycle_started_at
+        had_work = logical_seat in wf.checkpoint.slot_prenode_work_seconds
+        wf.checkpoint.slot_cycle_started_at.pop(logical_seat, None)
+        wf.checkpoint.slot_prenode_work_seconds.pop(logical_seat, None)
+        elapsed = round(max(0.0, float(wf.task.elapsed_seconds)), 3)
+        if elapsed > 0.0:
+            prev_wm = float(wf.checkpoint.prenode_settled_by_seat.get(logical_seat, 0.0))
+            if elapsed > prev_wm:
+                wf.checkpoint.prenode_settled_by_seat[logical_seat] = elapsed
+        wf.discard_explorer_prenode_usage(EXPLORERS_WORKGROUP_NAME, raw_name)
+        if had_cycle or had_work:
+            wf.save_checkpoint()
+
     def _trim_idle_slots(self, max_slots: int, *, allow_current_task: bool = False) -> None:
         cap, current, returned = max(0, int(max_slots)), None, False
         with suppress(RuntimeError):
@@ -1501,6 +1602,7 @@ class ExplorerPoolDriver:
             if busy or (not allow_current_task and worker is current):
                 break
             self.slots.pop()
+            self._discard_unbound_slot_prenode_state(tail)
             if tail.saved_agent_name:
                 _br.archive_unspawned_member_retirement(
                     self.workflow, EXPLORERS_WORKGROUP_NAME, tail.saved_agent_name
@@ -1553,14 +1655,21 @@ class ExplorerPoolDriver:
             slot.slot_index == 0 and not wf.has_baseline_item()
         )
         if eid and not is_baseline_slot:
+            retired_fault_item: ExplorationItem | None = None
             with suppress(FileNotFoundError):
                 live_item = wf.exploration_pool.get(eid)
                 if live_item.status not in SETTLED_EXPLORATION_STATUSES:
-                    wf.exploration_pool.update(
+                    retired_fault_item = wf.exploration_pool.update(
                         eid,
                         status="retired",
                         branch_stop_reason=isolation_reason,
                     )
+            if retired_fault_item is not None:
+                await asyncio.to_thread(
+                    _reclaim.archive_pool_item_workspace,
+                    wf.exploration_pool,
+                    retired_fault_item,
+                )
             wf.experiments.remove_from_queue(eid)
             slot.active_item_id = None
             slot.pending_check = None
@@ -1632,7 +1741,10 @@ class ExplorerPoolDriver:
             )
             if busy:
                 return False
+            ag_name = ag.agent_name
             await ag.workgroup.discard_member(ag, forget_saved_name=True, record_retired=True)
+            if slot.active_item_id is None:
+                self._discard_unbound_slot_prenode_state(slot, agent_name=ag_name)
             slot.agent = slot.saved_agent_name = None
         else:
             if not ag.can_retire_if_over_quota():
@@ -1656,6 +1768,8 @@ class ExplorerPoolDriver:
             else:
                 if not await ag.retire_if_over_quota():
                     return False
+                if slot.active_item_id is None:
+                    self._discard_unbound_slot_prenode_state(slot, agent_name=ag.agent_name)
                 slot.agent = slot.saved_agent_name = None
                 self.workflow.save_checkpoint()
         slot.preferred_settings = slot.preferred_profile = None

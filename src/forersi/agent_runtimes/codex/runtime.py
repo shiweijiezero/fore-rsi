@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from loguru import logger
 from websockets.exceptions import WebSocketException
@@ -383,12 +383,7 @@ class CodexAgentRuntime(AgentRuntime):
             on_model_selection=self.record_model_selection,
             on_subagent_changed=self.notify_subagent_activity,
             on_subagent_thread=self.record_subagent_thread,
-            on_tool_call_started=lambda tool_name=None, tool_call_id=None: (
-                self.notify_post_completion_tool_call(
-                    tool_name=tool_name,
-                    tool_call_id=tool_call_id,
-                )
-            ),
+            on_tool_call_started=self._on_app_server_tool_call_started,
             on_compaction_completed=self.notify_compaction_completed,
             on_prompt_usage=self.notify_prompt_usage,
             writable_roots=() if self.subagent_read_only else writable_roots,
@@ -731,8 +726,32 @@ class CodexAgentRuntime(AgentRuntime):
         self._clear_thread_handles()
         return removed
 
-    async def abort_and_archive_turn(self) -> bool:
-        """Kill `codex app-server` and its child tool/subagent tree out-of-band on turn timeout and archive thread."""
+    def _on_app_server_tool_call_started(
+        self,
+        tool_name: str | None = None,
+        tool_call_id: str | None = None,
+    ) -> None:
+        """Forward started Codex tool calls to turn telemetry and post-completion stray-tool guards."""
+        self.record_tool_call(tool_name)
+        self.notify_post_completion_tool_call(
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+        )
+
+    def stall_timeout_category(self) -> Literal["background", "tool", "idle"]:
+        """Classify active Codex wait state for centralized headless stall monitoring."""
+        if self.app_server is not None and (
+            bool(self.app_server.in_flight_items)
+            or self.app_server.compacting
+            or self.app_server.active_subagents_count() > 0
+        ):
+            return "tool"
+        return "idle"
+
+    async def abort_and_archive_turn(self, *, reason: str | None = None) -> bool:
+        """Kill `codex app-server` and its child tool/subagent tree out-of-band on turn timeout/abort and archive thread."""
+        if reason:
+            logger.debug("Aborting Codex turn for {} (reason={})", self.agent_name, reason)
         async with self.lifecycle, self.preempt_lock:
             self.abort_in_progress = True
             self.abort_done_event.clear()

@@ -15,7 +15,7 @@ from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from starlette.requests import ClientDisconnect, Request
@@ -166,6 +166,7 @@ class PiAgentRuntime(AgentRuntime):
         self.abort_done_event = asyncio.Event()
         self.abort_done_event.set()
         self.aborted_in_flight = False
+        self._abort_reason: str | None = None
         self.remote_compacting = False
         self.remote_idle = True
         self._in_flight_subagent_tool_ids: set[str] = set()
@@ -771,8 +772,22 @@ class PiAgentRuntime(AgentRuntime):
                 self.preempt_restart_event = None
                 restart_gate.set()
 
-    async def abort_and_archive_turn(self) -> bool:
-        """Kill any hung Pi process tree out-of-band on turn timeout and archive active `.jsonl`."""
+    def stall_timeout_category(self) -> Literal["background", "tool", "idle"]:
+        """Classify active Pi wait state for centralized headless stall monitoring."""
+        if self.remote_compacting or self._in_flight_tool_ids or self._in_flight_subagent_tool_ids:
+            return "tool"
+        return "idle"
+
+    def _format_aborted_turn_error(self) -> str:
+        """Consume any recorded abort reason and return a factual termination message."""
+        reason, self._abort_reason = self._abort_reason, None
+        clean = reason.strip() if isinstance(reason, str) and reason.strip() else ""
+        if clean:
+            return f"Pi workflow turn terminated ({clean})."
+        return "Pi workflow turn terminated by wall-clock turn timeout abort."
+
+    async def abort_and_archive_turn(self, *, reason: str | None = None) -> bool:
+        """Kill any hung Pi process tree out-of-band on turn timeout/abort and archive active `.jsonl`."""
         async with self.lifecycle, self.preempt_lock:
             self.abort_in_progress = True
             self.abort_done_event.clear()
@@ -781,6 +796,7 @@ class PiAgentRuntime(AgentRuntime):
                 or self.pending_settled_seq is not None
                 or self._tui_turn_active
             )
+            self._abort_reason = reason if self.aborted_in_flight else None
             self.pending_settled_seq = None
             self._tui_turn_active = False
             finalized = False
@@ -985,6 +1001,7 @@ class PiAgentRuntime(AgentRuntime):
             raise RuntimeError("Pi member has no active workflow turn to steer.")
         if mode == "queue":
             self.aborted_in_flight = False
+            self._abort_reason = None
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.message_lock:
@@ -1071,9 +1088,7 @@ class PiAgentRuntime(AgentRuntime):
             if not self._tui_turn_active:
                 if self.aborted_in_flight:
                     self.aborted_in_flight = False
-                    raise RuntimeError(
-                        "Pi workflow turn terminated by wall-clock turn timeout abort."
-                    )
+                    raise RuntimeError(self._format_aborted_turn_error())
                 raise RuntimeError("Submit a Pi message before waiting for settle.")
             try:
                 saw_working = False
@@ -1125,7 +1140,7 @@ class PiAgentRuntime(AgentRuntime):
         if self.pending_settled_seq is None:
             if self.aborted_in_flight:
                 self.aborted_in_flight = False
-                raise RuntimeError("Pi workflow turn terminated by wall-clock turn timeout abort.")
+                raise RuntimeError(self._format_aborted_turn_error())
             raise RuntimeError("Submit a Pi message before waiting for settle.")
 
         while (after := self.pending_settled_seq) is not None:
@@ -1159,9 +1174,7 @@ class PiAgentRuntime(AgentRuntime):
                 if self.aborted_in_flight:
                     self.aborted_in_flight = False
                     self.pending_settled_seq = None
-                    raise RuntimeError(
-                        "Pi workflow turn terminated by wall-clock turn timeout abort."
-                    )
+                    raise RuntimeError(self._format_aborted_turn_error())
                 if self.pending_settled_seq != after:
                     continue
                 if self._input_required is not None:
@@ -1500,6 +1513,7 @@ class PiAgentRuntime(AgentRuntime):
             self._in_flight_tool_ids.add(tool_id)
             if (tool_name or "").lower() == "subagent":
                 self._in_flight_subagent_tool_ids.add(tool_id)
+            self.record_tool_call(tool_name)
             self.notify_post_completion_tool_call(
                 tool_name=tool_name,
                 tool_call_id=raw_tool_id,

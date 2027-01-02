@@ -939,6 +939,43 @@ def _ingest_ckpt(
         if ("explorers", ex) not in ret_ck:
             saved["explorers", ex] = ("Explorer", "paused")
 
+    pool_agents = _as_list(ck, "explorer_pool_agents")
+    unbound_steps = ck.get("unbound_slot_steps")
+    if isinstance(unbound_steps, Mapping):
+        for raw_idx, raw_step in unbound_steps.items():
+            step_str = str(raw_step or "").strip()
+            if not step_str:
+                continue
+            idx = _strict_int(raw_idx)
+            if idx is None or idx < 0 or idx >= len(pool_agents):
+                continue
+            ex_name = str(pool_agents[idx] or "").strip()
+            if ex_name and ex_name not in slot_meta:
+                slot_meta[ex_name] = (step_str, None)
+    cycle_starts = ck.get("slot_cycle_started_at")
+    if isinstance(cycle_starts, Mapping):
+        for raw_seat in cycle_starts:
+            if not isinstance(raw_seat, str) or not raw_seat.strip():
+                continue
+            _, bare_seat = split_member_reference(raw_seat)
+            base_seat = bare_seat or raw_seat.strip()
+            matched_ag = next(
+                (
+                    str(name).strip()
+                    for name in pool_agents
+                    if isinstance(name, str)
+                    and name.strip()
+                    and (
+                        name.strip() == base_seat
+                        or f"{parse_member_seat_and_generation(name.strip())[0]}-{parse_member_seat_and_generation(name.strip())[1]}"
+                        == base_seat
+                    )
+                ),
+                base_seat,
+            )
+            if matched_ag and matched_ag not in slot_meta:
+                slot_meta[matched_ag] = ("study", None)
+
     for r in _as_list(ck, "pending_conclusion_items"):
         _append_uniq(pend_conc, _clean_id(r))
     for rp in _as_list(ck, "pending_baseline_publications"):
@@ -1915,30 +1952,37 @@ def _provisional_nodes(
             if m.workgroup == "supervisors"
             else ("work" if m.workgroup == "maintainers" else "study")
         )
+        seat_key = (
+            (m.workgroup.strip(), mp.strip().lower(), ms)
+            if ms > 0
+            else (m.workgroup.strip(), m.agent.strip().lower(), 0)
+        )
+        cycle_start = tctx.slot_cycle_started_at_by_seat.get(seat_key) if tctx is not None else None
+        eff_turn_start = (
+            m.turn_started_at_seconds
+            if m.turn_started_at_seconds is not None
+            else (cycle_start if m.state == "running" else None)
+        )
         if live:
-            if effective_member_state(m.state, live=True, completed=False) not in (
-                "running",
-                "queued",
-                "auth_required",
-                "quota_exhausted",
+            eff_st = effective_member_state(m.state, live=True, completed=False)
+            if eff_st not in ("running", "queued", "auth_required", "quota_exhausted") and (
+                cycle_start is None or eff_st in TERMINAL_PANE_STATES
             ):
                 continue
             step = rs or fb
-        elif m.state in ("auth_required", "quota_exhausted", "running", "queued"):
-            step = rs or fb
-        elif (
+        elif m.state in ("auth_required", "quota_exhausted", "running", "queued") or (
             m.state == "paused"
-            and rs
+            and (rs or cycle_start is not None)
             and (
-                m.turn_started_at_seconds is not None
+                eff_turn_start is not None
                 or m.workgroup in ("supervisors", "maintainers")
                 or (
                     tctx is not None
                     and _nt.resolve_provisional_elapsed_seconds(
-                        m.turn_started_at_seconds,
+                        eff_turn_start,
                         workgroup=m.workgroup,
                         agent=m.agent,
-                        step=rs,
+                        step=rs or fb,
                         show_live_progress=False,
                         live_active_seconds=tctx.saved_elapsed,
                         context=tctx,
@@ -1946,7 +1990,7 @@ def _provisional_nodes(
                 )
             )
         ):
-            step = rs
+            step = rs or fb
         else:
             continue
         cands.append(
@@ -1958,7 +2002,7 @@ def _provisional_nodes(
                     m.role,
                     step,
                     m.state,
-                    m.turn_started_at_seconds,
+                    eff_turn_start,
                     m.model,
                     m.effort,
                     m.specialty,

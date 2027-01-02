@@ -1931,6 +1931,17 @@ class BaseWorkflow(ABC):
             ),
         )
 
+    def on_turn_active_work_committed(
+        self,
+        agent: BaseAgent,
+        *,
+        node_ids: tuple[str, ...],
+        duration_seconds: float,
+        step: str,
+    ) -> None:
+        """Hook called by `BaseAgent.end_turn_active_work_attempt()` after committing one turn's work."""
+        _ = (agent, node_ids, duration_seconds, step)
+
     def _collect_member_turn_usage_off_loop(
         self,
         *,
@@ -2200,6 +2211,44 @@ class BaseWorkflow(ABC):
                 active_seconds=self.resolved_live_active_seconds(),
             )
             self.persist_and_notify_usage(updated, persist=True, notify=True)
+
+    def flush_explorer_prenode_usage(
+        self,
+        workgroup_name: str,
+        agent_name: str,
+        exploration_id: str,
+    ) -> None:
+        """Transfer pending pre-node Explorer usage for one logical seat into `by_node[exploration_id]`."""
+        if self.storage_abandoned:
+            return
+        with suppress(OSError, ValueError):
+            self.ensure_node_usage_loaded()
+            flushed, updated = self.usage_ledger.flush_prenode_usage(
+                workgroup_name,
+                agent_name,
+                exploration_id,
+                active_seconds=self.resolved_live_active_seconds(),
+            )
+            if flushed.total_tokens > 0 or flushed.cost_usd > 0.0:
+                self.persist_and_notify_usage(updated, persist=True, notify=True)
+
+    def discard_explorer_prenode_usage(
+        self,
+        workgroup_name: str,
+        agent_name: str,
+    ) -> None:
+        """Drop pending pre-node Explorer usage for a trimmed logical seat so it stays in session overhead."""
+        if self.storage_abandoned:
+            return
+        with suppress(OSError, ValueError):
+            self.ensure_node_usage_loaded()
+            discarded, updated = self.usage_ledger.discard_prenode_usage(
+                workgroup_name,
+                agent_name,
+                active_seconds=self.resolved_live_active_seconds(),
+            )
+            if discarded.total_tokens > 0 or discarded.cost_usd > 0.0:
+                self.persist_and_notify_usage(updated, persist=True, notify=True)
 
     def list_team_members(
         self,

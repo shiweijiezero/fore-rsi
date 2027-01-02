@@ -11,6 +11,7 @@ commit-token detection, recursive-CTE DAG cycle checks, and `ExitStack`-paired i
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 from collections.abc import Collection, Sequence
@@ -87,6 +88,7 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("branch_stop_reason", "TEXT"),
     ("cleanup_pending", "INTEGER NOT NULL DEFAULT 0"),
     ("reused_from", "TEXT"),
+    ("study_started_at_seconds", "REAL"),
     ("started_at_seconds", "REAL"),
     ("measured_at_seconds", "REAL"),
     ("completed_at_seconds", "REAL"),
@@ -156,6 +158,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "experiment_requested_label": "TEXT",
     "experiment_run_seq": "INTEGER NOT NULL DEFAULT 0",
     "experiment_started_at_elapsed": "REAL",
+    "study_started_at_seconds": "REAL",
 }
 
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
@@ -397,6 +400,7 @@ def row_values(
         "branch_stop_reason": item.branch_stop_reason,
         "cleanup_pending": item.cleanup_pending,
         "reused_from": item.reused_from,
+        "study_started_at_seconds": item.study_started_at_seconds,
         "started_at_seconds": item.started_at_seconds,
         "measured_at_seconds": item.measured_at_seconds,
         "completed_at_seconds": item.completed_at_seconds,
@@ -499,12 +503,17 @@ def item_from_row(
             fields["expected_duration_seconds"] = ival if ival > 0 else None
         except (TypeError, ValueError):
             fields["expected_duration_seconds"] = None
-    for sec_key in ("startup_load_seconds", "active_eval_seconds", "experiment_started_at_elapsed"):
+    for sec_key in (
+        "study_started_at_seconds",
+        "startup_load_seconds",
+        "active_eval_seconds",
+        "experiment_started_at_elapsed",
+    ):
         raw_sec = fields.get(sec_key)
         if raw_sec is not None:
             try:
                 fval = float(raw_sec)
-                fields[sec_key] = fval if fval >= 0.0 else None
+                fields[sec_key] = fval if (math.isfinite(fval) and fval >= 0.0) else None
             except (TypeError, ValueError):
                 fields[sec_key] = None
     raw_run_seq = fields.get("experiment_run_seq")

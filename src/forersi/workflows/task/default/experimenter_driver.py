@@ -69,6 +69,10 @@ from forersi.workflow_runtimes.evaluation.report import (
     format_explorer_result_block,
     strip_evidence_locator,
 )
+from forersi.workflow_runtimes.exploration_pool.models import (
+    SETTLED_EXPLORATION_STATUSES,
+    resolve_round_experiment_duration_seconds,
+)
 from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.handoffs.briefing import (
     archive_unspawned_member_retirement,
@@ -447,12 +451,13 @@ class ExperimenterDriver:
             }
             if not has_eval_records:
                 drain_updates["eval_start_fingerprint"] = None
-            self.workflow.exploration_pool.update(
-                item.exploration_id,
-                drain_updates,
-            )
-            drained.append(item.exploration_id)
-            self._signal_item_event(item.exploration_id)
+            with suppress(FileNotFoundError, ValueError):
+                self.workflow.exploration_pool.update(
+                    item.exploration_id,
+                    drain_updates,
+                )
+                drained.append(item.exploration_id)
+                self._signal_item_event(item.exploration_id)
         if drained or cleared_timers:
             self.workflow.request_report_refresh()
             self.notify_queue()
@@ -600,20 +605,25 @@ class ExperimenterDriver:
             if cid not in items_by_cid:
                 items_by_cid[cid] = pool.get(cid)
             item = items_by_cid[cid]
-            if item.status in ("retired", "rejected"):
-                self.remove_from_queue(cid)
-                skipped_retired.append(
-                    {
-                        "candidate_id": cid,
-                        "status": item.status,
-                        "skipped": True,
-                        "reason": (
-                            item.branch_stop_reason
-                            or f"Node #{cid} was already {item.status} while evaluation was in flight."
-                        ),
-                    }
+            if item.status in SETTLED_EXPLORATION_STATUSES:
+                if item.status in ("retired", "rejected"):
+                    self.remove_from_queue(cid)
+                    skipped_retired.append(
+                        {
+                            "candidate_id": cid,
+                            "status": item.status,
+                            "skipped": True,
+                            "reason": (
+                                item.branch_stop_reason
+                                or f"Node #{cid} was already {item.status} while evaluation was in flight."
+                            ),
+                        }
+                    )
+                    continue
+                raise ValueError(
+                    f"Candidate `#{cid}` is already settled (`{item.status}`) "
+                    "and cannot accept new experiment results."
                 )
-                continue
             if item.status == "pending_confirmation":
                 raise ValueError(
                     f"Candidate `#{cid}` is currently under blind Checker review "
@@ -685,6 +695,7 @@ class ExperimenterDriver:
                     "submitted_at": submitted_at,
                     "workspace_fingerprint": live_fp,
                     "workspace_drifted": record_drifted,
+                    "attempt_seq": max(1, item.experiment_run_seq),
                 }
             )
             active_records.append(normalized_record)
@@ -692,9 +703,71 @@ class ExperimenterDriver:
         if not active_records:
             return [], skipped_retired
 
-        new_records_by_cid: dict[str, list[ExperimentResultRecord]] = {}
+        base_records_by_cid: dict[str, list[ExperimentResultRecord]] = {}
         for rec in active_records:
-            new_records_by_cid.setdefault(rec.candidate_id, []).append(rec)
+            base_records_by_cid.setdefault(rec.candidate_id, []).append(rec)
+
+        had_explicit_elapsed_by_cid: dict[str, bool] = {
+            cid: any(rec.elapsed_seconds is not None for rec in recs)
+            for cid, recs in base_records_by_cid.items()
+        }
+
+        def _stamp_batch_records(
+            recs: Sequence[ExperimentResultRecord],
+            *,
+            attempt_seq: int,
+            had_explicit_elapsed: bool,
+            fallback_wall_seconds: float | None,
+        ) -> list[ExperimentResultRecord]:
+            stamped = [
+                rec.model_copy(
+                    update=(
+                        {"attempt_seq": attempt_seq}
+                        if had_explicit_elapsed
+                        else {"attempt_seq": attempt_seq, "elapsed_seconds": None}
+                    )
+                )
+                for rec in recs
+            ]
+            if (
+                not had_explicit_elapsed
+                and fallback_wall_seconds is not None
+                and fallback_wall_seconds >= 0.0
+                and stamped
+            ):
+                target_idx = next(
+                    (
+                        idx
+                        for idx in range(len(stamped) - 1, -1, -1)
+                        if stamped[idx].kind == "canonical"
+                    ),
+                    len(stamped) - 1,
+                )
+                fallback_val = round(max(1.0, float(fallback_wall_seconds)), 3)
+                stamped[target_idx] = stamped[target_idx].model_copy(
+                    update={"elapsed_seconds": fallback_val}
+                )
+            return stamped
+
+        stamped_active_records: list[ExperimentResultRecord] = []
+        for cid, recs in base_records_by_cid.items():
+            item_snap = items_by_cid[cid]
+            fallback_wall = (
+                max(0.0, elapsed_snapshot - item_snap.experiment_started_at_elapsed)
+                if (
+                    item_snap.experiment_started_at_elapsed is not None
+                    and elapsed_snapshot >= item_snap.experiment_started_at_elapsed
+                )
+                else None
+            )
+            stamped = _stamp_batch_records(
+                recs,
+                attempt_seq=max(1, item_snap.experiment_run_seq),
+                had_explicit_elapsed=had_explicit_elapsed_by_cid[cid],
+                fallback_wall_seconds=fallback_wall,
+            )
+            stamped_active_records.extend(stamped)
+        active_records = stamped_active_records
 
         next_run_seq_by_cid: dict[str, int] = {}
 
@@ -705,6 +778,11 @@ class ExperimenterDriver:
         ) -> dict[str, Any]:
             assert current_item.exploration_id is not None
             cid = current_item.exploration_id
+            if current_item.status in SETTLED_EXPLORATION_STATUSES:
+                raise ValueError(
+                    f"Candidate `#{cid}` is already settled (`{current_item.status}`) "
+                    "and cannot accept new experiment results."
+                )
             if current_item.status == "pending_confirmation":
                 raise ValueError(
                     f"Candidate `#{cid}` is currently under blind Checker review "
@@ -719,7 +797,21 @@ class ExperimenterDriver:
                     f"Candidate `#{cid}` is currently claimed by `{current_item.experiment_claimed_by}`; "
                     "coordinate directly instead of submitting results for another seat's active run."
                 )
-            batch_for_cid = new_records_by_cid[cid]
+            fallback_wall = (
+                max(0.0, elapsed_snapshot - current_item.experiment_started_at_elapsed)
+                if (
+                    current_item.experiment_started_at_elapsed is not None
+                    and elapsed_snapshot >= current_item.experiment_started_at_elapsed
+                )
+                else None
+            )
+            batch_for_cid = _stamp_batch_records(
+                base_records_by_cid[cid],
+                attempt_seq=max(1, current_item.experiment_run_seq),
+                had_explicit_elapsed=had_explicit_elapsed_by_cid[cid],
+                fallback_wall_seconds=fallback_wall,
+            )
+            final_all_records = [*current_item.experiment_results, *batch_for_cid]
             merged = {(m.condition, m.metric): m for m in current_item.measurements}
             live_fp = live_fp_by_cid.get(cid)
             expected_fp = expected_fp_by_cid.get(cid)
@@ -728,7 +820,7 @@ class ExperimenterDriver:
             verified_fp_update: str | None = current_item.verified_workspace_fingerprint
             has_canonical_in_batch = False
             any_canonical_failed = False
-            any_clean_non_early = False
+            any_clean_canonical = False
             last_submitter = experimenter_name
             last_summary_line = ""
 
@@ -802,17 +894,18 @@ class ExperimenterDriver:
                 elif not all_checks_ok:
                     if is_canonical:
                         any_canonical_failed = True
-                elif rec.kind != "early_stopped":
-                    any_clean_non_early = True
+                elif is_canonical:
+                    any_clean_canonical = True
 
             if batch_drifted or any_canonical_failed:
                 verified_fp_update = None
-            elif any_clean_non_early and live_fp is not None:
+            elif any_clean_canonical and live_fp is not None:
                 verified_fp_update = live_fp
 
             updates: dict[str, Any] = {
+                "experiment_results": final_all_records,
                 "experiment_result": "\n\n".join(
-                    format_explorer_result_block(r) for r in all_records
+                    format_explorer_result_block(r) for r in final_all_records
                 ),
                 "experiment_summary": last_summary_line[:240],
                 "measurements": list(merged.values()),
@@ -823,32 +916,12 @@ class ExperimenterDriver:
             }
 
             if keep_queued or not (cid == BASELINE_ID and not has_canonical_in_batch):
-                explicit_elapsed = next(
-                    (
-                        rec.elapsed_seconds
-                        for rec in reversed(batch_for_cid)
-                        if rec.elapsed_seconds is not None and rec.kind == "canonical"
-                    ),
-                    None,
+                round_dur = resolve_round_experiment_duration_seconds(
+                    batch_for_cid,
+                    fallback_wall_seconds=fallback_wall,
                 )
-                if explicit_elapsed is None:
-                    explicit_elapsed = next(
-                        (
-                            rec.elapsed_seconds
-                            for rec in reversed(batch_for_cid)
-                            if rec.elapsed_seconds is not None
-                        ),
-                        None,
-                    )
-                if explicit_elapsed is not None and explicit_elapsed >= 0:
-                    updates["experiment_duration_seconds"] = max(1, round(explicit_elapsed))
-                elif (
-                    current_item.experiment_started_at_elapsed is not None
-                    and elapsed_snapshot >= current_item.experiment_started_at_elapsed
-                ):
-                    updates["experiment_duration_seconds"] = max(
-                        1, round(elapsed_snapshot - current_item.experiment_started_at_elapsed)
-                    )
+                if round_dur is not None:
+                    updates["experiment_duration_seconds"] = round_dur
 
             if keep_queued:
                 next_seq = max(current_item.experiment_run_seq, 1) + 1
@@ -1094,7 +1167,7 @@ class ExperimenterDriver:
                 and not isinstance(raw_sec, bool)
                 and raw_sec > 0
             ):
-                with suppress(FileNotFoundError):
+                with suppress(FileNotFoundError, ValueError):
                     self.workflow.exploration_pool.update(cid, estimated_seconds=raw_sec)
                     updated[cid] = raw_sec
         return updated

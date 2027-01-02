@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -33,6 +34,7 @@ from forersi.workflow_runtimes.evaluation.report import (
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
 from forersi.workflow_runtimes.exploration_pool.models import (
+    ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATION_RECORD_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -41,6 +43,7 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     ExplorationItemStatus,
     SessionProgress,
     exploration_item_directory,
+    resolve_round_experiment_duration_seconds,
 )
 from forersi.workflow_runtimes.exploration_pool.record_markdown import (
     record_markdown,
@@ -80,6 +83,27 @@ __all__ = [
 _WAL_CHECKPOINT_INTERVAL = 16
 _WAL_TRUNCATE_THRESHOLD_BYTES = 512 * 1024
 _WAL_CHECKPOINT_BUSY_TIMEOUT_MS = 50
+_EVAL_MUTATION_FIELDS: frozenset[str] = frozenset(
+    {
+        "experiment_results",
+        "experiment_result",
+        "experiment_summary",
+        "measurements",
+        "experiment_duration_seconds",
+        "experiment_unit_seconds",
+        "startup_load_seconds",
+        "active_eval_seconds",
+        "measured_at_seconds",
+        "evaluation_step",
+        "experiment_claimed_by",
+        "experiment_requested_label",
+        "experiment_run_seq",
+        "experiment_started_at_elapsed",
+        "estimated_seconds",
+        "verified_workspace_fingerprint",
+        "eval_start_fingerprint",
+    }
+)
 
 type _DatabaseFileIdentity = tuple[
     tuple[int, int] | None,
@@ -545,6 +569,12 @@ class ExplorationPool:
                 and now is not None
             ):
                 updates["started_at_seconds"] = round(now, 3)
+            if exploration.study_started_at_seconds is not None:
+                study_start = round(max(0.0, float(exploration.study_started_at_seconds)), 3)
+                raw_start = updates.get("started_at_seconds", exploration.started_at_seconds)
+                if isinstance(raw_start, int | float):
+                    study_start = min(study_start, float(raw_start))
+                updates["study_started_at_seconds"] = study_start
             if (
                 exploration.measurements or exploration.experiment_result is not None
             ) and not is_prior_settled_reuse:
@@ -617,6 +647,7 @@ class ExplorationPool:
         exploration.task_revision_number = task_revision_number
         if item.code_workspace_path is not None:
             exploration.code_workspace_path = item.code_workspace_path
+        exploration.study_started_at_seconds = item.study_started_at_seconds
         exploration.started_at_seconds = item.started_at_seconds
         exploration.measured_at_seconds = item.measured_at_seconds
         exploration.completed_at_seconds = item.completed_at_seconds
@@ -627,6 +658,22 @@ class ExplorationPool:
             with logger.catch(message="Exploration settled but settlement notification failed"):
                 self.on_settled()
         return exploration_id
+
+    def increment_active_work_seconds(self, exploration_id: str, delta_seconds: float) -> None:
+        """Atomically accumulate active Explorer work seconds onto `exploration_id` in SQLite."""
+        if self.read_only:
+            return
+        eid = exploration_id.strip().lstrip("#")
+        delta = round(float(delta_seconds), 3)
+        if not eid or not math.isfinite(delta) or delta <= 0.0:
+            return
+        with self.write_transaction(notify=False) as (database, _undo):
+            database.execute(
+                "UPDATE explorations "
+                "SET active_work_seconds = ROUND(COALESCE(active_work_seconds, 0.0) + ?, 3) "
+                "WHERE exploration_id = ?",
+                (delta, eid),
+            )
 
     def update(
         self,
@@ -660,6 +707,29 @@ class ExplorationPool:
         pending_retry_archive: tuple[int, builtins.list[dict[str, object]]] | None = None
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
+            incoming_changes: dict[str, object] = {**(changes or {}), **fields}
+            if item.status in SETTLED_EXPLORATION_STATUSES:
+                if _enqueue is not None:
+                    raise ValueError(
+                        f"Exploration #{exploration_id} is already settled ({item.status!r}) "
+                        "and cannot be enqueued for evaluation."
+                    )
+                target_status = incoming_changes.get("status")
+                if target_status in ACTIVE_EXPLORATION_STATUSES:
+                    raise ValueError(
+                        f"Exploration #{exploration_id} is already settled ({item.status!r}) "
+                        f"and cannot transition back to active status {target_status!r}."
+                    )
+                mutated_eval = [
+                    key
+                    for key in _EVAL_MUTATION_FIELDS
+                    if key in incoming_changes and incoming_changes[key] != getattr(item, key)
+                ]
+                if mutated_eval:
+                    raise ValueError(
+                        f"Exploration #{exploration_id} is already settled ({item.status!r}) "
+                        f"and cannot mutate evaluation field(s): {', '.join(sorted(mutated_eval))}."
+                    )
             merged_changes: dict[str, object] = {}
             if _enqueue is not None:
                 req_label, min_seq = _enqueue
@@ -920,8 +990,8 @@ class ExplorationPool:
         with self.write_transaction() as (database, _undo):
             for candidate_id, candidate_records in grouped.items():
                 item = self.fetch_item(database, candidate_id)
-                if item.status in ("retired", "rejected"):
-                    if skip_retired:
+                if item.status in SETTLED_EXPLORATION_STATUSES:
+                    if skip_retired and item.status in ("retired", "rejected"):
                         if skipped_retired_sink is not None:
                             skipped_retired_sink.append(
                                 {
@@ -936,7 +1006,8 @@ class ExplorationPool:
                             )
                         continue
                     raise ValueError(
-                        f"Exploration #{candidate_id} is already {item.status!r} and cannot accept new experiment results."
+                        f"Exploration #{candidate_id} is already settled ({item.status!r}) "
+                        "and cannot accept new experiment results."
                     )
                 updates: dict[str, object] = {
                     "experiment_results": [*item.experiment_results, *candidate_records],
@@ -978,34 +1049,23 @@ class ExplorationPool:
                     )
                     if last_submitter is not None:
                         updates["experimenter_name"] = last_submitter
-                if extra_updates_fn is None:
-                    last_elapsed = next(
-                        (
-                            rec.elapsed_seconds
-                            for rec in reversed(candidate_records)
-                            if rec.elapsed_seconds is not None and rec.kind == "canonical"
-                        ),
-                        None,
+                if extra_updates_fn is None and (
+                    candidate_id != BASELINE_ID
+                    or item.experiment_duration_seconds is None
+                    or any(
+                        rec.kind == "canonical" and rec.elapsed_seconds is not None
+                        for rec in candidate_records
                     )
-                    if last_elapsed is None and (
-                        candidate_id != BASELINE_ID or item.experiment_duration_seconds is None
-                    ):
-                        last_elapsed = next(
-                            (
-                                rec.elapsed_seconds
-                                for rec in reversed(candidate_records)
-                                if rec.elapsed_seconds is not None
-                            ),
-                            None,
-                        )
-                    if last_elapsed is not None:
-                        updates["experiment_duration_seconds"] = max(0, round(float(last_elapsed)))
+                ):
+                    round_dur = resolve_round_experiment_duration_seconds(candidate_records)
+                    if round_dur is not None:
+                        updates["experiment_duration_seconds"] = round_dur
                 all_candidate_results = [*item.experiment_results, *candidate_records]
                 if extra_updates and (per_item_extra := extra_updates.get(candidate_id)):
                     updates.update(per_item_extra)
                 if extra_updates_fn is not None:
                     updates.update(extra_updates_fn(item, all_candidate_results))
-                updates["experiment_results"] = all_candidate_results
+                updates.setdefault("experiment_results", all_candidate_results)
 
                 updated = ExplorationItem.model_validate(
                     {
@@ -1031,7 +1091,11 @@ class ExplorationPool:
                     UPDATE_EXPLORATION_SQL,
                     row_values(updated, session_directory=self.workspace),
                 )
-                committed_records.extend(candidate_records)
+                committed_records.extend(
+                    updated.experiment_results[-len(candidate_records) :]
+                    if len(updated.experiment_results) >= len(candidate_records)
+                    else candidate_records
+                )
                 pending_record_syncs.append((candidate_id, item))
 
         for candidate_id, prev_item in pending_record_syncs:
@@ -1777,12 +1841,6 @@ class ExplorationPool:
             timing_patches["completed_at_seconds"] = round(
                 max(now, meas_ref, candidate.started_at_seconds or 0.0), 3
             )
-            if (
-                "active_work_seconds" not in merged_changes
-                and candidate.active_work_seconds is not None
-                and candidate.started_at_seconds is not None
-            ):
-                timing_patches["active_work_seconds"] = None
         return timing_patches
 
     # ------------------------------------------------------------------
@@ -2122,13 +2180,6 @@ class ExplorationPool:
                         database.execute(
                             f"ALTER TABLE explorations ADD COLUMN {col_name} {col_def}"
                         )
-                database.execute(
-                    "UPDATE explorations "
-                    "SET active_work_seconds = NULL "
-                    "WHERE active_work_seconds IS NOT NULL "
-                    "AND started_at_seconds IS NOT NULL "
-                    "AND status NOT IN ('mature', 'reference', 'retired', 'rejected')"
-                )
                 validate_exploration_schema(database)
                 database.execute(
                     """CREATE TABLE IF NOT EXISTS session_progress (

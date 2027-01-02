@@ -16,7 +16,7 @@ import time
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from forersi.agent_runtimes.account_profiles import (
@@ -224,6 +224,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job: WindowsProcessJob | None = None
         self.headless_in_flight_steps: set[str] = set()
+        self._observed_headless_tool_keys: set[str] = set()
         self._seen_headless_checkpoint_keys: set[str] = set()
         self.headless_stop_error: str | None = None
         self.headless_steer_preempted = False
@@ -837,8 +838,16 @@ class AntigravityAgentRuntime(AgentRuntime):
             if preempt_proc is not None and preempt_proc.returncode is None:
                 await terminate_ephemeral_tree(preempt_proc, preempt_job)
 
-    async def abort_and_archive_turn(self) -> bool:
-        """Kill any hung `agy` process tree out-of-band on turn timeout, archive `.id`, and reset pane/permits atomically."""
+    def stall_timeout_category(self) -> Literal["background", "tool", "idle"]:
+        """Classify active Antigravity wait state for centralized headless stall monitoring."""
+        if self.headless_awaiting_background or self.awaiting_background_tasks:
+            return "background"
+        if self.headless_in_flight_steps:
+            return "tool"
+        return "idle"
+
+    async def abort_and_archive_turn(self, *, reason: str | None = None) -> bool:
+        """Kill any hung `agy` process tree out-of-band on turn timeout/abort, archive `.id`, and reset pane/permits atomically."""
         async with self.lifecycle, self.preempt_lock:
             had_in_flight_turn = (
                 self.turn_in_progress
@@ -873,13 +882,15 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if not finalized:
                     async with self.message_lock:
                         await self.finalize_aborted_pane_and_permits()
+                clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else ""
+                failure_msg = (
+                    f"Antigravity workflow turn terminated ({clean_reason})."
+                    if clean_reason
+                    else "Antigravity workflow turn terminated by wall-clock turn timeout abort."
+                )
                 async with self.changed:
                     self.abort_in_progress = False
-                    self.failure = (
-                        "Antigravity workflow turn terminated by wall-clock turn timeout abort."
-                        if had_in_flight_turn
-                        else None
-                    )
+                    self.failure = failure_msg if had_in_flight_turn else None
                     self.active_turn = False
                     self.workflow_turn_active = False
                     self.awaiting_turn_start = False

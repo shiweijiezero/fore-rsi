@@ -51,6 +51,7 @@ __all__ = [
     "format_seconds",
     "normalize_external_ref_entry",
     "normalize_knowledge_ref_entry",
+    "resolve_round_experiment_duration_seconds",
     "summarize_evaluation_turnaround_telemetry",
 ]
 
@@ -313,6 +314,11 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Actual parent or ancestor exploration ID whose checkout materialized this node's starting workspace.",
     )
+    study_started_at_seconds: FiniteFloat | None = Field(
+        default=None,
+        ge=0,
+        description="Active session runtime in seconds when pre-node STUDY began for this node.",
+    )
     started_at_seconds: FiniteFloat | None = Field(
         default=None,
         ge=0,
@@ -331,7 +337,7 @@ class ExplorationItem(ExplorationSubmission):
     active_work_seconds: FiniteFloat | None = Field(
         default=None,
         ge=0,
-        description="Optional legacy or externally recorded active work seconds for read-only compatibility.",
+        description="Accumulated active Explorer turn seconds attributed to this node (including pre-node STUDY).",
     )
     evaluation_step: PositiveInt | None = Field(
         default=None,
@@ -473,12 +479,20 @@ class ExplorationItem(ExplorationSubmission):
         if self.cleanup_pending:
             return False
         expected_fp = self.eval_start_fingerprint or self.submitted_workspace_fingerprint
-        if any(rec.workspace_drifted for rec in self.experiment_results):
+        current_records: tuple[ExperimentResultRecord, ...] = ()
+        if self.experiment_results:
+            max_attempt = max(rec.attempt_seq for rec in self.experiment_results)
+            latest_by_key: dict[tuple[str, str], ExperimentResultRecord] = {}
+            for rec in self.experiment_results:
+                if rec.attempt_seq == max_attempt:
+                    latest_by_key[(rec.label, rec.kind)] = rec
+            current_records = tuple(latest_by_key.values())
+        if any(rec.workspace_drifted for rec in current_records):
             return True
         if expected_fp is not None:
             if any(
                 rec.workspace_fingerprint is not None and rec.workspace_fingerprint != expected_fp
-                for rec in self.experiment_results
+                for rec in current_records
             ):
                 return True
             if (
@@ -506,18 +520,38 @@ class ExplorationItem(ExplorationSubmission):
         return max(1, round(span)) if span > 0.0 else 0
 
     def total_experiment_seconds(self) -> int:
-        """Return measured benchmark wall-clock seconds for this node."""
-        return self.current_experiment_seconds()
+        """Return cumulative benchmark wall-clock seconds across sequential evaluation stages."""
+        stage_max: dict[tuple[int, str], float] = {}
+        for rec in self.experiment_results:
+            if rec.elapsed_seconds is None or rec.elapsed_seconds <= 0.0:
+                continue
+            stage_key = (rec.attempt_seq, "") if rec.attempt_seq > 0 else (0, rec.submitted_at)
+            elapsed_val = float(rec.elapsed_seconds)
+            if elapsed_val > stage_max.get(stage_key, 0.0):
+                stage_max[stage_key] = elapsed_val
+        latest_round = self.current_experiment_seconds()
+        if stage_max:
+            total_span = sum(stage_max.values())
+            staged_total = max(1, round(total_span)) if total_span > 0.0 else 0
+            return max(latest_round, staged_total)
+        return latest_round
 
     def total_experiment_unit_seconds(self) -> int:
         """Return measured resource-unit-seconds for this node."""
+        total_wall = max(0, self.total_experiment_seconds())
         if self.experiment_unit_seconds is not None and self.experiment_unit_seconds > 0:
-            return int(self.experiment_unit_seconds)
-        return max(0, self.current_experiment_seconds())
+            return max(int(self.experiment_unit_seconds), total_wall)
+        return total_wall
 
     def node_lifespan_seconds(self, current_elapsed_seconds: float | None = None) -> int | None:
-        """Return session-clock lifespan from node creation to settlement (or live clock)."""
-        if self.started_at_seconds is None:
+        """Return session-clock lifespan from pre-node study (or node creation) to settlement (or live clock)."""
+        if self.study_started_at_seconds is not None and self.started_at_seconds is not None:
+            anchor_start = min(self.study_started_at_seconds, self.started_at_seconds)
+        elif self.study_started_at_seconds is not None:
+            anchor_start = self.study_started_at_seconds
+        else:
+            anchor_start = self.started_at_seconds
+        if anchor_start is None:
             return None
         if self.status in SETTLED_EXPLORATION_STATUSES:
             end_s = (
@@ -533,35 +567,50 @@ class ExplorationItem(ExplorationSubmission):
             )
         if end_s is None:
             return None
-        raw_span = max(0.0, end_s - self.started_at_seconds)
+        raw_span = max(0.0, end_s - anchor_start)
         return max(1, round(raw_span)) if raw_span > 0.0 else 0
 
     def node_duration_seconds(self, current_elapsed_seconds: float | None = None) -> int | None:
-        """Return node lifespan seconds (or legacy `active_work_seconds`), floored by experiment time.
-
-        Uses creation/evaluation/settlement timestamps (`started_at_seconds`, `measured_at_seconds`,
-        `completed_at_seconds`) with zero per-turn SQLite span writes. Preserves legacy
-        `active_work_seconds` on settled rows (or rows without `started_at_seconds`), while
-        ensuring resumed active rows keep advancing on `node_lifespan_seconds()` so live displays
-        and spot-check timers never freeze.
-        """
+        """Return node lifespan seconds floored by total experiment time and accumulated active work."""
         experiment_seconds = self.total_experiment_seconds()
         lifespan_secs = self.node_lifespan_seconds(current_elapsed_seconds)
+        work_secs: int | None = None
         if self.active_work_seconds is not None:
             total_work = float(self.active_work_seconds)
             work_secs = max(1, round(total_work)) if total_work > 0.0 else 0
-            if self.status in SETTLED_EXPLORATION_STATUSES or lifespan_secs is None:
-                return max(experiment_seconds, work_secs)
-            return max(experiment_seconds, work_secs, lifespan_secs)
-        if (
-            self.status in SETTLED_EXPLORATION_STATUSES
-            and self.reused_from
-            and self.started_at_seconds is None
-        ):
-            return experiment_seconds if experiment_seconds > 0 else None
         if lifespan_secs is not None:
-            return max(experiment_seconds, lifespan_secs)
+            return max(experiment_seconds, lifespan_secs, work_secs or 0)
+        if work_secs is not None:
+            return max(experiment_seconds, work_secs)
         return experiment_seconds if experiment_seconds > 0 else None
+
+
+def resolve_round_experiment_duration_seconds(
+    batch: Sequence[ExperimentResultRecord],
+    *,
+    fallback_wall_seconds: float | None = None,
+) -> int | None:
+    """Compute latest-round wall-clock duration in seconds from one submitted batch.
+
+    Takes `max(elapsed_seconds)` across canonical records (then any record) in `batch` so
+    concurrent slices in the same round are never double-counted, falling back to
+    `fallback_wall_seconds` when no record carries explicit `elapsed_seconds`.
+    """
+    canonical_elapseds = [
+        float(rec.elapsed_seconds)
+        for rec in batch
+        if rec.elapsed_seconds is not None and rec.kind == "canonical"
+    ]
+    if canonical_elapseds:
+        best = max(canonical_elapseds)
+        return max(1, round(best)) if best > 0.0 else 0
+    any_elapseds = [float(rec.elapsed_seconds) for rec in batch if rec.elapsed_seconds is not None]
+    if any_elapseds:
+        best = max(any_elapseds)
+        return max(1, round(best)) if best > 0.0 else 0
+    if fallback_wall_seconds is not None and fallback_wall_seconds >= 0.0:
+        return max(1, round(fallback_wall_seconds))
+    return None
 
 
 def summarize_evaluation_turnaround_telemetry(
@@ -585,9 +634,7 @@ def summarize_evaluation_turnaround_telemetry(
                 load_secs += float(item.startup_load_seconds)
             if item.active_eval_seconds and item.active_eval_seconds > 0.0:
                 eval_secs += float(item.active_eval_seconds)
-        eff_dur = float(item.experiment_duration_seconds or 0.0) or (
-            float(item.startup_load_seconds or 0.0) + float(item.active_eval_seconds or 0.0)
-        )
+        eff_dur = float(item.total_experiment_seconds())
         if eff_dur <= 0.0:
             continue
         if any(m.status == "valid" and m.value is not None for m in item.measurements):

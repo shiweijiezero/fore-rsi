@@ -34,9 +34,11 @@ from forersi.agent_runtimes.usage.summary import (
     SubworkflowUsageComponent,
     build_session_usage_summary,
     collect_live_session_components,
+    fold_same_pool_subworkflow_by_node,
     normalize_short_harness,
     read_saved_session_usage,
 )
+from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 
 __all__ = [
     "UsageLedger",
@@ -110,6 +112,7 @@ class UsageLedger:
         self._live_watermarks: dict[str, TokenUsage] = {}
         self._live_watermarks_by_model: dict[str, dict[str, TokenUsage]] = {}
         self._by_node: dict[str, TokenUsage] = {}
+        self._pending_prenode_by_seat: dict[str, TokenUsage] = {}
         self._active_seconds: float | None = None
         self._experiment_seconds: int = 0
         self._experiment_unit_seconds: int = 0
@@ -198,6 +201,7 @@ class UsageLedger:
                 live_member,
                 node_ids=node_ids,
                 kind=kind,
+                track_prenode=kind in ("turn", "discarded", "ephemeral"),
             )
             projected = self._project_locked(active_seconds=active_seconds)
             return delta, projected
@@ -224,6 +228,7 @@ class UsageLedger:
                     live_member,
                     node_ids=node_ids,
                     kind="discarded",
+                    track_prenode=True,
                 )
             epoch_total = self._live_watermarks.pop(wm_key, TokenUsage())
             epoch_by_model = self._live_watermarks_by_model.pop(wm_key, {})
@@ -278,8 +283,49 @@ class UsageLedger:
                     usage=call_usage,
                     node_ids=clean_nodes,
                     prompt_source=None,
+                    track_prenode=True,
                 )
             return self._project_locked(active_seconds=active_seconds)
+
+    def flush_prenode_usage(
+        self,
+        workgroup: str,
+        agent: str,
+        exploration_id: str,
+        *,
+        active_seconds: float | None = None,
+    ) -> tuple[TokenUsage, SessionUsageSummary]:
+        """Atomically move pending pre-node Explorer usage for one logical seat into `by_node[exploration_id]`."""
+        clean_eid = exploration_id.strip()
+        _, logical_seat, _ = resolve_logical_seat_identity(workgroup, agent)
+        with self._lock:
+            if not clean_eid or not logical_seat:
+                return TokenUsage(), self._project_locked(active_seconds=active_seconds)
+            pending = self._pending_prenode_by_seat.pop(logical_seat, None)
+            if pending is not None and (pending.total_tokens > 0 or pending.cost_usd > 0.0):
+                self._by_node[clean_eid] = self._by_node.get(clean_eid, TokenUsage()).add(pending)
+                projected = self._project_locked(active_seconds=active_seconds)
+                return pending, projected
+            projected = self._project_locked(active_seconds=active_seconds)
+            return TokenUsage(), projected
+
+    def discard_prenode_usage(
+        self,
+        workgroup: str,
+        agent: str,
+        *,
+        active_seconds: float | None = None,
+    ) -> tuple[TokenUsage, SessionUsageSummary]:
+        """Drop pending pre-node Explorer usage for a trimmed logical seat so it stays in session overhead."""
+        _, logical_seat, _ = resolve_logical_seat_identity(workgroup, agent)
+        with self._lock:
+            discarded = (
+                self._pending_prenode_by_seat.pop(logical_seat, None) if logical_seat else None
+            )
+            projected = self._project_locked(active_seconds=active_seconds)
+            if discarded is not None and (discarded.total_tokens > 0 or discarded.cost_usd > 0.0):
+                return discarded, projected
+            return TokenUsage(), projected
 
     def reconcile_collected_components(
         self,
@@ -305,7 +351,12 @@ class UsageLedger:
             if commit_native_members:
                 for member in live_members:
                     resolved = self._resolve_member_role(member, role_lookup)
-                    self._fold_live_member_locked(resolved, node_ids=(), kind=kind)
+                    self._fold_live_member_locked(
+                        resolved,
+                        node_ids=(),
+                        kind=kind,
+                        track_prenode=False,
+                    )
             else:
                 projected_members = dict(self._member_totals)
                 for member in live_members:
@@ -376,6 +427,7 @@ class UsageLedger:
                             prefixed_member,
                             node_ids=() if has_remaining_legacy else sub_nodes,
                             kind="subworkflow",
+                            track_prenode=False,
                         )
                         if projected_members is not None:
                             norm_h = _norm_harness(prefixed_member.harness)
@@ -402,6 +454,14 @@ class UsageLedger:
                         self._by_node[sub.node_id] = self._by_node.get(
                             sub.node_id, TokenUsage()
                         ).add(delta)
+                if not sub.node_id and sub.summary.by_node:
+                    fold_same_pool_subworkflow_by_node(
+                        sub.name,
+                        sub.workflow_name,
+                        sub.summary.by_node,
+                        by_node=self._by_node,
+                        watermarks=self._live_watermarks,
+                    )
 
             return self._project_locked(
                 active_seconds=active_seconds,
@@ -431,6 +491,16 @@ class UsageLedger:
 
     def _hydrate_from_saved_locked(self, saved: SessionUsageSummary) -> None:
         self._by_node = dict(saved.by_node)
+        self._pending_prenode_by_seat = {}
+        for raw_seat, usage in saved.pending_prenode_by_seat.items():
+            if usage.total_tokens <= 0 and usage.cost_usd <= 0.0:
+                continue
+            _, logical_seat, _ = resolve_logical_seat_identity("", raw_seat)
+            if not logical_seat:
+                continue
+            self._pending_prenode_by_seat[logical_seat] = self._pending_prenode_by_seat.get(
+                logical_seat, TokenUsage()
+            ).add(usage)
         self._active_seconds = saved.active_seconds
         self._experiment_seconds = saved.experiment_seconds
         self._experiment_unit_seconds = saved.experiment_unit_seconds
@@ -485,6 +555,7 @@ class UsageLedger:
         *,
         node_ids: Sequence[str],
         kind: LedgerEntryKind,
+        track_prenode: bool = False,
     ) -> TokenUsage:
         _ = kind
         norm_h = _norm_harness(live_member.harness)
@@ -533,6 +604,7 @@ class UsageLedger:
             usage=delta_total,
             node_ids=clean_nodes,
             prompt_source=normalized,
+            track_prenode=track_prenode,
         )
         return delta_total
 
@@ -547,6 +619,7 @@ class UsageLedger:
         usage: TokenUsage,
         node_ids: tuple[str, ...],
         prompt_source: MemberUsage | None,
+        track_prenode: bool = False,
     ) -> None:
         mkey = (workgroup, agent, harness)
         chunk = MemberUsage(
@@ -567,6 +640,12 @@ class UsageLedger:
         if node_ids:
             for node_id, share in zip(node_ids, usage.split(len(node_ids)), strict=True):
                 self._by_node[node_id] = self._by_node.get(node_id, TokenUsage()).add(share)
+        elif track_prenode and role == "Explorer" and "/" not in workgroup:
+            _, logical_seat, _ = resolve_logical_seat_identity(workgroup, agent)
+            if logical_seat:
+                self._pending_prenode_by_seat[logical_seat] = self._pending_prenode_by_seat.get(
+                    logical_seat, TokenUsage()
+                ).add(usage)
 
     def _project_locked(
         self,
@@ -592,6 +671,7 @@ class UsageLedger:
             else tuple(self._member_totals.values()),
             by_node=dict(self._by_node),
             member_watermarks=dict(self._live_watermarks),
+            pending_prenode_by_seat=dict(self._pending_prenode_by_seat),
             sealed_members=tuple(
                 sorted(
                     self._sealed_members.values(),

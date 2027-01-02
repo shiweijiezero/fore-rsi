@@ -53,6 +53,7 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
     ensure_workspace_git_metadata,
     frontier_leader_exploration_ids,
     has_nested_git_marker,
+    has_valid_owned_git_metadata,
     inside_directory,
     is_populated_checkout_directory,
     provision_workspace_checkout,
@@ -88,13 +89,15 @@ _RECLAIMING_CHECKOUT_PATHS: set[Path] = set()
 
 
 def ensure_pool_item_workspace_git_metadata(pool: ExplorationPool, item: ExplorationItem) -> bool:
-    """Repair missing `.git` metadata on `item`'s populated workspace using its parent or pool repo."""
+    """Repair missing or copied `.git` metadata on `item`'s session-local populated workspace."""
     if not is_populated_checkout_directory(item.code_workspace_path):
         return False
     assert item.code_workspace_path is not None
     resolved_ws = Path(item.code_workspace_path).resolve()
-    if (resolved_ws / ".git").exists():
-        return resolve_git_common_dir(resolved_ws) is not None
+    if has_valid_owned_git_metadata(resolved_ws):
+        return True
+    if not inside_directory(resolved_ws, pool.workspace.resolve()):
+        return False
 
     candidate_parent_ids = (
         *([item.provisioned_from_parent_id] if item.provisioned_from_parent_id else ()),
@@ -131,7 +134,9 @@ def archive_pool_item_workspace(pool: ExplorationPool, item: ExplorationItem) ->
     """Commit `item`'s live workspace into its immutable Git ref (`refs/forersi/sessions/<ns>/node-<id>`).
 
     Preserves any already-committed immutable `node-<id>` ref untouched so a later drifted or
-    partially deleted tree can never overwrite an earlier settlement snapshot.
+    partially deleted tree can never overwrite an earlier settlement snapshot. Never mutates
+    external non-Git paths outside the session root, and defers bundle export to
+    `reclaim_retired_workspaces` while recording committed refs in `snapshot-cache.json`.
     """
     if item.exploration_id is None:
         return None
@@ -140,14 +145,17 @@ def archive_pool_item_workspace(pool: ExplorationPool, item: ExplorationItem) ->
     resolved_ws = Path(item.code_workspace_path).resolve()
     if not is_populated_checkout_directory(resolved_ws):
         return None
-    if not (resolved_ws / ".git").exists() and not ensure_pool_item_workspace_git_metadata(
-        pool, item
-    ):
-        ensure_git_repo_initialized(resolved_ws)
+    session_root = pool.workspace.resolve()
+    if not has_valid_owned_git_metadata(resolved_ws):
+        if not inside_directory(resolved_ws, session_root):
+            return None
+        if not ensure_pool_item_workspace_git_metadata(pool, item):
+            ensure_git_repo_initialized(resolved_ws)
+    if not has_valid_owned_git_metadata(resolved_ws):
+        return None
     common_dir = resolve_git_common_dir(resolved_ws)
     if common_dir is None:
         return None
-    session_root = pool.workspace.resolve()
     with acquire_session_lineage_lock(session_root):
         session_ns = ensure_session_snapshot_namespace(pool)
         node_ref = node_snapshot_ref_name(item.exploration_id, namespace=session_ns)
@@ -159,7 +167,7 @@ def archive_pool_item_workspace(pool: ExplorationPool, item: ExplorationItem) ->
             for existing in pool.list()
             if existing.exploration_id is not None
         }
-        parent_ref, _, _ = resolve_parent_snapshot_for_item(
+        parent_ref, _, parent_sha = resolve_parent_snapshot_for_item(
             item,
             items_by_id=items_by_id,
             refs_map=refs_map,
@@ -173,16 +181,25 @@ def archive_pool_item_workspace(pool: ExplorationPool, item: ExplorationItem) ->
         )
         if committed_sha is None:
             return None
-        if not inside_directory(common_dir, session_root):
-            cache = load_snapshot_cache(session_root)
-            _, dirty = sync_external_lineage_bundles(
-                session_root,
-                external_common_dirs={common_dir},
-                session_namespace=session_ns,
-                cache=cache,
-            )
-            if dirty:
-                save_snapshot_cache(session_root, cache)
+        cache = load_snapshot_cache(session_root)
+        cache["namespace"] = session_ns
+        resolved_common = common_dir.resolve()
+        cache.setdefault("nodes", {})[item.exploration_id] = {
+            "fingerprint": item.verified_workspace_fingerprint
+            or item.submitted_workspace_fingerprint,
+            "parent_sha": parent_sha,
+            "common_dir": str(resolved_common),
+            "ref_name": node_ref,
+            "commit_sha": committed_sha,
+        }
+        cache.setdefault("skipped_nodes", {}).pop(item.exploration_id, None)
+        if not inside_directory(resolved_common, session_root):
+            external_recorded = set(cache.get("external_common_dirs", ()))
+            common_str = str(resolved_common)
+            if common_str not in external_recorded:
+                external_recorded.add(common_str)
+                cache["external_common_dirs"] = sorted(external_recorded)
+        save_snapshot_cache(session_root, cache)
         return node_ref
 
 
@@ -322,7 +339,14 @@ def reclaim_retired_workspaces(
                 existing_refs_by_common[common_dir] = refs
                 already_snapshotted_ids.update(refs)
 
-        if repair_settled_workspaces_git_metadata(items, skip_ids=already_snapshotted_ids) > 0:
+        if (
+            repair_settled_workspaces_git_metadata(
+                items,
+                skip_ids=already_snapshotted_ids,
+                session_root=session_root,
+            )
+            > 0
+        ):
             existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
             if session_ns is not None:
                 for common_dir in dict.fromkeys(git_common_by_id.values()):

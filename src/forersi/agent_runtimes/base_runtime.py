@@ -351,6 +351,7 @@ class AgentRuntime(ABC):
         self.on_entry_pane_activated: Callable[[], None] | None = None
         self.on_compaction_completed: Callable[[], None] | None = None
         self.on_prompt_usage_observed: Callable[[int], None] | None = None
+        self.on_tool_call_observed: Callable[[str | None], None] | None = None
         self.on_seal_discarded_usage: Callable[[MemberUsage | None], None] | None = None
         self.on_steer_accepted: Callable[[Sequence[str]], None] | None = None
         self.ephemeral_subagent_count: Callable[[], int] | None = None
@@ -1169,8 +1170,8 @@ class AgentRuntime(ABC):
         await self.send_message(message, mode=delivery, sender=sender)
         return True
 
-    async def abort_and_archive_turn(self) -> bool:
-        """Kill any hung CLI process tree out-of-band on wall-clock turn timeout and archive its native conversation.
+    async def abort_and_archive_turn(self, *, reason: str | None = None) -> bool:
+        """Kill any hung CLI process tree out-of-band on turn timeout/abort and archive its native conversation.
 
         Operates under `self.lifecycle` and `self.preempt_lock` (acquiring `self.message_lock`
         for archival and finalization) without waiting for `wait_for_settle()` or
@@ -1178,7 +1179,12 @@ class AgentRuntime(ABC):
         so token/USD billing and foldable dormant views remain 100% lossless while the next Turn 1
         opens a brand-new conversation UUID.
         """
+        _ = reason
         return await self.reset_conversation()
+
+    def stall_timeout_category(self) -> Literal["background", "tool", "idle"]:
+        """Classify active wait state for centralized headless stall monitoring."""
+        return "idle"
 
     async def finalize_aborted_pane_and_permits(self) -> None:
         """Release turn permits, clear buffered prompts/steers, and refresh the dormant pane view."""
@@ -1400,6 +1406,20 @@ class AgentRuntime(ABC):
             self.pending_delivery = None
         self.steers.clear()
 
+    def remove_steers_matching(self, predicate: Callable[[Mapping[str, object]], bool]) -> int:
+        """Remove buffered steers matching `predicate`, clearing `pending_delivery` only if `steers[0]` matched."""
+        if not self.steers:
+            return 0
+        front_removed = bool(predicate(self.steers[0]))
+        kept = [entry for entry in self.steers if not predicate(entry)]
+        removed = len(self.steers) - len(kept)
+        if removed:
+            self.steers.clear()
+            self.steers.extend(kept)
+            if front_removed and self.pending_delivery == "steer":
+                self.pending_delivery = None
+        return removed
+
     def drain_unconsumed_steers(self) -> list[str]:
         """Transfer remaining instructions in order once the first handoff is resolved."""
         if self.pending_delivery == "steer":
@@ -1524,6 +1544,11 @@ class AgentRuntime(ABC):
         """Notify listeners of an observed prompt-token watermark from a native stream frame."""
         if prompt_tokens > 0 and self.on_prompt_usage_observed is not None and not self.closed:
             self.on_prompt_usage_observed(prompt_tokens)
+
+    def record_tool_call(self, tool_name: str | None) -> None:
+        """Notify listeners of a started tool call for turn-level telemetry and polling guards."""
+        if self.on_tool_call_observed is not None and not self.closed:
+            self.on_tool_call_observed(tool_name)
 
     async def interrupt_completed_turn(self, *, force: bool = False) -> None:
         """Interrupt a stray post-completion tool call in place without poisoning step completion.
