@@ -51,6 +51,7 @@ from forersi.workflow_runtimes.loader import (
     detect_active_session_workflow_spec,
     discover_builtin_workflows,
     load_workflow_class,
+    read_active_workflow_state,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     EffectiveSessionBudgetSnapshot,
@@ -748,22 +749,28 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         relay_to_team=False,
                     )
 
+    async def relay_operator_intent_update(
+        self,
+        notice: str,
+        *,
+        sender: str = "coordinator",
+    ) -> list[str]:
+        """Propagate outer `operator_intent.md` updates to managed inner sessions and wake Supervisor."""
+        await asyncio.to_thread(self.sync_outer_operator_intent_to_inner)
+        return await super().relay_operator_intent_update(notice, sender=sender)
+
     def record_upstream_issue(
         self, location: str, summary: str, *, evidence_path: str = ""
     ) -> Path:
         """Append a deduplicated platform/runtime bug entry into root `upstream_issues.md`."""
-        issues_path = self.upstream_issues_path()
-        issues_path.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
-        existing = (
-            issues_path.read_text(encoding="utf-8")
-            if issues_path.is_file()
-            else "# Upstream Platform Issues\n\n"
-        )
         loc, desc = location.strip(), " ".join(summary.split())
-        if loc not in existing or desc not in existing:
-            ev = f" (evidence: `{evidence_path.strip()}`)" if evidence_path.strip() else ""
-            write_private_text(issues_path, existing.rstrip() + f"\n- `{loc}`: {desc}{ev}\n")
-        return issues_path
+        note = f"`{loc}`: {desc}" if loc else desc
+        inspected = (evidence_path.strip(),) if evidence_path.strip() else ()
+        return self.record_upstream_graduation_note(
+            note,
+            source="supervisors/supervisor",
+            inspected_paths=inspected,
+        )
 
     async def resume_paused_managed_inner_sessions(self) -> list[str]:
         """Symmetrically resume paused managed inner sessions when outer `rsi-default` resumes."""
@@ -772,8 +779,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             with suppress(OSError, ValueError, RuntimeError):
                 state, rec = observe_inner_session_state(inner_dir)
                 inferred = WorkflowRunner.infer_saved_workflow_name(inner_dir, rec) if rec else ""
+                active_wf_status, _, _ = read_active_workflow_state(inner_dir)
                 if (
                     not rec
+                    or active_wf_status == "rollback_failed"
                     or is_disallowed_inner_workflow_name(inferred)
                     or state not in (WorkflowState.STOPPED, WorkflowState.INTERRUPTED)
                 ):
@@ -831,6 +840,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         demote_mature_node_ids: Sequence[str],
         role_quotas: Mapping[str, int | Literal["unlimited"]],
         reason: str,
+        invalidate_node_labels: Mapping[str, Sequence[str]] | None = None,
     ) -> dict[str, object]:
         from .supervision_loop import _rollback_observing_candidate_if_active
 
@@ -866,6 +876,26 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             reason=reason,
             active_id_attr="observing_candidate_id",
         )
+        partially_invalidated: dict[str, list[str]] = {}
+        for raw_id, raw_labels in (invalidate_node_labels or {}).items():
+            eid = raw_id.strip().lstrip("#")
+            clean_labels = [str(lbl).strip() for lbl in raw_labels if str(lbl).strip()]
+            if not eid or not clean_labels:
+                continue
+            with suppress(FileNotFoundError):
+                affected_conds = self.exploration_pool.invalidate_measurements(
+                    eid,
+                    f"Watchdog invalidated label(s) {', '.join(clean_labels)}: {reason}",
+                    conditions=clean_labels,
+                    retire=False,
+                    invalidated_by="watchdogs/watchdog",
+                )
+                if affected_conds:
+                    partially_invalidated[eid] = affected_conds
+        if partially_invalidated:
+            result["partially_invalidated"] = partially_invalidated
+            await self.save_checkpoint_async()
+            self.operator_interrupt.set()
         if rollback_notes:
             wake_tag = (
                 "watchdog_invalidation_rollback_failed"

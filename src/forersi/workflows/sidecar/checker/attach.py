@@ -266,43 +266,45 @@ class AttachedCheckerSidecar:
                 |   notify Watchdog and propagate the infrastructure error (never fabricating `revise`)
                 +-> record_review_duration() --> remove temporary checkout(s) in finally
         """
-        # Cancel any in-flight spot-check on these nodes immediately before acquiring a final seat.
+        # Block new spot-checks on these nodes BEFORE cancelling any in-flight spot-check.
         spec_ids = [s.exploration_id for s in specs]
-        await self.cancel_spot_check_for_nodes(spec_ids)
+        self._active_review_ids.update(spec_ids)
         last_error: Exception | None = None
-        for attempt in range(2):
-            acquired_checkers: list[CheckerAgent] = []
-            try:
-                self._active_reviews += 1
-                self._active_review_ids.update(spec_ids)
+        try:
+            await self.cancel_spot_check_for_nodes(spec_ids)
+            for attempt in range(2):
+                acquired_checkers: list[CheckerAgent] = []
                 try:
-                    check, checker_name, resolved_model = await self._review_publication_once(
-                        specs,
-                        author=author,
-                        acquired_sink=acquired_checkers,
-                    )
-                    self._advance_spot_check_watermarks_after_review(check)
-                    return check, checker_name, resolved_model
-                finally:
-                    self._active_reviews = max(0, self._active_reviews - 1)
-                    for sid in spec_ids:
-                        self._active_review_ids.discard(sid)
-            except (asyncio.CancelledError, AgentQuotaExhaustedError, AgentTurnError):
-                raise
-            except Exception as exc:
-                last_error = exc
-                if self._is_stopping():
+                    self._active_reviews += 1
+                    try:
+                        check, checker_name, resolved_model = await self._review_publication_once(
+                            specs,
+                            author=author,
+                            acquired_sink=acquired_checkers,
+                        )
+                        await self._advance_spot_check_watermarks_after_review(check)
+                        return check, checker_name, resolved_model
+                    finally:
+                        self._active_reviews = max(0, self._active_reviews - 1)
+                except (asyncio.CancelledError, AgentQuotaExhaustedError, AgentTurnError):
                     raise
-                logger.warning(
-                    "Attached sidecar-checker fault on attempt {} ({}); recovering without affecting siblings.",
-                    attempt + 1,
-                    exc,
-                )
-                sub_wf = self.subworkflow
-                reset_done = await self._reset_faulted_sidecar(reason=f"checker fault: {exc}")
-                if not reset_done and sub_wf is not None and acquired_checkers:
-                    with suppress(Exception):
-                        await sub_wf.retire_faulted_checker_seat(acquired_checkers[-1])
+                except Exception as exc:
+                    last_error = exc
+                    if self._is_stopping():
+                        raise
+                    logger.warning(
+                        "Attached sidecar-checker fault on attempt {} ({}); recovering without affecting siblings.",
+                        attempt + 1,
+                        exc,
+                    )
+                    sub_wf = self.subworkflow
+                    reset_done = await self._reset_faulted_sidecar(reason=f"checker fault: {exc}")
+                    if not reset_done and sub_wf is not None and acquired_checkers:
+                        with suppress(Exception):
+                            await sub_wf.retire_faulted_checker_seat(acquired_checkers[-1])
+        finally:
+            for sid in spec_ids:
+                self._active_review_ids.discard(sid)
 
         # Only non-turn sidecar infrastructure failures reach here; wake Watchdog and propagate
         # the real infrastructure fault instead of fabricating a fake `revise` verdict.
@@ -602,7 +604,7 @@ class AttachedCheckerSidecar:
             self._initial_sync_done = False
             return True
 
-    def _advance_spot_check_watermarks_after_review(self, check: PublicationCheck) -> None:
+    async def _advance_spot_check_watermarks_after_review(self, check: PublicationCheck) -> None:
         """Reset 30m spot-check watermarks on nodes just returned for `revise` (fresh pure-exploring window)."""
         sub_wf = self.subworkflow
         if sub_wf is None:
@@ -628,7 +630,7 @@ class AttachedCheckerSidecar:
                     dirty = True
                 self._local_exploring_seconds.pop(eid, None)
         if dirty:
-            sub_wf.save_checkpoint()
+            await sub_wf.record_active_checker_seats()
 
     def _effective_spot_check_interval_seconds(self) -> int:
         """Return configured pure-exploring active seconds between per-node spot-checks (`0` disables)."""
@@ -664,11 +666,15 @@ class AttachedCheckerSidecar:
 
             sub_wf = self.subworkflow
             watermarks = sub_wf.checkpoint.spot_check_watermarks if sub_wf is not None else {}
+            store_mutated = False
             if sub_wf is not None:
                 exploring_store = sub_wf.checkpoint.spot_check_exploring_seconds
                 for local_eid, local_val in list(self._local_exploring_seconds.items()):
-                    if local_val > exploring_store.get(local_eid, 0.0):
-                        exploring_store[local_eid] = local_val
+                    if local_val > 0.0:
+                        exploring_store[local_eid] = round(
+                            exploring_store.get(local_eid, 0.0) + local_val, 3
+                        )
+                        store_mutated = True
                 self._local_exploring_seconds.clear()
             else:
                 exploring_store = self._local_exploring_seconds
@@ -682,7 +688,6 @@ class AttachedCheckerSidecar:
             items = await asyncio.to_thread(self.parent.exploration_pool.list)
             next_due_delta = float(interval_s)
             active_eids: set[str] = set()
-            store_mutated = False
             for item in items:
                 eid = (item.exploration_id or "").strip()
                 if not eid:
@@ -705,7 +710,8 @@ class AttachedCheckerSidecar:
                     continue
                 if author_agent is not None and (
                     author_agent.state in _NON_EXPLORING_AGENT_STATES
-                    or bool(getattr(author_agent.agent_runtime, "auth_required", False))
+                    or canonical_harness_name(author_agent.agent_runtime.harness_name)
+                    in self.parent.auth_required_harnesses
                 ):
                     continue
                 if delta > 0.0:
@@ -733,7 +739,7 @@ class AttachedCheckerSidecar:
                     self._spot_check_retry_after.pop(stale_eid, None)
                     self._spot_check_fault_streaks.pop(stale_eid, None)
             if sub_wf is not None and store_mutated and (now_mono - last_persist_mono) >= 60.0:
-                sub_wf.save_checkpoint()
+                await sub_wf.record_active_checker_seats()
                 last_persist_mono = now_mono
 
             sleep_for = max(5.0, min(15.0, next_due_delta))
@@ -759,6 +765,8 @@ class AttachedCheckerSidecar:
     ) -> None:
         """Run one zero-clone read-only spot-check on `exploration_id` and apply its 3-choice verdict."""
         retired_node = False
+        sub_wf: SidecarCheckerWorkflow | None = None
+        checker: CheckerAgent | None = None
         try:
             if self._is_stopping() or exploration_id in self._active_review_ids:
                 return
@@ -821,12 +829,48 @@ class AttachedCheckerSidecar:
                     sub_wf.checkpoint.spot_check_watermarks[exploration_id] = exploring_s
                 self._spot_check_retry_after.pop(exploration_id, None)
                 self._spot_check_fault_streaks.pop(exploration_id, None)
-                sub_wf.save_checkpoint()
+                await sub_wf.record_active_checker_seats()
+            except AgentQuotaExhaustedError as error:
+                with suppress(Exception):
+                    if await sub_wf.failover_exhausted_agent(
+                        error,
+                        required_roles=(CheckerAgent,),
+                        fallback_agent=checker,
+                        sync_target_scheduler=self.parent.agent_scheduler,
+                    ):
+                        await sub_wf.record_active_checker_seats()
+                raise
+            except Exception as error:
+                if (
+                    "timed out" in str(error).lower()
+                    or checker.agent_runtime.closed
+                    or checker.state.is_terminal
+                ):
+                    with suppress(Exception):
+                        await asyncio.shield(
+                            sub_wf.retire_faulted_checker_seat(
+                                checker,
+                                allow_busy=True,
+                                reason=(
+                                    f"Spot-check fault on #{exploration_id} "
+                                    f"({checker.get_full_name()}): {error}"
+                                ),
+                            )
+                        )
+                raise
             finally:
-                await self.release_checker(checker)
+                await asyncio.shield(self.release_checker(checker))
         except asyncio.CancelledError:
             raise
         except AgentQuotaExhaustedError as error:
+            if checker is None and sub_wf is not None:
+                with suppress(Exception):
+                    if await sub_wf.failover_exhausted_agent(
+                        error,
+                        required_roles=(CheckerAgent,),
+                        sync_target_scheduler=self.parent.agent_scheduler,
+                    ):
+                        await sub_wf.record_active_checker_seats()
             streak = self._spot_check_fault_streaks.get(exploration_id, 0) + 1
             self._spot_check_fault_streaks[exploration_id] = streak
             backoff_s = min(900.0, 60.0 * (2 ** min(streak - 1, 4)))
@@ -960,8 +1004,10 @@ class AttachedCheckerSidecar:
                 f"{verdict.reason}. Move on to a fresh direction."
             )
             retired = False
+            delegated_retire = False
             retire_fn = getattr(self.parent, "retire_active_node", None)
             if callable(retire_fn):
+                delegated_retire = True
                 retired = bool(
                     await retire_fn(
                         exploration_id,
@@ -977,6 +1023,7 @@ class AttachedCheckerSidecar:
                     else None
                 )
                 if callable(driver_retire_fn):
+                    delegated_retire = True
                     retired = bool(
                         await driver_retire_fn(
                             exploration_id,
@@ -1018,35 +1065,36 @@ class AttachedCheckerSidecar:
                             self.parent.notify_knowledge_curation_progress()
                             self.parent.request_report_refresh()
 
-            # Ensure `preempt=True` interruption and synchronous `slot.active_item_id` unbinding
-            # even when parent `retire_active_node` left a `mid_turn` slot bound.
-            explorers = getattr(self.parent, "explorers", None)
-            matched_slots = [
-                slot
-                for slot in tuple(getattr(explorers, "slots", ()) or ())
-                if getattr(slot, "active_item_id", None) == exploration_id
-            ]
-            if matched_slots and explorers is not None:
-                for slot in matched_slots:
-                    await self._unbind_retired_explorer_slot(
-                        explorers,
-                        slot,
-                        exploration_id=exploration_id,
-                        notice=notice,
-                        checker_name=checker_name,
-                    )
-                if callable(wake_fn := getattr(explorers, "wake_all", None)):
-                    wake_fn()
-            elif retired:
-                target_agent = self._resolve_active_explorer_for_node(exploration_id)
-                if target_agent is not None and not target_agent.agent_runtime.closed:
-                    await self.parent.deliver_agent_notice(
-                        target_agent,
-                        notice,
-                        sender=checker_name,
-                        steer=True,
-                        preempt=True,
-                    )
+            # Only run local fallback slot unbinding when parent has no `retire_active_node`
+            # and this fallback actually retired the node.
+            if retired and not delegated_retire:
+                explorers = getattr(self.parent, "explorers", None)
+                matched_slots = [
+                    slot
+                    for slot in tuple(getattr(explorers, "slots", ()) or ())
+                    if getattr(slot, "active_item_id", None) == exploration_id
+                ]
+                if matched_slots and explorers is not None:
+                    for slot in matched_slots:
+                        await self._unbind_retired_explorer_slot(
+                            explorers,
+                            slot,
+                            exploration_id=exploration_id,
+                            notice=notice,
+                            checker_name=checker_name,
+                        )
+                    if callable(wake_fn := getattr(explorers, "wake_all", None)):
+                        wake_fn()
+                else:
+                    target_agent = self._resolve_active_explorer_for_node(exploration_id)
+                    if target_agent is not None and not target_agent.agent_runtime.closed:
+                        await self.parent.deliver_agent_notice(
+                            target_agent,
+                            notice,
+                            sender=checker_name,
+                            steer=True,
+                            preempt=True,
+                        )
             return retired
         return False
 

@@ -85,7 +85,6 @@ class AttachedKnowledgeLiveSidecar:
         self._synced_role_allocations: tuple[AgentAllocation, ...] = ()
         self._synced_prompts_dirs: tuple[Path, ...] = ()
         self._pending_focuses: list[str] = []
-        self._pending_watchdog_notes: list[tuple[str, bool, str]] = []
         self.closing = False
         self._closing_event = asyncio.Event()
 
@@ -317,19 +316,20 @@ class AttachedKnowledgeLiveSidecar:
                 queued_now = list(self._pending_focuses)
                 self._pending_focuses.clear()
                 for focus in queued_now:
-                    sub_wf.enqueue_focus(focus)
+                    await sub_wf.enqueue_focus(focus)
 
             await self.sync_with_parent(revision)
             if not sub_wf.agent_scheduler.has_healthy_role_quota(KnowledgeAgent):
                 return False
 
             items = await asyncio.to_thread(self.parent.exploration_pool.list)
-            baseline_positive, migrated = resolve_last_positive_settled_count(
-                sub_wf.checkpoint,
-                items,
-            )
-            if migrated:
-                sub_wf.save_checkpoint()
+            async with sub_wf._steering_lock:
+                baseline_positive, migrated = resolve_last_positive_settled_count(
+                    sub_wf.checkpoint,
+                    items,
+                )
+                if migrated:
+                    sub_wf.save_checkpoint()
 
             policy_fn = getattr(self.parent, "effective_exploration_policy", None)
             policy = policy_fn() if callable(policy_fn) else None

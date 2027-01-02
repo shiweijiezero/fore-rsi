@@ -60,9 +60,5 @@ class SidecarKnowledgeSurveyWorkflow(
                 "literature_cache_dir": lit_dir,
                 "repos_cache_dir": repos_dir,
             },
-            register_lines=(
-                f"- Literature cache: `{lit_dir}`",
-                f"- Repository cache: `{repos_dir}`",
-            ),
             mode_label="Multi-source knowledge survey",
         )

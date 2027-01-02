@@ -22,7 +22,6 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
 )
 
 WATCHDOGS_WORKGROUP_NAME = "watchdogs"
-WATCHDOG_CAUSAL_RESET_FILENAME = ".watchdog-causal-reset"
 DEFAULT_PATROL_INTERVAL_SECONDS = 1800
 MIN_PATROL_INTERVAL_SECONDS = 60
 MAX_PATROL_INTERVAL_SECONDS = 3600
@@ -44,7 +43,6 @@ __all__ = [
     "MAX_PATROL_INTERVAL_SECONDS",
     "MIN_PATROL_INTERVAL_SECONDS",
     "WATCHDOGS_WORKGROUP_NAME",
-    "WATCHDOG_CAUSAL_RESET_FILENAME",
     "SidecarWatchdogCheckpoint",
     "WatchdogActionKind",
     "format_watchdog_self_telemetry",
@@ -147,12 +145,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         )
         if len(self.checkin_history) > _MAX_CHECKIN_HISTORY_SAMPLES:
             self.checkin_history = self.checkin_history[-_MAX_CHECKIN_HISTORY_SAMPLES:]
-
-    def reset_for_causal_replacement(self) -> None:
-        """Clear prior observation state on causal replacement."""
-        self.pending_wake_reasons.clear()
-        self.fault_backoff_until_epoch = None
-        self.last_action_kind = "observe"
 
 
 def format_watchdog_self_telemetry(

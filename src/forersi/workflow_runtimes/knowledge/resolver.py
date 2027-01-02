@@ -40,12 +40,15 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from uuid import uuid4
 
 from forersi.config import WorkflowConfig, user_config_dir
 from forersi.sessions.location import resolve_enclosing_git_root
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
+    exclusive_file_lock,
     remove_directory_tree,
+    replace_path,
     write_private_text,
 )
 from forersi.workflow_runtimes.knowledge.store import (
@@ -221,8 +224,11 @@ class SnapshottedKnowledge:
                     or not _CATEGORY_SEGMENT_RE.match(child.name)
                 ):
                     continue
-                # Skip card companion `<slug>/` directories (`<parent>/<slug>.md` exists).
-                if (current / f"{child.name}.md").is_file():
+                # Skip card companion `<slug>/` (`<parent>/<slug>.md`) and page-bundle
+                # `<topic>/<slug>/<slug>.md` directories.
+                if (current / f"{child.name}.md").is_file() or (
+                    current != root and (child / f"{child.name}.md").is_file()
+                ):
                     continue
                 subtopics.append(child.relative_to(root).as_posix())
                 walk(child)
@@ -234,14 +240,12 @@ class SnapshottedKnowledge:
         """Return `<directory>/<subtopic>` when `subtopic` is provided, else `self.directory`."""
         if not subtopic:
             return self.directory
-        cleaned = subtopic.strip().strip("/")
-        target = (self.directory / cleaned).resolve()
-        if not target.is_relative_to(self.directory.resolve()) or not target.is_dir():
-            raise ValueError(
-                f"Knowledge subtopic {cleaned!r} does not exist under package {self.name!r} "
-                f"(available subtopics: {list(self.available_subtopics())})."
-            )
-        return target
+        cleaned = subtopic.strip().replace("\\", "/").strip("/")
+        return _validate_subtopic_dir(
+            self.directory,
+            cleaned,
+            raw_spec=f"{self.name}/{cleaned}",
+        )
 
 
 def session_knowledge_snapshots_root(session_directory: Path) -> Path:
@@ -891,34 +895,83 @@ def snapshot_session_knowledge(
     additive: bool = True,
 ) -> tuple[SnapshottedKnowledge, ...]:
     """Copy resolved knowledge packages into `<session>/runtime/knowledge/<slug>/` + `manifest.json`."""
-    existing = load_snapshotted_session_knowledge(session_directory) if additive else ()
-    if not packages and not existing:
+    root = session_knowledge_snapshots_root(session_directory)
+    if not packages and (not additive or not root.is_dir()):
         return ()
 
-    root = session_knowledge_snapshots_root(session_directory)
     root.mkdir(mode=0o755, parents=True, exist_ok=True)
-    if not additive:
-        for child in list(root.iterdir()):
-            if child.name == KNOWLEDGE_MANIFEST_FILENAME:
-                child.unlink(missing_ok=True)
-            elif child.is_dir() and not child.is_symlink():
-                remove_directory_tree(child)
+    with exclusive_file_lock(root / ".knowledge.lock"):
+        existing = load_snapshotted_session_knowledge(session_directory) if additive else ()
+        if not packages and not existing:
+            return ()
 
-    by_slug: dict[str, SnapshottedKnowledge] = {item.slug: item for item in existing}
-    by_source: dict[str, str] = {
-        item.source_directory: item.slug for item in by_slug.values() if item.source_directory
-    }
-    by_name: dict[str, str] = {item.name.lower(): item.slug for item in by_slug.values()}
+        if not additive:
+            for child in list(root.iterdir()):
+                if child.name == ".knowledge.lock":
+                    continue
+                if child.name == KNOWLEDGE_MANIFEST_FILENAME:
+                    child.unlink(missing_ok=True)
+                elif child.is_dir() and not child.is_symlink():
+                    remove_directory_tree(child)
 
-    full_mounted_slugs: set[str] = {item.slug for item in existing if not item.subtopics}
-    subtopics_by_slug: dict[str, list[str]] = {
-        item.slug: list(item.subtopics) for item in existing if item.subtopics
-    }
+        by_slug: dict[str, SnapshottedKnowledge] = {item.slug: item for item in existing}
+        by_source: dict[str, str] = {
+            item.source_directory: item.slug for item in by_slug.values() if item.source_directory
+        }
+        by_name: dict[str, str] = {item.name.lower(): item.slug for item in by_slug.values()}
 
-    for kb in packages:
-        src_str = str(kb.source_directory.resolve())
-        if kb.source_directory.resolve().parent == root.resolve() and kb.slug in by_slug:
-            target_slug = kb.slug
+        full_mounted_slugs: set[str] = {item.slug for item in existing if not item.subtopics}
+        subtopics_by_slug: dict[str, list[str]] = {
+            item.slug: list(item.subtopics) for item in existing if item.subtopics
+        }
+
+        for kb in packages:
+            src_str = str(kb.source_directory.resolve())
+            if kb.source_directory.resolve().parent == root.resolve() and kb.slug in by_slug:
+                target_slug = kb.slug
+                if kb.subtopic is None:
+                    full_mounted_slugs.add(target_slug)
+                    subtopics_by_slug.pop(target_slug, None)
+                elif target_slug not in full_mounted_slugs:
+                    subs = subtopics_by_slug.setdefault(target_slug, [])
+                    if kb.subtopic not in subs:
+                        subs.append(kb.subtopic)
+                existing_snap = by_slug[target_slug]
+                next_subs = (
+                    ()
+                    if target_slug in full_mounted_slugs
+                    else tuple(subtopics_by_slug.get(target_slug, ()))
+                )
+                if existing_snap.subtopics != next_subs:
+                    by_slug[target_slug] = SnapshottedKnowledge(
+                        slug=existing_snap.slug,
+                        name=existing_snap.name,
+                        description=existing_snap.description,
+                        entry_count=existing_snap.entry_count,
+                        directory=existing_snap.directory,
+                        origin=existing_snap.origin,
+                        source_directory=existing_snap.source_directory,
+                        local_overlay_files=existing_snap.local_overlay_files,
+                        subtopics=next_subs,
+                    )
+                continue
+            existing_slug_for_src = by_source.get(src_str)
+            if existing_slug_for_src and existing_slug_for_src in by_slug:
+                target_slug = existing_slug_for_src
+            elif (
+                kb.name.lower() in by_name
+                and kb.origin != "explicit"
+                and kb.slug == by_name[kb.name.lower()]
+            ):
+                target_slug = by_name[kb.name.lower()]
+            else:
+                base_slug = kb.slug
+                target_slug = base_slug
+                suffix = 2
+                while target_slug in by_slug:
+                    target_slug = f"{base_slug}-{suffix}"
+                    suffix += 1
+
             if kb.subtopic is None:
                 full_mounted_slugs.add(target_slug)
                 subtopics_by_slug.pop(target_slug, None)
@@ -926,153 +979,129 @@ def snapshot_session_knowledge(
                 subs = subtopics_by_slug.setdefault(target_slug, [])
                 if kb.subtopic not in subs:
                     subs.append(kb.subtopic)
-            existing_snap = by_slug[target_slug]
-            next_subs = (
+            merged_subtopics = (
                 ()
                 if target_slug in full_mounted_slugs
                 else tuple(subtopics_by_slug.get(target_slug, ()))
             )
-            if existing_snap.subtopics != next_subs:
-                by_slug[target_slug] = SnapshottedKnowledge(
-                    slug=existing_snap.slug,
-                    name=existing_snap.name,
-                    description=existing_snap.description,
-                    entry_count=existing_snap.entry_count,
-                    directory=existing_snap.directory,
-                    origin=existing_snap.origin,
-                    source_directory=existing_snap.source_directory,
-                    local_overlay_files=existing_snap.local_overlay_files,
-                    subtopics=next_subs,
-                )
-            continue
-        existing_slug_for_src = by_source.get(src_str)
-        if existing_slug_for_src and existing_slug_for_src in by_slug:
-            target_slug = existing_slug_for_src
-        elif (
-            kb.name.lower() in by_name
-            and kb.origin != "explicit"
-            and kb.slug == by_name[kb.name.lower()]
-        ):
-            target_slug = by_name[kb.name.lower()]
-        else:
-            base_slug = kb.slug
-            target_slug = base_slug
-            suffix = 2
-            while target_slug in by_slug:
-                target_slug = f"{base_slug}-{suffix}"
-                suffix += 1
 
-        if kb.subtopic is None:
-            full_mounted_slugs.add(target_slug)
-            subtopics_by_slug.pop(target_slug, None)
-        elif target_slug not in full_mounted_slugs:
-            subs = subtopics_by_slug.setdefault(target_slug, [])
-            if kb.subtopic not in subs:
-                subs.append(kb.subtopic)
-        merged_subtopics = (
-            ()
-            if target_slug in full_mounted_slugs
-            else tuple(subtopics_by_slug.get(target_slug, ()))
-        )
-
-        dest_dir = (root / target_slug).resolve()
-        prior_snap = by_slug.get(target_slug)
-        if additive and prior_snap is not None and kb.source_directory.resolve() != dest_dir:
-            prior_rank = _ORIGIN_PRIORITY_RANK.get(prior_snap.origin, 4)
-            new_rank = _ORIGIN_PRIORITY_RANK.get(kb.origin, 4)
-            if new_rank > prior_rank or (
-                new_rank == prior_rank
-                and bool(prior_snap.local_overlay_files)
-                and not kb.overlay_directories
-                and not kb.local_overlay_files
-            ):
-                if prior_snap.subtopics != merged_subtopics:
-                    by_slug[target_slug] = SnapshottedKnowledge(
-                        slug=prior_snap.slug,
-                        name=prior_snap.name,
-                        description=prior_snap.description,
-                        entry_count=prior_snap.entry_count,
-                        directory=prior_snap.directory,
-                        origin=prior_snap.origin,
-                        source_directory=prior_snap.source_directory,
-                        local_overlay_files=prior_snap.local_overlay_files,
-                        subtopics=merged_subtopics,
+            dest_dir = (root / target_slug).resolve()
+            prior_snap = by_slug.get(target_slug)
+            if additive and prior_snap is not None and kb.source_directory.resolve() != dest_dir:
+                prior_rank = _ORIGIN_PRIORITY_RANK.get(prior_snap.origin, 4)
+                new_rank = _ORIGIN_PRIORITY_RANK.get(kb.origin, 4)
+                if new_rank > prior_rank or (
+                    new_rank == prior_rank
+                    and bool(prior_snap.local_overlay_files)
+                    and not kb.overlay_directories
+                    and not kb.local_overlay_files
+                ):
+                    if prior_snap.subtopics != merged_subtopics:
+                        by_slug[target_slug] = SnapshottedKnowledge(
+                            slug=prior_snap.slug,
+                            name=prior_snap.name,
+                            description=prior_snap.description,
+                            entry_count=prior_snap.entry_count,
+                            directory=prior_snap.directory,
+                            origin=prior_snap.origin,
+                            source_directory=prior_snap.source_directory,
+                            local_overlay_files=prior_snap.local_overlay_files,
+                            subtopics=merged_subtopics,
+                        )
+                    continue
+            overlay_relpaths: set[str] = set(kb.local_overlay_files)
+            if prior_snap is not None and kb.source_directory.resolve() == dest_dir:
+                overlay_relpaths.update(prior_snap.local_overlay_files)
+            if kb.source_directory.resolve() != dest_dir:
+                dest_dir.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                staging_dir = (root / f".{target_slug}.tmp-{uuid4().hex[:8]}").resolve()
+                backup_dir: Path | None = None
+                try:
+                    shutil.copytree(
+                        kb.source_directory.resolve(),
+                        staging_dir,
+                        symlinks=False,
+                        ignore=lambda _d, names: {
+                            n
+                            for n in names
+                            if n in IGNORED_KNOWLEDGE_ASSET_NAMES or n.endswith((".pyc", ".pyo"))
+                        },
                     )
-                continue
-        overlay_relpaths: set[str] = set(kb.local_overlay_files)
-        if prior_snap is not None and kb.source_directory.resolve() == dest_dir:
-            overlay_relpaths.update(prior_snap.local_overlay_files)
-        if kb.source_directory.resolve() != dest_dir:
-            if dest_dir.exists() or dest_dir.is_symlink():
-                remove_directory_tree(dest_dir)
-            dest_dir.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-            shutil.copytree(
-                kb.source_directory.resolve(),
-                dest_dir,
-                symlinks=False,
-                ignore=lambda _d, names: {
-                    n
-                    for n in names
-                    if n in IGNORED_KNOWLEDGE_ASSET_NAMES or n.endswith((".pyc", ".pyo"))
-                },
-            )
-            if not (dest_dir / INDEX_FILENAME).is_file():
-                rebuild_knowledge_index(dest_dir)
-            for overlay_dir in kb.overlay_directories:
-                overlay_relpaths.update(
-                    _copy_companion_overlay_into_snapshot(overlay_dir, dest_dir)
+                    if not (staging_dir / INDEX_FILENAME).is_file():
+                        rebuild_knowledge_index(staging_dir)
+                    for overlay_dir in kb.overlay_directories:
+                        overlay_relpaths.update(
+                            _copy_companion_overlay_into_snapshot(overlay_dir, staging_dir)
+                        )
+                    if dest_dir.exists() or dest_dir.is_symlink():
+                        backup_dir = (root / f".{target_slug}.old-{uuid4().hex[:8]}").resolve()
+                        replace_path(dest_dir, backup_dir)
+                    try:
+                        replace_path(staging_dir, dest_dir)
+                    except BaseException:
+                        if backup_dir is not None and (
+                            backup_dir.exists() or backup_dir.is_symlink()
+                        ):
+                            with suppress(OSError):
+                                replace_path(backup_dir, dest_dir)
+                        raise
+                    if backup_dir is not None:
+                        remove_directory_tree(backup_dir, ignore_errors=True)
+                except BaseException:
+                    if staging_dir.exists() or staging_dir.is_symlink():
+                        remove_directory_tree(staging_dir, ignore_errors=True)
+                    raise
+            verified_overlay_relpaths = tuple(
+                sorted(
+                    rel
+                    for rel in overlay_relpaths
+                    if (dest_dir / rel).is_file() and not (dest_dir / rel).is_symlink()
                 )
-        verified_overlay_relpaths = tuple(
-            sorted(
-                rel
-                for rel in overlay_relpaths
-                if (dest_dir / rel).is_file() and not (dest_dir / rel).is_symlink()
             )
-        )
-        snap = SnapshottedKnowledge(
-            slug=target_slug,
-            name=kb.name,
-            description=kb.description,
-            entry_count=kb.entry_count,
-            directory=dest_dir,
-            origin=kb.origin,
-            source_directory=src_str,
-            local_overlay_files=verified_overlay_relpaths,
-            subtopics=merged_subtopics,
-        )
-        by_slug[target_slug] = snap
-        by_source[src_str] = target_slug
-        by_name[kb.name.lower()] = target_slug
+            snap = SnapshottedKnowledge(
+                slug=target_slug,
+                name=kb.name,
+                description=kb.description,
+                entry_count=kb.entry_count,
+                directory=dest_dir,
+                origin=kb.origin,
+                source_directory=src_str,
+                local_overlay_files=verified_overlay_relpaths,
+                subtopics=merged_subtopics,
+            )
+            by_slug[target_slug] = snap
+            by_source[src_str] = target_slug
+            by_name[kb.name.lower()] = target_slug
 
-    ordered = tuple(by_slug.values())
-    manifest_payload = {
-        "knowledge": [
-            {
-                "slug": item.slug,
-                "name": item.name,
-                "description": item.description,
-                "entry_count": item.entry_count,
-                "origin": item.origin,
-                "source_directory": item.source_directory,
-                **(
-                    {"local_overlay_files": list(item.local_overlay_files)}
-                    if item.local_overlay_files
-                    else {}
-                ),
-                **({"subtopics": list(item.subtopics)} if item.subtopics else {}),
-            }
-            for item in ordered
-        ]
-    }
-    manifest_path = root / KNOWLEDGE_MANIFEST_FILENAME
-    write_private_text(
-        manifest_path,
-        json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
-        dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
-    )
-    with suppress(OSError):
-        manifest_path.chmod(0o644)
-    return ordered
+        ordered = tuple(by_slug.values())
+        manifest_payload = {
+            "knowledge": [
+                {
+                    "slug": item.slug,
+                    "name": item.name,
+                    "description": item.description,
+                    "entry_count": item.entry_count,
+                    "origin": item.origin,
+                    "source_directory": item.source_directory,
+                    **(
+                        {"local_overlay_files": list(item.local_overlay_files)}
+                        if item.local_overlay_files
+                        else {}
+                    ),
+                    **({"subtopics": list(item.subtopics)} if item.subtopics else {}),
+                }
+                for item in ordered
+            ]
+        }
+        manifest_path = root / KNOWLEDGE_MANIFEST_FILENAME
+        write_private_text(
+            manifest_path,
+            json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
+            dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+        )
+        with suppress(OSError):
+            manifest_path.chmod(0o644)
+        return ordered
 
 
 def load_snapshotted_session_knowledge(
@@ -1169,6 +1198,7 @@ def load_snapshotted_session_knowledge(
     for child in sorted(root.iterdir()):
         if (
             child.name == KNOWLEDGE_MANIFEST_FILENAME
+            or child.name.startswith(".")
             or child.name in seen_slugs
             or not is_knowledge_package_dir(child)
         ):
