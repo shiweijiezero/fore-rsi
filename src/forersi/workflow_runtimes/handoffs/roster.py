@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import suppress
@@ -57,7 +58,7 @@ def derive_checker_sidecar_allocations(
 
     Shared between live `build_checker_sidecar_submission` and offline/standby
     `read_saved_role_quota_caps` so attached `sidecar-checker` seat caps never diverge from
-    runtime concurrency scaling (`min(4, max(1, parallel_explorers))`).
+    gentle linear scaling (`max(1, min(4, ceil(parallel_explorers / 6)))`).
     """
     canon_default = canonical_harness_name(default_harness)
     source_checker = list(effective_roles.get("Checker", ()))
@@ -80,12 +81,11 @@ def derive_checker_sidecar_allocations(
     explorer_allocs = [a for a in effective_roles.get("Explorer", ()) if a.quota != 0]
     target_parallel = 1
     if explorer_allocs:
-        parallel_explorers = (
-            max_parallel_checkers
-            if any(a.quota == "unlimited" for a in explorer_allocs)
-            else sum(int(a.quota) for a in explorer_allocs)
-        )
-        target_parallel = min(max_parallel_checkers, max(1, parallel_explorers))
+        if any(a.quota == "unlimited" for a in explorer_allocs):
+            target_parallel = max(1, max_parallel_checkers)
+        else:
+            parallel_explorers = max(1, sum(int(a.quota) for a in explorer_allocs))
+            target_parallel = max(1, min(max_parallel_checkers, math.ceil(parallel_explorers / 6)))
 
     author_allocs = [
         a

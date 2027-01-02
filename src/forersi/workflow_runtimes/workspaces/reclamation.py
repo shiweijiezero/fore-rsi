@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -44,10 +45,12 @@ from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     resolve_parent_snapshot_for_item,
     save_snapshot_cache,
     snapshot_git_lineage_nodes,
+    sort_items_topologically,
     standalone_repo_holds_surviving_refs,
     sync_external_lineage_bundles,
 )
 from forersi.workflow_runtimes.types import BASELINE_ID
+from forersi.workflow_runtimes.workspaces.git_repo import SessionGitStore
 from forersi.workflow_runtimes.workspaces.provisioning import (
     ensure_git_repo_initialized,
     ensure_workspace_git_metadata,
@@ -56,6 +59,7 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
     has_valid_owned_git_metadata,
     inside_directory,
     is_populated_checkout_directory,
+    preserve_gitignored_symlinks,
     provision_workspace_checkout,
     provision_workspace_checkout_readonly,
     prune_git_common_dir,
@@ -74,6 +78,7 @@ __all__ = [
     "provision_workspace_from_parent",
     "reclaim_retired_workspaces",
     "resolve_parent_checkout_source",
+    "session_store_parent_refs",
 ]
 
 DEFAULT_RECENT_MATURE_WORKSPACE_RETENTION = 8
@@ -130,13 +135,35 @@ def ensure_pool_item_workspace_git_metadata(pool: ExplorationPool, item: Explora
     )
 
 
-def archive_pool_item_workspace(pool: ExplorationPool, item: ExplorationItem) -> str | None:
-    """Commit `item`'s live workspace into its immutable Git ref (`refs/forersi/sessions/<ns>/node-<id>`).
+def session_store_parent_refs(
+    store: SessionGitStore,
+    item: ExplorationItem,
+) -> list[str]:
+    """Resolve ordered existing `refs/forersi/nodes/<pid>` parent refs in `store` for `item`."""
+    if item.exploration_id == BASELINE_ID:
+        return [store.START_REF] if store.resolve_ref(store.START_REF) is not None else []
+    raw_parents = [
+        *([item.provisioned_from_parent_id] if item.provisioned_from_parent_id else []),
+        *item.parent_exploration_ids,
+    ]
+    parent_refs: list[str] = []
+    for raw_pid in dict.fromkeys(raw_parents):
+        if not raw_pid:
+            continue
+        with suppress(ValueError):
+            ref_name = store.node_ref(raw_pid)
+            if store.resolve_ref(ref_name) is not None:
+                parent_refs.append(ref_name)
+    if not parent_refs and store.resolve_ref(store.START_REF) is not None:
+        parent_refs.append(store.START_REF)
+    return parent_refs
 
-    Preserves any already-committed immutable `node-<id>` ref untouched so a later drifted or
-    partially deleted tree can never overwrite an earlier settlement snapshot. Never mutates
-    external non-Git paths outside the session root, and defers bundle export to
-    `reclaim_retired_workspaces` while recording committed refs in `snapshot-cache.json`.
+
+def archive_pool_item_workspace(pool: ExplorationPool, item: ExplorationItem) -> str | None:
+    """Commit `item`'s live workspace into its immutable Git ref (`refs/forersi/nodes/<id>` or legacy session ref).
+
+    Preserves any already-committed immutable ref untouched so a later drifted or partially deleted
+    tree can never overwrite an earlier settlement snapshot.
     """
     if item.exploration_id is None:
         return None
@@ -146,6 +173,36 @@ def archive_pool_item_workspace(pool: ExplorationPool, item: ExplorationItem) ->
     if not is_populated_checkout_directory(resolved_ws):
         return None
     session_root = pool.workspace.resolve()
+
+    store = SessionGitStore(session_root)
+    if store.exists():
+        if item.status not in SETTLED_EXPLORATION_STATUSES:
+            return None
+        node_ref = store.node_ref(item.exploration_id)
+        if store.resolve_ref(node_ref) is not None:
+            with suppress(ValueError, OSError, subprocess.SubprocessError):
+                store.delete_ref(store.pending_ref(item.exploration_id))
+            return node_ref
+        try:
+            parent_refs = session_store_parent_refs(store, item)
+            store.commit_node_ref(
+                resolved_ws,
+                node_ref,
+                parent_refs=parent_refs,
+                message=f"ForeRSI node #{item.exploration_id}: {item.name or 'snapshot'}",
+            )
+            with suppress(ValueError, OSError, subprocess.SubprocessError):
+                store.delete_ref(store.pending_ref(item.exploration_id))
+            return node_ref
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            logger.warning(
+                "Could not commit node #{} to SessionGitStore ({}): {}",
+                item.exploration_id,
+                store.repo_dir,
+                error,
+            )
+            return None
+
     if not has_valid_owned_git_metadata(resolved_ws):
         if not inside_directory(resolved_ws, session_root):
             return None
@@ -231,10 +288,39 @@ def provision_workspace_from_parent(
     overwrite_non_empty: bool = False,
     read_only_source: bool = False,
 ) -> bool:
-    """Materialize `dest_workspace` from `parent_id`'s live checkout or native Git snapshot ref/bundle."""
+    """Materialize `dest_workspace` from `parent_id`'s `SessionGitStore` ref, live checkout, or legacy snapshot."""
     if dest_workspace.is_symlink():
         return False
     resolved_dest = dest_workspace.resolve()
+    if (
+        resolved_dest.exists()
+        and not overwrite_non_empty
+        and (not resolved_dest.is_dir() or any(resolved_dest.iterdir()))
+    ):
+        return False
+
+    store = SessionGitStore(pool.workspace)
+    if store.exists() and not read_only_source:
+        with suppress(ValueError):
+            parent_ref = store.node_ref(parent_id)
+            if store.resolve_ref(parent_ref) is not None:
+                try:
+                    store.checkout_node_worktree(resolved_dest, [parent_ref])
+                    live_parent = _resolve_live_item_checkout(
+                        pool, parent_id, exclude_workspace=resolved_dest
+                    )
+                    if live_parent is not None:
+                        preserve_gitignored_symlinks(live_parent, resolved_dest)
+                    return True
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    logger.warning(
+                        "SessionGitStore checkout failed for #{} -> {}: {}",
+                        parent_id,
+                        resolved_dest,
+                        error,
+                    )
+                    return False
+
     clone_fn = (
         provision_workspace_checkout_readonly if read_only_source else provision_workspace_checkout
     )
@@ -321,6 +407,17 @@ def reclaim_retired_workspaces(
     workspaces_root = workspaces_directory.resolve()
     session_root = pool.workspace.resolve()
     retention = max(0, int(recent_mature_retention))
+
+    store = SessionGitStore(session_root)
+    if store.exists():
+        return _reclaim_session_git_store_workspaces(
+            pool,
+            store,
+            workspaces_root,
+            protected_parent_ids=protected_parent_ids,
+            protected_ids_provider=protected_ids_provider,
+            recent_mature_retention=retention,
+        )
 
     with acquire_session_lineage_lock(session_root):
         pruned_common_dirs = _sweep_orphaned_temp_dirs(workspaces_root)
@@ -510,6 +607,123 @@ def reclaim_retired_workspaces(
                         existing_checkout_by_id.pop(gid, None)
 
         _prune_repositories(pruned_common_dirs, shared_cache=shared_cache)
+        return reclaimed
+
+
+def _reclaim_session_git_store_workspaces(
+    pool: ExplorationPool,
+    store: SessionGitStore,
+    workspaces_root: Path,
+    *,
+    protected_parent_ids: Collection[str],
+    protected_ids_provider: Callable[[], Collection[str]] | None,
+    recent_mature_retention: int,
+) -> list[str]:
+    """Commit settled nodes into `SessionGitStore` and remove unprotected worktrees cleanly."""
+    with acquire_session_lineage_lock(pool.workspace.resolve()):
+        _sweep_orphaned_temp_dirs(workspaces_root)
+        items = pool.list()
+        if not items:
+            return []
+
+        existing_checkout_by_id: dict[str, Path] = {}
+        for item in items:
+            if item.exploration_id and item.code_workspace_path:
+                raw_path = Path(item.code_workspace_path)
+                if not raw_path.is_symlink() and raw_path.is_dir():
+                    existing_checkout_by_id[item.exploration_id] = raw_path.resolve()
+
+        committed_refs = store.list_node_refs()
+        items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
+        for item in sort_items_topologically(items, items_by_id):
+            eid = item.exploration_id
+            if (
+                eid is None
+                or item.cleanup_pending
+                or item.status not in SETTLED_EXPLORATION_STATUSES
+                or eid in committed_refs
+                or eid not in existing_checkout_by_id
+            ):
+                continue
+            ws_dir = existing_checkout_by_id[eid]
+            if not is_populated_checkout_directory(ws_dir):
+                continue
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                sha = store.commit_node_ref(
+                    ws_dir,
+                    store.node_ref(eid),
+                    parent_refs=session_store_parent_refs(store, item),
+                    message=f"ForeRSI node #{eid}: {item.name or 'snapshot'}",
+                )
+                committed_refs[eid] = sha
+
+        protected_live = set(protected_parent_ids)
+        if protected_ids_provider is not None:
+            protected_live.update(protected_ids_provider())
+        leader_ids = frontier_leader_exploration_ids(pool)
+        active_referenced: set[str] = set()
+        for item in items:
+            eid = item.exploration_id
+            if item.status in ACTIVE_EXPLORATION_STATUSES or (
+                eid is not None and eid in protected_live
+            ):
+                active_referenced.update(item.parent_exploration_ids)
+                if item.provisioned_from_parent_id:
+                    active_referenced.add(item.provisioned_from_parent_id)
+
+        non_base_mature = [
+            it
+            for it in items
+            if it.status == "mature"
+            and not it.cleanup_pending
+            and it.exploration_id not in (None, BASELINE_ID)
+            and it.exploration_id in existing_checkout_by_id
+            and inside_directory(existing_checkout_by_id[it.exploration_id], workspaces_root)
+            and not same_directory(existing_checkout_by_id[it.exploration_id], workspaces_root)
+        ]
+        recent_mature_ids = {
+            it.exploration_id
+            for it in (
+                non_base_mature[-recent_mature_retention:] if recent_mature_retention > 0 else ()
+            )
+            if it.exploration_id is not None
+        }
+        base_protected = protected_live | {BASELINE_ID} | leader_ids | active_referenced
+        mature_protected = base_protected | recent_mature_ids
+        retired_protected = set(base_protected)
+
+        reclaim_candidates = _select_reclaim_candidates(
+            items,
+            existing_checkout_by_id=existing_checkout_by_id,
+            git_common_by_id={eid: store.repo_dir for eid in committed_refs},
+            workspaces_root=workspaces_root,
+            mature_protected=mature_protected,
+            retired_protected=retired_protected,
+            already_snapshotted_ids=set(committed_refs),
+        )
+        reclaimed: list[str] = []
+        for group_items, resolved, is_mature_target in reclaim_candidates:
+            group_ids = {m.exploration_id for m in group_items if m.exploration_id is not None}
+            primary_id = group_items[0].exploration_id
+            assert primary_id is not None
+            if is_mature_target and primary_id not in committed_refs:
+                continue
+            with _claim_checkout_for_reclamation(resolved) as claimed:
+                if not claimed:
+                    continue
+                if not _is_group_reclaimable_live(
+                    pool,
+                    group_ids,
+                    is_mature_target=is_mature_target,
+                    protected_parent_ids=protected_parent_ids,
+                    protected_ids_provider=protected_ids_provider,
+                    workspaces_root=workspaces_root,
+                    recent_mature_retention=recent_mature_retention,
+                ):
+                    continue
+                store.remove_worktree(resolved)
+                if not resolved.exists():
+                    reclaimed.append(primary_id)
         return reclaimed
 
 

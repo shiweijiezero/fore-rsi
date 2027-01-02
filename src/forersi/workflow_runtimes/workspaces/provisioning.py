@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Host-serialized Git worktree, CoW checkout provisioning, and workspace fingerprinting primitives.
+"""Host-serialized Git worktree, legacy checkout provisioning, and workspace fingerprinting primitives.
 
 Owns per-repository `git worktree` serialization (`acquire_git_worktree_lock`), binary-stdin Git
-subprocess invocation (`run_git`), CoW/worktree/standalone checkout materialization, non-ignored
+subprocess invocation (`run_git`), legacy/read-only checkout materialization, non-ignored
 workspace file enumeration, and deterministic content fingerprinting.
 """
 
@@ -13,7 +13,6 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -41,13 +40,13 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ALWAYS_SKIPPED_UNTRACKED_DIRS",
-    "AMBIGUOUS_BUILD_DIRS",
+    "FINGERPRINT_IGNORED_SUFFIXES",
     "FINGERPRINT_SKIPPED_DIRS",
+    "GIT_WORKTREE_LOCK_FILENAME",
     "MAX_SNAPSHOT_UNTRACKED_FILE_BYTES",
     "MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES",
     "acquire_git_worktree_lock",
     "clean_git_subprocess_env",
-    "commit_dirty_git_checkout",
     "compute_workspace_fingerprint",
     "ensure_git_repo_initialized",
     "ensure_workspace_git_metadata",
@@ -56,11 +55,11 @@ __all__ = [
     "has_valid_owned_git_metadata",
     "init_standalone_git_from_fetch",
     "inside_directory",
-    "is_git_commit_ancestor",
     "is_git_working_tree_dirty",
     "is_ignored_fingerprint_rel_path",
     "is_imported_code_snapshot",
     "is_populated_checkout_directory",
+    "is_safe_relative_symlink",
     "list_non_ignored_workspace_files",
     "preserve_gitignored_symlinks",
     "provision_workspace_checkout",
@@ -73,7 +72,6 @@ __all__ = [
     "resolve_git_head",
     "run_git",
     "safe_checkout_entry",
-    "safe_regular_checkout_file",
     "same_directory",
 ]
 
@@ -126,6 +124,7 @@ _DEFAULT_GIT_INFO_EXCLUDES: tuple[str, ...] = (
 )
 
 _GIT_WORKTREE_LOCK_TIMEOUT_SECONDS = 120.0
+GIT_WORKTREE_LOCK_FILENAME = "forersi-worktree.lock"
 
 
 # ------------------------------------------------------------------
@@ -182,10 +181,13 @@ def remove_provisioned_workspace(
     dest_workspace: Path,
     source_workspace: Path | None = None,
 ) -> None:
-    """Remove `dest_workspace` and run locked `git worktree prune` on its shared repository."""
+    """Remove `dest_workspace` via `git worktree remove --force` (when linked) and prune its repo."""
     common_dir = resolve_git_common_dir(dest_workspace)
     if common_dir is None and source_workspace is not None:
         common_dir = resolve_git_common_dir(source_workspace)
+    if common_dir is not None and (dest_workspace / ".git").is_file():
+        remove_git_worktree(common_dir, dest_workspace)
+        return
     remove_directory_tree(dest_workspace, ignore_errors=True)
     if common_dir is not None:
         prune_git_common_dir(common_dir)
@@ -231,7 +233,7 @@ def acquire_git_worktree_lock(common_dir: Path) -> Generator[None]:
     resolved = common_dir.resolve()
     if resolved.is_dir():
         with exclusive_file_lock(
-            resolved / "forersi-worktree.lock",
+            resolved / GIT_WORKTREE_LOCK_FILENAME,
             timeout_seconds=_GIT_WORKTREE_LOCK_TIMEOUT_SECONDS,
         ):
             yield
@@ -460,38 +462,6 @@ def is_git_working_tree_dirty(checkout: Path) -> bool:
     except (OSError, subprocess.SubprocessError):
         return True
     return bool(proc.stdout.strip())
-
-
-def is_git_commit_ancestor(checkout: Path, base_commit: str) -> bool:
-    """Return True if `base_commit` is an ancestor of `HEAD` inside Git `checkout`."""
-    try:
-        proc = run_git(
-            checkout,
-            ["merge-base", "--is-ancestor", base_commit, "HEAD"],
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return proc.returncode == 0
-
-
-def commit_dirty_git_checkout(checkout: Path, commit_message: str) -> None:
-    """Commit any uncommitted changes on `checkout`'s detached HEAD so a seeded `#0` starts clean."""
-    resolved = checkout.resolve()
-    if not (resolved / ".git").exists():
-        return
-    with suppress(OSError, subprocess.SubprocessError):
-        status = run_git(resolved, ["status", "--porcelain"], timeout=10)
-        if not status.stdout.strip():
-            return
-        run_git(resolved, ["add", "-A"], timeout=15, check=True)
-        run_git(
-            resolved,
-            ["commit", "-q", "--no-gpg-sign", "--no-verify", "-m", commit_message],
-            git_flags=("-c", "user.name=ForeRSI", "-c", "user.email=forersi@local"),
-            timeout=15,
-            check=True,
-        )
 
 
 def has_valid_owned_git_metadata(workspace: Path) -> bool:
@@ -891,6 +861,16 @@ def is_populated_checkout_directory(raw_path: str | Path | None) -> bool:
     return False
 
 
+def is_safe_relative_symlink(resolved_root: Path, link_path: Path) -> bool:
+    """Return True only for relative symlinks whose target resolves inside `resolved_root`."""
+    with suppress(OSError, ValueError):
+        raw_target = os.readlink(link_path)
+        if Path(raw_target).is_absolute():
+            return False
+        return (link_path.parent / raw_target).resolve(strict=False).is_relative_to(resolved_root)
+    return False
+
+
 def safe_checkout_entry(root: Path, rel_str: str) -> Path | None:
     """Return `root / rel_str` without resolving a leaf symlink when no parent escapes `root`."""
     rel = Path(rel_str)
@@ -1231,11 +1211,13 @@ def _compute_git_tree_oid(resolved: Path, *, base_env: Mapping[str, str]) -> str
             ):
                 continue
             entry = safe_checkout_entry(resolved, rel_posix)
-            if (
-                entry is not None
-                and (entry.is_file() or entry.is_symlink())
-                and _within_untracked_budget(entry)
-            ):
+            if entry is None:
+                continue
+            if entry.is_symlink():
+                if is_safe_relative_symlink(resolved, entry) and _within_untracked_budget(entry):
+                    untracked_paths.append(rel_posix)
+                continue
+            if entry.is_file() and _within_untracked_budget(entry):
                 untracked_paths.append(rel_posix)
 
     with tempfile.TemporaryDirectory(prefix="forersi-git-tree-") as temp_dir:
@@ -1387,99 +1369,8 @@ def is_ignored_fingerprint_rel_path(
 
 
 # ------------------------------------------------------------------
-# Stage helpers: checkout materialization, CoW cloning, and digesting
+# Stage helpers: legacy checkout materialization and dirty overlay replay
 # ------------------------------------------------------------------
-
-
-def _has_escaping_symlink(root: Path) -> bool:
-    """Return True if any non-skipped symlink under `root` is absolute or resolves outside `root`."""
-    resolved_root = root.resolve()
-
-    def _is_unsafe_link(link_path: Path) -> bool:
-        try:
-            raw_target = os.readlink(link_path)
-            if Path(raw_target).is_absolute():
-                return True
-            target = (link_path.parent / raw_target).resolve(strict=False)
-            return not target.is_relative_to(resolved_root)
-        except (OSError, ValueError):
-            return True
-
-    with suppress(OSError):
-        for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
-            current = Path(dirpath)
-            kept_dirs: list[str] = []
-            for dname in dirnames:
-                if dname in ALWAYS_SKIPPED_UNTRACKED_DIRS:
-                    continue
-                dpath = current / dname
-                if is_link_or_junction(dpath):
-                    if _is_unsafe_link(dpath):
-                        return True
-                    continue
-                kept_dirs.append(dname)
-            dirnames[:] = kept_dirs
-            for fname in filenames:
-                if fname in ALWAYS_SKIPPED_UNTRACKED_DIRS:
-                    continue
-                fpath = current / fname
-                if is_link_or_junction(fpath) and _is_unsafe_link(fpath):
-                    return True
-    return False
-
-
-def _try_cow_copy_tree(src: Path, dest: Path) -> bool:
-    """Attempt an OS copy-on-write directory clone (`cp -cR` on macOS APFS, `cp -a --reflink=always` on Linux)."""
-    if sys.platform == "darwin":
-        cmd = ["cp", "-cR", str(src), str(dest)]
-    elif sys.platform.startswith("linux"):
-        cmd = ["cp", "-a", "--reflink=always", str(src), str(dest)]
-    else:
-        return False
-    if _has_escaping_symlink(src):
-        return False
-    if dest.exists() or dest.is_symlink():
-        remove_directory_tree(dest, ignore_errors=True)
-    if dest.exists() or dest.is_symlink():
-        return False
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=30,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-    except (OSError, subprocess.SubprocessError):
-        remove_directory_tree(dest, ignore_errors=True)
-        return False
-    if proc.returncode != 0:
-        remove_directory_tree(dest, ignore_errors=True)
-        return False
-    with suppress(OSError):
-        for dirpath, dirnames, filenames in os.walk(dest, followlinks=False):
-            current = Path(dirpath)
-            kept_dirs: list[str] = []
-            for dname in dirnames:
-                if dname in ALWAYS_SKIPPED_UNTRACKED_DIRS:
-                    target = current / dname
-                    if is_link_or_junction(target):
-                        unlink_link_or_junction(target)
-                    else:
-                        remove_directory_tree(target, ignore_errors=True)
-                    continue
-                kept_dirs.append(dname)
-            dirnames[:] = kept_dirs
-            for fname in filenames:
-                if fname in ALWAYS_SKIPPED_UNTRACKED_DIRS:
-                    target = current / fname
-                    if is_link_or_junction(target):
-                        unlink_link_or_junction(target)
-                    else:
-                        target.unlink(missing_ok=True)
-    return True
 
 
 def materialize_workspace_checkout(
@@ -1492,9 +1383,9 @@ def materialize_workspace_checkout(
 ) -> bool:
     """Provision a native Git worktree or standalone Git checkout at `dest_workspace`.
 
-    When `source_workspace` is a plain non-Git directory, copies its tree via OS CoW clone when
-    supported (falling back to `copy_tree_without_escaping_symlinks`) into `dest_workspace` and
-    initializes a clean native Git repository at `dest_workspace` without mutating `source_workspace`.
+    When `source_workspace` is a plain non-Git directory, copies its tree safely via
+    `copy_tree_without_escaping_symlinks` into `dest_workspace` and initializes a clean native
+    Git repository at `dest_workspace` without mutating `source_workspace`.
     """
     if (
         not source_workspace.is_dir()
@@ -1522,12 +1413,11 @@ def materialize_workspace_checkout(
     if dest.exists():
         remove_directory_tree(dest, ignore_errors=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if not _try_cow_copy_tree(src, dest):
-        copy_tree_without_escaping_symlinks(
-            src,
-            dest,
-            ignore=shutil.ignore_patterns(*ALWAYS_SKIPPED_UNTRACKED_DIRS),
-        )
+    copy_tree_without_escaping_symlinks(
+        src,
+        dest,
+        ignore=shutil.ignore_patterns(*ALWAYS_SKIPPED_UNTRACKED_DIRS),
+    )
     preserve_gitignored_symlinks(src, dest)
     ensure_git_repo_initialized(dest)
     return True

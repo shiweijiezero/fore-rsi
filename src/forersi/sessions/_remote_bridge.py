@@ -128,7 +128,7 @@ _EXCLUDED_DIRS = frozenset(
     }
 )
 _EXCLUDED_RUNTIME_DIRS = frozenset(
-    {"cache", "infra", "profiling", "research", "registers", "skills"}
+    {"cache", "infra", "profiling", "repo.git", "research", "registers", "skills"}
 )
 _EXCLUDED_WORKFLOW_SUBDIRS = frozenset({"heritage", "briefings"})
 _EXCLUDED_FILES = frozenset(

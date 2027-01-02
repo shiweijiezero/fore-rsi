@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -67,12 +68,15 @@ from forersi.workflow_runtimes.workspaces.change_summary import (
     resolve_clean_parent_git_commit,
     summarize_artifacts_inventory,
 )
+from forersi.workflow_runtimes.workspaces.git_repo import SessionGitStore
 from forersi.workflow_runtimes.workspaces.provisioning import (
     FINGERPRINT_IGNORED_SUFFIXES,
     FINGERPRINT_SKIPPED_DIRS,
     compute_workspace_fingerprint,
+    init_standalone_git_from_fetch,
     is_populated_checkout_directory,
     list_non_ignored_workspace_files,
+    preserve_gitignored_symlinks,
     provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
 )
@@ -1516,6 +1520,20 @@ def is_verified_zero_code_diff_candidate(
         return True
 
     cand_fp = compute_workspace_fingerprint(ws_path)
+    git_store = SessionGitStore(pool.workspace)
+    if git_store.exists() and cand_fp is not None:
+        if not anchor_ids:
+            if (
+                start_tree := git_store.resolve_tree(git_store.START_REF)
+            ) is not None and cand_fp == f"git-tree:{start_tree}":
+                return True
+        else:
+            for anchor_id in anchor_ids:
+                with suppress(ValueError):
+                    if (
+                        anchor_tree := git_store.resolve_tree(git_store.node_ref(anchor_id))
+                    ) is not None and cand_fp == f"git-tree:{anchor_tree}":
+                        return True
     if not anchor_ids:
         # Independent roots (`parent=[]`) are 0-diff ONLY when unpopulated (checked above),
         # unchanged relative to an explicit `reused_from` source, or identical in fingerprint to `#0`.
@@ -2007,10 +2025,10 @@ def provision_verification_workspace(
     *,
     sequence_number: int,
     exploration_id: str,
+    target_session_dir: Path | None = None,
+    allow_transient_snapshot: bool = False,
 ) -> Path | None:
-    """Create an isolated verification checkout `<sidecar>/workspaces/<n>-verify-node-<id>/`."""
-    if not source_workspace.is_dir():
-        return None
+    """Create a write-isolated verification worktree `<sidecar>/workspaces/<n>-verify-node-<id>/`."""
     target = verification_workspace_path(
         sidecar_workspaces_dir,
         sequence_number=sequence_number,
@@ -2018,6 +2036,69 @@ def provision_verification_workspace(
     )
     remove_provisioned_workspace(target)
     target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+
+    if target_session_dir is not None:
+        store = SessionGitStore(target_session_dir)
+        if store.exists():
+            chosen_ref: str | None = None
+            with suppress(ValueError):
+                pend = store.pending_ref(exploration_id)
+                node = store.node_ref(exploration_id)
+                if source_workspace.is_dir():
+                    live_fp = compute_workspace_fingerprint(source_workspace)
+                    for cand in (pend, node):
+                        if (
+                            cand_tree := store.resolve_tree(cand)
+                        ) is not None and live_fp == f"git-tree:{cand_tree}":
+                            chosen_ref = cand
+                            break
+                    if chosen_ref is None and allow_transient_snapshot:
+                        with suppress(OSError, ValueError, subprocess.SubprocessError):
+                            store.commit_node_ref(
+                                source_workspace,
+                                pend,
+                                message=f"ForeRSI transient review #{exploration_id}",
+                            )
+                            chosen_ref = pend
+                else:
+                    for cand in (pend, node):
+                        if store.resolve_ref(cand) is not None:
+                            chosen_ref = cand
+                            break
+            if chosen_ref is not None:
+                if allow_transient_snapshot:
+                    try:
+                        store.open_isolated_review_worktree(chosen_ref, target)
+                        if source_workspace.is_dir():
+                            preserve_gitignored_symlinks(source_workspace, target)
+                        return target
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        logger.warning(
+                            "Falling back from SessionGitStore review worktree for #{}: {}",
+                            exploration_id,
+                            error,
+                        )
+                        with suppress(OSError, subprocess.SubprocessError):
+                            store.remove_worktree(target)
+                elif not source_workspace.is_dir():
+                    # Standalone `--reference` mode: zero writes to target `<session>/runtime/repo.git`.
+                    commit_sha = store.resolve_ref(chosen_ref)
+                    if (
+                        commit_sha is not None
+                        and init_standalone_git_from_fetch(
+                            target,
+                            store.repo_dir,
+                            chosen_ref,
+                            target_ref=commit_sha,
+                            fallback_fetch_head=True,
+                            overwrite_non_empty=True,
+                        )
+                        is not None
+                    ):
+                        return target
+
+    if not source_workspace.is_dir():
+        return None
     with acquire_live_clone_source(source_workspace) as pinned:
         if not pinned:
             return None

@@ -86,6 +86,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             ),
             allowed_next=frozenset(
                 {
+                    ExplorerStep.EXPLORE,
                     ExplorerStep.REFLECT,
                     ExplorerStep.BLIND_CHECK,
                 }

@@ -73,6 +73,7 @@ __all__ = [
     "rebase_task_file_path",
     "rebase_workflow_spec",
     "rebase_workspace_path_string",
+    "repair_session_git_worktrees",
     "resolve_archived_workflow_source",
     "resolve_enclosing_git_root",
     "resolve_local_workflow_spec_dir",
@@ -558,6 +559,16 @@ def open_session_sqlite(
         raise
     finally:
         connection.close()
+
+
+def repair_session_git_worktrees(session_directory: Path) -> bool:
+    """Repair `<session>/runtime/repo.git` worktree links via `git worktree repair` after relocation."""
+    from forersi.workflow_runtimes.workspaces.git_repo import SessionGitStore
+
+    store = SessionGitStore(session_directory)
+    if not store.exists():
+        return True
+    return store.repair_worktrees()
 
 
 def rebase_workspace_path_string(

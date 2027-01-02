@@ -5,11 +5,14 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
+from forersi.sessions.git_repair import repair_relocated_git_workspaces
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.coordinator_agent import default_checker_quota_for_explorers
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.exploration_pool.git_lineage import (
@@ -26,6 +29,7 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     TaskSubmission,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
+from forersi.workflow_runtimes.workspaces.git_repo import EMPTY_TREE_OID, START_REF, SessionGitStore
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     provision_workspace_checkout,
@@ -248,3 +252,102 @@ def test_session_stores_and_git_lineage_lifecycle(
     assert materialize_snapshot_ref_readonly(snap_ref, restored)
     assert (restored / "new_probe.py").read_text(encoding="utf-8") == "PROBE = True\n"
     assert compute_workspace_fingerprint(restored) == fp_before
+
+    # Exercise native SessionGitStore (<session>/runtime/repo.git) end-to-end:
+    # empty start ref, initial repo start ref, single & multi-parent clean/conflict merges,
+    # isolated BLIND_CHECK review worktree, zero-diff check, relocation repair, and reclamation.
+    greenfield_store = SessionGitStore(isolated_forersi_sandbox.output_dir / "greenfield-git")
+    greenfield_store.ensure_start_ref(None)
+    assert greenfield_store.resolve_tree(START_REF) == EMPTY_TREE_OID
+
+    native_sess = isolated_forersi_sandbox.output_dir / "native-git-session"
+    native_store = SessionGitStore(native_sess)
+    native_store.ensure_start_ref(repo_dir)
+    n_ws0 = native_sess / "workspaces" / "0"
+    native_store.checkout_node_worktree(n_ws0, [START_REF])
+    assert native_store.is_exact_zero_diff(n_ws0, START_REF) is True
+    native_store.commit_node_ref(n_ws0, native_store.node_ref("0"), [START_REF], "node 0")
+
+    n_ws1 = native_sess / "workspaces" / "1"
+    native_store.checkout_node_worktree(n_ws1, [native_store.node_ref("0")])
+    write_private_text(n_ws1 / "engine.py", "THROUGHPUT = 200\n")
+    assert native_store.is_exact_zero_diff(n_ws1, native_store.node_ref("0")) is False
+    n1_sha = native_store.commit_node_ref(
+        n_ws1, native_store.node_ref("1"), [native_store.node_ref("0")], "node 1"
+    )
+
+    n_ws2 = native_sess / "workspaces" / "2"
+    native_store.checkout_node_worktree(n_ws2, [native_store.node_ref("0")])
+    write_private_text(n_ws2 / "helper.py", "HELPER = 1\n")
+    n2_sha = native_store.commit_node_ref(
+        n_ws2, native_store.node_ref("2"), [native_store.node_ref("0")], "node 2"
+    )
+
+    n_ws4 = native_sess / "workspaces" / "4"
+    native_store.checkout_node_worktree(n_ws4, [native_store.node_ref("0")])
+    write_private_text(n_ws4 / "extra.py", "EXTRA = 1\n")
+    n4_sha = native_store.commit_node_ref(
+        n_ws4, native_store.node_ref("4"), [native_store.node_ref("0")], "node 4"
+    )
+
+    n_ws3 = native_sess / "workspaces" / "3"
+    merged = native_store.checkout_node_worktree(
+        n_ws3,
+        [native_store.node_ref("1"), native_store.node_ref("2"), native_store.node_ref("4")],
+    )
+    assert merged.merged_cleanly is True and merged.conflict_files == ()
+    assert merged.merged_refs == (native_store.node_ref("2"), native_store.node_ref("4"))
+    assert (n_ws3 / "engine.py").read_text(encoding="utf-8") == "THROUGHPUT = 200\n"
+    assert (n_ws3 / "helper.py").read_text(encoding="utf-8") == "HELPER = 1\n"
+    assert (n_ws3 / "extra.py").read_text(encoding="utf-8") == "EXTRA = 1\n"
+    n3_sha = native_store.commit_node_ref(
+        n_ws3,
+        native_store.node_ref("3"),
+        [native_store.node_ref("1"), native_store.node_ref("2"), native_store.node_ref("4")],
+        "merge 1+2+4",
+    )
+    rev_parents = (
+        subprocess.run(
+            ["git", "-C", str(native_store.repo_dir), "rev-list", "--parents", "-n", "1", n3_sha],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        .stdout.strip()
+        .split()
+    )
+    assert rev_parents == [n3_sha, n1_sha, n2_sha, n4_sha]
+
+    review_dir = native_sess / "subworkflows" / "sidecar-checker" / "workspaces" / "1-verify-node-3"
+    native_store.open_isolated_review_worktree(native_store.node_ref("3"), review_dir)
+    write_private_text(review_dir / "probe.tmp", "isolated\n")
+    assert not (n_ws3 / "probe.tmp").exists()
+    native_store.remove_worktree(review_dir)
+    assert not review_dir.exists()
+
+    moved_native = isolated_forersi_sandbox.output_dir / "native-git-session-moved"
+    shutil.move(str(native_sess), str(moved_native))
+    assert (
+        repair_relocated_git_workspaces(
+            moved_native,
+            cache_dir=isolated_forersi_sandbox.cache_dir,
+            isolate_external_worktrees=True,
+        )
+        is True
+    )
+    assert (moved_native / "workspaces" / "3" / ".git").is_file()
+    moved_store = SessionGitStore(moved_native)
+    assert moved_store.is_exact_zero_diff(
+        moved_native / "workspaces" / "3", moved_store.node_ref("3")
+    )
+
+    assert [default_checker_quota_for_explorers(q) for q in (1, 6, 7, 12, 13, 18, 19, 30)] == [
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+        4,
+    ]

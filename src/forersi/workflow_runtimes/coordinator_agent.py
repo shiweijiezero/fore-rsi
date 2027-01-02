@@ -11,6 +11,7 @@ Coordinator-driven pool resume/stop/rotation helpers for `TaskPoolWorkflow` subc
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 import sqlite3
@@ -107,6 +108,7 @@ __all__ = [
     "bump_operator_intent_revision",
     "commit_coordinator_task_submission",
     "coordinator_transcript_paths",
+    "default_checker_quota_for_explorers",
     "default_role_skeleton_quotas",
     "format_operator_steering_directive",
     "format_task_comments",
@@ -800,10 +802,16 @@ def build_default_healthy_role_skeleton(
     }
 
 
+def default_checker_quota_for_explorers(explorer_quota: int) -> int:
+    """Scale default `Checker` quota gently with `Explorer` concurrency (`1..6->1, 7..12->2, 13..18->3, 19+->4`)."""
+    return max(1, min(4, math.ceil(max(1, int(explorer_quota)) / 6)))
+
+
 def default_role_skeleton_quotas(
     workflow: TaskPoolWorkflow,
     *,
     include_resource_manager: bool | None = None,
+    explorer_quota: int | None = None,
 ) -> tuple[tuple[str, int], ...]:
     """Return the single-source default `(role, quota)` skeleton shared by intake previews and `submit_task`."""
     available_roles = {*workflow.agent_roles, *workflow.companion_role_names}
@@ -813,7 +821,22 @@ def default_role_skeleton_quotas(
             quotas.append(("Watchdog", 1))
         return tuple(quotas)
     if "Explorer" in available_roles and "Checker" in available_roles:
-        quotas = [("Explorer", 1)]
+        resolved_explorer_quota = max(1, int(explorer_quota)) if explorer_quota is not None else 1
+        if explorer_quota is None and workflow.task.current_task is not None:
+            exp_allocs = [
+                a
+                for a in workflow.task.current_task.task_submission.agent_team.roles.get(
+                    "Explorer", ()
+                )
+                if a.quota != 0
+            ]
+            if exp_allocs:
+                resolved_explorer_quota = (
+                    24
+                    if any(a.quota == "unlimited" for a in exp_allocs)
+                    else max(1, sum(int(a.quota) for a in exp_allocs))
+                )
+        quotas = [("Explorer", resolved_explorer_quota)]
         needs_rm = (
             include_resource_manager
             if include_resource_manager is not None
@@ -821,7 +844,7 @@ def default_role_skeleton_quotas(
         )
         if needs_rm and "ResourceManager" in available_roles:
             quotas.append(("ResourceManager", 1))
-        quotas.append(("Checker", 1))
+        quotas.append(("Checker", default_checker_quota_for_explorers(resolved_explorer_quota)))
         if "Watchdog" in available_roles:
             quotas.append(("Watchdog", 1))
         return tuple(quotas)
