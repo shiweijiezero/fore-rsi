@@ -69,7 +69,6 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
     resolve_git_head,
 )
 from forersi.workflow_runtimes.workspaces.reclamation import (
-    ensure_pool_item_workspace_git_metadata,
     provision_workspace_from_parent,
     resolve_parent_checkout_source,
     session_store_parent_refs,
@@ -1450,11 +1449,6 @@ class ExplorerAgent(BaseAgent):
                         "Copy any needed helper code directly into your candidate workspace "
                         f"instead. Found reference(s): {refs_txt}"
                     )
-            await asyncio.to_thread(
-                ensure_pool_item_workspace_git_metadata,
-                self.workflow.exploration_pool,
-                item,
-            )
             live_fp = await asyncio.to_thread(
                 compute_workspace_fingerprint,
                 ws_path,

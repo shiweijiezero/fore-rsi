@@ -9,8 +9,8 @@ Provides five atomic primitives backed by one session-local bare repository with
        `git merge --no-commit --no-ff` for multi-parent synthesis.
     3. `commit_node_ref(workspace_dir, ref_name, parent_refs, message)`: filtered `git write-tree`
        and multi-parent `git commit-tree` into `refs/forersi/{nodes,pending}/<id>`.
-    4. `open_isolated_review_worktree(ref_name, review_dir)` & `remove_worktree(worktree_dir)`:
-       write-isolated `BLIND_CHECK` worktrees and clean `git worktree remove --force` + `prune`.
+    4. `open_isolated_review_worktree(ref_name, review_dir)`, `materialize_readonly(ref_name, dest_dir)`,
+       & `remove_worktree(worktree_dir)`: write-isolated `BLIND_CHECK` / `--reference` checkouts.
     5. `is_exact_zero_diff(workspace_dir, parent_ref)`: live filtered tree OID equality against
        `parent_ref^{tree}` without mutating `repo.git`.
 """
@@ -19,10 +19,8 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
-import tempfile
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import lru_cache
@@ -39,22 +37,17 @@ from forersi.utils.paths import (
 )
 from forersi.workflow_runtimes.workspaces.provisioning import (
     ALWAYS_SKIPPED_UNTRACKED_DIRS,
-    FINGERPRINT_IGNORED_SUFFIXES,
-    FINGERPRINT_SKIPPED_DIRS,
+    EMPTY_TREE_OID,
     GIT_WORKTREE_LOCK_FILENAME,
-    MAX_SNAPSHOT_UNTRACKED_FILE_BYTES,
-    MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES,
     clean_git_subprocess_env,
     compute_workspace_fingerprint,
-    is_ignored_fingerprint_rel_path,
+    init_standalone_git_from_fetch,
     is_populated_checkout_directory,
-    is_safe_relative_symlink,
-    list_non_ignored_workspace_files,
     resolve_git_common_dir,
     resolve_git_head,
     run_git,
-    safe_checkout_entry,
     same_directory,
+    write_filtered_git_tree,
 )
 
 __all__ = [
@@ -67,7 +60,6 @@ __all__ = [
     "WorktreeCheckoutResult",
 ]
 
-EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 REPO_DIR_NAME = "repo.git"
 REPO_LOCK_FILENAME = GIT_WORKTREE_LOCK_FILENAME
 START_REF = "refs/forersi/start"
@@ -144,24 +136,6 @@ def _can_use_relative_path(repo_dir: Path, target_dir: Path) -> bool:
     return True
 
 
-def _resolve_worktree_index_path(workspace_dir: Path) -> Path | None:
-    dot_git = workspace_dir / ".git"
-    with suppress(OSError):
-        if dot_git.is_dir():
-            return (dot_git / "index").resolve()
-        if dot_git.is_file():
-            first = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()
-            line = first[0].strip() if first else ""
-            if line.lower().startswith("gitdir:"):
-                raw = line.split(":", 1)[1].strip()
-                if raw:
-                    gitdir = Path(raw)
-                    if not gitdir.is_absolute():
-                        gitdir = workspace_dir / gitdir
-                    return (gitdir.resolve() / "index").resolve()
-    return None
-
-
 class SessionGitStore:
     """Single-owner manager for `<session>/runtime/repo.git` and all session Git worktrees."""
 
@@ -210,11 +184,11 @@ class SessionGitStore:
             if exclude_file.is_file()
             else []
         )
-        existing_set = set(existing)
-        additions = [rule for rule in _REPO_INFO_EXCLUDES if rule not in existing_set]
+        additions = [rule for rule in _REPO_INFO_EXCLUDES if rule not in set(existing)]
         if additions:
-            merged = "\n".join([*existing, *additions]).rstrip() + "\n"
-            write_private_text(exclude_file, merged, newline="\n")
+            write_private_text(
+                exclude_file, "\n".join([*existing, *additions]).rstrip() + "\n", newline="\n"
+            )
 
     def resolve_ref(self, ref_name: str) -> str | None:
         """Return the commit SHA for `ref_name` in `repo.git`, or `None` if absent."""
@@ -230,6 +204,16 @@ class SessionGitStore:
             )
             if proc.returncode == 0 and (sha := proc.stdout.strip()):
                 return sha
+        return None
+
+    def resolve_node_ref(self, exploration_id: str) -> tuple[str, str] | None:
+        """Return `(ref_name, commit_sha)` for settled `refs/forersi/nodes/<id>`, or `None`."""
+        if not self.exists():
+            return None
+        with suppress(ValueError):
+            ref_name = self.node_ref(exploration_id)
+            if (commit_sha := self.resolve_ref(ref_name)) is not None:
+                return (ref_name, commit_sha)
         return None
 
     def resolve_tree(self, ref_name: str) -> str | None:
@@ -254,13 +238,15 @@ class SessionGitStore:
         if not self.exists():
             return False
         with self._repo_lock():
-            proc = run_git(
-                self.repo_dir,
-                ["update-ref", "-d", cleaned],
-                env=clean_git_subprocess_env(),
-                timeout=15.0,
+            return (
+                run_git(
+                    self.repo_dir,
+                    ["update-ref", "-d", cleaned],
+                    env=clean_git_subprocess_env(),
+                    timeout=15.0,
+                ).returncode
+                == 0
             )
-            return proc.returncode == 0
 
     def list_node_refs(self) -> dict[str, str]:
         """Return `{exploration_id: commit_sha}` for all settled `refs/forersi/nodes/*` refs."""
@@ -298,16 +284,17 @@ class SessionGitStore:
             if (existing := self.resolve_ref(START_REF)) is not None:
                 return existing
         if source_dir is not None and is_populated_checkout_directory(source_dir):
-            tree_oid = self._write_filtered_tree(source_dir.resolve())
+            tree_oid = (
+                write_filtered_git_tree(source_dir.resolve(), target_git_dir=self.repo_dir)
+                or EMPTY_TREE_OID
+            )
         else:
             tree_oid = EMPTY_TREE_OID
         with self._repo_lock():
             if (existing := self.resolve_ref(START_REF)) is not None:
                 return existing
             commit_sha = self._commit_tree_locked(
-                tree_oid,
-                parent_commits=(),
-                message="Initial ForeRSI start snapshot",
+                tree_oid, parent_commits=(), message="Initial ForeRSI start snapshot"
             )
             self._update_ref_locked(START_REF, commit_sha)
             return commit_sha
@@ -364,13 +351,7 @@ class SessionGitStore:
                 continue
             merge_proc = run_git(
                 resolved_target,
-                [
-                    "merge",
-                    "--no-commit",
-                    "--no-ff",
-                    "--allow-unrelated-histories",
-                    extra_commit,
-                ],
+                ["merge", "--no-commit", "--no-ff", "--allow-unrelated-histories", extra_commit],
                 git_flags=("-c", "user.name=ForeRSI", "-c", "user.email=forersi@local"),
                 env=commit_env,
                 timeout=60.0,
@@ -385,14 +366,14 @@ class SessionGitStore:
                     binary=True,
                 )
                 if unmerged_proc.returncode == 0 and unmerged_proc.stdout:
-                    for raw_path in unmerged_proc.stdout.split(b"\x00"):
-                        if raw_path:
-                            conflict_files.append(
-                                Path(raw_path.decode("utf-8", errors="surrogateescape")).as_posix()
-                            )
+                    conflict_files.extend(
+                        Path(raw.decode("utf-8", errors="surrogateescape")).as_posix()
+                        for raw in unmerged_proc.stdout.split(b"\x00")
+                        if raw
+                    )
                 break
             # Commit clean merge onto detached HEAD so 3+ parent merges never hit `MERGE_HEAD exists`;
-            # permanent DAG lineage is still recorded via explicit `-p` parents in `commit_node_ref`.
+            # permanent DAG lineage is recorded via explicit `-p` parents in `commit_node_ref`.
             run_git(
                 resolved_target,
                 [
@@ -441,13 +422,14 @@ class SessionGitStore:
             with self._repo_lock():
                 self._ensure_initialized_locked()
 
-        tree_oid = self._write_filtered_tree(resolved_ws)
+        tree_oid = (
+            write_filtered_git_tree(resolved_ws, target_git_dir=self.repo_dir) or EMPTY_TREE_OID
+        )
         with self._repo_lock():
             self._ensure_initialized_locked()
             parent_commits: list[str] = []
             for p_ref in parent_refs:
-                sha = self.resolve_ref(p_ref)
-                if sha is not None and sha not in parent_commits:
+                if (sha := self.resolve_ref(p_ref)) is not None and sha not in parent_commits:
                     parent_commits.append(sha)
             if not parent_commits:
                 common = resolve_git_common_dir(resolved_ws)
@@ -478,7 +460,7 @@ class SessionGitStore:
             return commit_sha
 
     # ------------------------------------------------------------------
-    # Primitive 4: Isolated BLIND_CHECK review worktrees & clean removal
+    # Primitive 4: Isolated BLIND_CHECK / read-only checkouts & clean removal
     # ------------------------------------------------------------------
 
     def open_isolated_review_worktree(self, ref_name: str, review_dir: Path) -> Path:
@@ -491,6 +473,31 @@ class SessionGitStore:
         resolved_review = review_dir.resolve()
         self._add_detached_worktree_locked(resolved_review, commit_sha)
         return resolved_review
+
+    def materialize_readonly(
+        self,
+        ref_name: str,
+        dest_dir: Path,
+        *,
+        overwrite_non_empty: bool = False,
+    ) -> bool:
+        """Fetch `ref_name` into a standalone checkout at `dest_dir` with zero writes to `repo.git`."""
+        if dest_dir.is_symlink() or not self.exists():
+            return False
+        commit_sha = self.resolve_ref(ref_name)
+        if commit_sha is None:
+            return False
+        return (
+            init_standalone_git_from_fetch(
+                dest_dir.resolve(),
+                self.repo_dir,
+                ref_name,
+                target_ref=commit_sha,
+                fallback_fetch_head=True,
+                overwrite_non_empty=overwrite_non_empty,
+            )
+            is not None
+        )
 
     def remove_worktree(self, worktree_dir: Path) -> None:
         """Remove `worktree_dir` via `git worktree remove --force` + `prune` with clean fallback."""
@@ -529,8 +536,7 @@ class SessionGitStore:
         parent_tree = self.resolve_tree(parent_ref)
         if parent_tree is None:
             return False
-        live_fp = compute_workspace_fingerprint(workspace_dir.resolve())
-        return live_fp == f"git-tree:{parent_tree}"
+        return compute_workspace_fingerprint(workspace_dir.resolve()) == f"git-tree:{parent_tree}"
 
     # ------------------------------------------------------------------
     # Portability: `forersi move` / relocated session worktree repair
@@ -603,10 +609,7 @@ class SessionGitStore:
                     repair_args.append("--relative-paths")
                 repair_args.extend(worktree_paths)
                 repair_proc = run_git(
-                    self.repo_dir,
-                    repair_args,
-                    env=clean_git_subprocess_env(),
-                    timeout=30.0,
+                    self.repo_dir, repair_args, env=clean_git_subprocess_env(), timeout=30.0
                 )
                 if repair_proc.returncode != 0:
                     logger.warning(
@@ -625,7 +628,7 @@ class SessionGitStore:
         return repaired_ok
 
     # ------------------------------------------------------------------
-    # Internal lock-free tree builder and locked Git plumbing helpers
+    # Internal locked Git plumbing helpers
     # ------------------------------------------------------------------
 
     def _add_detached_worktree_locked(self, target_dir: Path, commit_sha: str) -> None:
@@ -667,12 +670,7 @@ class SessionGitStore:
         for parent_sha in parent_commits:
             args.extend(["-p", parent_sha])
         proc = run_git(
-            self.repo_dir,
-            args,
-            input_text=f"{message}\n",
-            env=commit_env,
-            timeout=30.0,
-            check=True,
+            self.repo_dir, args, input_text=f"{message}\n", env=commit_env, timeout=30.0, check=True
         )
         commit_sha = proc.stdout.strip()
         if not commit_sha:
@@ -690,13 +688,15 @@ class SessionGitStore:
 
     def _is_ancestor(self, ancestor_sha: str, descendant_sha: str) -> bool:
         with suppress(OSError, subprocess.SubprocessError):
-            proc = run_git(
-                self.repo_dir,
-                ["merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
-                env=clean_git_subprocess_env(),
-                timeout=10.0,
+            return (
+                run_git(
+                    self.repo_dir,
+                    ["merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
+                    env=clean_git_subprocess_env(),
+                    timeout=10.0,
+                ).returncode
+                == 0
             )
-            return proc.returncode == 0
         return False
 
     def _commit_matches(
@@ -714,269 +714,4 @@ class SessionGitStore:
             env=clean_git_subprocess_env(),
             timeout=10.0,
         )
-        if proc.returncode != 0:
-            return False
-        tokens = proc.stdout.strip().split()
-        return tokens[1:] == list(expected_parents)
-
-    def _write_filtered_tree(self, resolved_ws: Path) -> str:
-        """Build a filtered Git tree object in `repo.git` outside `repo.git.lock`."""
-        base_env = clean_git_subprocess_env()
-        common_dir = resolve_git_common_dir(resolved_ws)
-        if common_dir is not None and same_directory(common_dir, self.repo_dir):
-            return self._write_worktree_filtered_tree(resolved_ws, base_env=base_env)
-        return self._write_external_dir_filtered_tree(resolved_ws, base_env=base_env)
-
-    def _write_worktree_filtered_tree(
-        self,
-        resolved_ws: Path,
-        *,
-        base_env: Mapping[str, str],
-    ) -> str:
-        status_proc = run_git(
-            resolved_ws,
-            ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
-            env=base_env,
-            timeout=30.0,
-            binary=True,
-        )
-        if status_proc.returncode == 0 and not status_proc.stdout:
-            head_tree = run_git(
-                resolved_ws,
-                ["rev-parse", "--verify", "HEAD^{tree}"],
-                env=base_env,
-                timeout=15.0,
-            )
-            if head_tree.returncode == 0 and (clean_oid := head_tree.stdout.strip()):
-                return clean_oid
-
-        untracked_paths = self._collect_safe_untracked_paths(resolved_ws, base_env=base_env)
-        source_index = _resolve_worktree_index_path(resolved_ws)
-        with tempfile.TemporaryDirectory(prefix="forersi-repo-idx-") as temp_dir:
-            temp_index = Path(temp_dir) / "index"
-            index_env = {**base_env, "GIT_INDEX_FILE": str(temp_index)}
-            if source_index is not None and source_index.is_file():
-                shutil.copy2(source_index, temp_index)
-            elif (head_rev := resolve_git_head(resolved_ws)) is not None:
-                run_git(resolved_ws, ["read-tree", head_rev], env=index_env, timeout=30, check=True)
-            else:
-                run_git(
-                    resolved_ws, ["read-tree", "--empty"], env=index_env, timeout=15, check=True
-                )
-            run_git(
-                resolved_ws,
-                ["add", "-u"],
-                git_flags=("-c", "core.autocrlf=false"),
-                env=index_env,
-                timeout=60.0,
-                check=True,
-            )
-            if untracked_paths:
-                encoded = b"\x00".join(
-                    rel.encode("utf-8", errors="surrogateescape") for rel in untracked_paths
-                )
-                run_git(
-                    resolved_ws,
-                    ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                    git_flags=("-c", "core.autocrlf=false", "--literal-pathspecs"),
-                    input_bytes=encoded,
-                    env=index_env,
-                    timeout=60.0,
-                    check=True,
-                    binary=True,
-                )
-            tree_proc = run_git(resolved_ws, ["write-tree"], env=index_env, timeout=30, check=True)
-            return tree_proc.stdout.strip() or EMPTY_TREE_OID
-
-    def _write_external_dir_filtered_tree(
-        self,
-        resolved_ws: Path,
-        *,
-        base_env: Mapping[str, str],
-    ) -> str:
-        rel_paths = self._collect_external_source_paths(resolved_ws, base_env=base_env)
-        if not rel_paths:
-            return EMPTY_TREE_OID
-        with tempfile.TemporaryDirectory(prefix="forersi-repo-idx-") as temp_dir:
-            tree_env = {
-                **base_env,
-                "GIT_DIR": str(self.repo_dir),
-                "GIT_WORK_TREE": str(resolved_ws),
-                "GIT_INDEX_FILE": str(Path(temp_dir) / "index"),
-            }
-            run_git(resolved_ws, ["read-tree", "--empty"], env=tree_env, timeout=15.0, check=True)
-            encoded = b"\x00".join(
-                rel.encode("utf-8", errors="surrogateescape") for rel in rel_paths
-            )
-            run_git(
-                resolved_ws,
-                ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                git_flags=("-c", "core.autocrlf=false", "--literal-pathspecs"),
-                input_bytes=encoded,
-                env=tree_env,
-                timeout=60.0,
-                check=True,
-                binary=True,
-            )
-            tree_proc = run_git(resolved_ws, ["write-tree"], env=tree_env, timeout=30, check=True)
-            return tree_proc.stdout.strip() or EMPTY_TREE_OID
-
-    def _filter_untracked_within_budget(
-        self,
-        resolved_ws: Path,
-        rel_paths: Sequence[str],
-        *,
-        seen: set[str] | None = None,
-    ) -> list[str]:
-        """Filter untracked paths by symlink safety and 256MB/512MB byte caps."""
-        selected: list[str] = []
-        seen_set = seen if seen is not None else set()
-        total_bytes = 0
-        for rel_posix in rel_paths:
-            if rel_posix in seen_set:
-                continue
-            entry = safe_checkout_entry(resolved_ws, rel_posix)
-            if entry is None:
-                continue
-            if entry.is_symlink():
-                if is_safe_relative_symlink(resolved_ws, entry):
-                    seen_set.add(rel_posix)
-                    selected.append(rel_posix)
-                continue
-            if not entry.is_file():
-                continue
-            try:
-                file_size = entry.stat().st_size
-            except OSError:
-                continue
-            if (
-                file_size > MAX_SNAPSHOT_UNTRACKED_FILE_BYTES
-                or total_bytes + file_size > MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES
-            ):
-                logger.warning(
-                    "Skipping oversized untracked file `{}` ({} bytes) in `{}`.",
-                    rel_posix,
-                    file_size,
-                    resolved_ws,
-                )
-                continue
-            total_bytes += file_size
-            seen_set.add(rel_posix)
-            selected.append(rel_posix)
-        return selected
-
-    def _collect_safe_untracked_paths(
-        self,
-        resolved_ws: Path,
-        *,
-        base_env: Mapping[str, str],
-    ) -> list[str]:
-        proc = run_git(
-            resolved_ws,
-            ["ls-files", "--others", "--exclude-standard", "-z"],
-            env=base_env,
-            timeout=30.0,
-            binary=True,
-        )
-        if proc.returncode != 0 or not proc.stdout:
-            return []
-        candidates = [
-            rel
-            for raw in proc.stdout.split(b"\x00")
-            if raw
-            and not (dec := raw.decode("utf-8", errors="surrogateescape")).endswith("/")
-            and not is_ignored_fingerprint_rel_path(
-                (rel := Path(dec).as_posix()),
-                untracked=True,
-                skipped_dirs=ALWAYS_SKIPPED_UNTRACKED_DIRS,
-            )
-        ]
-        return sorted(self._filter_untracked_within_budget(resolved_ws, candidates))
-
-    def _collect_external_source_paths(
-        self,
-        resolved_ws: Path,
-        *,
-        base_env: Mapping[str, str],
-    ) -> list[str]:
-        tracked: list[str] = []
-        untracked: list[str] = []
-        if (resolved_ws / ".git").exists():
-            t_proc = run_git(
-                resolved_ws, ["ls-files", "--cached", "-z"], env=base_env, timeout=30.0, binary=True
-            )
-            o_proc = run_git(
-                resolved_ws,
-                ["ls-files", "--others", "--exclude-standard", "-z"],
-                env=base_env,
-                timeout=30.0,
-                binary=True,
-            )
-            if t_proc.returncode == 0 and o_proc.returncode == 0:
-                tracked = [
-                    rel
-                    for raw in t_proc.stdout.split(b"\x00")
-                    if raw
-                    and not is_ignored_fingerprint_rel_path(
-                        (rel := Path(raw.decode("utf-8", errors="surrogateescape")).as_posix()),
-                        untracked=False,
-                    )
-                ]
-                untracked = [
-                    rel
-                    for raw in o_proc.stdout.split(b"\x00")
-                    if raw
-                    and not (dec := raw.decode("utf-8", errors="surrogateescape")).endswith("/")
-                    and not is_ignored_fingerprint_rel_path(
-                        (rel := Path(dec).as_posix()),
-                        untracked=True,
-                        skipped_dirs=ALWAYS_SKIPPED_UNTRACKED_DIRS,
-                    )
-                ]
-        if not tracked and not untracked:
-            untracked = list_non_ignored_workspace_files(
-                resolved_ws,
-                skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
-                ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
-                use_git_ls_files=False,
-                skip_egg_info=True,
-            )
-        if untracked:
-            check_env = {
-                **base_env,
-                "GIT_DIR": str(self.repo_dir),
-                "GIT_WORK_TREE": str(resolved_ws),
-            }
-            payload = (
-                b"\x00".join(p.encode("utf-8", errors="surrogateescape") for p in untracked)
-                + b"\x00"
-            )
-            ign_proc = run_git(
-                resolved_ws,
-                ["check-ignore", "--no-index", "-z", "--stdin"],
-                input_bytes=payload,
-                env=check_env,
-                timeout=15.0,
-                binary=True,
-            )
-            if ign_proc.returncode == 0 and ign_proc.stdout:
-                ignored = {
-                    Path(raw.decode("utf-8", errors="surrogateescape")).as_posix()
-                    for raw in ign_proc.stdout.split(b"\x00")
-                    if raw
-                }
-                untracked = [p for p in untracked if p not in ignored]
-
-        selected: list[str] = []
-        seen: set[str] = set()
-        for rel in tracked:
-            entry = safe_checkout_entry(resolved_ws, rel)
-            if entry is None or rel in seen:
-                continue
-            if (entry.is_symlink() and is_safe_relative_symlink(resolved_ws, entry)) or (
-                not entry.is_symlink() and entry.is_file()
-            ):
-                seen.add(rel)
-                selected.append(rel)
-        selected.extend(self._filter_untracked_within_budget(resolved_ws, untracked, seen=seen))
-        return sorted(selected)
+        return proc.returncode == 0 and proc.stdout.strip().split()[1:] == list(expected_parents)

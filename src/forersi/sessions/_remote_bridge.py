@@ -114,7 +114,6 @@ _EXCLUDED_DIRS = frozenset(
         "scratch",
         "browser_sandbox",
         "staging",
-        "git_lineage",
         "ephemeral_subagents",
         "tool_outputs",
         "homes",

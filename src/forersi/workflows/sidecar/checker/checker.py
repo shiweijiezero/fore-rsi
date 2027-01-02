@@ -50,7 +50,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.exploration_pool.git_lineage import resolve_node_snapshot_ref
 from forersi.workflow_runtimes.handoffs.history import session_transcript_text_views_directory
 from forersi.workflow_runtimes.handoffs.prompt_filters import format_human_list
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
@@ -73,7 +72,6 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
     FINGERPRINT_IGNORED_SUFFIXES,
     FINGERPRINT_SKIPPED_DIRS,
     compute_workspace_fingerprint,
-    init_standalone_git_from_fetch,
     is_populated_checkout_directory,
     list_non_ignored_workspace_files,
     preserve_gitignored_symlinks,
@@ -1608,10 +1606,8 @@ def is_verified_zero_code_diff_candidate(
             if is_git_workspace_zero_diff(ws_path, diff_ref=clean_parent_commit) is True:
                 return True
         elif (
-            (snap := resolve_node_snapshot_ref(pool, anchor_id)) is not None
-            and snap.commit_sha
-            and is_git_workspace_zero_diff(ws_path, diff_ref=snap.commit_sha) is True
-        ):
+            snap := git_store.resolve_node_ref(anchor_id)
+        ) is not None and is_git_workspace_zero_diff(ws_path, diff_ref=snap[1]) is True:
             return True
 
     return False
@@ -1683,6 +1679,7 @@ def _collect_parent_and_baseline_coordinates(
             ]
         )
     )
+    git_store = SessionGitStore(pool.workspace)
     for aid in ordered_ids:
         if not aid or aid == item.exploration_id:
             continue
@@ -1691,8 +1688,8 @@ def _collect_parent_and_baseline_coordinates(
             role_tag = "baseline #0" if aid == BASELINE_ID else f"parent #{aid}"
             if anc.code_workspace_path and Path(anc.code_workspace_path).is_dir():
                 coords.append(f"{role_tag}: `{Path(anc.code_workspace_path).resolve()}`")
-            elif (snap := resolve_node_snapshot_ref(pool, aid)) is not None:
-                coords.append(f"{role_tag}: git ref `{snap.ref_name}` ({snap.commit_sha[:12]})")
+            elif (snap := git_store.resolve_node_ref(aid)) is not None:
+                coords.append(f"{role_tag}: git ref `{snap[0]}` ({snap[1][:12]})")
     return coords
 
 
@@ -2080,22 +2077,11 @@ def provision_verification_workspace(
                         )
                         with suppress(OSError, subprocess.SubprocessError):
                             store.remove_worktree(target)
-                elif not source_workspace.is_dir():
+                elif not source_workspace.is_dir() and store.materialize_readonly(
+                    chosen_ref, target, overwrite_non_empty=True
+                ):
                     # Standalone `--reference` mode: zero writes to target `<session>/runtime/repo.git`.
-                    commit_sha = store.resolve_ref(chosen_ref)
-                    if (
-                        commit_sha is not None
-                        and init_standalone_git_from_fetch(
-                            target,
-                            store.repo_dir,
-                            chosen_ref,
-                            target_ref=commit_sha,
-                            fallback_fetch_head=True,
-                            overwrite_non_empty=True,
-                        )
-                        is not None
-                    ):
-                        return target
+                    return target
 
     if not source_workspace.is_dir():
         return None

@@ -1859,14 +1859,15 @@ class ExplorationPool:
             and restored.status != "retired"
             and not Path(restored_ws_raw).is_dir()
         ):
-            from forersi.workflow_runtimes.exploration_pool.git_lineage import (
-                resolve_node_snapshot_ref,
-            )
+            from forersi.workflow_runtimes.workspaces.git_repo import SessionGitStore
             from forersi.workflow_runtimes.workspaces.reclamation import (
                 provision_workspace_from_parent,
             )
 
-            if resolve_node_snapshot_ref(self, restored.exploration_id) is not None:
+            if (
+                SessionGitStore(self.workspace).resolve_node_ref(restored.exploration_id)
+                is not None
+            ):
                 with suppress(OSError, ValueError, RuntimeError):
                     provision_workspace_from_parent(
                         self,

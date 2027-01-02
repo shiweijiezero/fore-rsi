@@ -822,10 +822,10 @@ def _workspace_hint(
             tot_l, max_f, max_l = footprint
             return f" | code: `{rel_ws}` | LOC: {tot_l}L{f', max: `{max_f}` {max_l}L' if max_f else ''}"
         return f" | code: `{rel_ws}`"
-    from forersi.workflow_runtimes.exploration_pool.git_lineage import resolve_node_snapshot_ref
+    from forersi.workflow_runtimes.workspaces.git_repo import SessionGitStore
 
-    snap = resolve_node_snapshot_ref(pool, eid) if eid else None
-    return f" | git ref: `{snap.ref_name}`" if snap is not None else ""
+    snap = SessionGitStore(pool.workspace).resolve_node_ref(eid) if eid else None
+    return f" | git ref: `{snap[0]}`" if snap is not None else ""
 
 
 def _rel_posix(path: Path, base: Path) -> str:

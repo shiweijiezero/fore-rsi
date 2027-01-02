@@ -15,11 +15,6 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.coordinator_agent import default_checker_quota_for_explorers
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.exploration_pool.git_lineage import (
-    materialize_snapshot_ref_readonly,
-    resolve_node_snapshot_ref,
-    snapshot_portable_git_lineage,
-)
 from forersi.workflow_runtimes.exploration_pool.task import (
     AgentTeam,
     ExperimentResources,
@@ -230,9 +225,6 @@ def test_session_stores_and_git_lineage_lifecycle(
     assert pool.get(id3).node_duration_seconds(80.0) == 120
     assert pool.get(id3).node_duration_seconds(500.0) == 500
 
-    assert snapshot_portable_git_lineage(session_dir) is True
-    assert (session_dir / "runtime" / "git_lineage" / "lineage.bundle").is_file()
-
     # In-flight child `id3` (`status="exploring"`) keeps parent checkout `ws1` pinned until settled.
     reclaim_retired_workspaces(pool, session_dir / "workspaces", recent_mature_retention=1)
     assert ws1.is_dir()
@@ -244,12 +236,13 @@ def test_session_stores_and_git_lineage_lifecycle(
     # Reference node workspace must remain preserved intact across reclamation!
     assert ws_ref.is_dir()
     assert (ws_ref / "fast_verifier.py").read_text(encoding="utf-8") == "VERIFIER = True\n"
-    assert resolve_node_snapshot_ref(pool, id_ref) is not None
+    store = SessionGitStore(session_dir)
+    assert store.resolve_node_ref(id_ref) is not None
 
-    snap_ref = resolve_node_snapshot_ref(pool, id1)
+    snap_ref = store.resolve_node_ref(id1)
     assert snap_ref is not None
     restored = isolated_forersi_sandbox.root / "restored-node-1"
-    assert materialize_snapshot_ref_readonly(snap_ref, restored)
+    assert store.materialize_readonly(snap_ref[0], restored)
     assert (restored / "new_probe.py").read_text(encoding="utf-8") == "PROBE = True\n"
     assert compute_workspace_fingerprint(restored) == fp_before
 

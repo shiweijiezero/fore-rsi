@@ -47,7 +47,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     is_unprobed_draft_retirement,
 )
-from forersi.workflow_runtimes.exploration_pool.git_lineage import resolve_node_snapshot_ref
 from forersi.workflow_runtimes.exploration_pool.record_markdown import (
     resolve_item_knowledge_refs,
 )
@@ -103,6 +102,7 @@ from forersi.workflow_runtimes.subworkflows import (
 )
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspaces.git_repo import SessionGitStore
 
 KNOWLEDGE_WORKGROUP_NAME = "knowledge"
 LOCAL_OVERLAY_SNAPSHOT_PREFIX = "__local_overlay__/"
@@ -415,8 +415,8 @@ def collect_primary_node_coordinates(
         coords: list[str] = []
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             coords.append(f"workspace `{Path(item.code_workspace_path).resolve()}`")
-        elif snap := resolve_node_snapshot_ref(pool, eid):
-            coords.append(f"git_ref `{snap.ref_name}`")
+        elif snap := SessionGitStore(pool.workspace).resolve_node_ref(eid):
+            coords.append(f"git_ref `{snap[0]}`")
         artifacts_path = item_dir / "artifacts"
         if artifacts_path.exists():
             coords.append(f"artifacts `{artifacts_path.resolve()}`")

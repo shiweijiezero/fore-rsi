@@ -10,6 +10,8 @@ import os
 import re
 import sqlite3
 import subprocess
+from collections import deque
+from collections.abc import Callable, Iterable
 from contextlib import closing, suppress
 from pathlib import Path
 from urllib.parse import unquote
@@ -25,11 +27,6 @@ from forersi.sessions.location import (
     win_long_path,
 )
 from forersi.utils.paths import write_private_bytes, write_private_text
-from forersi.workflow_runtimes.exploration_pool.git_lineage import (
-    hydrate_relocated_git_lineage_refs,
-    iter_lineage_ancestor_ids,
-    rotate_isolated_session_lineage_namespace,
-)
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     resolve_git_head,
@@ -77,8 +74,6 @@ def repair_relocated_git_workspaces(
     """
     workspaces_root = session_root / WorkflowConfig.WORKSPACES_DIR_NAME
     if not workspaces_root.is_dir():
-        if isolate_external_worktrees:
-            rotate_isolated_session_lineage_namespace(session_root)
         return True
 
     lineage_rows = _read_sqlite_exploration_lineage(session_root)
@@ -211,21 +206,6 @@ def repair_relocated_git_workspaces(
         else:
             repair_ok = False
 
-    primary_common = _select_primary_standalone_common_dir(session_root, workspaces_root)
-    if primary_common is not None:
-        try:
-            hydrate_relocated_git_lineage_refs(session_root, (primary_common,))
-        except OSError:
-            repair_ok = False
-    if isolate_external_worktrees:
-        try:
-            rotate_isolated_session_lineage_namespace(
-                session_root,
-                local_common_dirs=((primary_common,) if primary_common is not None else ()),
-            )
-        except OSError:
-            repair_ok = False
-
     if materialized_dirs:
         if not _remap_relocated_workspace_patch_heads(
             session_root, materialized_dirs, lineage_rows
@@ -299,42 +279,27 @@ def _build_workspace_topology(
     return topology
 
 
-def _select_primary_standalone_common_dir(session_root: Path, workspaces_root: Path) -> Path | None:
-    """Return the primary local Git common dir (`runtime/repo.git`, `#0`, or first local repo)."""
-    runtime_repo = session_root / WorkflowConfig.RUNTIME_DIR_NAME / "repo.git"
-    if (
-        runtime_repo.is_dir()
-        and not runtime_repo.is_symlink()
-        and (runtime_repo / "HEAD").is_file()
-        and (runtime_repo / "objects").is_dir()
-    ):
-        return runtime_repo.resolve()
-    database_path = session_root / "explorations" / "lineage.sqlite3"
-    if database_path.is_file():
-        with (
-            suppress(sqlite3.Error, OSError),
-            open_session_sqlite(database_path, writable=False) as connection,
-        ):
-            with closing(
-                connection.execute(
-                    "SELECT code_workspace_path FROM explorations WHERE exploration_id = '0'"
-                )
-            ) as cursor:
-                row = cursor.fetchone()
-            if row and isinstance(row[0], str) and row[0].strip():
-                ws = resolve_session_path(session_root, row[0].strip())
-                if (
-                    ws is not None
-                    and ws.is_dir()
-                    and not ws.is_symlink()
-                    and is_inside(ws, session_root)
-                    and (ws / ".git").is_dir()
-                ):
-                    return (ws / ".git").resolve()
-    for cand in sorted(workspaces_root.iterdir()):
-        if cand.is_dir() and not cand.is_symlink() and (cand / ".git").is_dir():
-            return (cand / ".git").resolve()
-    return None
+def _iter_lineage_ancestor_ids(
+    start_id: str | None,
+    direct_parents: Iterable[str],
+    get_parents: Callable[[str], Iterable[str]],
+) -> list[str]:
+    """Return BFS-ordered ancestor IDs starting from `direct_parents`, avoiding cycles."""
+    seen: set[str] = {start_id} if start_id else set()
+    queue: deque[str] = deque()
+    ordered: list[str] = []
+    for pid in direct_parents:
+        if pid and pid not in seen:
+            seen.add(pid)
+            queue.append(pid)
+    while queue:
+        cur = queue.popleft()
+        ordered.append(cur)
+        for nxt in get_parents(cur):
+            if nxt and nxt not in seen:
+                seen.add(nxt)
+                queue.append(nxt)
+    return ordered
 
 
 def _worktree_admin_owned_elsewhere(admin_dir: Path, resolved_dot_git: Path) -> bool:
@@ -622,7 +587,7 @@ def _remap_relocated_workspace_patch_heads(
             ]
             diff_body = b"".join(lines[diff_start:]) if diff_start is not None else b""
             chosen_head: str | None = None
-            for aid in iter_lineage_ancestor_ids(
+            for aid in _iter_lineage_ancestor_ids(
                 item_id if item_id in parents_by_id else None,
                 candidates,
                 lambda k: parents_by_id.get(k, ()),
