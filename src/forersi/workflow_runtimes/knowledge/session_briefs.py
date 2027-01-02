@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Session-root living brief filenames (`operator_intent.md`, `target_profile.md`, etc.) and parsers."""
+"""Session-root living brief filenames (`operator_intent.md`, `reference_landmarks.json`, etc.) and parsers."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ __all__ = [
     "OPERATOR_INTENT_FILENAME",
     "OPERATOR_INTENT_STATE_FILENAME",
     "REFERENCE_LANDMARKS_FILENAME",
-    "TARGET_PROFILE_FILENAME",
     "UPSTREAM_ISSUES_FILENAME",
     "bump_operator_intent_revision",
     "extract_operator_intent_headings",
@@ -28,7 +27,6 @@ __all__ = [
 
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
 OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
-TARGET_PROFILE_FILENAME = "target_profile.md"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 UPSTREAM_ISSUES_FILENAME = "upstream_issues.md"
 
@@ -42,7 +40,7 @@ def resolve_session_brief_path(
     session_directory: Path,
     filename: str,
 ) -> Path:
-    """Resolve a session-root living brief (`operator_intent.md`, `target_profile.md`, etc.)."""
+    """Resolve a session-root living brief (`operator_intent.md`, `reference_landmarks.json`, etc.)."""
     return session_directory.expanduser().resolve() / filename
 
 

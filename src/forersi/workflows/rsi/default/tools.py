@@ -638,7 +638,6 @@ class SupervisorAgent(BaseAgent):
 
     role_name = "Supervisor"
     activity_kind = "supervising"
-    enables_knowledge_search = True
     step_models = (SupervisionTurnDecision,)
 
     def __init__(

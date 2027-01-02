@@ -175,7 +175,6 @@ Each local session stores its deliverables and runtime checkpoints under `<outpu
 ```text
 <output-dir>/<session>/
 ├── operator_intent.md       # Active task requirements and user directives
-├── target_profile.md        # Bottleneck profile and capability bounds
 ├── reference_landmarks.json # Calibrated external reference benchmarks
 ├── report.md                # Live summary of metrics, costs, and exploration nodes
 ├── report_assets/           # Generated SVG and PNG progress charts

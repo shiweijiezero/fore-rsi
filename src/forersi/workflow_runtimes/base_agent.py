@@ -245,7 +245,6 @@ class BaseAgent:
     mounts_session_skills: ClassVar[bool] = True
     mounts_session_knowledge: ClassVar[bool] = True
     mounts_playwright_mcp: ClassVar[bool] = False
-    enables_knowledge_search: ClassVar[bool] = False
     allows_team_messaging: ClassVar[bool] = True
     read_only_subagents: ClassVar[bool] = False
     turn_timeout_seconds: ClassVar[float | None] = DEFAULT_TURN_SAFETY_TIMEOUT_SECONDS
@@ -360,15 +359,6 @@ class BaseAgent:
                 direct_tool = register_agent_tool(send_direct_team_message, caller=self)
                 direct_tool.__name__ = send_team_message.__name__
                 bound_tools.append(direct_tool)
-        if (
-            self.enables_knowledge_search
-            and self.mounts_session_knowledge
-            and self.role_name != "Checker"
-            and not any(tool.__name__ == "search_knowledge" for tool in bound_tools)
-        ):
-            from forersi.workflow_runtimes.knowledge.search import search_agent_knowledge
-
-            bound_tools.append(register_agent_tool(search_agent_knowledge, caller=self))
         self.core_tools: tuple[AgentTool, ...] = tuple(bound_tools)
         self.core_observed_tools: tuple[AgentTool, ...] = tuple(
             self.observe_tool_submission(tool) for tool in self.core_tools
@@ -593,34 +583,6 @@ class BaseAgent:
     def mounted_knowledge_directories(self) -> tuple[Path, ...]:
         """Return physical `<session>/runtime/knowledge/<slug>` directories mounted onto this member."""
         return tuple(kb.directory for kb in self.mounted_knowledge())
-
-    def knowledge_search_specs(self) -> tuple[tuple[Path, str, str], ...]:
-        """Return `(focus_root, scope, package_label)` tuples searched by `search_knowledge`.
-
-        Passes each mounted slice's `focus_directory` (not the full package root) so seats sliced
-        to `<pkg>/<subtopic>` never bleed into unrelated sibling subtopics.
-        """
-        if not self.mounts_session_knowledge or self.role_name == "Checker":
-            return ()
-        from forersi.workflow_runtimes.knowledge.store import KNOWLEDGE_DIR_NAME
-
-        specs: list[tuple[Path, str, str]] = []
-        seen: set[Path] = set()
-        session_kb = (self.base_workflow.session_directory / KNOWLEDGE_DIR_NAME).resolve()
-        if session_kb.is_dir() and not session_kb.is_symlink():
-            seen.add(session_kb)
-            specs.append((session_kb, "session", "session"))
-        for kb, sub, focus_dir in self.mounted_knowledge_slices():
-            resolved = focus_dir.expanduser().resolve()
-            if resolved.is_dir() and not resolved.is_symlink() and resolved not in seen:
-                seen.add(resolved)
-                pkg_label = f"{kb.slug}/{sub}" if sub else kb.slug
-                specs.append((resolved, "mounted", pkg_label))
-        return tuple(specs)
-
-    def knowledge_search_roots(self) -> tuple[Path, ...]:
-        """Return readable knowledge roots searched by the read-only `search_knowledge` MCP tool."""
-        return tuple(root for root, _, _ in self.knowledge_search_specs())
 
     def seat_knowledge_store(self, base_store: "KnowledgeStore") -> "KnowledgeStore":
         """Return a `KnowledgeStore` view scoped to this member's allocated `knowledge` plus `<session>/knowledge/`."""

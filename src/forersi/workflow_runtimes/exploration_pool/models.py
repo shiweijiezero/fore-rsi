@@ -409,7 +409,7 @@ class ExplorationItem(ExplorationSubmission):
         default="",
         description=(
             "Explorer's firsthand process observations from raw logs/artifacts (and any disproved "
-            "or narrowed `knowledge/` or `target_profile.md` claim with counter-evidence; never "
+            "or narrowed `knowledge/` claim with counter-evidence; never "
             "replaces Checker's official `checker_conclusion`)."
         ),
     )

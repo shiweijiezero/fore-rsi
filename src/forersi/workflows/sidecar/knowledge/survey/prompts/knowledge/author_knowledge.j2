@@ -18,10 +18,10 @@ Independent batch blind review requested one revision pass before final review (
 {% endif -%}
 Research primary multi-source evidence and author, merge, split, rewrite, or retire clean, self-contained cards directly inside `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; validated and rebuilt atomically on `{{ tool }}`; task charter: `{{ operator_intent_path }}`).
 
-- Session research scratch (check `{{ research_manifest_path }}` first and append newly fetched resources): repos `{{ repos_cache_dir }}`, literature `{{ literature_cache_dir }}`
+- Session research originals (check existing files first to avoid duplicate pulls): repos `{{ repos_cache_dir }}`, literature `{{ literature_cache_dir }}`
 {% if paired_overlay_dir %}- Paired local companion overlay: `{{ paired_overlay_dir }}` (never create `index.md` here)
 {% endif %}
-1. Inspect `{{ operator_intent_path }}`, mounted `general/research-and-learning` cards, `{{ target_index_path }}`, and `search_knowledge(query=..., path_prefix=...)` to map existing coverage and gaps.
-2. Pull official tutorials, specifications, full-text papers into `{{ literature_cache_dir }}`, and shallow-cloned repositories plus failure-boundary issues into `{{ repos_cache_dir }}` (recording each fetch in `{{ research_manifest_path }}`), auditing weak-baseline inflation and paper-vs-code discrepancies directly in source code.
+1. Inspect `{{ operator_intent_path }}`, mounted `general/research-and-learning` cards, `{{ target_index_path }}`, and `rg` across `{{ target_knowledge_dir }}/` to map existing coverage and gaps.
+2. Pull valuable primary originals in any format (official tutorials, specifications, practitioner writeups, full-text papers into `{{ literature_cache_dir }}`, and shallow-cloned repositories plus failure-boundary issues into `{{ repos_cache_dir }}`), auditing weak-baseline inflation and paper-vs-code discrepancies directly in source code. When surveying several repositories, specs, writeups, or papers at once, fan out 2-4 parallel read-only subagents to scan distinct sources and return concise findings with `file:line` coordinates, then verify key code or equations firsthand before authoring cards.
 3. Apply gardener-style curation and authoring directly inside `{{ target_knowledge_dir }}/` per your system prompt (single-file `<topic>/<slug>.md` for text-only cards, `<topic>/<slug>/<slug>.md` folder cards only when carrying real reusable code, scripts, templates, configs, charts, or example subdirectories; an independent zero-context `Checker` will audit the entire batch in one pass after you submit).
 4. Explain what primary sources confirmed or narrowed and what cards you merged, split, rewrote, added, or retired, then call `{{ tool }}` in this same turn.

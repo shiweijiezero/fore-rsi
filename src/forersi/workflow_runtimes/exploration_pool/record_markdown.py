@@ -604,21 +604,17 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
         norm_causal = " ".join(item.causal_notes.split())
         if norm_causal and norm_causal not in (norm_analysis, norm_stop):
             causal_clean = item.causal_notes.replace("**", "").strip()
-            has_card_or_profile_ref = (
-                "knowledge/" in causal_clean
-                or ".md" in causal_clean
-                or "target_profile" in causal_clean
-            )
+            has_card_or_doc_ref = "knowledge/" in causal_clean or ".md" in causal_clean
             if has_checker_conclusion and scale <= 0.38:
                 causal_budget = (
                     max(220, round(1200 * scale))
-                    if has_card_or_profile_ref
+                    if has_card_or_doc_ref
                     else max(160, round(700 * scale))
                 )
             else:
                 causal_budget = (
                     max(360, round(3000 * author_scale))
-                    if has_card_or_profile_ref
+                    if has_card_or_doc_ref
                     else max(240, round(1600 * author_scale))
                 )
             prog_parts.append(_clip_prose_bytes(causal_clean, max_bytes=causal_budget))

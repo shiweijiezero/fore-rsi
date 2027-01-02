@@ -66,7 +66,7 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "assert '--sandbox' in args, f'missing --sandbox in {args}'\n"
         "add_dirs = [pathlib.Path(args[i + 1]) for i, a in enumerate(args[:-1]) if a == '--add-dir']\n"
         "assert any((d / 'workflow.py').is_file() for d in add_dirs), f'missing real workflow dir in {add_dirs}'\n"
-        "assert any((d / 'target_profile.md').is_file() for d in add_dirs), f'missing real --reference dir in {add_dirs}'\n"
+        "assert any((d / 'operator_intent.md').is_file() for d in add_dirs), f'missing real --reference dir in {add_dirs}'\n"
         "assert 'workflows/task/default/workflow.py' in prompt.replace('\\\\', '/'), 'missing real workflow.py path in prompt'\n"
         "assert 'readonly_mount' not in prompt and 'cross_sections' not in prompt\n"
         f"log_p = pathlib.Path({json.dumps(str(invocations_log))})\n"
@@ -288,7 +288,7 @@ async def test_workflow_check_cli_readonly_source_walkthrough(
             ),
         )
         write_private_text(
-            ref_dir / "target_profile.md", "# Target Profile\n- Reference eval anchor.\n"
+            ref_dir / "operator_intent.md", "# Operator Intent\n- Reference eval anchor.\n"
         )
         seed_pool = ExplorationPool(ref_dir)
         seed_pool.add(

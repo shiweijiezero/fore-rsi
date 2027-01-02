@@ -11,7 +11,7 @@ Managed inner session:
 
 {{ watchdog_self_telemetry }}
 
-Check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_session_directory %} (inner `{{ inner_session_directory }}`){% endif %}; woke on {{ wake_reasons | human_wake_reasons }}. Task charter: `{% if operator_intent_exists %}{{ operator_intent_path }}{% else %}{{ raw_task_declaration_path }}{% endif %}`{% if target_profile_path is defined and target_profile_path %}; target profile: `{{ target_profile_path }}`{% endif %}; principles: {{ principle_paths | human_list(code=true) }}.
+Check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_session_directory %} (inner `{{ inner_session_directory }}`){% endif %}; woke on {{ wake_reasons | human_wake_reasons }}. Task charter: `{% if operator_intent_exists %}{{ operator_intent_path }}{% else %}{{ raw_task_declaration_path }}{% endif %}`; principles: {{ principle_paths | human_list(code=true) }}.
 {%- if eval_workers_dir %} Eval workers dir: `{{ eval_workers_dir }}`.{% endif %}{% if private_eval_dir %} Private holdout dir: `{{ private_eval_dir }}`.{% endif %}{% if checker_review_history_dir %} Checker verdict history: `{{ checker_review_history_dir }}`.{% endif %}{% if session_knowledge_dir %} Session knowledge dir: `{{ session_knowledge_dir }}`.{% endif %}{% if reversible_invalidations %} Active reversible invalidations: {{ reversible_invalidations | join(", ") }}.{% endif %}
 {% if is_opening_check -%}
 ### Opening Reality Check (`#0` First Result)
@@ -24,7 +24,7 @@ Check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_ses
 {% include "watchdog/owner_reflection.j2" %}
 {%- else -%}
 1. State your healthy expectation for this moment before opening files.
-2. Inspect primary originals across the full timeline per your system prompt: selective full-arc transcript views, `exploration_map.md`, recent diffs, raw `artifacts/`, `runtime/eval/workers/`, `private_eval_dir` (if present), recent `Checker` `review_history/`, and `<session>/knowledge/` cards (via `search_knowledge` and direct reads, checking both primary-evidence fidelity and card self-quality).
+2. Inspect primary originals across the full timeline per your system prompt: selective full-arc transcript views, `exploration_map.md`, recent diffs, raw `artifacts/`, `runtime/eval/workers/`, `private_eval_dir` (if present), recent `Checker` `review_history/`, and `<session>/knowledge/` cards (via `index.md`, `rg`, and direct reads, checking both primary-evidence fidelity and card self-quality).
 3. Compare reality against expectation across incremental deltas and cumulative `#0` trajectory: confirm prior interventions landed on disk, inspect any long `work` turn with zero submitted experiments firsthand, check evaluation saturation/early-stopping/concurrency caps and lineage/codebase health, and wake teammates with direct factual evidence only when real action is warranted.
 {%- endif %}
 

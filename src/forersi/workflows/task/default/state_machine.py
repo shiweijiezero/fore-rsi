@@ -76,8 +76,8 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             state=ExplorerStep.STUDY,
             purpose=(
                 "Lock-free primary research and direction framing: inspect frontier, raw artifacts, "
-                "primary docs/repos/papers, and peer directions, update target_profile.md or "
-                "landmarks, then open a real exploring node directly into WORK via `open_node` "
+                "primary docs/repos/papers, and peer directions, update landmarks when found, then "
+                "open a real exploring node directly into WORK via `open_node` "
                 "(or return to an already-open node via `complete_study(next_step='work')`)."
             ),
             template="explorer/study.j2",

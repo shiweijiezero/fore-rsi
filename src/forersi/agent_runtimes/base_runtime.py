@@ -2330,30 +2330,16 @@ class AgentRuntime(ABC):
                 else "through your CLI's native subagent tool"
             )
             read_only_clause = (
-                " Because this seat is read-only, subagents are restricted to read-only inspection."
-                if self.subagent_read_only
-                else ""
+                " and staying read-only on this read-only seat" if self.subagent_read_only else ""
             )
             policy = (
                 f"Subagent policy: Up to `max_subagents={limit}` concurrent subagents are "
-                f"available {tool_channel}. By default subagents inherit your current model and "
-                f"reasoning effort, and you may specify another authorized model or reasoning "
-                f"effort when a subtask warrants it.{read_only_clause} Use subagents freely "
-                f"whenever independent threads can progress in parallel or heavy exploration, "
-                f"source reading, log inspection, or verification would crowd your main context "
-                f"window. Never act as a megaphone for a subagent's report or proposed fix: treat "
-                f"every subagent finding, diagnosis, and recommendation strictly as an unverified "
-                f"raw lead. Before editing code, launching experiments, or reporting conclusions, "
-                f"verify firsthand in primary source code, raw artifacts, or direct measurements "
-                f"that the issue actually exists, then decide independently from first principles "
-                f"whether to subtract a whole block, refactor the single upstream owner, or reject "
-                f"the subagent's localized patch, magic constant, or over-engineering outright. "
-                f"Also avoid spawning a subagent for a tiny task you can finish directly in a "
-                f"couple of quick calls; letting concurrent subagents edit the same working tree "
-                f"or files; dispatching a subagent without enough context, task constraints, or "
-                f"exact workspace and knowledge coordinates so it works off-target; splitting "
-                f"tightly sequential work or jobs that share exclusive hardware state; and "
-                f"dumping huge raw logs back into the main context."
+                f"available {tool_channel}, inheriting your current model and reasoning effort by "
+                f"default{read_only_clause}. For heavy multi-file, log, repo, paper, or wiki "
+                f"sweeps, fan out 2-4 parallel read-only subagents that return concise findings "
+                f"with `file:line` coordinates, and verify key source code or artifacts firsthand "
+                f"before acting. Handle quick 1-3 file checks yourself, and never let concurrent "
+                f"subagents edit the same working tree."
             )
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 

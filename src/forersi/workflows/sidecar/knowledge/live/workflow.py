@@ -37,7 +37,6 @@ from forersi.workflow_runtimes.knowledge.research_corpus import (
     probe_network_reachability,
 )
 from forersi.workflow_runtimes.knowledge.session_briefs import (
-    TARGET_PROFILE_FILENAME,
     resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
@@ -297,8 +296,8 @@ class SidecarKnowledgeLiveWorkflow(
         sleep at 0 tokens until:
           (1) direct message from teammate / `Watchdog` / `Coordinator` / operator, OR
           (2) `#0` first real measurement (opening turn once) or every `N` (default 5) new `mature`/`reference` settlements
-        --> inspect primary workspaces / `artifacts/` / transcripts / `runtime/research/manifest.jsonl`
-        --> edit target `knowledge/` directly (merge/rewrite/retire first), rebuild indexes & sync FTS5
+        --> inspect primary workspaces / `artifacts/` / transcripts / `runtime/research/`
+        --> edit target `knowledge/` directly (merge/rewrite/retire first) and rebuild `index.md` atomically
     """
 
     workflow_name = "sidecar-knowledge-live"
@@ -545,9 +544,6 @@ class SidecarKnowledgeLiveWorkflow(
                 "primary_node_lines": primary_lines,
                 "record_claim_lines": record_lines,
                 "active_teammates": teammates,
-                "target_profile_exists": resolve_session_brief_path(
-                    target_session, TARGET_PROFILE_FILENAME
-                ).is_file(),
             },
         )
 

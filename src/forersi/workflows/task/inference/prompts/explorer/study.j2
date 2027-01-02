@@ -4,4 +4,4 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {% extends "task-default/explorer/study.j2" %}
 {% block study_steps %}{{ super() }}
-- Inference paths: `{{ target_profile_path }}`, captures `{{ inference_captures_dir }}/`, compiler/weight cache `{{ inference_cache_dir }}`{% if inference_kb_dir is defined and inference_kb_dir %}, inference KB `{{ inference_kb_dir }}/index.md`{% endif %}, skills `{{ session_skills_directory | default("runtime/skills/skills", true) }}`.{% endblock %}
+- Inference paths: profiling `{{ session_directory }}/runtime/profiling/`, captures `{{ inference_captures_dir }}/`, compiler/weight cache `{{ inference_cache_dir }}`{% if inference_kb_dir is defined and inference_kb_dir %}, inference KB `{{ inference_kb_dir }}/index.md`{% endif %}, skills `{{ session_skills_directory | default("runtime/skills/skills", true) }}`.{% endblock %}

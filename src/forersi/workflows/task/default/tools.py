@@ -461,7 +461,6 @@ class ExplorerAgent(BaseAgent):
 
     role_name = "Explorer"
     mounts_playwright_mcp = True
-    enables_knowledge_search = True
 
     def __init__(
         self,
@@ -690,39 +689,6 @@ class ExplorerAgent(BaseAgent):
             self.workflow.checkpoint.study_rounds += 1
 
             clean_sources = _normalize_external_refs(primary_sources)
-            if clean_sources:
-                from forersi.workflow_runtimes.knowledge.research_corpus import (
-                    append_research_manifest_entry,
-                )
-
-                research_root = self.workflow.research_directory.resolve()
-                for src in clean_sources:
-                    local_path = ""
-                    kind = "other"
-                    cand = Path(src).expanduser()
-                    with suppress(OSError):
-                        resolved_cand = (
-                            cand.resolve()
-                            if cand.is_absolute()
-                            else (self.workflow.session_directory / cand).resolve()
-                        )
-                        if resolved_cand.is_relative_to(research_root):
-                            local_path = resolved_cand.relative_to(
-                                self.workflow.session_directory.resolve()
-                            ).as_posix()
-                            if "repos" in resolved_cand.parts:
-                                kind = "repo"
-                            elif "literature" in resolved_cand.parts:
-                                kind = "paper"
-                    if local_path or src.startswith(("http://", "https://", "arXiv:", "arxiv:")):
-                        with suppress(OSError):
-                            append_research_manifest_entry(
-                                self.workflow.session_directory,
-                                source=src,
-                                local_path=local_path,
-                                kind=kind,
-                                added_by=self.get_full_name(),
-                            )
             slot.feedback = None
             self.step_next_state = ExplorerStep(resolved_next)
             self.workflow.save_checkpoint()
@@ -734,6 +700,8 @@ class ExplorerAgent(BaseAgent):
                 "next_step": resolved_next,
                 "summary": cleaned_summary,
             }
+            if clean_sources:
+                out["primary_sources"] = clean_sources
             if landmarks_count is not None:
                 out["reference_landmarks_path"] = str(self.workflow.reference_landmarks_path)
                 out["landmarks_recorded"] = landmarks_count
@@ -1979,7 +1947,6 @@ class ExperimenterAgent(BaseAgent):
 
     role_name = "Experimenter"
     activity_kind = "measuring"
-    enables_knowledge_search = True
 
     def __init__(
         self,

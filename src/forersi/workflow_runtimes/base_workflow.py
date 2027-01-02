@@ -2393,7 +2393,7 @@ class BaseWorkflow(ABC):
 
         Visibility and delivery contract:
             - Only 1-to-1 `scope="member"` is supported; shared findings belong in durable disk
-              files (`record.md`, `target_profile.md`, `runtime/eval/workers/`) rather than
+              files (`record.md`, `runtime/profiling/`, `runtime/eval/workers/`) rather than
               broadcast channels.
             - Writes `runtime/messages/direct/<wg>--<agent>.md` and delivers into the addressed
               teammate's inbox (`<workgroup>/<agent>` or unambiguous `<agent>`), honoring
@@ -2403,7 +2403,7 @@ class BaseWorkflow(ABC):
             raise ValueError(
                 "send_team_message only supports 1-to-1 `scope='member'` with a specific "
                 "`target='<workgroup>/<member>'`. Record shared findings, falsifications, and "
-                "evaluation scripts on disk in `record.md`, `target_profile.md`, or "
+                "evaluation scripts on disk in `record.md`, `runtime/profiling/`, or "
                 "`runtime/eval/workers/`."
             )
         clean_msg = normalize_team_message_newlines(message).strip()
@@ -2412,7 +2412,7 @@ class BaseWorkflow(ABC):
         if len(clean_msg) > 4000:
             raise ValueError(
                 "message exceeds 4000 characters; write detailed artifacts on disk "
-                "(e.g. `record.md`, `target_profile.md`, or `runtime/eval/workers/`) "
+                "(e.g. `record.md`, `runtime/profiling/`, or `runtime/eval/workers/`) "
                 "and reference the file path in your message."
             )
 

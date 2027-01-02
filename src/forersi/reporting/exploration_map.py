@@ -1583,9 +1583,9 @@ def _render_knowledge_lines(
         n = len(resolved_sess) + len(resolved_pkg)
         idx = _rel_posix(kb.session_index_path, session_dir)
         return [
-            f"（知识索引共 {n} 条，详见 `{idx}` 与 `search_knowledge`。）"
+            f"（知识索引共 {n} 条，按需查阅 `{idx}` 或用 `rg` 检索。）"
             if is_zh
-            else f"(Knowledge index: {n} entries; inspect `{idx}` or call `search_knowledge`.)",
+            else f"(Knowledge index: {n} entries; inspect `{idx}` or search with `rg` on demand.)",
             "",
         ]
     out = ["## 知识索引" if is_zh else "## Knowledge Index", ""]
@@ -1602,9 +1602,9 @@ def _render_knowledge_lines(
         else:
             count_note = f"共 {total_sess} 张" if is_zh else f"{total_sess} cards"
         out.append(
-            f"- [本场知识] {count_note}，索引：`{idx}`（按需用 `search_knowledge` 检索）"
+            f"- [本场知识] {count_note}，索引：`{idx}`（按需查阅索引或用 `rg` 检索）"
             if is_zh
-            else f"- [session knowledge] {count_note}, index: `{idx}` (use `search_knowledge` to query on demand)"
+            else f"- [session knowledge] {count_note}, index: `{idx}` (browse index or use `rg` on demand)"
         )
         for entry in shown_sess:
             rel_path = _rel_posix(entry.path, session_dir)

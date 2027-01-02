@@ -20,7 +20,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | `--workflow` | 什么时候选它 | 启动后的行为 |
 | --- | --- | --- |
 | `task-default` | 软件工程、算法竞赛、表格建模与通用科研课题的单层直跑 | 直接运行探索、实验、独立 `Checker` 审查与 `Watchdog` 巡检循环，全部预算直接投入解题 |
-| `task-inference` | 针对固定模型、加速卡芯片与负载的大模型或深度学习推理优化单层直跑 | 先建立分阶段热点与 Roofline 画像（`target_profile.md` 与各席位 `runtime/eval/workers/<seat>/`），持久化编译缓存至 `<cache-dir>/workflows/task-inference/`，并自动挂载内置 `skills/inference/` 五项加速技能 |
+| `task-inference` | 针对固定模型、加速卡芯片与负载的大模型或深度学习推理优化单层直跑 | 先建立分阶段热点与 Roofline 画像（`runtime/profiling/` 与各席位 `runtime/eval/workers/<seat>/`），持久化编译缓存至 `<cache-dir>/workflows/task-inference/`，并自动挂载内置 `skills/inference/` 五项加速技能 |
 | `rsi-default`（省略时默认） | 常规及数小时以上的无人值守任务，或基于 `--reference` 历史会话演进独立 `--workflow` 目录 | 无需额外的外层冷启动推理开销即可直接拉起预置好的内层 `task-default` 或 `task-inference` 会话（共享同一总预算），内层健康推进期外层保持 0 Token 静默休眠，仅在浮现流程摩擦或整波结算时唤醒演进工作流 |
 
 仓库自维护已迁至 `.agents/skills/forersi-maintain/SKILL.md` 技能；独立审查、会话体检修复、运行期轨迹入库、跨会话经验提炼与多源领域调研可分别调用 `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge-live`、`sidecar-knowledge-distill` 与 `sidecar-knowledge-survey`。
@@ -425,8 +425,8 @@ forersi resume --session /data/runs/sglang-round1
 
 - Watchdog 增量熔断与周期反思：运行平稳时按自调度巡检节奏零 Token 休眠，健康巡检留空 `summary` 保持静默免打扰。常规巡检核对原始代码差异、退出码、待测队列积压、算力空置下的干磨、预期对比测量轨迹，并周期性审视全局健康度（头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比），在发现偏航或异常时用客观事实纠偏并修正无效池记录。
 - 30 分钟纯 `exploring` 在途 `Checker` 抽检（`spot_check`）：当单个活跃分支累计纯 `exploring` 活跃时长达到 `checker_spot_check_interval_seconds`（默认 `1800` 秒即 30 分钟，设为 `0` 可关闭）时，触发一次非阻塞零上下文盲审抽检（给出 `pass`、`revise` 或 `retire` 结论，不改写未退役节点状态），既保护稳步推进的训练或深度开发，也能及早纠偏或止损空转搜索。
-- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 首次实测后运行首轮整理，随后仅在收到队友 / `Watchdog` / `Coordinator` 直达消息或累计每 `N=5` 个新正向（`mature`/`reference`）节点结算时按事件唤醒（零壁钟定时轮询）。`knowledge-1` 直接在 `<session>/knowledge/` 原地编辑卡片（以 `TL;DR` 开篇并按需跳过空节），校验符号链接、相对链接与 25 KB 单卡上限，原子重建各级 `index.md` 并同步 FTS5 索引，由 `Watchdog` 异步对照原始证据与卡片自身质量抽查卡片。
-- 非阻塞盲区拓荒：`#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后触发一次有界首轮拓荒，并在收到队友 / `Watchdog` / `Coordinator` 直接请求或累计正向结算里程碑时再次拓荒（与 `Explorer` 共享 `runtime/research/manifest.jsonl` 避免重复拉取；`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`）。
+- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 首次实测后运行首轮整理，随后仅在收到队友 / `Watchdog` / `Coordinator` 直达消息或累计每 `N=5` 个新正向（`mature`/`reference`）节点结算时按事件唤醒（零壁钟定时轮询）。`knowledge-1` 直接在 `<session>/knowledge/` 原地编辑卡片（以 `TL;DR` 开篇并按需跳过空节），校验符号链接、相对链接与 25 KB 单卡上限，并原子重建各级 `index.md`，由 `Watchdog` 异步对照原始证据与卡片自身质量抽查卡片。
+- 非阻塞盲区拓荒：`#0` 与 `reference_landmarks.json` 就绪后触发一次有界首轮拓荒，并在收到队友 / `Watchdog` / `Coordinator` 直接请求或累计正向结算里程碑时再次拓荒（先检查 `runtime/research/` 避免与 `Explorer` 重复拉取；`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`）。
 - 外部独立运行：可用 `sidecar-watchdog --reference` 体检任意会话，用 `sidecar-knowledge-distill` 提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文。
 
 <details>

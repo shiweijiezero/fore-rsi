@@ -5,13 +5,11 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import socket
 import time
 from contextlib import suppress
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -19,19 +17,15 @@ from urllib.parse import urlsplit
 __all__ = [
     "NATIVE_SEARCH_HARNESSES",
     "NETWORK_REACHABILITY_ENV_VAR",
-    "RESEARCH_MANIFEST_FILENAME",
     "NetworkReachability",
-    "append_research_manifest_entry",
     "count_cached_corpus_entries",
     "list_cached_corpus_entries",
     "probe_network_reachability",
-    "research_manifest_path",
 ]
 
 type NetworkReachability = Literal["open", "search_only", "offline"]
 
 NETWORK_REACHABILITY_ENV_VAR = "FORERSI_NETWORK_REACHABILITY"
-RESEARCH_MANIFEST_FILENAME = "manifest.jsonl"
 NATIVE_SEARCH_HARNESSES: frozenset[str] = frozenset({"codex", "claude", "antigravity"})
 _PROXY_ENV_VARS: tuple[str, ...] = (
     "HTTPS_PROXY",
@@ -163,48 +157,3 @@ def count_cached_corpus_entries(
     """Return `(cached_literature_entries, cached_git_repos)` on disk in O(entries)."""
     papers, repos = list_cached_corpus_entries(literature_dir=literature_dir, repos_dir=repos_dir)
     return len(papers), len(repos)
-
-
-def research_manifest_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/research/manifest.jsonl` shared by Explorer STUDY and `knowledge-1`."""
-    return (
-        session_directory.expanduser().resolve()
-        / "runtime"
-        / "research"
-        / RESEARCH_MANIFEST_FILENAME
-    )
-
-
-def append_research_manifest_entry(
-    session_directory: Path,
-    *,
-    source: str,
-    local_path: str,
-    kind: str = "other",
-    added_by: str = "",
-    notes: str = "",
-) -> Path:
-    """Atomically append one fetched-resource record to `<session>/runtime/research/manifest.jsonl`."""
-    manifest = research_manifest_path(session_directory)
-    clean_source = " ".join(source.split())
-    clean_local = local_path.strip()
-    if not clean_source and not clean_local:
-        return manifest
-    manifest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    record: dict[str, str] = {
-        "timestamp_utc": datetime.now(UTC).isoformat(),
-        "source": clean_source,
-        "local_path": clean_local,
-        "kind": (kind.strip() or "other"),
-    }
-    if added_by.strip():
-        record["added_by"] = added_by.strip()
-    if notes.strip():
-        record["notes"] = " ".join(notes.split())[:240]
-    encoded = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-    fd = os.open(manifest, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-    try:
-        os.write(fd, encoded)
-    finally:
-        os.close(fd)
-    return manifest

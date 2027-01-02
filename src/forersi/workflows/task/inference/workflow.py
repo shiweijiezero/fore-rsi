@@ -36,8 +36,8 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
                                    kernel/runtime tracks (with read-only `--reference` session directories)
         Experimenter           --> inspect live chip SKU, interconnect (`topo`), NUMA, & caches in parallel
                                    inside `runtime/eval/workers/<seat>/`
-        Workgroups             --> maintain continuous warm conversations, consult `knowledge/` +
-                                   `target_profile.md` as falsifiable priors
+        Workgroups             --> maintain continuous warm conversations, consult `knowledge/` and
+                                   `runtime/profiling/` as falsifiable priors
                                    --> screen kernels/slices fast --> verify warm-server parity
                                    --> synthesize orthogonal `mature` wins into one customized inference codebase
         sidecar-checker        --> 1-step isolated cross-family blind `Checker` verification
@@ -71,7 +71,7 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
         return (self.runtime_directory / "captures").resolve()
 
     def extra_prompt_context(self) -> dict[str, object]:
-        """Expose session `target_profile.md`, captures, and persistent inference cache paths."""
+        """Expose session captures, inference knowledge, and persistent inference cache paths."""
         snap_inf = next(
             (
                 kb.directory

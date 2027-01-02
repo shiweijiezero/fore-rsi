@@ -85,7 +85,7 @@ The same layout covers five visibility scenarios without duplicating public card
 
 `validate_knowledge_tree` and `validate_companion_overlay_tree` verify path safety, reject symlinks, layout collisions, and unindexed files, check intra-package relative links, and confirm every companion or overlay folder matches an indexed card.
 
-During live, distill, and survey turns, `knowledge-1` edits the target `knowledge/` directory directly and calls `submit_knowledge_turn` to clean bytecode, enforce symlink/link/25 KB bounds, rebuild affected recursive `index.md` files atomically, and sync SQLite FTS5. `Watchdog` spot-checks published cards asynchronously for both primary-evidence fidelity and card quality.
+During live, distill, and survey turns, `knowledge-1` edits the target `knowledge/` directory directly and calls `submit_knowledge_turn` to clean bytecode, enforce symlink/link/25 KB bounds, and rebuild affected recursive `index.md` files atomically. Agents navigate `knowledge/` on demand using recursive `index.md` files, `rg`, and direct reads, while `Watchdog` spot-checks published cards asynchronously for both primary-evidence fidelity and card quality.
 
 ## Mount packages and subtopic slices
 
