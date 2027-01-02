@@ -11,6 +11,7 @@ import json
 import sqlite3
 import subprocess
 import threading
+import time
 from collections.abc import Generator
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
@@ -23,6 +24,7 @@ from forersi.sessions.location import (
     find_live_foreign_host_heartbeat_in_tree,
     is_relocated_session_directory,
     is_valid_terminal_session_name,
+    win_long_path,
 )
 from forersi.utils.paths import (
     open_lock_file_handle,
@@ -210,22 +212,26 @@ async def delete_session(name: str, output_dir: Path, *, honor_binding: bool = T
 
 
 @contextmanager
-def session_startup(name: str) -> Generator[None]:
-    """Serialize startup, stop, and deletion operations for `name` via non-blocking OS file lock."""
+def session_startup(name: str, *, timeout_seconds: float = 0.0) -> Generator[None]:
+    """Serialize startup, stop, and deletion operations for `name` via an OS file lock."""
     WorkflowRunner.session_directory(Path(), name)
     lock_stem = (
         name
         if is_valid_terminal_session_name(name)
         else f"dir-{hashlib.sha256(name.encode('utf-8')).hexdigest()[:16]}"
     )
-    lock_path = session_index_path().parent / "session-locks" / f"{lock_stem}.lock"
+    lock_path = win_long_path(session_index_path().parent / "session-locks" / f"{lock_stem}.lock")
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     handle = open_lock_file_handle(lock_path)
     locked = False
     try:
-        locked = try_lock_file_nonblocking(handle)
-        if not locked:
-            raise SessionLockedError(f"Session {name!r} is already being opened or managed.")
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+        backoff = 0.02
+        while not (locked := try_lock_file_nonblocking(handle)):
+            if time.monotonic() >= deadline:
+                raise SessionLockedError(f"Session {name!r} is already being opened or managed.")
+            time.sleep(min(backoff, max(0.005, deadline - time.monotonic())))
+            backoff = min(0.25, backoff * 1.5)
         yield
     finally:
         try:
@@ -340,34 +346,40 @@ def open_session_index(*, write: bool = False) -> Generator[sqlite3.Connection]:
         file_missing = not resolved_index.is_file()
         needs_init = resolved_index not in INITIALIZED_SESSION_INDEXES or file_missing
     with closing(sqlite3.connect(resolved_index, timeout=30.0, isolation_level=None)) as index:
-        for pragma_sql in (
-            f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}",
-            "PRAGMA synchronous=NORMAL",
-            "PRAGMA foreign_keys=ON",
-        ):
-            with closing(index.execute(pragma_sql)):
-                pass
-        if needs_init:
-            with _SESSION_INDEX_INIT_LOCK:
-                if resolved_index not in INITIALIZED_SESSION_INDEXES or file_missing:
-                    with closing(index.execute("PRAGMA journal_mode=WAL")):
-                        pass
-                    with immediate_sqlite_transaction(index):
-                        with closing(
-                            index.execute(
-                                "CREATE TABLE IF NOT EXISTS sessions ("
-                                "session_name TEXT PRIMARY KEY NOT NULL, output_dir TEXT NOT NULL)"
-                            )
-                        ):
+        try:
+            for pragma_sql in (
+                f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}",
+                "PRAGMA synchronous=NORMAL",
+                "PRAGMA foreign_keys=ON",
+            ):
+                with closing(index.execute(pragma_sql)):
+                    pass
+            if needs_init:
+                with _SESSION_INDEX_INIT_LOCK:
+                    if resolved_index not in INITIALIZED_SESSION_INDEXES or file_missing:
+                        with closing(index.execute("PRAGMA journal_mode=WAL")):
                             pass
-                        with closing(index.execute("PRAGMA table_info(sessions)")) as cursor:
-                            columns = {row[1] for row in cursor.fetchall()}
-                        if columns != EXPECTED_SESSIONS_COLUMNS:
-                            raise RuntimeError(
-                                f"Session index at {index_path} uses an incompatible schema; "
-                                f"remove {index_path} and retry."
-                            )
-                    INITIALIZED_SESSION_INDEXES.add(resolved_index)
+                        with immediate_sqlite_transaction(index):
+                            with closing(
+                                index.execute(
+                                    "CREATE TABLE IF NOT EXISTS sessions ("
+                                    "session_name TEXT PRIMARY KEY NOT NULL, output_dir TEXT NOT NULL)"
+                                )
+                            ):
+                                pass
+                            with closing(index.execute("PRAGMA table_info(sessions)")) as cursor:
+                                columns = {row[1] for row in cursor.fetchall()}
+                            if columns != EXPECTED_SESSIONS_COLUMNS:
+                                raise RuntimeError(
+                                    f"Session index at {index_path} uses an incompatible schema; "
+                                    f"remove {index_path} and retry."
+                                )
+                        INITIALIZED_SESSION_INDEXES.add(resolved_index)
+        except sqlite3.DatabaseError as error:
+            raise RuntimeError(
+                f"Session index at {index_path} is unreadable or corrupted ({error}); "
+                f"remove {index_path} and retry."
+            ) from error
         if write:
             with immediate_sqlite_transaction(index):
                 yield index

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import io
 import json
@@ -45,19 +46,23 @@ from forersi.sessions._remote_bridge import (
     HEARTBEAT_INTERVAL_SECONDS,
     INNER_MIRROR_PREFIX,
     PROTOCOL_VERSION,
+    REMOTE_CONTROLS_FILENAME,
+    REMOTE_CONTROLS_LOCK_FILENAME,
     REMOTE_OPERATOR_PAUSE_RELATIVE_PATH,
     REMOTE_PROTOCOL_PREFIX,
     bridge_bundle_filename,
     bridge_package_version,
-    extract_operator_intent_appended_bytes,
-    extract_operator_intent_update,
-    merge_operator_intent_bytes,
+    consume_remote_control,
+    enqueue_remote_control,
+    read_remote_controls,
 )
 from forersi.sessions.host import MAX_HYDRATED_MEMBER_PANES
 from forersi.sessions.location import (
+    SESSION_LOCK_TIMEOUT_SECONDS,
     discover_managed_inner_session_dirs,
     is_relocated_session_directory,
     session_logical_name,
+    win_long_path,
 )
 from forersi.sessions.manager import (
     SessionLockedError,
@@ -105,6 +110,7 @@ __all__ = [
     "read_next_protocol_frame",
     "remote_python_shell_command",
     "run_oneshot_remote_query",
+    "validate_ssh_target",
 ]
 
 _HOST_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -130,11 +136,13 @@ _REMOTE_PYTHON_MISSING_MARKERS: tuple[str, ...] = (
     ": not found",
     "syntaxerror",
 )
-# Preserve local viewer markers and live flock locks across reconnects (#64).
+# Preserve local viewer markers, explicit control queue, and live flock locks across reconnects (#64).
 LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
         REMOTE_ACCOUNT_CONTROL_FILENAME,
         f".{REMOTE_ACCOUNT_CONTROL_FILENAME}.lock",
+        REMOTE_CONTROLS_FILENAME,
+        REMOTE_CONTROLS_LOCK_FILENAME,
         ".client-ssh-error",
         ".host-location.json",
         ".viewer.lock",
@@ -225,19 +233,16 @@ class RemoteSessionMirror:
         *,
         remote_output_dir: str | None,
     ) -> None:
-        self.ssh_target = ssh_target
+        self.ssh_target = validate_ssh_target(ssh_target)
         self.remote_session_name = remote_session_name
         self.remote_output_dir = remote_output_dir
         self.local_session_name, self.mirror_output_dir = local_mirror_identity(
-            ssh_target, remote_session_name
+            self.ssh_target, remote_session_name
         )
         self.mirror_directory = (self.mirror_output_dir / self.local_session_name).resolve()
         self.process: asyncio.subprocess.Process | None = None
         self._stderr_drain: _StderrTailDrain | None = None
         self.synced_task_files: dict[str, tuple[str, int] | None] = {}
-        self.synced_preferences: dict[str, tuple[str | None, str | None, str | None]] = {}
-        self.synced_operator_pause: dict[str, bytes | None] = {}
-        self.synced_operator_intent: dict[str, bytes | None] = {}
         self.mounted_workspace_id: str | None = None
         self.entry_archive_path: Path | None = None
         self.member_pane_signatures: dict[tuple[str, str], tuple[object, ...]] = {}
@@ -250,13 +255,9 @@ class RemoteSessionMirror:
         self._mirrored_append_offsets: dict[str, int] = {}
         self._resync_required = False
         self._has_synced_once = False
-        self._inflight_commands: OrderedDict[str, tuple[dict[str, object], Callable[[], None]]] = (
-            OrderedDict()
-        )
-        self._next_cmd_seq = 1
-        self._pending_cmd_ids: dict[tuple[tuple[str, object], ...], str] = {}
-        self._rejected_command_fingerprints: set[tuple[tuple[str, object], ...]] = set()
-        self._pending_reconnect_commands: list[tuple[dict[str, object], Callable[[], None]]] = []
+        self._inflight_commands: OrderedDict[
+            str, tuple[dict[str, object], Callable[[], None], bool]
+        ] = OrderedDict()
         self._pending_herdr_commands: list[dict[str, object]] = []
         self._resume_wake_event = asyncio.Event()
         self._local_command_task: asyncio.Task[None] | None = None
@@ -462,19 +463,11 @@ class RemoteSessionMirror:
         initial_paths = self.pending_initial_paths
         self.pending_initial_paths = None
 
-        prior_synced_operator_intent = dict(self.synced_operator_intent)
         if completed_initial:
-            if self._has_synced_once:
-                self._capture_unsent_reconnect_commands()
             self._mirrored_append_offsets.clear()
-            self._rejected_command_fingerprints.clear()
             self._resync_required = False
             self.synced_task_files.clear()
-            self.synced_preferences.clear()
-            self.synced_operator_pause.clear()
-            self.synced_operator_intent.clear()
 
-        merged_remote_intent_baselines: dict[str, bytes] = {}
         changed_paths: set[str] = set()
         touched_roots: set[Path] = {self.mirror_directory} if completed_initial else set()
         for rel in staged_removed:
@@ -487,32 +480,47 @@ class RemoteSessionMirror:
                 with suppress(OSError):
                     operator_pause_state_path(op_root).unlink(missing_ok=True)
                 changed_paths.add(rel)
-            elif target.is_file():
+            elif win_long_path(target).is_file():
                 if _mirrored_task_filename(local_rel) == TASK_STOP_FILENAME:
                     with (
                         suppress(OSError, TimeoutError),
-                        exclusive_file_lock(target.with_name(TASK_STOP_LOCK_FILENAME)),
+                        exclusive_file_lock(
+                            win_long_path(target.with_name(TASK_STOP_LOCK_FILENAME)),
+                            timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS,
+                        ),
                     ):
-                        target.unlink(missing_ok=True)
+                        win_long_path(target).unlink(missing_ok=True)
                 else:
                     with suppress(OSError):
-                        target.unlink(missing_ok=True)
+                        win_long_path(target).unlink(missing_ok=True)
                 changed_paths.add(rel)
 
         for rel, blob in staged_updates.items():
             if (resolved := self.resolve_mirror_entry(rel)) is None:
                 continue
             root_dir, local_name, remote_name, local_rel, target = resolved
-            root_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            win_long_path(root_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
             touched_roots.add(root_dir)
-            raw_bytes = zlib.decompress(base64.b64decode(blob))
+            raw_bytes = _decode_blob(blob, context=f"update {rel}")
+            if raw_bytes is None:
+                self._resync_required = True
+                continue
             if (op_root := _operator_pause_target_root(root_dir, local_rel)) is not None:
                 write_private_bytes(operator_pause_state_path(op_root), raw_bytes)
             elif target.name == "lineage.sqlite3":
-                _apply_sqlite_snapshot(target, raw_bytes)
+                try:
+                    _apply_sqlite_snapshot(target, raw_bytes)
+                except (sqlite3.Error, OSError) as error:
+                    logger.warning(
+                        "Failed applying SQLite snapshot for {} ({}); scheduling full resync.",
+                        rel,
+                        error,
+                    )
+                    self._resync_required = True
+                    continue
             elif _is_mirrored_workflow_record_path(local_rel):
                 write_private_bytes(
-                    target,
+                    win_long_path(target),
                     _rewrite_mirrored_workflow_record(
                         raw_bytes,
                         local_session_name=local_name,
@@ -528,45 +536,30 @@ class RemoteSessionMirror:
                         if task_fname == TASK_STOP_FILENAME
                         else None
                     )
-                if (intent_scope := _operator_intent_scope_for_rel(rel)) is not None:
-                    cur_local = _read_local_operator_intent_bytes(target.parent)
-                    has_prior_baseline = intent_scope in prior_synced_operator_intent
-                    prior_base = prior_synced_operator_intent.get(intent_scope)
-                    if (
-                        has_prior_baseline
-                        and cur_local is not None
-                        and cur_local != raw_bytes
-                        and cur_local != prior_base
+                if task_fname == TASK_STOP_FILENAME:
+                    with exclusive_file_lock(
+                        win_long_path(target.with_name(TASK_STOP_LOCK_FILENAME)),
+                        timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS,
                     ):
-                        merged_bytes = merge_operator_intent_bytes(
-                            prior_base,
-                            cur_local,
-                            raw_bytes,
-                        )
-                        write_private_bytes(target, merged_bytes)
-                        merged_remote_intent_baselines[intent_scope] = raw_bytes
-                        self._mirrored_append_offsets[rel] = len(merged_bytes)
-                    else:
-                        write_private_bytes(target, raw_bytes)
-                        self._mirrored_append_offsets[rel] = len(raw_bytes)
-                elif task_fname == TASK_STOP_FILENAME:
-                    with exclusive_file_lock(target.with_name(TASK_STOP_LOCK_FILENAME)):
-                        write_private_bytes(target, raw_bytes)
-                    self._mirrored_append_offsets[rel] = len(raw_bytes)
+                        write_private_bytes(win_long_path(target), raw_bytes)
                 else:
-                    write_private_bytes(target, raw_bytes)
-                    self._mirrored_append_offsets[rel] = len(raw_bytes)
+                    write_private_bytes(win_long_path(target), raw_bytes)
+                self._mirrored_append_offsets[rel] = len(raw_bytes)
             changed_paths.add(rel)
 
         for rel, blob in staged_appends:
             if (resolved := self.resolve_mirror_entry(rel)) is None:
                 continue
             root_dir, _, _, _, target = resolved
-            raw_bytes = zlib.decompress(base64.b64decode(blob))
+            raw_bytes = _decode_blob(blob, context=f"append {rel}")
+            if raw_bytes is None:
+                self._resync_required = True
+                continue
             expected_offset = self._mirrored_append_offsets.get(rel)
+            long_target = win_long_path(target)
             try:
-                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                actual_size = target.stat().st_size if target.is_file() else -1
+                long_target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                actual_size = long_target.stat().st_size if long_target.is_file() else -1
                 if expected_offset is None or actual_size != expected_offset:
                     logger.warning(
                         "Mirror append offset mismatch for {} (local={}, expected={}); scheduling full resync.",
@@ -576,7 +569,7 @@ class RemoteSessionMirror:
                     )
                     self._resync_required = True
                     continue
-                with target.open("r+b") as handle:
+                with long_target.open("r+b") as handle:
                     handle.seek(0, os.SEEK_END)
                     if handle.tell() != expected_offset:
                         logger.warning(
@@ -607,8 +600,8 @@ class RemoteSessionMirror:
                 )
                 if expected_offset is not None:
                     with suppress(OSError):
-                        if target.is_file() and target.stat().st_size > expected_offset:
-                            with target.open("r+b") as rollback:
+                        if long_target.is_file() and long_target.stat().st_size > expected_offset:
+                            with long_target.open("r+b") as rollback:
                                 rollback.truncate(expected_offset)
                 self._resync_required = True
                 continue
@@ -644,42 +637,12 @@ class RemoteSessionMirror:
                     rebase_relocated_session_directory(
                         root_dir, output_dir=self.mirror_output_dir, force=False
                     )
-
-        for scope, target_root in _iter_mirror_workflow_roots(self.mirror_directory):
-            prefix = _workflow_scope_prefix(scope)
-            if (
-                completed_initial
-                or f"{prefix}runtime/workflow.json" in changed_paths
-                or any(p.startswith(f"{prefix}runtime/task/revision_") for p in changed_paths)
-            ):
-                self.synced_preferences[scope] = _read_local_workflow_preferences(target_root)
-            op_rel = f"{prefix}{REMOTE_OPERATOR_PAUSE_RELATIVE_PATH}"
-            if completed_initial and initial_paths is not None and op_rel not in initial_paths:
-                with suppress(OSError):
-                    operator_pause_state_path(target_root).unlink(missing_ok=True)
-            if (
-                completed_initial
-                or op_rel in changed_paths
-                or scope not in self.synced_operator_pause
-            ):
-                self.synced_operator_pause[scope] = _read_local_operator_pause_bytes(target_root)
-            intent_rel = f"{prefix}operator_intent.md"
-            if scope in merged_remote_intent_baselines:
-                # Preserve remote's actual state as the synced baseline so the locally merged
-                # edits push cleanly on the next `forward_local_controls` cycle.
-                self.synced_operator_intent[scope] = merged_remote_intent_baselines[scope]
-            elif (
-                completed_initial and initial_paths is not None and intent_rel not in initial_paths
-            ):
-                # Remote does not yet have `operator_intent.md`; keep any locally staged file
-                # and mark synced baseline as `None` so `forward_local_controls` pushes it next.
-                self.synced_operator_intent[scope] = None
-            elif (
-                completed_initial
-                or intent_rel in changed_paths
-                or scope not in self.synced_operator_intent
-            ):
-                self.synced_operator_intent[scope] = _read_local_operator_intent_bytes(target_root)
+            for scope, target_root in _iter_mirror_workflow_roots(self.mirror_directory):
+                prefix = _workflow_scope_prefix(scope)
+                op_rel = f"{prefix}{REMOTE_OPERATOR_PAUSE_RELATIVE_PATH}"
+                if initial_paths is not None and op_rel not in initial_paths:
+                    with suppress(OSError):
+                        operator_pause_state_path(target_root).unlink(missing_ok=True)
         return changed_paths
 
     async def send_command(self, payload: Mapping[str, object]) -> None:
@@ -699,157 +662,6 @@ class RemoteSessionMirror:
             ignore_broken_pipe=False,
         )
 
-    def _collect_state_diff_control_commands(
-        self,
-        workflow_roots: list[tuple[str, Path]],
-    ) -> list[tuple[dict[str, object], Callable[[], None]]]:
-        commands: list[tuple[dict[str, object], Callable[[], None]]] = []
-        for scope, target_root in workflow_roots:
-            prefix = _workflow_scope_prefix(scope)
-            task_dir = target_root / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
-            if task_dir.is_dir():
-                for cand in sorted(task_dir.glob("revision_*.json")):
-                    rel_key = f"{prefix}{cand.relative_to(target_root).as_posix()}"
-                    if rel_key in self.synced_task_files:
-                        continue
-                    with suppress(OSError):
-                        content_b64 = base64.b64encode(cand.read_bytes()).decode("ascii")
-
-                        def _commit_rev(key: str = rel_key) -> None:
-                            self.synced_task_files[key] = None
-
-                        commands.append(
-                            (
-                                {
-                                    "cmd": "push_task_revision",
-                                    "subworkflow": scope,
-                                    "filename": cand.name,
-                                    "content_b64": content_b64,
-                                },
-                                _commit_rev,
-                            )
-                        )
-            stop_key = (
-                f"{prefix}{WorkflowConfig.RUNTIME_DIR_NAME}/{TASK_DIR_NAME}/{TASK_STOP_FILENAME}"
-            )
-            if stop_key in self.synced_task_files:
-                local_stop_present = True
-                try:
-                    local_stop_present = read_task_stop(target_root) is not None
-                except (OSError, ValueError, TimeoutError):
-                    local_stop_present = (task_dir / TASK_STOP_FILENAME).is_file()
-                if not local_stop_present:
-                    stop_summary = self.synced_task_files[stop_key]
-                    clear_cmd: dict[str, object] = {"cmd": "clear_task_stop", "subworkflow": scope}
-                    if stop_summary is not None:
-                        clear_cmd["cause"], clear_cmd["revision_number"] = stop_summary
-
-                    def _commit_clear_stop(
-                        key: str = stop_key,
-                        expected_summary: tuple[str, int] | None = stop_summary,
-                    ) -> None:
-                        if self.synced_task_files.get(key) == expected_summary:
-                            self.synced_task_files.pop(key, None)
-
-                    commands.append((clear_cmd, _commit_clear_stop))
-
-            cur_prefs = _read_local_workflow_preferences(target_root)
-            prev_prefs = self.synced_preferences.get(scope)
-            if prev_prefs is not None and cur_prefs != prev_prefs:
-                harness, model, effort = cur_prefs
-                pref_cmd: dict[str, object] = {
-                    "cmd": "update_workflow_preferences",
-                    "subworkflow": scope,
-                    "harness": harness,
-                    "entry_model": model,
-                    "entry_effort": effort,
-                }
-
-                def _commit_prefs(
-                    target_scope: str = scope,
-                    prefs: tuple[str | None, str | None, str | None] = cur_prefs,
-                ) -> None:
-                    self.synced_preferences[target_scope] = prefs
-
-                commands.append((pref_cmd, _commit_prefs))
-
-            if scope in self.synced_operator_pause:
-                cur_op = _read_local_operator_pause_bytes(target_root)
-                if cur_op != self.synced_operator_pause[scope]:
-
-                    def _commit_op_pause(
-                        target_scope: str = scope,
-                        raw_op: bytes | None = cur_op,
-                    ) -> None:
-                        self.synced_operator_pause[target_scope] = raw_op
-
-                    commands.append(
-                        (
-                            {
-                                "cmd": "set_operator_pause",
-                                "subworkflow": scope,
-                                "content_b64": (
-                                    base64.b64encode(cur_op).decode("ascii")
-                                    if cur_op is not None
-                                    else None
-                                ),
-                            },
-                            _commit_op_pause,
-                        )
-                    )
-
-            if scope in self.synced_operator_intent:
-                cur_intent = _read_local_operator_intent_bytes(target_root)
-                prev_intent = self.synced_operator_intent[scope]
-                if cur_intent is not None and cur_intent != prev_intent:
-                    intent_source, intent_summary = extract_operator_intent_update(
-                        prev_intent,
-                        cur_intent,
-                    )
-                    appended_bytes = extract_operator_intent_appended_bytes(
-                        prev_intent,
-                        cur_intent,
-                    )
-                    base_sha256 = (
-                        hashlib.sha256(prev_intent).hexdigest() if prev_intent is not None else ""
-                    )
-
-                    def _commit_op_intent(
-                        target_scope: str = scope,
-                        expected_prev: bytes | None = prev_intent,
-                        raw_intent: bytes = cur_intent,
-                    ) -> None:
-                        if self.synced_operator_intent.get(target_scope) == expected_prev:
-                            self.synced_operator_intent[target_scope] = raw_intent
-
-                    intent_cmd: dict[str, object] = {
-                        "cmd": "set_operator_intent",
-                        "subworkflow": scope,
-                        "content_b64": base64.b64encode(cur_intent).decode("ascii"),
-                        "base_sha256": base_sha256,
-                    }
-                    if appended_bytes:
-                        intent_cmd["appended_b64"] = base64.b64encode(appended_bytes).decode(
-                            "ascii"
-                        )
-                    if intent_summary:
-                        intent_cmd["source"] = intent_source
-                        intent_cmd["summary"] = intent_summary
-                    commands.append((intent_cmd, _commit_op_intent))
-        return commands
-
-    def _capture_unsent_reconnect_commands(self) -> None:
-        """Preserve unsent local diff-based control edits before a reconnect snapshot resets baselines."""
-        workflow_roots = _iter_mirror_workflow_roots(self.mirror_directory)
-        existing_fps = {
-            self._command_fingerprint(cmd) for cmd, _ in self._pending_reconnect_commands
-        }
-        for command, commit in self._collect_state_diff_control_commands(workflow_roots):
-            fp = self._command_fingerprint(command)
-            if fp not in existing_fps:
-                self._pending_reconnect_commands.append((command, commit))
-                existing_fps.add(fp)
-
     def _scope_for_session_dir(self, raw_session_dir: object) -> str:
         if not isinstance(raw_session_dir, str) or not raw_session_dir.strip():
             return ""
@@ -867,24 +679,35 @@ class RemoteSessionMirror:
         if command not in ("pause", "finish", "resume", "rotate_coordinator"):
             return
         scope = self._scope_for_session_dir(data.get("session_dir"))
-        payload: dict[str, object]
+        req_id = uuid.uuid4().hex
+        wire_cmd: dict[str, object]
         if command in ("pause", "finish"):
-            payload = {
+            wire_cmd = {
+                "req_id": req_id,
+                "kind": "stop_request",
                 "cmd": "stop_request",
                 "subworkflow": scope,
-                "mode": command,
+                "payload": {"mode": command},
             }
         elif command == "resume":
-            payload = {"cmd": "resume_request", "subworkflow": scope}
+            wire_cmd = {
+                "req_id": req_id,
+                "kind": "resume_request",
+                "cmd": "resume_request",
+                "subworkflow": scope,
+                "payload": {},
+            }
             self._resume_wake_event.set()
         else:
             target = str(data.get("target") or "").strip() or "coordinator"
-            payload = {
+            wire_cmd = {
+                "req_id": req_id,
+                "kind": "rotate_coordinator",
                 "cmd": "rotate_coordinator",
                 "subworkflow": scope,
-                "agent": target,
+                "payload": {"agent": target},
             }
-        self._pending_herdr_commands.append(payload)
+        self._pending_herdr_commands.append(wire_cmd)
 
     async def _listen_local_herdr_commands(self) -> None:
         """Subscribe to local `herdr.sock` `forersi.command` events across SSH reconnects."""
@@ -911,48 +734,125 @@ class RemoteSessionMirror:
                 await asyncio.sleep(backoff)
                 backoff = min(1.5, backoff * 1.5)
 
-    def _collect_local_control_commands(
+    def _ingest_external_outboxes(
         self,
-    ) -> list[tuple[dict[str, object], Callable[[], None]]]:
-        workflow_roots = _iter_mirror_workflow_roots(self.mirror_directory)
-        commands = self._collect_state_diff_control_commands(workflow_roots)
-
+        workflow_roots: list[tuple[str, Path]],
+    ) -> None:
+        """Fold `.account-control.jsonl` and direct task-file edits into `.remote-controls.jsonl`."""
         for scope, target_root in workflow_roots:
-            acct_outbox = (
+            # 1. Drain `.account-control.jsonl` (written by `agent_runtimes.account_profiles`).
+            acct_outbox = win_long_path(
                 target_root / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_CONTROL_FILENAME
             )
             if acct_outbox.is_file():
                 lock_file = acct_outbox.parent / f".{acct_outbox.name}.lock"
-                lines: list[str] = []
-                with suppress(OSError, TimeoutError), exclusive_file_lock(lock_file):
+                drained: list[str] = []
+                with (
+                    suppress(OSError, TimeoutError),
+                    exclusive_file_lock(lock_file, timeout_seconds=SESSION_LOCK_TIMEOUT_SECONDS),
+                ):
                     if acct_outbox.is_file():
-                        lines = acct_outbox.read_text(
-                            encoding="utf-8", errors="replace"
-                        ).splitlines()
-                for raw_line in lines:
-                    if cleaned := raw_line.strip():
-                        commands.append(
-                            (
-                                {
-                                    "cmd": "account_control",
-                                    "subworkflow": scope,
-                                    "payload_b64": base64.b64encode(cleaned.encode("utf-8")).decode(
-                                        "ascii"
-                                    ),
-                                },
-                                lambda outbox=acct_outbox, lock=lock_file, expected=cleaned: (
-                                    _consume_account_control_line(outbox, lock, expected)
-                                ),
-                            )
+                        drained = [
+                            cleaned
+                            for raw in acct_outbox.read_text(
+                                encoding="utf-8", errors="replace"
+                            ).splitlines()
+                            if (cleaned := raw.strip())
+                        ]
+                        acct_outbox.unlink(missing_ok=True)
+                for line in drained:
+                    enqueue_remote_control(
+                        target_root,
+                        kind="account_control",
+                        payload={
+                            "payload_b64": base64.b64encode(line.encode("utf-8")).decode("ascii")
+                        },
+                    )
+
+            # 2. Keep already-queued explicit task controls from being re-ingested.
+            queued = read_remote_controls(target_root)
+            prefix = _workflow_scope_prefix(scope)
+            queued_revs: set[str] = set()
+            has_queued_clear_stop = False
+            for entry in queued:
+                entry_kind = str(entry.get("kind") or "")
+                entry_payload = entry.get("payload")
+                if entry_kind == "push_task_revision" and isinstance(entry_payload, Mapping):
+                    if isinstance(fn := entry_payload.get("filename"), str) and fn:
+                        queued_revs.add(fn)
+                        self.synced_task_files.setdefault(
+                            f"{prefix}{WorkflowConfig.RUNTIME_DIR_NAME}/{TASK_DIR_NAME}/{fn}",
+                            None,
                         )
+                elif entry_kind == "clear_task_stop":
+                    has_queued_clear_stop = True
+
+            # 3. Direct task-file edit bridge (`revision_*.json` / `stop.json`) -> explicit queue.
+            task_dir = target_root / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
+            if task_dir.is_dir():
+                for cand in sorted(task_dir.glob("revision_*.json")):
+                    rel_key = f"{prefix}{cand.relative_to(target_root).as_posix()}"
+                    if rel_key in self.synced_task_files or cand.name in queued_revs:
+                        continue
+                    with suppress(OSError):
+                        content_b64 = base64.b64encode(cand.read_bytes()).decode("ascii")
+                        enqueue_remote_control(
+                            target_root,
+                            kind="push_task_revision",
+                            payload={"filename": cand.name, "content_b64": content_b64},
+                        )
+                        self.synced_task_files[rel_key] = None
+
+            stop_key = (
+                f"{prefix}{WorkflowConfig.RUNTIME_DIR_NAME}/{TASK_DIR_NAME}/{TASK_STOP_FILENAME}"
+            )
+            if stop_key in self.synced_task_files and not has_queued_clear_stop:
+                local_stop_present = True
+                try:
+                    local_stop_present = read_task_stop(target_root) is not None
+                except (OSError, ValueError, TimeoutError):
+                    local_stop_present = (task_dir / TASK_STOP_FILENAME).is_file()
+                if not local_stop_present:
+                    stop_summary = self.synced_task_files.pop(stop_key, None)
+                    stop_payload: dict[str, object] = {}
+                    if stop_summary is not None:
+                        stop_payload["cause"], stop_payload["revision_number"] = stop_summary
+                    enqueue_remote_control(
+                        target_root,
+                        kind="clear_task_stop",
+                        payload=stop_payload,
+                    )
+
+    def _collect_local_control_commands(
+        self,
+    ) -> list[tuple[str, dict[str, object], Callable[[], None]]]:
+        workflow_roots = _iter_mirror_workflow_roots(self.mirror_directory)
+        self._ingest_external_outboxes(workflow_roots)
+        commands: list[tuple[str, dict[str, object], Callable[[], None]]] = []
+        for scope, target_root in workflow_roots:
+            for entry in read_remote_controls(target_root):
+                req_id = str(entry["req_id"])
+                kind = str(entry["kind"])
+                raw_payload = entry.get("payload")
+                payload_dict: dict[str, object] = (
+                    dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
+                )
+                wire_cmd: dict[str, object] = {
+                    "req_id": req_id,
+                    "kind": kind,
+                    "cmd": kind,
+                    "subworkflow": scope,
+                    "payload": payload_dict,
+                }
+
+                def _consume_entry(root: Path = target_root, rid: str = req_id) -> None:
+                    consume_remote_control(root, rid)
+
+                commands.append((req_id, wire_cmd, _consume_entry))
         return commands
 
-    @staticmethod
-    def _command_fingerprint(command: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
-        return tuple(sorted((k, v) for k, v in command.items() if k != "cmd_id"))
-
     async def forward_local_controls(self) -> None:
-        """Forward local task revisions, `stop.json` clears, and preferences with stable UUID `cmd_id` acks."""
+        """Forward explicit `herdr.sock` and `.remote-controls.jsonl` commands with durable `req_id` acks."""
         if (
             self.batch_in_progress
             or self.process is None
@@ -960,46 +860,22 @@ class RemoteSessionMirror:
             or self.process.returncode is not None
         ):
             return
-        inflight_fingerprints = {
-            self._command_fingerprint(cmd) for cmd, _ in self._inflight_commands.values()
-        }
-        while self._pending_reconnect_commands:
-            queued_cmd, queued_commit = self._pending_reconnect_commands[0]
-            fp = self._command_fingerprint(queued_cmd)
-            if fp in inflight_fingerprints or fp in self._rejected_command_fingerprints:
-                self._pending_reconnect_commands.pop(0)
-                continue
-            existing_id = queued_cmd.get("cmd_id")
-            if isinstance(existing_id, str) and existing_id.strip():
-                cmd_id = self._pending_cmd_ids.setdefault(fp, existing_id.strip())
-            else:
-                cmd_id = self._pending_cmd_ids.setdefault(fp, uuid.uuid4().hex)
-            wire_cmd = {**queued_cmd, "cmd_id": cmd_id}
-            await self.send_command(wire_cmd)
-            self._inflight_commands[cmd_id] = (wire_cmd, queued_commit)
-            inflight_fingerprints.add(fp)
-            self._pending_reconnect_commands.pop(0)
         while self._pending_herdr_commands:
-            herdr_cmd = self._pending_herdr_commands.pop(0)
-            fp = self._command_fingerprint(herdr_cmd)
-            if fp in inflight_fingerprints:
+            wire_cmd = self._pending_herdr_commands[0]
+            req_id = str(wire_cmd.get("req_id") or "").strip() or uuid.uuid4().hex
+            wire_cmd["req_id"] = req_id
+            if req_id in self._inflight_commands:
+                self._pending_herdr_commands.pop(0)
                 continue
-            cmd_id = f"c{self._next_cmd_seq}"
-            self._next_cmd_seq += 1
-            wire_cmd = {**herdr_cmd, "cmd_id": cmd_id}
             await self.send_command(wire_cmd)
-            self._inflight_commands[cmd_id] = (wire_cmd, lambda: None)
-            inflight_fingerprints.add(fp)
+            self._inflight_commands[req_id] = (wire_cmd, lambda: None, True)
+            self._pending_herdr_commands.pop(0)
         pending = await asyncio.to_thread(self._collect_local_control_commands)
-        for command, commit in pending:
-            fp = self._command_fingerprint(command)
-            if fp in inflight_fingerprints or fp in self._rejected_command_fingerprints:
+        for req_id, wire_cmd, commit in pending:
+            if req_id in self._inflight_commands:
                 continue
-            cmd_id = self._pending_cmd_ids.setdefault(fp, uuid.uuid4().hex)
-            wire_cmd = {**command, "cmd_id": cmd_id}
             await self.send_command(wire_cmd)
-            self._inflight_commands[cmd_id] = (wire_cmd, commit)
-            inflight_fingerprints.add(fp)
+            self._inflight_commands[req_id] = (wire_cmd, commit, False)
 
     async def refresh_member_panes(self, changed_paths: set[str]) -> None:
         """Schedule non-blocking sidebar pane hydration when transcripts or states change."""
@@ -1339,44 +1215,25 @@ class RemoteSessionMirror:
                 backoff_seconds = min(15.0, backoff_seconds * 1.8)
 
     def handle_remote_ack_frame(self, frame: Mapping[str, object]) -> None:
-        """Commit or reject an in-flight SSH control command correlated by explicit `cmd_id`."""
-        cmd_id = frame.get("cmd_id")
-        entry: tuple[dict[str, object], Callable[[], None]] | None = None
-        if isinstance(cmd_id, str) and cmd_id:
-            entry = self._inflight_commands.pop(cmd_id, None)
+        """Consume an in-flight SSH control command correlated by explicit `req_id`."""
+        raw_req_id = frame.get("req_id") or frame.get("cmd_id")
+        entry: tuple[dict[str, object], Callable[[], None], bool] | None = None
+        if isinstance(raw_req_id, str) and raw_req_id:
+            entry = self._inflight_commands.pop(raw_req_id, None)
         elif self._inflight_commands:
             _, entry = self._inflight_commands.popitem(last=False)
 
+        if entry is not None:
+            with suppress(OSError):
+                entry[1]()
+
         raw_error = frame.get("error")
         if raw_error is not None and (error_text := str(raw_error).strip()):
-            cmd_name = str(frame.get("cmd") or "control").strip() or "control"
-            if entry is not None:
-                fp = self._command_fingerprint(entry[0])
-                self._pending_cmd_ids.pop(fp, None)
-                if cmd_name in (
-                    "stop_request",
-                    "resume_request",
-                    "rotate_coordinator",
-                    "account_control",
-                ):
-                    # Consume one-shot trigger markers after an explicit remote error so they do not
-                    # infinite-loop every 0.25s while the error banner is displayed.
-                    with suppress(OSError):
-                        entry[1]()
-                else:
-                    # Suppress tight retries of rejected state-diff payloads until local state
-                    # changes (producing a new fingerprint) or reconnect resets the session.
-                    self._rejected_command_fingerprints.add(fp)
+            cmd_name = str(frame.get("kind") or frame.get("cmd") or "control").strip() or "control"
             detail = f"Remote {cmd_name} failed: {error_text}"
             logger.warning("Remote SSH control command failed ({}): {}", self.ssh_target, detail)
             self._record_ssh_disconnect_notice(detail, generic=False)
         else:
-            if entry is not None:
-                fp = self._command_fingerprint(entry[0])
-                self._pending_cmd_ids.pop(fp, None)
-                self._rejected_command_fingerprints.discard(fp)
-                with suppress(OSError):
-                    entry[1]()
             with suppress(OSError):
                 self._ssh_error_marker.unlink(missing_ok=True)
 
@@ -1420,16 +1277,18 @@ class RemoteSessionMirror:
         self.pending_batch_removed.clear()
         self.batch_in_progress = False
         if not self._closing and self._inflight_commands:
-            requeue = list(self._inflight_commands.values())
+            # Disk-backed `.remote-controls.jsonl` entries remain persisted until ACKed;
+            # only re-queue in-flight `herdr.sock` commands with their original `req_id`.
+            requeue_herdr = [
+                cmd for cmd, _, is_herdr in self._inflight_commands.values() if is_herdr
+            ]
             self._inflight_commands.clear()
-            existing_fps = {
-                self._command_fingerprint(cmd) for cmd, _ in self._pending_reconnect_commands
-            }
-            for cmd, commit in requeue:
-                fp = self._command_fingerprint(cmd)
-                if fp not in existing_fps:
-                    self._pending_reconnect_commands.append((cmd, commit))
-                    existing_fps.add(fp)
+            if requeue_herdr:
+                existing_ids = {str(c.get("req_id") or "") for c in self._pending_herdr_commands}
+                self._pending_herdr_commands = [
+                    *(c for c in requeue_herdr if str(c.get("req_id") or "") not in existing_ids),
+                    *self._pending_herdr_commands,
+                ]
         else:
             self._inflight_commands.clear()
         await self.cancel_member_pane_sync()
@@ -1439,7 +1298,7 @@ class RemoteSessionMirror:
             if proc is not None and proc.returncode is None:
                 with suppress(OSError, RuntimeError):
                     if proc.stdin is not None:
-                        proc.stdin.write(b'{"cmd":"quit"}\n')
+                        proc.stdin.write(b'{"kind":"quit","cmd":"quit"}\n')
                         await asyncio.wait_for(
                             proc.stdin.drain(),
                             timeout=REMOTE_QUIT_DRAIN_TIMEOUT_SECONDS,
@@ -1477,9 +1336,6 @@ class RemoteSessionMirror:
             with suppress(asyncio.CancelledError, Exception):
                 await cmd_task
         self._pending_herdr_commands.clear()
-        self._pending_reconnect_commands.clear()
-        self._pending_cmd_ids.clear()
-        self._rejected_command_fingerprints.clear()
         self._ssh_error_marker.unlink(missing_ok=True)
         await self._reset_failed_handshake()
 
@@ -1648,6 +1504,7 @@ async def run_oneshot_remote_query(
     ssh_target: str, payload: Mapping[str, object]
 ) -> dict[str, object]:
     """Run one non-streaming remote SSH query and return its parsed `FORERSI_SYNC:` JSON frame."""
+    ssh_target = validate_ssh_target(ssh_target)
     query_timeout = _handshake_timeout_for_mode(payload.get("mode"))
     deadline = time.monotonic() + query_timeout
     last_error: Exception | None = None
@@ -1797,24 +1654,13 @@ def _handshake_timeout_for_mode(mode: object) -> float:
     return REMOTE_HANDSHAKE_TIMEOUT_SECONDS
 
 
-def _consume_account_control_line(outbox: Path, lock_file: Path, expected_line: str) -> None:
-    with suppress(OSError, TimeoutError), exclusive_file_lock(lock_file):
-        if not outbox.is_file():
-            return
-        remaining: list[str] = []
-        removed = False
-        for raw_line in outbox.read_text(encoding="utf-8", errors="replace").splitlines():
-            cleaned = raw_line.strip()
-            if not cleaned:
-                continue
-            if not removed and cleaned == expected_line:
-                removed = True
-                continue
-            remaining.append(cleaned)
-        if remaining:
-            write_private_bytes(outbox, ("\n".join(remaining) + "\n").encode("utf-8"))
-        else:
-            outbox.unlink(missing_ok=True)
+def _decode_blob(blob: str, *, context: str) -> bytes | None:
+    """Decode one base64+zlib delta payload, returning `None` on malformed or corrupted frames."""
+    try:
+        return zlib.decompress(base64.b64decode(blob, validate=True))
+    except (binascii.Error, ValueError, zlib.error) as error:
+        logger.warning("Corrupt SSH delta payload ({}): {}", context, error)
+        return None
 
 
 def _should_fallback_remote_python(error: _RemoteStreamClosedError) -> bool:
@@ -1869,7 +1715,7 @@ async def _terminate_subprocess_cleanly(process: asyncio.subprocess.Process) -> 
             await process.wait()
 
 
-def _validate_ssh_target(ssh_target: str) -> str:
+def validate_ssh_target(ssh_target: str) -> str:
     """Validate `ssh_target` against OpenSSH option injection, whitespace, and control characters."""
     cleaned = ssh_target.strip()
     if not cleaned:
@@ -1880,22 +1726,37 @@ def _validate_ssh_target(ssh_target: str) -> str:
         raise ValueError(
             f"Invalid SSH target {cleaned!r}: must not contain whitespace or control characters."
         )
+    if "@" in cleaned:
+        user_part, host_part = cleaned.rsplit("@", 1)
+        if not user_part or not host_part or host_part.startswith("-"):
+            raise ValueError(
+                f"Invalid SSH target {cleaned!r}: host component must be non-empty and not start with '-'."
+            )
     return cleaned
 
 
 def _build_ssh_invocation(ssh_target: str) -> list[str]:
-    validated = _validate_ssh_target(ssh_target)
+    validated = validate_ssh_target(ssh_target)
     if override := os.environ.get("FORERSI_SSH_COMMAND", "").strip():
         parts = [
             t.strip('"') if os.name == "nt" else t
             for t in shlex.split(override, posix=(os.name != "nt"))
         ]
-        if parts and Path(parts[0]).stem.lower() == "ssh" and "--" not in parts:
-            return [*parts, "--", validated]
+        if parts:
+            exe_stem = Path(parts[0]).stem.lower()
+            if exe_stem in {"ssh", "scp"}:
+                if not any("batchmode" in tok.lower() for tok in parts):
+                    parts = [parts[0], "-o", "BatchMode=yes", *parts[1:]]
+                if "--" not in parts:
+                    return [*parts, "--", validated]
+            elif exe_stem == "rsync" and "--" not in parts:
+                return [*parts, "--", validated]
         return [*parts, validated]
     return [
         "ssh",
         "-T",
+        "-o",
+        "BatchMode=yes",
         "-o",
         "ServerAliveInterval=15",
         "-o",
@@ -1975,62 +1836,6 @@ def _encode_bridge_bundle_stdin_line() -> bytes:
     return encoded
 
 
-def _read_local_workflow_preferences(
-    workflow_directory: Path,
-) -> tuple[str | None, str | None, str | None]:
-    harness = entry_model = entry_effort = None
-    rec_file = (
-        workflow_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-    )
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        if rec_file.is_file() and isinstance(
-            raw := json.loads(rec_file.read_text(encoding="utf-8")), dict
-        ):
-            harness = (
-                raw["harness"] if isinstance(raw.get("harness"), str) and raw["harness"] else None
-            )
-            entry_model = (
-                raw["entry_model"]
-                if isinstance(raw.get("entry_model"), str) and raw["entry_model"]
-                else None
-            )
-            entry_effort = (
-                raw["entry_effort"]
-                if isinstance(raw.get("entry_effort"), str) and raw["entry_effort"]
-                else None
-            )
-    return (harness, entry_model, entry_effort)
-
-
-def _operator_intent_scope_for_rel(relative_string: str) -> str | None:
-    """Return workflow scope for a mirrored `operator_intent.md` key, or `None` for other files."""
-    if relative_string == "operator_intent.md":
-        return ""
-    if relative_string.startswith(INNER_MIRROR_PREFIX):
-        inner_rest = relative_string[len(INNER_MIRROR_PREFIX) :]
-        inner_name, sep, inner_rel = inner_rest.partition("/")
-        if not sep or not inner_name:
-            return None
-        if inner_rel == "operator_intent.md":
-            return f"{INNER_MIRROR_PREFIX}{inner_name}"
-        parts = Path(inner_rel).parts
-        if (
-            len(parts) == 3
-            and parts[0] == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-            and parts[2] == "operator_intent.md"
-        ):
-            return f"{INNER_MIRROR_PREFIX}{inner_name}/subworkflows/{parts[1]}"
-        return None
-    parts = Path(relative_string).parts
-    if (
-        len(parts) == 3
-        and parts[0] == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-        and parts[2] == "operator_intent.md"
-    ):
-        return parts[1]
-    return None
-
-
 def _operator_pause_target_root(root_dir: Path, local_rel: str) -> Path | None:
     if local_rel == REMOTE_OPERATOR_PAUSE_RELATIVE_PATH:
         return root_dir
@@ -2041,24 +1846,6 @@ def _operator_pause_target_root(root_dir: Path, local_rel: str) -> Path | None:
         and parts[2] == REMOTE_OPERATOR_PAUSE_RELATIVE_PATH
     ):
         return root_dir / parts[0] / parts[1]
-    return None
-
-
-def _read_local_operator_pause_bytes(workflow_directory: Path) -> bytes | None:
-    op_path = operator_pause_state_path(workflow_directory)
-    if not op_path.is_file():
-        return None
-    with suppress(OSError):
-        return op_path.read_bytes()
-    return None
-
-
-def _read_local_operator_intent_bytes(workflow_directory: Path) -> bytes | None:
-    intent_path = workflow_directory / "operator_intent.md"
-    if not intent_path.is_file():
-        return None
-    with suppress(OSError):
-        return intent_path.read_bytes()
     return None
 
 
@@ -2152,9 +1939,10 @@ def _purge_unlisted_mirror_files(mirror_directory: Path, expected_paths: set[str
         if p.endswith("/lineage.sqlite3") or p == "explorations/lineage.sqlite3"
         for s in ("-wal", "-shm")
     }
-    for walk_root, _, file_names in os.walk(mirror_directory, topdown=False):
+    long_root = win_long_path(mirror_directory)
+    for walk_root, _, file_names in os.walk(long_root, topdown=False):
         root_path = Path(walk_root)
-        rel_root = root_path.relative_to(mirror_directory)
+        rel_root = root_path.relative_to(long_root)
         if len(rel_root.parts) >= 2 and rel_root.parts[:2] == ("runtime", ".chart_cache"):
             continue
         for fname in file_names:
@@ -2165,7 +1953,7 @@ def _purge_unlisted_mirror_files(mirror_directory: Path, expected_paths: set[str
             if rel_posix not in expected_paths and rel_posix not in keep_wal:
                 with suppress(OSError):
                     (root_path / fname).unlink(missing_ok=True)
-        if root_path != mirror_directory:
+        if root_path != long_root:
             with suppress(OSError):
                 if not any(root_path.iterdir()):
                     root_path.rmdir()
@@ -2180,29 +1968,45 @@ def _resolve_safe_mirror_path(mirror_directory: Path, relative_posix: str) -> Pa
 
 
 def _apply_sqlite_snapshot(destination: Path, raw_sqlite_bytes: bytes) -> None:
-    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    """Validate and install a SQLite snapshot via `sqlite3.backup()` without raw WAL replacement."""
+    win_long_path(destination.parent).mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
-        prefix=".lineage-sync-", suffix=".sqlite3", dir=str(destination.parent), delete=False
+        prefix=".lineage-sync-",
+        suffix=".sqlite3",
+        dir=str(win_long_path(destination.parent)),
+        delete=False,
     ) as handle:
         handle.write(raw_sqlite_bytes)
         temp_path = Path(handle.name)
     try:
-        if not destination.is_file():
-            replace_path(temp_path, destination)
-            return
-        with (
-            closing(sqlite3.connect(temp_path, timeout=10.0)) as src,
-            closing(sqlite3.connect(destination, timeout=15.0)) as dst,
-        ):
-            with closing(dst.execute("PRAGMA busy_timeout = 15000")):
-                pass
-            with closing(dst.execute("PRAGMA journal_mode = WAL")):
-                pass
-            with closing(dst.execute("PRAGMA synchronous = NORMAL")):
-                pass
-            with closing(dst.execute("PRAGMA foreign_keys = ON")):
-                pass
-            src.backup(dst)
+        busy_ms = int(SESSION_LOCK_TIMEOUT_SECONDS * 1000)
+        with closing(sqlite3.connect(temp_path, timeout=SESSION_LOCK_TIMEOUT_SECONDS)) as src:
+            with closing(src.execute("PRAGMA quick_check(1)")) as check_cursor:
+                row = check_cursor.fetchone()
+                if not row or row[0] != "ok":
+                    raise sqlite3.DatabaseError(
+                        f"Incoming SQLite snapshot failed quick_check: {row!r}"
+                    )
+            if destination.is_file():
+                with closing(
+                    sqlite3.connect(destination, timeout=SESSION_LOCK_TIMEOUT_SECONDS)
+                ) as dst:
+                    with closing(dst.execute(f"PRAGMA busy_timeout = {busy_ms}")):
+                        pass
+                    with closing(dst.execute("PRAGMA journal_mode = WAL")):
+                        pass
+                    with closing(dst.execute("PRAGMA synchronous = NORMAL")):
+                        pass
+                    with closing(dst.execute("PRAGMA foreign_keys = ON")):
+                        pass
+                    src.backup(dst)
+                return
+        for sidecar_suffix in ("-wal", "-shm", "-journal"):
+            with suppress(OSError):
+                win_long_path(destination.with_name(f"{destination.name}{sidecar_suffix}")).unlink(
+                    missing_ok=True
+                )
+        replace_path(temp_path, destination)
     finally:
         with suppress(OSError):
             temp_path.unlink(missing_ok=True)

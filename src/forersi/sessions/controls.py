@@ -11,6 +11,7 @@ read-only viewers (`ui/tui/`, `ui/web/`) never mutate session stores directly.
 from __future__ import annotations
 
 import asyncio
+import base64
 import math
 import os
 import sys
@@ -21,7 +22,9 @@ from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     normalize_harness_usage_map,
 )
+from forersi.sessions._remote_bridge import enqueue_remote_control
 from forersi.sessions.host import spawn_detached_session_resume
+from forersi.sessions.location import is_remote_ssh_mirror_directory
 from forersi.ui.tui.tui_runner import active_terminal_session_name
 from forersi.utils.terminal import send_forersi_command
 from forersi.workflow_runtimes.coordinator_agent import record_operator_intent
@@ -32,7 +35,7 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     TaskRevision,
     TaskSubmission,
 )
-from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
+from forersi.workflow_runtimes.exploration_pool.task_state import TaskStop, read_task_stop
 from forersi.workflow_runtimes.monitoring import budget_pacing as _bp
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
@@ -58,6 +61,53 @@ def _parse_positive_usd(raw: object) -> float | None:
     return round(value, 6) if math.isfinite(value) and value > 0.0 else None
 
 
+def _enqueue_operator_pause_if_remote(session_directory: Path) -> None:
+    """Enqueue an explicit `set_operator_pause` command when mutating a `--ssh` mirror."""
+    if not is_remote_ssh_mirror_directory(session_directory):
+        return
+    op_path = _bp.operator_pause_state_path(session_directory)
+    content_b64: str | None = None
+    if op_path.is_file():
+        with suppress(OSError):
+            content_b64 = base64.b64encode(op_path.read_bytes()).decode("ascii")
+    enqueue_remote_control(
+        session_directory,
+        kind="set_operator_pause",
+        payload={"content_b64": content_b64},
+    )
+
+
+def _enqueue_task_revision_if_remote(
+    session_directory: Path,
+    revision: TaskRevision,
+    *,
+    cleared_stop: TaskStop | None = None,
+) -> None:
+    """Enqueue explicit `push_task_revision` (and optional `clear_task_stop`) for a `--ssh` mirror."""
+    if not is_remote_ssh_mirror_directory(session_directory):
+        return
+    filename = f"revision_{revision.revision_number}.json"
+    rev_path = session_directory / "runtime" / "task" / filename
+    if rev_path.is_file():
+        enqueue_remote_control(
+            session_directory,
+            kind="push_task_revision",
+            payload={
+                "filename": filename,
+                "content_b64": base64.b64encode(rev_path.read_bytes()).decode("ascii"),
+            },
+        )
+    if cleared_stop is not None:
+        enqueue_remote_control(
+            session_directory,
+            kind="clear_task_stop",
+            payload={
+                "cause": cleared_stop.cause,
+                "revision_number": cleared_stop.revision_number,
+            },
+        )
+
+
 def write_operator_pause_state(
     session_directory: Path,
     *,
@@ -66,8 +116,11 @@ def write_operator_pause_state(
     """Persist or clear the operator-only `--pause-after-cost` threshold under `<user_state_dir>`."""
     target = _parse_positive_usd(pause_at_cost_usd)
     if target is None:
+        existed = _bp.operator_pause_state_path(session_directory).is_file()
         with suppress(OSError):
             _bp.operator_pause_state_path(session_directory).unlink(missing_ok=True)
+        if existed:
+            _enqueue_operator_pause_if_remote(session_directory)
         return None
     existing = _bp.read_operator_pause_state(session_directory)
     if (
@@ -83,16 +136,19 @@ def write_operator_pause_state(
         else 0.0
     )
     if target > spent:
-        return _bp.arm_operator_pause_after_cost(
+        armed = _bp.arm_operator_pause_after_cost(
             session_directory,
             target - spent,
             current_cost_usd=spent,
         )
-    return _bp.arm_operator_pause_after_cost(
-        session_directory,
-        target,
-        current_cost_usd=0.0,
-    )
+    else:
+        armed = _bp.arm_operator_pause_after_cost(
+            session_directory,
+            target,
+            current_cost_usd=0.0,
+        )
+    _enqueue_operator_pause_if_remote(session_directory)
+    return armed
 
 
 async def resume_child_session(
@@ -229,7 +285,7 @@ async def terminate_root_session(
 
 
 async def request_coordinator_rotation(session_directory: Path, agent_name: str) -> bool:
-    """Request an in-place Coordinator conversation refresh over `herdr.sock` (falling back to mailbox)."""
+    """Request an in-place Coordinator conversation refresh over `herdr.sock` (falling back to control queue/mailbox)."""
     term_session = active_terminal_session_name(session_directory.name)
     if await send_forersi_command(
         term_session,
@@ -237,6 +293,13 @@ async def request_coordinator_rotation(session_directory: Path, agent_name: str)
         target=agent_name,
         session_dir=session_directory,
     ):
+        return True
+    if is_remote_ssh_mirror_directory(session_directory):
+        enqueue_remote_control(
+            session_directory,
+            kind="rotate_coordinator",
+            payload={"agent": agent_name},
+        )
         return True
     write_coordinator_rotate_request(session_directory, agent_name)
     return True
@@ -283,8 +346,17 @@ def _clear_managed_inner_budget_stops(
     for inner_dir in candidates:
         if inner_dir != exclude_dir and inner_dir.is_dir():
             inner_task = Task(inner_dir, auto_start_clock=False)
-            if inner_task.recorded_stop and inner_task.recorded_stop.is_budget_limit:
+            if (prior_inner_stop := inner_task.recorded_stop) and prior_inner_stop.is_budget_limit:
                 inner_task.clear_stop()
+                if is_remote_ssh_mirror_directory(inner_dir):
+                    enqueue_remote_control(
+                        inner_dir,
+                        kind="clear_task_stop",
+                        payload={
+                            "cause": prior_inner_stop.cause,
+                            "revision_number": prior_inner_stop.revision_number,
+                        },
+                    )
 
 
 def apply_session_budget_and_pause_overrides(
@@ -330,17 +402,27 @@ def apply_session_budget_and_pause_overrides(
             if timeout is not None:
                 updates["time_budget"] = timeout
             sub = current_rev.task_submission
-            auth_task.publish_task(
+            prior_auth_stop = auth_task.recorded_stop
+            published_rev = auth_task.publish_task(
                 sub.model_copy(update={"constraints": sub.constraints.model_copy(update=updates)}),
                 allow_clear_stop=True,
+            )
+            _enqueue_task_revision_if_remote(
+                authoritative_dir,
+                published_rev,
+                cleared_stop=(prior_auth_stop if auth_task.recorded_stop is None else None),
             )
             if auth_task.recorded_stop is None:
                 _clear_managed_inner_budget_stops(eff, exclude_dir=authoritative_dir)
 
     if pause_after_cost is not None:
         _bp.arm_operator_pause_after_cost(resolved_session, pause_after_cost)
+        _enqueue_operator_pause_if_remote(resolved_session)
     elif clear_triggered_pause:
+        had_pause = _bp.operator_pause_state_path(resolved_session).is_file()
         _bp.clear_triggered_operator_pause_state(resolved_session)
+        if had_pause and not _bp.operator_pause_state_path(resolved_session).is_file():
+            _enqueue_operator_pause_if_remote(resolved_session)
 
 
 def _extend_budget_sync(
@@ -419,13 +501,19 @@ def _extend_budget_sync(
                 )
         updated_constraints = constraints.model_copy(update=updates)
     sync_task_store_usage(store, usage)
+    prior_store_stop = store.recorded_stop
     try:
-        store.publish_task(
+        published_rev = store.publish_task(
             rev.task_submission.model_copy(update={"constraints": updated_constraints}),
             allow_clear_stop=True,
         )
     except ValueError as err:
         return str(err)
+    _enqueue_task_revision_if_remote(
+        authoritative_dir,
+        published_rev,
+        cleared_stop=(prior_store_stop if store.recorded_stop is None else None),
+    )
     if store.recorded_stop is None:
         _clear_managed_inner_budget_stops(eff, exclude_dir=authoritative_dir)
     return None
@@ -496,8 +584,14 @@ def persist_session_budget_revision(
                 allow_clear_stop
                 or (auth_task.recorded_stop is not None and auth_task.recorded_stop.is_budget_limit)
             )
-            auth_task.publish_task(auth_sub, allow_clear_stop=auth_clear_stop)
+            prior_auth_stop = auth_task.recorded_stop
+            auth_published = auth_task.publish_task(auth_sub, allow_clear_stop=auth_clear_stop)
             auth_stop_cleared = auth_task.recorded_stop is None
+            _enqueue_task_revision_if_remote(
+                authoritative_dir,
+                auth_published,
+                cleared_stop=(prior_auth_stop if auth_stop_cleared else None),
+            )
             target_submission = updated_submission.model_copy(
                 update={
                     "constraints": updated_submission.constraints.model_copy(
@@ -510,12 +604,30 @@ def persist_session_budget_revision(
                     )
                 }
             )
+    prior_fresh_stop = fresh_task.recorded_stop
     revision = fresh_task.publish_task(target_submission, allow_clear_stop=allow_clear_stop)
+    _enqueue_task_revision_if_remote(
+        resolved_session,
+        revision,
+        cleared_stop=(prior_fresh_stop if fresh_task.recorded_stop is None else None),
+    )
     if auth_stop_cleared and fresh_task.recorded_stop is None:
         _clear_managed_inner_budget_stops(eff, exclude_dir=resolved_session)
     WorkflowRunner.update_session_record_fields(
         session_directory, record_updates, output_dir=output_dir
     )
+    if is_remote_ssh_mirror_directory(resolved_session):
+        pref_payload = {
+            k: record_updates[k]
+            for k in ("harness", "entry_model", "entry_effort")
+            if k in record_updates
+        }
+        if pref_payload:
+            enqueue_remote_control(
+                resolved_session,
+                kind="update_workflow_preferences",
+                payload=pref_payload,
+            )
     write_operator_pause_state(
         session_directory,
         pause_at_cost_usd=pause_at_cost_usd,
@@ -533,6 +645,15 @@ def persist_session_budget_revision(
             source="Operator intent update (TUI)",
             relay_to_team=True,
         )
+        if is_remote_ssh_mirror_directory(resolved_session):
+            enqueue_remote_control(
+                resolved_session,
+                kind="set_operator_intent",
+                payload={
+                    "source": "Operator intent update (TUI)",
+                    "summary": cleaned_intent,
+                },
+            )
     return revision
 
 

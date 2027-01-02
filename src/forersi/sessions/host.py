@@ -572,7 +572,12 @@ async def start_interactive_host(
 
     async def terminate_unstarted_host() -> None:
         if host.poll() is None:
-            await asyncio.to_thread(terminate_local_pid_tree_sync, host.pid, grace_seconds=2.0)
+            await asyncio.to_thread(
+                terminate_local_pid_tree_sync,
+                host.pid,
+                grace_seconds=2.0,
+                expected_create_time=expected_created_at,
+            )
         with suppress(OSError):
             await asyncio.to_thread(host.wait)
 

@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing, suppress
@@ -21,13 +23,14 @@ from forersi.sessions.location import (
     HOST_LOCATION_MARKER_NAME,
     PORTABLE_BASELINE_WORKSPACE_NAME,
     SESSION_CWDS_DIR_NAME,
+    backup_sqlite_database,
     current_host_name,
     detect_unmarked_session_relocation,
+    find_live_foreign_host_heartbeat_in_tree,
     is_directory_usable_for_cache,
     is_foreign_os_path,
     is_inside,
     is_valid_terminal_session_name,
-    live_foreign_host_heartbeat,
     open_session_sqlite,
     rebase_session_internal_path,
     rebase_task_file_path,
@@ -37,8 +40,15 @@ from forersi.sessions.location import (
     resolve_session_path,
     split_workflow_spec_class_suffix,
     to_session_relative_path,
+    win_long_path,
 )
-from forersi.utils.paths import read_json_object, safe_expanduser, write_private_text
+from forersi.utils.paths import (
+    is_link_or_junction,
+    read_json_object,
+    safe_expanduser,
+    write_private_text,
+)
+from forersi.workflow_runtimes.evaluation.report import private_eval_directory_for_session
 from forersi.workflow_runtimes.exploration_pool import sync_rebased_exploration_files
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
@@ -198,10 +208,20 @@ def _rebase_relocated_session_directory_status(
     if not record_file.is_file():
         return False, True
 
-    if not force and (foreign := live_foreign_host_heartbeat(session_root)) is not None:
+    if (
+        not force
+        and (foreign := find_live_foreign_host_heartbeat_in_tree(session_root)) is not None
+    ):
+        live_dir, host, pid = foreign
+        if live_dir == session_root:
+            raise RuntimeError(
+                f"Session {session_root.name!r} is actively running on host {host!r} "
+                f"(pid={pid}); stop it there before rebasing or resuming from "
+                f"{current_host_name()!r}."
+            )
         raise RuntimeError(
-            f"Session {session_root.name!r} is actively running on host {foreign[0]!r} "
-            f"(pid={foreign[1]}); stop it there before rebasing or resuming from "
+            f"Subworkflow {live_dir.name!r} in session {session_root.name!r} is actively running "
+            f"on host {host!r} (pid={pid}); stop it there before rebasing or resuming from "
             f"{current_host_name()!r}."
         )
 
@@ -330,6 +350,13 @@ def _rebase_relocated_session_directory_status(
             ),
         )
         all_ok &= _reconcile_relocated_harness_storage(session_root)
+        if relocated:
+            all_ok &= _migrate_relocated_private_eval_directory(
+                prior_marker,
+                session_root,
+                prior_session_name=prior_name,
+                copied_from_existing=copied_from_existing,
+            )
         if relocated and not copied_from_existing:
             _migrate_relocated_operator_pause_state(prior_marker, session_root)
 
@@ -543,6 +570,184 @@ def _migrate_relocated_operator_pause_state(
             new_state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             write_private_text(new_state, old_state.read_text(encoding="utf-8"))
         old_state.unlink(missing_ok=True)
+
+
+_SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+_SQLITE_FILE_SUFFIXES = frozenset({".sqlite3", ".sqlite", ".db"})
+
+
+def _copy_private_eval_tree_safely(source_root: Path, dest_root: Path) -> None:
+    """Copy `source_root` into `dest_root` without escaping symlinks, using `sqlite3.backup()` for DBs."""
+    boundary = source_root.resolve()
+    win_long_path(dest_root).mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def _copy_dir(current_src: Path, current_dst: Path, ancestors: frozenset[Path]) -> None:
+        win_long_path(current_dst).mkdir(mode=0o700, parents=True, exist_ok=True)
+        for entry in sorted(current_src.iterdir()):
+            if entry.name.endswith(_SQLITE_SIDECAR_SUFFIXES):
+                continue
+            target = current_dst / entry.name
+            if is_link_or_junction(entry):
+                try:
+                    resolved_link = entry.resolve(strict=True)
+                except OSError:
+                    continue
+                if not resolved_link.is_relative_to(boundary):
+                    continue
+                if resolved_link.is_dir():
+                    if resolved_link in ancestors or current_src.is_relative_to(resolved_link):
+                        continue
+                    _copy_dir(resolved_link, target, ancestors | {resolved_link})
+                elif resolved_link.is_file() and not target.exists():
+                    if resolved_link.suffix.lower() in _SQLITE_FILE_SUFFIXES:
+                        backup_sqlite_database(resolved_link, target)
+                    else:
+                        shutil.copy2(win_long_path(resolved_link), win_long_path(target))
+            elif entry.is_dir():
+                resolved_sub = entry.resolve()
+                if resolved_sub in ancestors:
+                    continue
+                _copy_dir(entry, target, ancestors | {resolved_sub})
+            elif entry.is_file() and not target.exists():
+                if entry.suffix.lower() in _SQLITE_FILE_SUFFIXES:
+                    backup_sqlite_database(entry, target)
+                else:
+                    shutil.copy2(win_long_path(entry), win_long_path(target))
+
+    _copy_dir(boundary, dest_root, frozenset({boundary}))
+
+
+def _rebase_private_eval_results_jsonl(old_priv: Path, new_priv: Path) -> bool:
+    """Rewrite `hidden_detail_paths` inside `new_priv/results.jsonl` from `old_priv` onto `new_priv`."""
+    results_path = new_priv / "results.jsonl"
+    if not results_path.is_file():
+        return True
+    try:
+        raw_lines = win_long_path(results_path).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as error:
+        logger.warning("Failed reading {}: {}", results_path, error)
+        return False
+    resolved_old = old_priv.resolve()
+    resolved_new = new_priv.resolve()
+    changed = False
+    rebuilt_lines: list[str] = []
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            rebuilt_lines.append(line)
+            continue
+        if isinstance(payload, dict) and isinstance(
+            raw_paths := payload.get("hidden_detail_paths"), list
+        ):
+            next_paths: list[object] = []
+            row_changed = False
+            for item in raw_paths:
+                if not isinstance(item, str) or not (cleaned := item.strip()):
+                    next_paths.append(item)
+                    continue
+                if not is_foreign_os_path(cleaned):
+                    with suppress(OSError, ValueError):
+                        cand = safe_expanduser(cleaned)
+                        if cand.is_absolute():
+                            resolved_cand = cand.resolve()
+                            if resolved_cand.is_relative_to(resolved_old):
+                                rel_posix = resolved_cand.relative_to(resolved_old).as_posix()
+                                next_paths.append(rel_posix)
+                                row_changed = True
+                                continue
+                            if resolved_cand.is_relative_to(resolved_new):
+                                rel_posix = resolved_cand.relative_to(resolved_new).as_posix()
+                                if rel_posix != cleaned:
+                                    next_paths.append(rel_posix)
+                                    row_changed = True
+                                    continue
+                next_paths.append(item)
+            if row_changed:
+                payload["hidden_detail_paths"] = next_paths
+                changed = True
+                rebuilt_lines.append(json.dumps(payload, ensure_ascii=False))
+                continue
+        rebuilt_lines.append(line)
+    if not changed:
+        return True
+    try:
+        write_private_text(results_path, "\n".join(rebuilt_lines) + "\n")
+        return True
+    except OSError as error:
+        logger.warning("Failed rebasing {}: {}", results_path, error)
+        return False
+
+
+def _migrate_relocated_private_eval_directory(
+    prior_marker: str | None,
+    session_root: Path,
+    *,
+    prior_session_name: str | None,
+    copied_from_existing: bool,
+) -> bool:
+    """Relocate or copy sibling `.private_eval/<session>/` when a session directory moves or forks."""
+    prior_session_path: Path | None = None
+    if prior_marker:
+        prefix = f"{current_host_name()}:"
+        if prior_marker.startswith(prefix):
+            raw_prior = prior_marker.removeprefix(prefix).strip()
+            if raw_prior and not is_foreign_os_path(raw_prior):
+                with suppress(OSError, ValueError):
+                    candidate = safe_expanduser(raw_prior).resolve()
+                    if candidate != session_root:
+                        prior_session_path = candidate
+    if (
+        prior_session_path is None
+        and prior_session_name
+        and prior_session_name != session_root.name
+        and "/" not in prior_session_name
+        and "\\" not in prior_session_name
+    ):
+        prior_session_path = (session_root.parent / prior_session_name).resolve()
+    if prior_session_path is None or prior_session_path == session_root:
+        return True
+
+    old_priv = private_eval_directory_for_session(prior_session_path)
+    new_priv = private_eval_directory_for_session(session_root)
+    if old_priv == new_priv or not old_priv.is_dir():
+        return True
+
+    is_copy = copied_from_existing or prior_session_path.exists()
+    try:
+        win_long_path(new_priv.parent).mkdir(mode=0o700, parents=True, exist_ok=True)
+        if is_copy:
+            _copy_private_eval_tree_safely(old_priv, new_priv)
+        elif not new_priv.exists():
+            same_device = False
+            with suppress(OSError):
+                same_device = (
+                    win_long_path(old_priv).stat().st_dev
+                    == win_long_path(new_priv.parent).stat().st_dev
+                )
+            if same_device:
+                try:
+                    os.rename(str(win_long_path(old_priv)), str(win_long_path(new_priv)))
+                except OSError:
+                    _copy_private_eval_tree_safely(old_priv, new_priv)
+                    shutil.rmtree(win_long_path(old_priv), ignore_errors=True)
+            else:
+                _copy_private_eval_tree_safely(old_priv, new_priv)
+                shutil.rmtree(win_long_path(old_priv), ignore_errors=True)
+            with suppress(OSError):
+                if old_priv.parent.is_dir() and not any(old_priv.parent.iterdir()):
+                    old_priv.parent.rmdir()
+        else:
+            _copy_private_eval_tree_safely(old_priv, new_priv)
+    except (OSError, sqlite3.Error) as error:
+        logger.warning(
+            "Failed migrating private eval directory {} -> {}: {}", old_priv, new_priv, error
+        )
+        return False
+    return _rebase_private_eval_results_jsonl(old_priv, new_priv)
 
 
 def _is_same_machine_copied_session(

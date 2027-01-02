@@ -16,6 +16,7 @@ from forersi.config import WorkflowConfig
 from forersi.sessions.location import (
     HOST_LOCATION_MARKER_NAME,
     PORTABLE_TASK_FILENAME,
+    backup_sqlite_database,
     current_host_name,
 )
 from forersi.utils.paths import (
@@ -157,6 +158,9 @@ def _snapshot_builtin_task_data(source_task: Path, target_data_dir: Path) -> Non
         if child.parent.resolve() == resolved_target:
             continue
         destination = target_data_dir / child.name
+        if child.suffix.lower() in {".sqlite3", ".sqlite", ".db"}:
+            backup_sqlite_database(child, destination)
+            continue
         source_bytes = child.read_bytes()
         if (
             destination.is_file()
