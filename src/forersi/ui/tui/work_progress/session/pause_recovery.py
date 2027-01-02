@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import sys
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -385,6 +386,19 @@ def format_global_alert_metadata(
     return (kind, head if len(head) <= 72 else f"{head[:69]}...")
 
 
+_GLOBAL_ALERT_BILINGUAL_CACHE: OrderedDict[tuple[object, ...], tuple[str, str, str]] = OrderedDict()
+_MAX_GLOBAL_ALERT_CACHE = 32
+
+
+def _read_client_ssh_error(session_directory: Path) -> str | None:
+    path = WorkflowRunner.runtime_directory(session_directory) / ".client-ssh-error"
+    with suppress(OSError):
+        if path.is_file():
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+            return text or None
+    return None
+
+
 def format_global_alert_bilingual(
     target: PauseAlertTarget | None,
 ) -> tuple[str, str, str]:
@@ -394,11 +408,29 @@ def format_global_alert_bilingual(
     d = target.diagnostic
     kind = "quota_ready" if (d.kind == "quota" and d.quota_reset_due) else d.kind
     sdir = target.session_directory
+    rt = WorkflowRunner.runtime_directory(sdir)
+    wf_sig = file_stat_signature(rt / WorkflowConfig.SESSION_RECORD_NAME)
+    stop_sig = file_stat_signature(rt / "task" / "stop.json")
+    ssh_sig = file_stat_signature(rt / ".client-ssh-error")
+    op_pause_sig = file_stat_signature(_bp.operator_pause_state_path(sdir))
+    cache_key: tuple[object, ...] = (
+        sdir,
+        target.display_name,
+        target.is_delegated,
+        target.exhausted_budget_axes,
+        kind,
+        wf_sig,
+        stop_sig,
+        ssh_sig,
+        op_pause_sig,
+    )
+    if (cached := _GLOBAL_ALERT_BILINGUAL_CACHE.get(cache_key)) is not None:
+        _GLOBAL_ALERT_BILINGUAL_CACHE.move_to_end(cache_key)
+        return cached
     wf = WorkflowRunner.read_workflow_session(sdir) or {}
     stop = read_task_stop(sdir)
-    sig = file_stat_signature(
-        WorkflowRunner.runtime_directory(sdir) / WorkflowConfig.SESSION_RECORD_NAME
-    )
+    ssh_err = _read_client_ssh_error(sdir)
+    op_pause = _bp.read_operator_pause_state(sdir)
     state_val = str(wf.get("state") or "") or None
     stop_reason = cast("str | None", wf.get("stop_reason"))
     heads: dict[UiLanguage, str] = {}
@@ -408,15 +440,22 @@ def format_global_alert_bilingual(
             state_value=state_val,
             stop_reason=stop_reason,
             task_stop=stop,
-            workflow_signature=sig,
+            workflow_signature=wf_sig,
             language=lang,
+            ssh_disconnect_error=ssh_err,
+            operator_pause_state=op_pause,
         )
         localized_target = (
             replace(target, diagnostic=lang_diag) if lang_diag is not None else target
         )
         head = _headline(localized_target, lang)
         heads[lang] = head if len(head) <= 72 else f"{head[:69]}..."
-    return (kind, heads["en"], heads["zh"])
+    result = (kind, heads["en"], heads["zh"])
+    _GLOBAL_ALERT_BILINGUAL_CACHE[cache_key] = result
+    _GLOBAL_ALERT_BILINGUAL_CACHE.move_to_end(cache_key)
+    while len(_GLOBAL_ALERT_BILINGUAL_CACHE) > _MAX_GLOBAL_ALERT_CACHE:
+        _GLOBAL_ALERT_BILINGUAL_CACHE.popitem(last=False)
+    return result
 
 
 def _child_pause(

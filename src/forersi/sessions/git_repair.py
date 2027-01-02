@@ -449,17 +449,26 @@ def _rebase_materialized_workspace_fingerprints(
                 or "verified_workspace_fingerprint" not in columns
             ):
                 return True
+            has_eval_start = "eval_start_fingerprint" in columns
+            has_exp_results = "experiment_results" in columns
+            select_cols = [
+                "exploration_id",
+                "code_workspace_path",
+                "submitted_workspace_fingerprint",
+                "verified_workspace_fingerprint",
+                "eval_start_fingerprint" if has_eval_start else "NULL",
+                "experiment_results" if has_exp_results else "NULL",
+            ]
             with closing(
                 connection.execute(
-                    "SELECT exploration_id, code_workspace_path, "
-                    "submitted_workspace_fingerprint, verified_workspace_fingerprint "
+                    f"SELECT {', '.join(select_cols)} "
                     "FROM explorations "
                     "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
                 )
             ) as row_cur:
                 rows = row_cur.fetchall()
-            updates: list[tuple[str | None, str | None, str]] = []
-            for raw_id, raw_ws, raw_sub, raw_ver in rows:
+            updates: list[tuple[object, ...]] = []
+            for raw_id, raw_ws, raw_sub, raw_ver, raw_eval, raw_exp_json in rows:
                 ws_path = resolve_session_path(session_root, str(raw_ws))
                 if (
                     ws_path is None
@@ -469,28 +478,62 @@ def _rebase_materialized_workspace_fingerprints(
                     continue
                 sub_fp = str(raw_sub) if isinstance(raw_sub, str) else None
                 ver_fp = str(raw_ver) if isinstance(raw_ver, str) else None
-                if not (
-                    (sub_fp and sub_fp.startswith(("git:", "git-tree:")))
-                    or (ver_fp and ver_fp.startswith(("git:", "git-tree:")))
-                ):
+                eval_fp = str(raw_eval) if isinstance(raw_eval, str) else None
+                anchor_fp = next(
+                    (
+                        fp
+                        for fp in (ver_fp, eval_fp, sub_fp)
+                        if fp and fp.startswith(("git:", "git-tree:"))
+                    ),
+                    None,
+                )
+                if anchor_fp is None:
                     continue
                 new_fp = compute_workspace_fingerprint(ws_path)
                 if not new_fp or not new_fp.startswith(("git:", "git-tree:")):
                     continue
-                next_sub, next_ver = sub_fp, ver_fp
-                if ver_fp and ver_fp.startswith(("git:", "git-tree:")):
-                    next_ver = new_fp
-                    if sub_fp == ver_fp:
-                        next_sub = new_fp
-                elif ver_fp is None and sub_fp and sub_fp.startswith(("git:", "git-tree:")):
-                    next_sub = new_fp
-                if next_sub != sub_fp or next_ver != ver_fp:
-                    updates.append((next_sub, next_ver, str(raw_id)))
+                next_sub = new_fp if sub_fp == anchor_fp else sub_fp
+                next_ver = new_fp if ver_fp == anchor_fp else ver_fp
+                next_eval = new_fp if eval_fp == anchor_fp else eval_fp
+                next_exp_json = raw_exp_json
+                exp_changed = False
+                if has_exp_results and isinstance(raw_exp_json, str) and raw_exp_json.strip():
+                    with suppress(json.JSONDecodeError):
+                        parsed_exp = json.loads(raw_exp_json)
+                        if isinstance(parsed_exp, list):
+                            for entry in parsed_exp:
+                                if (
+                                    isinstance(entry, dict)
+                                    and entry.get("workspace_fingerprint") == anchor_fp
+                                ):
+                                    entry["workspace_fingerprint"] = new_fp
+                                    exp_changed = True
+                            if exp_changed:
+                                next_exp_json = json.dumps(parsed_exp, ensure_ascii=False)
+                if (
+                    next_sub != sub_fp
+                    or next_ver != ver_fp
+                    or (has_eval_start and next_eval != eval_fp)
+                    or exp_changed
+                ):
+                    params: list[object] = [next_sub, next_ver]
+                    if has_eval_start:
+                        params.append(next_eval)
+                    if has_exp_results:
+                        params.append(next_exp_json)
+                    params.append(str(raw_id))
+                    updates.append(tuple(params))
             if updates:
+                set_clauses = [
+                    "submitted_workspace_fingerprint = ?",
+                    "verified_workspace_fingerprint = ?",
+                ]
+                if has_eval_start:
+                    set_clauses.append("eval_start_fingerprint = ?")
+                if has_exp_results:
+                    set_clauses.append("experiment_results = ?")
                 connection.executemany(
-                    "UPDATE explorations "
-                    "SET submitted_workspace_fingerprint = ?, verified_workspace_fingerprint = ? "
-                    "WHERE exploration_id = ?",
+                    f"UPDATE explorations SET {', '.join(set_clauses)} WHERE exploration_id = ?",
                     updates,
                 )
         return True

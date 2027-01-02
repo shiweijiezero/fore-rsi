@@ -401,7 +401,7 @@ def build_saved_member_state_entry(
     activity_kind = (
         role_cls.activity_kind
         if role_cls is not None
-        else workflow.declared_role_activity_kinds().get(role_name, "execution")
+        else workflow.declared_role_activity_kinds().get(role_name, "working")
     )
     mounts_skills = (
         role_cls.mounts_session_skills if role_cls is not None else (role_name != "Checker")

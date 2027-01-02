@@ -402,9 +402,7 @@ async def dispatch_workflow_check(
             knowledge=config.workflow.knowledge,
             reference_workflow_specs=reference_workflow_specs,
         )
-    except ValueError as error:
-        usage_error(str(error))
-    except (OSError, RuntimeError) as error:
+    except (ValueError, OSError, RuntimeError) as error:
         raise SystemExit(f"forersi: {error}") from None
 
     static_report = bundle.format_static_report()
@@ -467,6 +465,12 @@ async def dispatch_local_session_action(
             explicit_output_dir=explicit_output_dir,
             bind_storage=False,
         )
+    except ValueError as error:
+        usage_error(str(error))
+    except (OSError, RuntimeError) as error:
+        raise SystemExit(f"forersi: {error}") from None
+
+    try:
         name = inspected_action_target.session_name
         config.output_dir = inspected_action_target.output_dir
         config.session = name
@@ -487,9 +491,9 @@ async def dispatch_local_session_action(
                 and inspected_action_target.stale_bound_output is not None
             ):
                 unbind_session_storage(name, inspected_action_target.stale_bound_output)
-    except ValueError as error:
+    except CliUsageError as error:
         usage_error(str(error))
-    except (OSError, RuntimeError) as error:
+    except (ValueError, OSError, RuntimeError) as error:
         raise SystemExit(f"forersi: {error}") from None
 
 
@@ -531,7 +535,7 @@ def validate_session_launch_state(
             try:
                 raw_record = json.loads(record.read_text(encoding="utf-8"))
             except (OSError, ValueError) as error:
-                usage_error(str(error))
+                raise SystemExit(f"forersi: {error}") from None
             if isinstance(raw_record, dict) and isinstance(
                 saved_harness := raw_record.get("harness"), str
             ):
@@ -574,6 +578,8 @@ def validate_session_launch_state(
             except ValueError as error:
                 usage_error(str(error))
     if saved and config.session_action is None:
+        from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS
+
         try:
             conflicts = WorkflowRunner.conflicting_new_session_options(
                 record,
@@ -583,10 +589,18 @@ def validate_session_launch_state(
                 explicit_output_dir=explicit_output_dir,
             )
         except (OSError, ValueError, KeyError, TypeError) as error:
-            usage_error(str(error))
+            raise SystemExit(f"forersi: {error}") from None
         if conflicts:
             flags = ", ".join(conflicts)
             usage_error(
                 f"Session {name!r} already exists with different {flags}; "
                 f"omit {flags} to open it or choose a new session name."
+            )
+        if ignored_resume_flags := sorted(
+            (config.explicit_fields & RESUME_OVERRIDE_OPTIONS) - {"--workflow"}
+        ):
+            flags = ", ".join(ignored_resume_flags)
+            usage_error(
+                f"Session {name!r} already exists; opening it directly ignores {flags}. "
+                f"Use 'forersi resume --session {name}' to apply overrides, or omit {flags}."
             )

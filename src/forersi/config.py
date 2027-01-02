@@ -164,22 +164,6 @@ class Config:
 # ------------------------------------------------------------------
 
 
-def _normalize_comma_list(entries: Sequence[str]) -> tuple[str, ...]:
-    """Split comma-separated CLI list values while preserving existing paths containing commas."""
-    from forersi.utils.paths import safe_expanduser
-
-    normalized: list[str] = []
-    for entry in entries:
-        parts = (
-            (entry,) if "," not in entry or safe_expanduser(entry).exists() else entry.split(",")
-        )
-        for part in parts:
-            cleaned = part.strip()
-            if cleaned and cleaned not in normalized:
-                normalized.append(cleaned)
-    return tuple(normalized)
-
-
 def user_config_dir() -> Path:
     """Return the user-level configuration directory shared with `forersi-terminal`."""
     # Match terminal/src/config/io.rs::config_dir().

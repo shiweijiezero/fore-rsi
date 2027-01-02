@@ -262,8 +262,10 @@ class InnerSessionPaneRegistry:
                     lbl = f"{inner.name}:{wg}/{ag}"
                     try:
                         if attach:
-                            cmd = _ca.build_coordinator_attach_command(
-                                inner.directory, fallback_session_name=inner.name
+                            cmd = await asyncio.to_thread(
+                                _ca.build_coordinator_attach_command,
+                                inner.directory,
+                                fallback_session_name=inner.name,
                             )
                             loc = await _term.ensure_terminal_pane(
                                 sess,

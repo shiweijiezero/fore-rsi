@@ -194,6 +194,7 @@ class NodeResourceEntry:
     tokens: int = 0
     compute_unit_seconds: int = 0
     is_disqualified: bool = False
+    frontier_eligible: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -722,12 +723,20 @@ def compute_search_frontier(
     baseline_x: float,
     end_x: float,
     disqualified_ids: AbstractSet[str] = frozenset(),
+    eligible_ids: AbstractSet[str] | None = None,
+    is_zh: bool | None = None,
 ) -> tuple[list[FrontierJump], list[float], list[float]]:
     """Compute frontier-advancing jumps and `(step_xs, step_ys)` mapped via `scale`."""
     _ = direction
     by_x: dict[float, list[tuple[float, float, Observation | None]]] = defaultdict(list)
     if (
         baseline is not None
+        and baseline.source.exploration_id not in disqualified_ids
+        and (
+            eligible_ids is None
+            or baseline.source.exploration_id in eligible_ids
+            or baseline.source.exploration_id == BASELINE_ID
+        )
         and math.isfinite(baseline.value)
         and (by := scale.transform(baseline.value)) is not None
     ):
@@ -736,6 +745,7 @@ def compute_search_frontier(
         if (
             row.exploration_id != BASELINE_ID
             and not _is_disqualified_observation(row, disqualified_ids)
+            and (eligible_ids is None or row.exploration_id in eligible_ids)
             and row.measurement.value is not None
             and (my := scale.transform(float(row.measurement.value))) is not None
         ):
@@ -743,7 +753,9 @@ def compute_search_frontier(
     if not by_x:
         return [], [], []
     maximize = scale.plot_direction == "higher"
-    is_zh = bool(scale.y_label and contains_cjk(scale.y_label))
+    resolved_is_zh = (
+        bool(is_zh) if is_zh is not None else bool(scale.y_label and contains_cjk(scale.y_label))
+    )
     jumps: list[FrontierJump] = []
     step_xs: list[float] = []
     step_ys: list[float] = []
@@ -771,7 +783,7 @@ def compute_search_frontier(
                     top_raw,
                     top_y,
                     delta,
-                    "基线 #0" if is_zh else "Baseline #0",
+                    "基线 #0" if resolved_is_zh else "Baseline #0",
                     True,
                     dur,
                 )
@@ -785,7 +797,7 @@ def compute_search_frontier(
                     top_y,
                     delta,
                     f"节点 #{top_row.exploration_id}"
-                    if is_zh
+                    if resolved_is_zh
                     else f"Node #{top_row.exploration_id}",
                     False,
                     top_row.node_duration_seconds,
@@ -955,6 +967,9 @@ def build_resource_ledger(
         )
         settled = item.status in ("mature", "reference", "retired", "rejected")
         disqualified = item.status in ("retired", "rejected")
+        frontier_eligible = item.status in ("mature", "reference") or (
+            eid == BASELINE_ID and not disqualified
+        )
         placed = bool(
             item.measurements
             or item.experiment_result is not None
@@ -998,6 +1013,7 @@ def build_resource_ledger(
                     tkp,
                     comp_u,
                     is_disqualified=disqualified,
+                    frontier_eligible=frontier_eligible,
                 )
             )
     return tuple(entries)

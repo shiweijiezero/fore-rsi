@@ -48,7 +48,6 @@ __all__ = [
     "json_wire_byte_len",
     "list_terminal_panes",
     "query_outer_pane_views",
-    "read_terminal_agent",
     "remove_terminal_pane",
     "report_terminal_metadata",
     "resolve_terminal_session_name_from_socket_path",
@@ -390,40 +389,6 @@ async def send_terminal_agent_keys(
     if key_delay_ms is not None and key_delay_ms >= 0:
         rpc_params["key_delay_ms"] = int(key_delay_ms)
     await call_terminal_rpc_or_stdin(session, "agent.send_keys", rpc_params)
-
-
-async def read_terminal_agent(
-    session: str,
-    *,
-    target: str,
-    source: Literal["recent", "recent_unwrapped", "visible"] = "recent",
-    lines: int | None = None,
-    ansi: bool = False,
-) -> str:
-    """Read terminal output from `target` via pooled socket RPC or CLI fallback."""
-    params: dict[str, object] = {
-        "target": target,
-        "source": source,
-        "format": "ansi" if ansi else "text",
-        "strip_ansi": not ansi,
-    }
-    if lines is not None:
-        params["lines"] = int(lines)
-    rpc_result = await call_terminal_rpc(session, "agent.read", params)
-    if rpc_result is not None:
-        read_obj = rpc_result.get("read")
-        if isinstance(read_obj, Mapping):
-            raw_text = read_obj.get("text")
-            if isinstance(raw_text, str):
-                return raw_text
-        return ""
-    arguments = ["agent", "read", target, "--source", source]
-    if lines is not None:
-        arguments.extend(["--lines", str(int(lines))])
-    if ansi:
-        arguments.append("--ansi")
-    proc = await run_terminal(arguments, session, capture_output=True)
-    return proc.stdout or ""
 
 
 async def wait_terminal_agent(

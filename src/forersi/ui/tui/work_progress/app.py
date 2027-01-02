@@ -686,7 +686,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         for t in (self._deferred_refresh_timer, self._refresh_timer):
             if t is not None:
                 t.stop()
-        self._deferred_refresh_timer = self._refresh_timer = self._controls_timer = None
+        self._deferred_refresh_timer = self._refresh_timer = None
         if self._offline_root_panes_active:
             self._offline_root_panes_active = False
             self._offline_root_panes_sig = None
@@ -773,6 +773,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.charts_view.reset_for_session()
             self.details.file_cache.clear()
             self.details.file_errors.clear()
+            self.details.mailbox_channel_cache.clear()
             self.details.workspace_progress_cache.clear()
             self.details.reset_node_state()
             await self.sync_sidebar_resume_metadata()
@@ -1555,6 +1556,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             set_active_syntax_light_theme(not self.current_theme.dark)
             if hasattr(self, "details"):
                 self.details.file_cache.clear()
+                self.details.mailbox_channel_cache.clear()
                 await self.details.refresh_file()
                 self.details.show_selection()
             if hasattr(self, "charts_view"):
@@ -1563,19 +1565,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.query_one("#empty", EmptyBrandState).refresh()
             if self.initial_redraw_done:
                 self.redraw()
-
-    async def poll_ui_controls(self) -> None:
-        if not self.viewer_active:
-            self._blurred_control_tick += 1
-            if self._blurred_control_tick % 4 != 0:
-                return
-        else:
-            self._blurred_control_tick = 0
-        if await self.controller.enclosing_terminal_lost():
-            self.exit(None)
-            return
-        if self.viewer_active:
-            await self._sync_language_async()
 
     async def sync_terminal_client_presence(
         self, *, apply_theme: bool = True, force: bool = False
@@ -1596,6 +1585,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     async def _sync_lightweight_sidebar_while_hidden(self) -> None:
         """Refresh root workflow, inner sessions, and alert state and push `sidebar.model.set` without Textual DOM work."""
+        if self.refresh_lock.locked():
+            return
+        async with self.refresh_lock:
+            await self._sync_lightweight_sidebar_while_hidden_locked()
+
+    async def _sync_lightweight_sidebar_while_hidden_locked(self) -> None:
         from forersi.config import WorkflowConfig
         from forersi.ui.tui.work_progress.session.pause_recovery import (
             diagnose_session_pause,
@@ -1704,8 +1699,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 tracked_child_sigs,
             )
             refreshed_inners = prior_inners
+            effective_hidden_sig: object = prior_hidden_sig
             if hidden_sig != prior_hidden_sig:
-                with suppress(OSError, sqlite3.Error, ValueError):
+                try:
                     root_ckpt = read_json_object(ckpt_path)
                     root_subs = discover_session_subworkflows(root_dir)
                     root_items: list[ExplorationItem] = []
@@ -1726,6 +1722,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                         stats_cache=hidden_stats_cache,
                         discovered_subworkflows=root_subs,
                     )
+                    effective_hidden_sig = hidden_sig
+                except (OSError, sqlite3.Error, ValueError):
+                    effective_hidden_sig = prior_hidden_sig
             alerts = resolve_pause_alert_targets(
                 viewed_directory=root_dir,
                 root_directory=root_dir,
@@ -1745,7 +1744,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 alerts,
                 read_view_state_snapshot(root_dir),
                 refreshed_inners,
-                hidden_sig,
+                effective_hidden_sig,
             )
 
         (
@@ -2109,13 +2108,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if outcome.message:
                 self.notify(outcome.message, timeout=7.0)
             return
-        was_budget_stop = (
-            self.effective_root_task_stop is not None
-            and self.effective_root_task_stop.is_budget_limit
-        ) or (
-            self.pause_diagnostic is not None
-            and self.pause_diagnostic.kind in ("budget", "deadline")
-        )
+        was_budget_stop = outcome.was_budget_stop
         self.read_model.invalidate_task_metadata()
         self.read_model.invalidate_team_cache()
         await self.refresh_items()

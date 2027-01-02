@@ -18,6 +18,7 @@ from pathlib import Path
 
 from loguru import logger
 
+from forersi.cli.validation import CliUsageError
 from forersi.config import Config, session_index_path
 from forersi.sessions.location import (
     cleanup_session_agent_working_directories,
@@ -143,7 +144,7 @@ async def stop_session(name: str, output_dir: Path, *, honor_binding: bool = Tru
         allow_relocated_record=not honor_binding,
     )
     if session is None and workflow_state is None:
-        raise ValueError(f"Session {name!r} was not found.")
+        raise CliUsageError(f"Session {name!r} was not found.")
     print(f"stopped session {name}")
 
 
@@ -183,7 +184,7 @@ async def delete_session(name: str, output_dir: Path, *, honor_binding: bool = T
     session = await find_terminal_session(name) if owns_terminal else None
     has_binding = (honor_binding and bound_dir is not None) or matches_binding
     if not (has_session_record or has_binding or session is not None):
-        raise ValueError(f"Session {name!r} was not found.")
+        raise CliUsageError(f"Session {name!r} was not found.")
     if (
         foreign := await asyncio.to_thread(find_live_foreign_host_heartbeat_in_tree, session_dir)
     ) is not None:

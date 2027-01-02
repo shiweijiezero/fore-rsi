@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import shutil
@@ -21,7 +22,10 @@ import pytest
 from forersi import BaseWorkflow, WorkflowConfig, WorkflowState
 from forersi.config import user_state_dir
 from forersi.reporting.activity_lanes import extract_session_activity_timeline
-from forersi.sessions._remote_bridge import REMOTE_HOST_RESOURCES_RELATIVE_PATH
+from forersi.sessions._remote_bridge import (
+    REMOTE_HOST_RESOURCES_RELATIVE_PATH,
+    enqueue_remote_control,
+)
 from forersi.sessions.location import (
     HOST_LOCATION_MARKER_NAME,
     current_host_name,
@@ -408,15 +412,29 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                 assert len(mirror._pending_herdr_commands) == 1
                 assert not recorded_root_commands
 
-            # Unlocking the batch forwards queued `herdr.sock` commands plus `push_task_revision`
-            # and `clear_task_stop` over live stdio to `_remote_bridge.py` with zero hidden dotfiles.
+            # Unlocking the batch forwards queued `.remote-controls.jsonl` mutations (`push_task_revision`
+            # and `clear_task_stop`) BEFORE `herdr.sock` lifecycle signals over live stdio to `_remote_bridge.py`.
             mirror.batch_in_progress = False
             mirrored_root_stop = mirror.mirror_directory / "runtime" / "task" / "stop.json"
             assert mirrored_root_stop.is_file()
             mirrored_root_stop.unlink()
+            rev1_bytes = b'{"revision_number": 1}\n'
             write_private_text(
                 mirror.mirror_directory / "runtime" / "task" / "revision_1.json",
-                '{"revision_number": 1}\n',
+                rev1_bytes.decode("utf-8"),
+            )
+            enqueue_remote_control(
+                mirror.mirror_directory,
+                kind="push_task_revision",
+                payload={
+                    "filename": "revision_1.json",
+                    "content_b64": base64.b64encode(rev1_bytes).decode("ascii"),
+                },
+            )
+            enqueue_remote_control(
+                mirror.mirror_directory,
+                kind="clear_task_stop",
+                payload={"cause": "budget", "revision_number": 0},
             )
             if os.name != "nt":
                 mirror._enqueue_herdr_command(
@@ -426,7 +444,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
 
             assert mirror.process is not None
             expected_root_acks = (
-                ["stop_request", "resume_request", "push_task_revision", "clear_task_stop"]
+                ["push_task_revision", "clear_task_stop", "stop_request", "resume_request"]
                 if os.name != "nt"
                 else ["push_task_revision", "clear_task_stop"]
             )
@@ -520,6 +538,11 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             mirrored_inner_stop.unlink()
             newer_inner_stop = '{"cause":"condition","reason":"Inner goal met","revision_number":2,"evidence":"ok"}\n'
             write_private_text(inner_runtime / "task" / "stop.json", newer_inner_stop)
+            enqueue_remote_control(
+                inner_mirror_dir,
+                kind="clear_task_stop",
+                payload={"cause": "budget", "revision_number": 1},
+            )
             await mirror.forward_local_controls()
             stale_clear_acks: list[str] = []
             try:
@@ -547,6 +570,11 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert mirrored_inner_stop.read_text(encoding="utf-8") == newer_inner_stop
 
             mirrored_inner_stop.unlink()
+            enqueue_remote_control(
+                inner_mirror_dir,
+                kind="clear_task_stop",
+                payload={"cause": "condition", "revision_number": 2},
+            )
             await mirror.forward_local_controls()
             standalone_inner_acks: list[str] = []
             try:
@@ -570,9 +598,18 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert standalone_inner_acks == ["clear_task_stop"]
             assert not (inner_runtime / "task" / "stop.json").exists()
 
+            rev2_bytes = b'{"revision_number": 2}\n'
             write_private_text(
                 inner_mirror_dir / "runtime" / "task" / "revision_2.json",
-                '{"revision_number": 2}\n',
+                rev2_bytes.decode("utf-8"),
+            )
+            enqueue_remote_control(
+                inner_mirror_dir,
+                kind="push_task_revision",
+                payload={
+                    "filename": "revision_2.json",
+                    "content_b64": base64.b64encode(rev2_bytes).decode("ascii"),
+                },
             )
             if os.name != "nt":
                 mirror._enqueue_herdr_command(
@@ -580,7 +617,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                 )
             await mirror.forward_local_controls()
             expected_inner_acks = (
-                ["stop_request", "push_task_revision"]
+                ["push_task_revision", "stop_request"]
                 if os.name != "nt"
                 else ["push_task_revision"]
             )

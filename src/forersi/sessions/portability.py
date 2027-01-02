@@ -48,7 +48,10 @@ from forersi.utils.paths import (
     safe_expanduser,
     write_private_text,
 )
-from forersi.workflow_runtimes.evaluation.report import private_eval_directory_for_session
+from forersi.workflow_runtimes.evaluation.report import (
+    PRIVATE_EVAL_RESULTS_INDEX_FILENAME,
+    private_eval_directory_for_session,
+)
 from forersi.workflow_runtimes.exploration_pool import sync_rebased_exploration_files
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
@@ -618,8 +621,8 @@ def _copy_private_eval_tree_safely(source_root: Path, dest_root: Path) -> None:
 
 
 def _rebase_private_eval_results_jsonl(old_priv: Path, new_priv: Path) -> bool:
-    """Rewrite `hidden_detail_paths` inside `new_priv/results.jsonl` from `old_priv` onto `new_priv`."""
-    results_path = new_priv / "results.jsonl"
+    """Rewrite `hidden_detail_paths` inside `new_priv/results_index.jsonl` from `old_priv` onto `new_priv`."""
+    results_path = new_priv / PRIVATE_EVAL_RESULTS_INDEX_FILENAME
     if not results_path.is_file():
         return True
     try:
