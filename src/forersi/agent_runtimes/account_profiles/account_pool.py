@@ -8,12 +8,11 @@ Single state owner for:
   - Orthogonal session routing in `<session>/runtime/harnesses/<harness>/account_profiles.json`:
     `pool_order`, `explicit_all`, `enabled_profiles`, `assignments` (per-seat pins), and local
     `seat_leases`, plus per-session `account_concurrency_cap` (default 25) in `workflow.json`.
-  - Cross-session `<state_root>/account_profiles/<harness>/active_occupancy.json` with non-nested
-    short locks, dead-PID / real `workflow.json` & `agent_states.json` pruning, and immediate slot
-    release on member retirement (`#71/#94`).
+  - Per-process exclusive `<state_root>/account_profiles/<harness>/leases/<host>--<pid>--<session_hash>.json`
+    lease files with dead-PID pruning and immediate slot release on member retirement (`#71/#94`).
   - Pure functional drain ranking: user-specified `pool_order` first, within-pool waterfall by
     `min(weekly_reset_at, membership_expires_at)`, symmetric `projected_load <= concurrency_cap`
-    packing/spillover (protecting `0.25`-weight control seats), and zero nested lock contention.
+    packing/spillover (protecting `0.25`-weight control seats), and smooth overload spreading.
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ import threading
 import time
 import zlib
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -38,7 +37,7 @@ from pydantic import BaseModel, ConfigDict
 
 from forersi.agent_runtimes.isolation import PAYG_API_KEY_ENV_VARS
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
@@ -47,6 +46,7 @@ from .profile_store import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     SavedAccountProfile,
+    account_profile_lock_path,
     active_account_profile_id,
     active_account_profile_stamp,
     harness_profiles_root,
@@ -70,8 +70,10 @@ from .quota_ledger import (
 from .session_keys import (
     SESSION_API_KEYS_FILENAME,
     SESSION_OAUTH_PROFILES_FILENAME,
+    CredentialMode,
     candidate_session_harness_dirs,
     configure_session_oauth_mode,
+    describe_session_auth,
     infer_enclosing_session_dir,
     match_seat_assignment,
     mutate_locked_private_json,
@@ -79,7 +81,6 @@ from .session_keys import (
     resolve_owning_pool_session_dir,
     session_harness_dir,
 )
-from .thinking_scrubber import sanitize_cross_org_thinking_signatures
 
 __all__ = [
     "apply_cli_session_account_pools",
@@ -422,10 +423,9 @@ def _sync_seat_occupancy(
             seats.pop(base_full_seat, None)
             if not seats:
                 _PROCESS_LEASES.pop(key, None)
-        snapshot = dict(seats)
-    _write_process_lease_file(
-        normalized, resolved_session, snapshot, home=resolved_home, timestamp=timestamp
-    )
+        _write_process_lease_file(
+            normalized, resolved_session, dict(seats), home=resolved_home, timestamp=timestamp
+        )
 
 
 def _session_matches_root(candidate: Path, root: Path) -> bool:
@@ -446,18 +446,18 @@ def refresh_process_oauth_lease_heartbeats(
         session_directory.expanduser().resolve() if session_directory is not None else None
     )
     target_home = home.expanduser().resolve() if home is not None else None
-    with _PROCESS_LEASE_LOCK:
-        items = [
-            (normalized, sess_dir, lease_home, dict(seats))
-            for (normalized, sess_dir, lease_home), seats in _PROCESS_LEASES.items()
-            if seats
-            and (target_root is None or _session_matches_root(sess_dir, target_root))
-            and (target_home is None or lease_home == target_home)
-        ]
     refreshed = 0
-    for normalized, sess_dir, lease_home, seats in items:
-        _write_process_lease_file(normalized, sess_dir, seats, home=lease_home, timestamp=timestamp)
-        refreshed += 1
+    with _PROCESS_LEASE_LOCK:
+        for (normalized, sess_dir, lease_home), seats in _PROCESS_LEASES.items():
+            if (
+                seats
+                and (target_root is None or _session_matches_root(sess_dir, target_root))
+                and (target_home is None or lease_home == target_home)
+            ):
+                _write_process_lease_file(
+                    normalized, sess_dir, dict(seats), home=lease_home, timestamp=timestamp
+                )
+                refreshed += 1
     return refreshed
 
 
@@ -471,6 +471,7 @@ def unlink_process_oauth_leases(
         session_directory.expanduser().resolve() if session_directory is not None else None
     )
     target_home = home.expanduser().resolve() if home is not None else None
+    removed = 0
     with _PROCESS_LEASE_LOCK:
         to_remove = [
             key
@@ -480,14 +481,13 @@ def unlink_process_oauth_leases(
         ]
         for key in to_remove:
             _PROCESS_LEASES.pop(key, None)
-    removed = 0
-    for normalized, sess_dir, lease_home in to_remove:
-        lease_path = _process_lease_path(normalized, sess_dir, home=lease_home)
-        with suppress(OSError):
-            if lease_path.exists():
-                removed += 1
-            lease_path.unlink(missing_ok=True)
-        invalidate_stat_cached_json(lease_path)
+            normalized, sess_dir, lease_home = key
+            lease_path = _process_lease_path(normalized, sess_dir, home=lease_home)
+            with suppress(OSError):
+                if lease_path.exists():
+                    removed += 1
+                lease_path.unlink(missing_ok=True)
+            invalidate_stat_cached_json(lease_path)
     return removed
 
 
@@ -551,7 +551,6 @@ def _prune_occupancy_keys(
     timestamp = time.time() if now is None else now
     resolved_home = home.expanduser().resolve() if home is not None else None
     drop_set = set(occupancy_keys)
-    touched: list[tuple[Path, dict[str, dict[str, object]]]] = []
     with _PROCESS_LEASE_LOCK:
         for key in list(_PROCESS_LEASES):
             k_norm, k_sess, k_home = key
@@ -566,11 +565,9 @@ def _prune_occupancy_keys(
             if mutated:
                 if not seats:
                     _PROCESS_LEASES.pop(key, None)
-                touched.append((k_sess, dict(seats)))
-    for sess_dir, snapshot in touched:
-        _write_process_lease_file(
-            normalized, sess_dir, snapshot, home=resolved_home, timestamp=timestamp
-        )
+                _write_process_lease_file(
+                    normalized, k_sess, dict(seats), home=resolved_home, timestamp=timestamp
+                )
 
 
 def release_member_session_oauth_lease(
@@ -952,6 +949,7 @@ def _rank_candidates(
             item.pi_tier,
             over_cap,
             overflow_tier,
+            projected if over_cap else 0.0,
             pool_ranks.get(pid, 0),
             deadline,
             order_index[pid],
@@ -1071,7 +1069,6 @@ def resolve_member_session_oauth_profile_id(
     agent_name: str,
     *,
     default_model: str | None = None,
-    sync_occupancy: bool = True,
     home: Path | None = None,
     now: float | None = None,
 ) -> str:
@@ -1116,7 +1113,6 @@ def has_pending_seat_assignment_switch(
     agent_name: str,
     *,
     default_model: str | None = None,
-    sync_occupancy: bool = True,
     home: Path | None = None,
     now: float | None = None,
 ) -> bool:
@@ -1249,25 +1245,11 @@ def _finish_lease_side_effects(
     agent_name: str,
     model_key: str,
     chosen: SavedAccountProfile | None,
-    old_profile: SavedAccountProfile | None,
     home: Path | None,
     now: float,
     sync_occupancy: bool = True,
 ) -> None:
-    """Run JSONL thinking scrubbing and per-process lease file sync strictly OUTSIDE `pool_file` lock."""
-    if (
-        chosen is not None
-        and old_profile is not None
-        and old_profile.profile_id != chosen.profile_id
-    ):
-        sanitize_cross_org_thinking_signatures(
-            normalized,
-            workflow_directory,
-            workgroup_name,
-            agent_name,
-            old_profile=old_profile,
-            new_profile=chosen,
-        )
+    """Sync per-process lease file strictly OUTSIDE `pool_file` lock (thinking scrub runs in `AgentRuntime` after stop)."""
     if sync_occupancy:
         _sync_seat_occupancy(
             normalized,
@@ -1295,9 +1277,9 @@ def _overlay_session_leases_on_occupancy(
     """Overlay freshly locked current-session `seat_leases` onto `live_occ` to close startup TOCTOU.
 
     Inside the `pool_file` lock critical section, concurrent seat startups write their newly bound
-    `seat_leases` before Phase 3 updates host-global `active_occupancy.json`. Overlaying fresh
-    current-session leases ensures subsequent seats immediately observe the incremented per-account
-    load and respect `concurrency_cap` without introducing nested locks.
+    `seat_leases` before syncing per-process `leases/*.json`. Overlaying fresh current-session
+    leases ensures subsequent seats immediately observe the incremented per-account load and
+    respect `concurrency_cap`.
     """
     merged: dict[str, Mapping[str, object]] = dict(live_occ) if live_occ is not None else {}
     prefix = f"{session_dir.expanduser().resolve()}::"
@@ -1344,99 +1326,151 @@ def bind_member_session_oauth_lease(
             now=base_now,
         )
     lease_dir = workflow_directory.expanduser().resolve()
-    _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
+    clean_group, clean_agent, base_agent, base_full = normalize_member_base_seat(
+        workgroup_name, agent_name
+    )
     model_key = normalize_quota_model_key(default_model)
     pool_file = session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
 
-    # Phase 1 (unlocked): pre-read live occupancy and concurrency cap so we NEVER nest locks.
-    occ_file_exists = _leases_directory(normalized, home=home).is_dir()
-    live_occ: Mapping[str, Mapping[str, object]] | None = (
-        read_live_occupancy_entries(normalized, home=home, now=base_now)
-        if occ_file_exists
-        else None
+    # Serialize multi-session cold starts selecting a new account via a short per-harness pool lock
+    # covering "read leases/ -> select & persist seat_leases -> write leases/".
+    peek_pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=base_now)
+    peek_by_id = {profile.profile_id: profile for profile in peek_pool.enabled_profiles}
+    peek_lease = peek_pool.seat_leases.get(base_full)
+    peek_explicit = match_seat_assignment(
+        peek_pool.assignments,
+        clean_group=clean_group,
+        clean_agent=clean_agent,
+        base_agent=base_agent,
+        base_full_seat=base_full,
+        session_scope=lease_dir.name,
+        node_label=default_node_label(),
     )
-    cap = effective_account_concurrency_cap(lease_dir)
+    warm_healthy = bool(
+        peek_lease is not None
+        and peek_lease.lease_state != "quota_exhausted"
+        and peek_lease.profile_id in peek_by_id
+        and (not peek_explicit or peek_explicit == peek_lease.profile_id)
+        and is_profile_quota_healthy(
+            normalized,
+            peek_by_id[peek_lease.profile_id],
+            model=default_model,
+            home=home,
+            now=base_now,
+        )
+    )
+    needs_pool_lock = not warm_healthy and bool(peek_pool.enabled_profiles or peek_pool.assignments)
 
     chosen_profile: SavedAccountProfile | None = None
-    old_profile: SavedAccountProfile | None = None
     should_sync_occupancy = False
     result_profile_id: str | None = None
 
-    # Phase 2 (short `pool_file` lock only): choose and persist `seat_leases`.
     try:
-        with mutate_locked_private_json(pool_file) as payload:
-            pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=base_now)
-            if not pool.enabled_profiles and not pool.assignments:
-                return (
-                    SIGNED_OUT_PROFILE_ID
-                    if pool.restrict_profiles
-                    else active_account_profile_id(normalized, home=home)
+        with ExitStack() as bind_stack:
+            if needs_pool_lock:
+                bind_lock = account_profile_lock_path(
+                    normalized, "lease_bind", scope="pool", home=home
                 )
-            leases = _parse_leases(payload.get("seat_leases"))
-            healthy_ids = {
-                p.profile_id
-                for p in pool.enabled_profiles
-                if is_profile_quota_healthy(
-                    normalized, p, model=default_model, home=home, now=base_now
-                )
-            }
-            effective_occ = _overlay_session_leases_on_occupancy(
-                live_occ,
-                leases,
-                session_dir=lease_dir,
-                healthy_ids=healthy_ids,
-                now=base_now,
-                occ_file_exists=occ_file_exists,
+                bind_stack.enter_context(exclusive_file_lock(bind_lock, timeout_seconds=2.5))
+
+            occ_file_exists = _leases_directory(normalized, home=home).is_dir()
+            live_occ: Mapping[str, Mapping[str, object]] | None = (
+                read_live_occupancy_entries(normalized, home=home, now=base_now)
+                if occ_file_exists
+                else None
             )
-            chosen, assessment, _ = _desired_seat_profile(
-                normalized,
-                pool,
-                workgroup_name=workgroup_name,
-                agent_name=agent_name,
-                default_model=default_model,
-                session_dir=lease_dir,
-                home=home,
-                now=base_now,
-                entries_override=effective_occ,
-                concurrency_cap=cap,
-            )
-            old_lease = leases.get(base_full)
-            by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
-            old_profile = by_id.get(old_lease.profile_id) if old_lease else None
-            if chosen is None:
-                # Short 60s burst-429 cooldowns must NOT mark live seats `quota_exhausted`.
-                if not _any_profile_only_burst_cooling(
-                    normalized, pool.enabled_profiles, model=default_model, home=home, now=base_now
-                ):
-                    if old_lease is not None:
-                        leases[base_full] = old_lease.model_copy(
-                            update={"model_key": model_key, "lease_state": "quota_exhausted"}
-                        )
-                        _write_leases(payload, leases)
-                    should_sync_occupancy = True
-                result_profile_id = (
-                    old_lease.profile_id
-                    if (old_lease and old_lease.profile_id in by_id)
-                    else (
-                        pool.enabled_profiles[0].profile_id
-                        if pool.enabled_profiles
-                        else SIGNED_OUT_PROFILE_ID
+            cap = effective_account_concurrency_cap(lease_dir)
+
+            with mutate_locked_private_json(pool_file) as payload:
+                pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=base_now)
+                if not pool.enabled_profiles and not pool.assignments:
+                    return (
+                        SIGNED_OUT_PROFILE_ID
+                        if pool.restrict_profiles
+                        else active_account_profile_id(normalized, home=home)
                     )
-                )
-            else:
-                _write_updated_seat_lease(
-                    payload,
+                leases = _parse_leases(payload.get("seat_leases"))
+                healthy_ids = {
+                    p.profile_id
+                    for p in pool.enabled_profiles
+                    if is_profile_quota_healthy(
+                        normalized, p, model=default_model, home=home, now=base_now
+                    )
+                }
+                effective_occ = _overlay_session_leases_on_occupancy(
+                    live_occ,
                     leases,
-                    base_full_seat=base_full,
-                    model_key=model_key,
-                    chosen=chosen,
-                    assessment=assessment,
+                    session_dir=lease_dir,
+                    healthy_ids=healthy_ids,
                     now=base_now,
+                    occ_file_exists=occ_file_exists,
                 )
-                chosen_profile = chosen
-                should_sync_occupancy = True
-                result_profile_id = chosen.profile_id
-    except AccountLockTimeoutError as exc:
+                chosen, assessment, _ = _desired_seat_profile(
+                    normalized,
+                    pool,
+                    workgroup_name=workgroup_name,
+                    agent_name=agent_name,
+                    default_model=default_model,
+                    session_dir=lease_dir,
+                    home=home,
+                    now=base_now,
+                    entries_override=effective_occ,
+                    concurrency_cap=cap,
+                )
+                old_lease = leases.get(base_full)
+                by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
+                if chosen is None:
+                    # Short 60s burst-429 cooldowns must NOT mark live seats `quota_exhausted`.
+                    if not _any_profile_only_burst_cooling(
+                        normalized,
+                        pool.enabled_profiles,
+                        model=default_model,
+                        home=home,
+                        now=base_now,
+                    ):
+                        if old_lease is not None:
+                            leases[base_full] = old_lease.model_copy(
+                                update={"model_key": model_key, "lease_state": "quota_exhausted"}
+                            )
+                            _write_leases(payload, leases)
+                        should_sync_occupancy = True
+                    result_profile_id = (
+                        old_lease.profile_id
+                        if (old_lease and old_lease.profile_id in by_id)
+                        else (
+                            pool.enabled_profiles[0].profile_id
+                            if pool.enabled_profiles
+                            else SIGNED_OUT_PROFILE_ID
+                        )
+                    )
+                else:
+                    _write_updated_seat_lease(
+                        payload,
+                        leases,
+                        base_full_seat=base_full,
+                        model_key=model_key,
+                        chosen=chosen,
+                        assessment=assessment,
+                        now=base_now,
+                    )
+                    chosen_profile = chosen
+                    should_sync_occupancy = True
+                    result_profile_id = chosen.profile_id
+
+            if should_sync_occupancy:
+                _finish_lease_side_effects(
+                    normalized,
+                    workflow_directory=lease_dir,
+                    base_full_seat=base_full,
+                    workgroup_name=workgroup_name,
+                    agent_name=agent_name,
+                    model_key=model_key,
+                    chosen=chosen_profile,
+                    home=home,
+                    now=base_now,
+                    sync_occupancy=sync_occupancy,
+                )
+    except (AccountLockTimeoutError, TimeoutError) as exc:
         logger.warning(
             "Lock contention binding {} OAuth lease for {}: {}; using read-only fallback.",
             normalized,
@@ -1453,21 +1487,6 @@ def bind_member_session_oauth_lease(
             now=base_now,
         )
 
-    # Phase 3 & 4 (unlocked): scrub cross-org thinking JSONL and sync per-process lease file.
-    if should_sync_occupancy:
-        _finish_lease_side_effects(
-            normalized,
-            workflow_directory=lease_dir,
-            base_full_seat=base_full,
-            workgroup_name=workgroup_name,
-            agent_name=agent_name,
-            model_key=model_key,
-            chosen=chosen_profile,
-            old_profile=old_profile,
-            home=home,
-            now=base_now,
-            sync_occupancy=sync_occupancy,
-        )
     return result_profile_id or SIGNED_OUT_PROFILE_ID
 
 
@@ -1502,7 +1521,6 @@ def reconcile_seat_oauth_lease_after_turn(
 
     switched_profile: SavedAccountProfile | None = None
     sync_profile: SavedAccountProfile | None = None
-    old_profile: SavedAccountProfile | None = None
     should_sync = False
 
     # Phase 2 (short `pool_file` lock only).
@@ -1596,7 +1614,6 @@ def reconcile_seat_oauth_lease_after_turn(
                 )
                 switched_profile = desired
                 sync_profile = desired
-                old_profile = current_profile
                 should_sync = True
             elif current_profile is not None:
                 burst_only = current_assessment is None and (
@@ -1639,7 +1656,7 @@ def reconcile_seat_oauth_lease_after_turn(
         )
         return None
 
-    # Phase 3 & 4 (unlocked).
+    # Phase 3 (unlocked): sync per-process lease file.
     if should_sync:
         _finish_lease_side_effects(
             normalized,
@@ -1649,7 +1666,6 @@ def reconcile_seat_oauth_lease_after_turn(
             agent_name=agent_name,
             model_key=model_key,
             chosen=sync_profile,
-            old_profile=old_profile,
             home=home,
             now=now,
         )
@@ -1667,7 +1683,7 @@ def failover_member_oauth_profile(
     home: Path | None = None,
     now: float | None = None,
 ) -> SavedAccountProfile | None:
-    """Failover to next healthy account (scrubbing cross-org signatures outside locks) or mark `quota_exhausted`."""
+    """Failover to next healthy account or mark `quota_exhausted` (thinking scrub runs in `AgentRuntime` after stop)."""
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES or workflow_directory is None:
         return None
@@ -1761,7 +1777,7 @@ def failover_member_oauth_profile(
         )
         return None
 
-    # Phase 3 & 4 (unlocked).
+    # Phase 3 (unlocked): sync per-process lease file.
     if should_sync:
         _finish_lease_side_effects(
             normalized,
@@ -1771,7 +1787,6 @@ def failover_member_oauth_profile(
             agent_name=agent_name,
             model_key=model_key,
             chosen=chosen_profile,
-            old_profile=old_profile,
             home=home,
             now=base_now,
         )
@@ -2364,8 +2379,13 @@ def seed_child_session_oauth_profiles(
 ) -> dict[str, tuple[str, ...]]:
     """Propagate outer session pool routing (`pool_order`, `explicit_all`, profiles, scoped pins, concurrency cap) to a child session."""
     seeded: dict[str, tuple[str, ...]] = {}
+    protected_harnesses: set[str] = set()
     child_prefix = f"{child_session_directory.expanduser().resolve().name.lower()}:"
     for harness in _HARNESS_ORDER:
+        parent_auth = describe_session_auth(harness, parent_session_directory)
+        if parent_auth.mode == CredentialMode.API_KEY:
+            protected_harnesses.add(harness)
+            continue
         parent_pool = describe_session_oauth_pool(harness, parent_session_directory, home=home)
         scoped_child_assignments = {
             stripped: profile_id
@@ -2393,28 +2413,55 @@ def seed_child_session_oauth_profiles(
                 home=home,
             )
             seeded[harness] = parent_pool.configured_profile_ids
-    if not seeded and fallback_pool_specs:
-        apply_cli_session_account_pools(
-            child_session_directory,
-            fallback_pool_specs,
-            default_harness=default_harness,
-            home=home,
-        )
-        for harness in _HARNESS_ORDER:
-            child_pool = describe_session_oauth_pool(harness, child_session_directory, home=home)
-            if child_pool.pool_order or child_pool.explicit_all:
-                seeded[harness] = child_pool.configured_profile_ids
-    if fallback_specs and (not seeded or any("=" in s for s in fallback_specs)):
-        apply_cli_session_account_profiles(
-            child_session_directory,
-            fallback_specs,
-            default_harness=default_harness,
-            home=home,
-        )
-        for harness in _HARNESS_ORDER:
-            child_pool = describe_session_oauth_pool(harness, child_session_directory, home=home)
-            if child_pool.restrict_profiles or child_pool.explicit_all:
-                seeded[harness] = child_pool.configured_profile_ids
+            protected_harnesses.add(harness)
+    if fallback_pool_specs:
+        filtered_pool_specs = [
+            f"{short_harness_name(harness)}:{body}"
+            for harness, body, _ in _split_harness_prefixed_chunks(
+                fallback_pool_specs, default_harness=default_harness
+            )
+            if harness not in protected_harnesses and body
+        ]
+        if filtered_pool_specs:
+            apply_cli_session_account_pools(
+                child_session_directory,
+                filtered_pool_specs,
+                default_harness=default_harness,
+                home=home,
+            )
+            for harness in _HARNESS_ORDER:
+                if harness in protected_harnesses:
+                    continue
+                child_pool = describe_session_oauth_pool(
+                    harness, child_session_directory, home=home
+                )
+                if child_pool.pool_order or child_pool.explicit_all:
+                    seeded[harness] = child_pool.configured_profile_ids
+    if fallback_specs:
+        filtered_profile_specs = [
+            f"{short_harness_name(harness)}:{body}"
+            for harness, body, _ in _split_harness_prefixed_chunks(
+                fallback_specs, default_harness=default_harness
+            )
+            if harness not in protected_harnesses
+            and body
+            and (harness not in seeded or "=" in body)
+        ]
+        if filtered_profile_specs:
+            apply_cli_session_account_profiles(
+                child_session_directory,
+                filtered_profile_specs,
+                default_harness=default_harness,
+                home=home,
+            )
+            for harness in _HARNESS_ORDER:
+                if harness in protected_harnesses:
+                    continue
+                child_pool = describe_session_oauth_pool(
+                    harness, child_session_directory, home=home
+                )
+                if child_pool.restrict_profiles or child_pool.explicit_all:
+                    seeded[harness] = child_pool.configured_profile_ids
 
     effective_cap = (
         account_concurrency_cap

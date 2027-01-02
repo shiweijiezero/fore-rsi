@@ -37,6 +37,7 @@ from pydantic import BaseModel, Field
 from forersi.agent_runtimes.model_catalog import (
     GOOGLE_AI_ULTRA_MODELS as _GOOGLE_AI_ULTRA_MODELS,
 )
+from forersi.agent_runtimes.model_catalog import QUOTA_FAMILY_MODEL_SLUGS
 from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
 from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
@@ -114,7 +115,6 @@ __all__ = [
     "format_compact_eta_seconds",
     "harness_model_matches_quota_key",
     "has_depleted_model_bucket",
-    "infer_model_family",
     "is_burst_rate_limit_fault",
     "is_hard_quota_fault",
     "is_lock_timeout_detail",
@@ -329,57 +329,8 @@ SESSION_AUTH_EXPIRED_RE = re.compile(
     r"|re-authenticate|please sign in|sign in again",
     re.IGNORECASE,
 )
-# Single declarative model-family & canonical slug registry shared by quota_ledger, pool_bridge,
-# agent_scheduler, and antigravity/customizations.
-HARNESS_QUOTA_FAMILY_SLUGS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("agy", "Gemini"): (
-        "gemini-4-neon",
-        "gemini-4-carbon",
-        "gemini-4-hydrogen",
-        "gemini-helium",
-        "gemini-3.1-pro",
-    ),
-    ("agy", "Claude"): ("claude-opus-5-5", "claude-sonnet-5-5"),
-    ("codex", "Codex"): ("gpt-5.4",),
-    ("codex", "Codex Spark"): ("gpt-5.3-codex-spark",),
-    ("claude", "Claude Sonnet"): ("claude-sonnet-4-6",),
-    ("claude", "Claude Opus"): ("claude-opus-4-6",),
-    ("claude", "Claude Haiku"): ("claude-haiku-4-5",),
-    ("pi", "Google Ultra"): ("google-ai-ultra/gemini-4-neon", "google-ai-ultra/gemini-4-carbon"),
-    ("pi", "Google Pro"): ("google/gemini-3.1-pro-preview",),
-    ("pi", "Google Flash"): ("google/gemini-3-flash-preview",),
-    ("pi", "Codex"): ("openai-codex/gpt-5.4",),
-    ("pi", "Codex Spark"): ("openai-codex/gpt-5.3-codex-spark",),
-}
-_COARSE_MODEL_FAMILY_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("gpt-", "o1", "o3", "o4", "codex"), "openai"),
-    (("claude",), "anthropic"),
-    (("gemini", "gemma"), "google"),
-    (("qwen",), "qwen"),
-    (("deepseek",), "deepseek"),
-    (("kimi", "moonshot"), "moonshot"),
-    (("glm", "chatglm"), "zhipu"),
-    (("llama",), "meta"),
-)
-_COARSE_HARNESS_DEFAULT_FAMILY: dict[str, str] = {
-    "codex": "openai",
-    "claude": "anthropic",
-    "antigravity": "google",
-}
-_PI_FAMILY_LABELS = {
-    "deepseek": "DeepSeek",
-    "openrouter": "OpenRouter",
-    "moonshot": "Moonshot",
-    "moonshotai": "Moonshot",
-    "moonshotai-cn": "Moonshot",
-    "openai": "OpenAI",
-    "anthropic": "Anthropic",
-    "xai": "xAI",
-    "groq": "Groq",
-    "mistral": "Mistral",
-    "kimi-coding": "Kimi",
-    "github-copilot": "Copilot",
-}
+# Re-export declarative model-family & canonical slug registry from `model_catalog`.
+HARNESS_QUOTA_FAMILY_SLUGS: dict[tuple[str, str], tuple[str, ...]] = QUOTA_FAMILY_MODEL_SLUGS
 _SHARED_FAMILIES = {
     "antigravity": frozenset({"Gemini", "Claude"}),
     "codex": frozenset({"Codex", "Codex Spark"}),
@@ -607,18 +558,6 @@ def extract_quota_reset_timestamp(reason: str, *, now: float | None = None) -> f
                 scheduled + timedelta(days=1) if scheduled.timestamp() <= base_now else scheduled
             ).timestamp()
     return None
-
-
-def infer_model_family(harness: str, model: str | None) -> str:
-    """Classify `(harness, model)` into a coarse provider/architecture family for cross-model review."""
-    slug = (model or "").strip().lower()
-    if "/" in slug:
-        slug = slug.rpartition("/")[2]
-    for prefixes, family in _COARSE_MODEL_FAMILY_PREFIXES:
-        if slug.startswith(prefixes):
-            return family
-    norm = "antigravity" if harness == "agy" else harness.strip().lower()
-    return _COARSE_HARNESS_DEFAULT_FAMILY.get(norm, norm or "unknown")
 
 
 def extract_quota_reset_hint(reason: str, *, now: float | None = None) -> str | None:
@@ -1552,7 +1491,8 @@ def earliest_profile_quota_reset(
     profiles = [
         prof
         for prof in list_account_profiles(normalized, home=home, now=base_now)
-        if allowed is None or prof.profile_id in allowed
+        if (allowed is None or prof.profile_id in allowed)
+        and (prof.membership_expires_at is None or prof.membership_expires_at > base_now)
     ]
     # When querying for a paused session (`max_exhausted_at` = `paused_at`), keep recently-expired
     # resets (`paused_at >= resets_at`) from the ledger so due resets are reported instead of `None`.
@@ -1570,7 +1510,9 @@ def earliest_profile_quota_reset(
         if any(bool(row.get("auth_expired")) for row in ledger_bucket.values()):
             continue
         ledger_entries: list[tuple[str, float | None]] = []
+        seen_keys: set[str] = set()
         for recorded_key, row in ledger_bucket.items():
+            seen_keys.add(recorded_key)
             exhausted_at = _valid_epoch(row.get("exhausted_at"))
             reset_at = _valid_epoch(row.get("resets_at"))
             if max_exhausted_at is not None:
@@ -1579,9 +1521,10 @@ def earliest_profile_quota_reset(
                 if reset_at is not None and reset_at < max_exhausted_at - 3600.0:
                     continue
             ledger_entries.append((recorded_key, reset_at))
-        seen_keys = {k for k, _ in ledger_entries}
         for k, r in prof.exhausted_models:
             if k not in seen_keys:
+                if max_exhausted_at is not None and r is not None and r < max_exhausted_at - 3600.0:
+                    continue
                 ledger_entries.append((k, r))
 
         raw_snap = _read_raw_cached_account_quota(
@@ -1632,9 +1575,7 @@ def earliest_profile_quota_reset(
             known_resets = [r for r in ledger_hits if r is not None] + snap_hits
             if burst_until is not None and burst_until > cutoff:
                 known_resets.append(burst_until)
-            has_unknown_only = (
-                bool(ledger_hits) and any(r is None for r in ledger_hits) and not snap_hits
-            )
+            has_unknown_only = bool(ledger_hits) and not known_resets
             if known_resets and not has_unknown_only:
                 unlock_at = max(known_resets)
                 if best is None or unlock_at < best[1]:
@@ -2309,6 +2250,18 @@ def read_live_occupancy_entries(
                 continue
             lease_path = Path(entry.path)
             doc = read_stat_cached_json(lease_path)
+            if doc is None:
+                try:
+                    raw_text = lease_path.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                except UnicodeError:
+                    raw_text = None
+                if raw_text is not None:
+                    with suppress(json.JSONDecodeError):
+                        loaded = json.loads(raw_text)
+                        if isinstance(loaded, Mapping):
+                            doc = loaded
             if not isinstance(doc, Mapping):
                 with suppress(OSError):
                     lease_path.unlink(missing_ok=True)

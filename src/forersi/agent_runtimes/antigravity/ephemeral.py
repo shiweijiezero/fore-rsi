@@ -37,6 +37,7 @@ from forersi.agent_runtimes.installation import find_installed_cli
 from forersi.agent_runtimes.isolation import (
     agy_isolated_homes_root,
     build_isolated_harness_env,
+    cwd_has_repo_local_skills,
     remove_isolated_agy_home,
     stage_isolated_agy_home,
 )
@@ -247,7 +248,9 @@ async def run_agy_ephemeral_subagent(
                     f"{runner_dir}{os.pathsep}{current_path}" if current_path else runner_dir
                 )
 
-            use_ephemeral_ws_cwd = read_only or is_isolated_session_cwd(cwd)
+            use_ephemeral_ws_cwd = (
+                read_only or is_isolated_session_cwd(cwd) or cwd_has_repo_local_skills(cwd)
+            )
             add_dir_candidates = (
                 (ephemeral_ws.resolve(), cwd.resolve(), *resolved_extra_dirs)
                 if (use_ephemeral_ws_cwd and cwd.exists())

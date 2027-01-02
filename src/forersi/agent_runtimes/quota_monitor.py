@@ -33,6 +33,7 @@ from forersi.agent_runtimes.account_profiles.profile_store import (
     SavedAccountProfile,
     account_key,
     account_profile_lock_path,
+    active_account_profile_id,
     apply_harness_profile_environment,
     default_agy_installed_path,
     find_claude_cli,
@@ -176,31 +177,36 @@ async def refresh_account(
 ) -> AccountQuota | None:
     """Check one signed-in account on demand under a per-account sharded lock."""
     normalized = normalize_budget_harness_key(harness)
+    effective_profile_id = (
+        (profile_id.strip() or "default")
+        if profile_id is not None
+        else await asyncio.to_thread(active_account_profile_id, normalized)
+    )
     if is_offline_verification_sandbox():
         return await asyncio.to_thread(
             peek_cached_account_quota,
             normalized,
-            profile_id=profile_id,
+            profile_id=effective_profile_id,
         )
     if not await asyncio.to_thread(_local_session, directory, root_session_directory):
         return None
-    login_key, credentials = await asyncio.to_thread(_quota_login, normalized, profile_id)
+    login_key, credentials = await asyncio.to_thread(_quota_login, normalized, effective_profile_id)
     if not login_key:
         return None
     if cached := await asyncio.to_thread(
         read_fresh_quota_snapshot,
         normalized,
-        profile_id=profile_id,
+        profile_id=effective_profile_id,
         expected_key=login_key,
         requested_at=requested,
     ):
         return cached
-    lock_key = (normalized, profile_id or "default")
+    lock_key = (normalized, effective_profile_id)
     if _probe_cooldown_active(lock_key, explicit_refresh=(requested > 0.0)):
         return await asyncio.to_thread(
             peek_cached_account_quota,
             normalized,
-            profile_id=profile_id,
+            profile_id=effective_profile_id,
         )
     if on_checking:
         on_checking()
@@ -208,12 +214,12 @@ async def refresh_account(
     pre_wait_snapshot = await asyncio.to_thread(
         peek_cached_account_quota,
         normalized,
-        profile_id=profile_id,
+        profile_id=effective_profile_id,
     )
     pre_wait_checked = pre_wait_snapshot.checked if pre_wait_snapshot is not None else 0.0
 
     def _open_quota_lock() -> BinaryIO:
-        lock_path = account_profile_lock_path(normalized, profile_id, scope="quota_probe")
+        lock_path = account_profile_lock_path(normalized, effective_profile_id, scope="quota_probe")
         lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         return open_lock_file_handle(lock_path)
 
@@ -227,13 +233,14 @@ async def refresh_account(
                 await asyncio.sleep(random.uniform(0.08, 0.18))
         if (
             waited
-            and login_key != (await asyncio.to_thread(_quota_login, normalized, profile_id))[0]
+            and login_key
+            != (await asyncio.to_thread(_quota_login, normalized, effective_profile_id))[0]
         ):
             return None
         if cached := await asyncio.to_thread(
             read_fresh_quota_snapshot,
             normalized,
-            profile_id=profile_id,
+            profile_id=effective_profile_id,
             expected_key=login_key,
             requested_at=requested,
         ):
@@ -244,7 +251,7 @@ async def refresh_account(
             post_wait = await asyncio.to_thread(
                 read_fresh_quota_snapshot,
                 normalized,
-                profile_id=profile_id,
+                profile_id=effective_profile_id,
                 expected_key=login_key,
                 requested_at=0.0,
             )
@@ -263,7 +270,7 @@ async def refresh_account(
                     for label, amount, unit in await query_pi_balances(credentials)
                 ]
             else:
-                readings = await _query_account_windows(normalized, profile_id=profile_id)
+                readings = await _query_account_windows(normalized, profile_id=effective_profile_id)
         except Exception as error:
             logger.debug(
                 "Quota query for {} failed ({}: {})",
@@ -273,7 +280,10 @@ async def refresh_account(
             )
             query_failed = True
             readings = []
-        if login_key != (await asyncio.to_thread(_quota_login, normalized, profile_id))[0]:
+        if (
+            login_key
+            != (await asyncio.to_thread(_quota_login, normalized, effective_profile_id))[0]
+        ):
             return None
         has_valid_readings = any(
             row.resets_at is None or row.resets_at > probe_started_at for row in readings
@@ -282,7 +292,7 @@ async def refresh_account(
             existing_cached = await asyncio.to_thread(
                 peek_cached_account_quota,
                 normalized,
-                profile_id=profile_id,
+                profile_id=effective_profile_id,
             )
             if query_failed or (existing_cached is not None and existing_cached.readings):
                 # Never overwrite a valid cached 5h/weekly snapshot with a failed or empty probe.
@@ -295,7 +305,7 @@ async def refresh_account(
         return await asyncio.to_thread(
             persist_quota_snapshot,
             normalized,
-            profile_id=profile_id,
+            profile_id=effective_profile_id,
             account_id_key=login_key,
             readings=readings,
             checked_at=probe_started_at,

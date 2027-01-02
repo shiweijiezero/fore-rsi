@@ -44,6 +44,7 @@ class PiEphemeralStreamAccumulator:
     cache_read_tokens: int = field(default=0, init=False)
     cache_write_tokens: int = field(default=0, init=False)
     output_tokens: int = field(default=0, init=False)
+    peak_input_tokens: int = field(default=0, init=False)
     provider_cost_sum: float = field(default=0.0, init=False)
     missing_provider_cost: bool = field(default=False, init=False)
     accumulated_cost_usd: float = field(default=0.0, init=False)
@@ -139,7 +140,10 @@ class PiEphemeralStreamAccumulator:
         self.cache_read_tokens += msg_cr
         self.cache_write_tokens += msg_cw
         self.output_tokens += msg_out
-        msg_tokens = msg_in + msg_cr + msg_cw + msg_out
+        msg_prompt_tokens = msg_in + msg_cr + msg_cw
+        if msg_prompt_tokens > self.peak_input_tokens:
+            self.peak_input_tokens = msg_prompt_tokens
+        msg_tokens = msg_prompt_tokens + msg_out
         if msg_provider_cost is not None:
             self.provider_cost_sum += msg_provider_cost
         elif msg_tokens > 0:
@@ -182,4 +186,5 @@ class PiEphemeralStreamAccumulator:
             budget_exceeded=self.budget_exceeded,
             accumulated_cost_usd=self.accumulated_cost_usd if self.saw_json else None,
             is_priced=self.is_priced,
+            peak_input_tokens=self.peak_input_tokens if self.peak_input_tokens > 0 else None,
         )

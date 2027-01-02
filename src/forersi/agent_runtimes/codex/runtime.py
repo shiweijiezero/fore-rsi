@@ -531,6 +531,7 @@ class CodexAgentRuntime(AgentRuntime):
 
     def refresh_agent_config(self) -> None:
         """Schedule an `app_server` restart on the next idle boundary when subagent, compaction, directory, prompt, or account profile changes."""
+        super().refresh_agent_config()
         if self.sync_profile_reload_if_needed():
             self.on_session_credentials_updated()
         current_context = self.agent_config.auto_compact_tokens
@@ -575,6 +576,32 @@ class CodexAgentRuntime(AgentRuntime):
             await self.close_app_server()
         if self.app_server is None:
             await self.open_conversation()
+            return True
+        if self.app_server.thread_id is None:
+            server = self.app_server
+            accessible = self.accessible_directories()
+            server.writable_roots = (
+                ()
+                if self.subagent_read_only
+                else tuple(dict.fromkeys(str(directory) for directory in accessible))
+            )
+            self.launched_directories = accessible
+            self.launched_system_prompt = self.effective_system_prompt()
+            if self.last_profile_home is not None:
+                self._prepare_cross_workspace_resume_if_needed(
+                    profile_home=self.last_profile_home,
+                    isolated_home=server.codex_home,
+                )
+            try:
+                opening = asyncio.create_task(self.bind_conversation(server, existing=None))
+                try:
+                    await asyncio.shield(opening)
+                except asyncio.CancelledError:
+                    await opening
+                    raise
+            except BaseException:
+                await self.close_app_server()
+                raise
         return True
 
     def _clear_thread_handles(self) -> None:
@@ -665,7 +692,11 @@ class CodexAgentRuntime(AgentRuntime):
         await self.close_app_server()
 
     async def try_reset_conversation_in_place(self) -> bool | None:
-        """Archive the active Codex thread and open a fresh `thread/start` on the warm `app-server`."""
+        """Archive the active Codex thread and detach thread state on the warm `app-server`.
+
+        Defers `bind_conversation` (including refreshing `writable_roots`, system prompt, and
+        `.workspace-scope`) until `open_headless_turn()` sees `thread_id is None` on the next turn.
+        """
         server = self.app_server
         if server is None or not self.has_live_headless_process() or self.turn_active:
             return None
@@ -673,8 +704,8 @@ class CodexAgentRuntime(AgentRuntime):
             with suppress(OSError):
                 await asyncio.to_thread(self.snapshot_active_thread)
             archived = await self.archive_active_conversation()
-            self.launched_system_prompt = self.effective_system_prompt()
-            await self.bind_conversation(server, existing=None)
+            self.pending_subagent_thread_ids.clear()
+            server.reset_thread_state()
             return archived
         except (OSError, TimeoutError, WebSocketException, CodexAppServerError, sqlite3.Error):
             await self.close_app_server()
@@ -733,8 +764,10 @@ class CodexAgentRuntime(AgentRuntime):
         delivery: DeliveryMode,
         *,
         sender: str = "workflow",
+        claim_token: str | None = None,
     ) -> None:
         """Register and submit a queue, advisory steer, or preemptive steer over `self.app_server`."""
+        _ = sender, claim_token
         if delivery is DeliveryMode.STEER_PREEMPT:
             async with self.preempt_lock:
                 server = self.app_server
@@ -1413,21 +1446,6 @@ class CodexAgentRuntime(AgentRuntime):
                 partial_result=parsed,
             )
         return parsed
-
-
-def _read_codex_toml_config(codex_home: Path, cwd: Path) -> dict[str, object]:
-    """Read merged Codex `config.toml` via stdlib `tomllib` in <1ms without spawning `app-server`."""
-    merged: dict[str, object] = {}
-    for candidate in (codex_home / "config.toml", cwd / ".codex" / "config.toml"):
-        if not candidate.is_file():
-            continue
-        try:
-            parsed = tomllib.loads(candidate.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-            continue
-        if isinstance(parsed, dict):
-            merged.update(parsed)
-    return merged
 
 
 def _codex_project_doc_isolation_args(cwd: Path, scope_root: Path) -> tuple[str, ...]:

@@ -371,6 +371,11 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                         loaded_args = None
                     if isinstance(loaded_args, dict):
                         parsed_args = loaded_args
+                norm_args = (
+                    {str(k).replace("_", "").lower(): v for k, v in parsed_args.items()}
+                    if isinstance(parsed_args, dict)
+                    else {}
+                )
                 if max_sub <= 0:
                     response_payload = {
                         "decision": "deny",
@@ -390,9 +395,6 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                                 ),
                             }
                         else:
-                            norm_args = {
-                                k.replace("_", "").lower(): v for k, v in parsed_args.items()
-                            }
                             raw_write = norm_args.get("enablewritetools")
                             write_enabled = (
                                 raw_write.strip().lower() not in ("", "0", "false", "no", "off")
@@ -408,7 +410,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                                     ),
                                 }
                             else:
-                                defined_name = str(norm_args.get("name") or "").strip()
+                                defined_name = str(norm_args.get("name") or "").strip().lower()
                                 if defined_name:
                                     runtime._read_only_defined_subagents.add(defined_name)
                                 response_payload = {"decision": "allow"}
@@ -423,21 +425,16 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                         ),
                     }
                 elif runtime.subagent_read_only and tool_name == "invoke_subagent":
-                    norm_invoke_args = (
-                        {k.replace("_", "").lower(): v for k, v in parsed_args.items()}
-                        if isinstance(parsed_args, dict)
-                        else {}
-                    )
-                    requested_type = str(norm_invoke_args.get("typename") or "").strip()
-                    if (
-                        requested_type != "research"
-                        and requested_type not in runtime._read_only_defined_subagents
-                    ):
+                    requested_type = str(norm_args.get("typename") or "").strip().lower()
+                    requested_role = str(norm_args.get("role") or "").strip().lower()
+                    effective_type = requested_type or requested_role
+                    allowed_types = runtime._read_only_defined_subagents | {"research"}
+                    if not effective_type or effective_type not in allowed_types:
                         response_payload = {
                             "decision": "deny",
                             "reason": (
                                 f"This seat is read-only (`subagent_read_only=True`); "
-                                f"cannot invoke writable subagent `{requested_type or 'unknown'}`. "
+                                f"cannot invoke writable subagent `{effective_type or 'unknown'}`. "
                                 "Use `research` or a read-only `define_subagent` type."
                             ),
                         }
@@ -450,19 +447,18 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     skip_limit_check = False
                     deny_swarm_read_only = False
                     if tool_name == "swarm":
-                        action = (
-                            str(parsed_args.get("action") or "").strip().lower()
-                            if isinstance(parsed_args, dict)
-                            else ""
-                        )
-                        if runtime.subagent_read_only and (not action or action == "add"):
-                            deny_swarm_read_only = True
+                        action = str(norm_args.get("action") or "").strip().lower()
+                        if runtime.subagent_read_only:
+                            if action in {"status", "list", "get"}:
+                                skip_limit_check = True
+                            else:
+                                deny_swarm_read_only = True
                         elif parsed_args is not None:
                             if action and action != "add":
                                 skip_limit_check = True
                             else:
-                                raw_tasks = parsed_args.get("tasks")
-                                raw_n = parsed_args.get("n")
+                                raw_tasks = norm_args.get("tasks")
+                                raw_n = norm_args.get("n")
                                 if isinstance(raw_tasks, list) and raw_tasks:
                                     requested_spawns = len(raw_tasks)
                                 elif (
@@ -476,7 +472,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                             "decision": "deny",
                             "reason": (
                                 "This seat is read-only (`subagent_read_only=True`); "
-                                "cannot spawn swarm workers."
+                                "only read-only `swarm` actions (`status`, `list`, `get`) are permitted."
                             ),
                         }
                     elif skip_limit_check:

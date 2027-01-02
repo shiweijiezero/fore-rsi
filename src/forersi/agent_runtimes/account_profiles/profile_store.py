@@ -259,11 +259,18 @@ def read_stat_cached_json(path: Path) -> dict[str, object] | list[object] | None
         if (cached := _STAT_CACHE.get(path)) and cached[:4] == signature:
             _STAT_CACHE.move_to_end(path)
             return cached[4]
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    except UnicodeError:
+        raw_text = None
     parsed: dict[str, object] | list[object] | None = None
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict | list):
-            parsed = loaded
+    if raw_text is not None:
+        with suppress(json.JSONDecodeError):
+            loaded = json.loads(raw_text)
+            if isinstance(loaded, dict | list):
+                parsed = loaded
     with _STAT_LOCK:
         _STAT_CACHE[path] = (*signature, parsed)
         _STAT_CACHE.move_to_end(path)
@@ -2760,11 +2767,10 @@ def _sync_sanitized_json(
             if not (k == "modelProvider" and str(v).strip().lower() == "gemini")
         }
     elif drop_claude_secrets:
+        stripped_env_keys = frozenset((*_CLAUDE_GATEWAY_VARS, *_CLAUDE_CLOUD_FLAGS))
         sanitized = {k: v for k, v in parsed.items() if k not in _CLAUDE_SECRET_SETTINGS}
         if isinstance(raw_env := sanitized.get("env"), Mapping):
-            cleaned_env = {
-                str(k): v for k, v in raw_env.items() if str(k) not in CLAUDE_SECRET_ENV_KEYS
-            }
+            cleaned_env = {str(k): v for k, v in raw_env.items() if str(k) not in stripped_env_keys}
             if cleaned_env:
                 sanitized["env"] = cleaned_env
             else:
