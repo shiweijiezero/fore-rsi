@@ -14,6 +14,7 @@ In this session, roles coordinate through files on disk and execute one focused 
 Fixed session directories on disk:
 - Living briefs: `{{ session_directory }}/{operator_intent.md, target_profile.md, reference_landmarks.json, report.md}` and `{{ pool_directory }}/exploration_map.md`.
 - Experimenter workspaces: `{{ eval_workers_directory }}/<seat>/` (isolated writes per seat, readable across Experimenters).
+- Shared infra: `{{ session_directory }}/runtime/infra/` (read/write for Explorers and Experimenters: reusable diagnostic scripts, fast probes, warmup utilities, and shared bottleneck, environment, or profiling `.md` notes). Keep solver and algorithm speedups inside versioned `workspaces/<id>/` checkouts (100% self-contained, never importing `runtime/infra/`), write shared infra files atomically via `.tmp.<name>.<pid>` then `mv`, version filenames on CLI breaking changes, send temporary outputs to the caller's `artifacts/` or `/tmp`, and never place `.private_eval/` paths, data, or symlinks inside `runtime/infra/`.
 - Knowledge: `{{ session_directory }}/knowledge/` | Mounted domain knowledge: `{{ session_directory }}/runtime/knowledge/`.
 - Checkouts: `{{ workspaces_directory }}/` | Node records and `artifacts/`: `{{ pool_directory }}/` | Session research scratch: `{{ research_dir }}/` (`repos/`, `literature/`) | Host infra cache: `{{ shared_cache.root }}/` (`envs/`, weights, build caches).
 Redirect verbose build or profiler output to `./tmp/` or `artifacts/` logs and inspect concise summaries.

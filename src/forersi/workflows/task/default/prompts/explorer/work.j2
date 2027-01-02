@@ -8,6 +8,7 @@ Work on node `#{{ exploration_item.exploration_id }}` ({{ exploration_item.name 
 {{ exploration_item.description }}
 - Writable checkout: `{{ exploration_item.code_workspace_path }}` | Record: `{{ exploration_record_path }}` | Raw `artifacts/`: `{{ artifacts_directory }}` | Task charter: `{{ operator_intent_path }}`
 - Parent node(s): {{ exploration_item.parent_exploration_ids | human_list(prefix="#", empty="none (root)", code=true) }}{% if parent_workspaces is defined and parent_workspaces %} ({% for pid, pws in parent_workspaces %}`#{{ pid }}` at `{{ pws }}`{% if not loop.last %}, {% endif %}{% endfor %}){% endif %}.
+- Shared infra: `{{ session_directory }}/runtime/infra/` (check existing scripts and `.md` profiling/environment notes first before writing new probes; write reusable team helpers atomically via `.tmp.<name>.<pid>` + `mv` without importing them from `workspaces/<id>/`, and optionally message a peer 1-to-1 when publishing a high-leverage profiler or bottleneck note).
 {% block extra_context_paths %}{% endblock %}{% if peer_slot_activities is defined and peer_slot_activities %}- Active peers: {{ peer_slot_activities | join("; ") }}.
 {% endif %}{% if reference_directories is defined and reference_directories %}- Read-only `--reference` directories: {{ reference_directories | human_list(code=true) }}.
 {% endif %}{% if feedback is defined and feedback %}- Feedback from Checker / Experimenter / Watchdog: {{ feedback }}

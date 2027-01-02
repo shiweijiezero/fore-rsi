@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import subprocess
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
@@ -20,6 +22,7 @@ from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_agent import (
     BaseCoordinatorAgent,
@@ -95,6 +98,176 @@ _SINGLE_ANCHOR_BRANCH_GUIDANCE = (
     "Branch from a single settled anchor (a mature branch, an earlier branch, or `#0`) "
     "and submit a fresh-mechanism exploration instead."
 )
+_INFRA_GUARD_SUFFIXES = frozenset({".py", ".sh", ".bash", ".zsh"})
+_INFRA_GUARD_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "artifacts",
+        "cache",
+    }
+)
+_RUNTIME_INFRA_REF_RE = re.compile(
+    r"(?:runtime[/\\]infra(?:\b|/|$)"
+    r"|\b(?:from|import)\s+runtime\.infra\b"
+    r"|['\"]runtime['\"]\s*(?:/|,)\s*['\"]infra['\"])"
+)
+
+
+def _find_runtime_infra_references(
+    workspace: Path,
+    *,
+    parent_commit: str | None = None,
+) -> list[str]:
+    """Scan changed Python/shell files in `workspace` for direct imports or references to `runtime/infra`."""
+    resolved_ws = workspace.resolve()
+    if not resolved_ws.is_dir():
+        return []
+
+    candidate_paths: list[Path] = []
+    seen_paths: set[Path] = set()
+
+    def _add_rel(rel_str: str) -> None:
+        cleaned = rel_str.strip()
+        if not cleaned:
+            return
+        cand = (resolved_ws / cleaned).resolve(strict=False)
+        if (
+            cand in seen_paths
+            or cand.is_symlink()
+            or not cand.is_file()
+            or not inside_directory(cand, resolved_ws)
+            or cand.suffix.lower() not in _INFRA_GUARD_SUFFIXES
+        ):
+            return
+        seen_paths.add(cand)
+        candidate_paths.append(cand)
+
+    has_git = (resolved_ws / ".git").exists()
+    if has_git:
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain", "-z", "-uall"],
+            cwd=str(resolved_ws),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        if status_proc.returncode == 0 and status_proc.stdout:
+            tokens = status_proc.stdout.decode("utf-8", errors="replace").split("\x00")
+            idx = 0
+            while idx < len(tokens):
+                entry = tokens[idx]
+                idx += 1
+                if len(entry) < 4:
+                    continue
+                status_xy, rel_path = entry[:2], entry[3:]
+                if status_xy[0] in ("R", "C") and idx < len(tokens):
+                    idx += 1
+                if "D" not in status_xy:
+                    _add_rel(rel_path)
+
+        diff_base = (parent_commit or "").strip()
+        diff_ok = False
+        if diff_base:
+            diff_proc = subprocess.run(
+                ["git", "diff", "--name-only", "-z", f"{diff_base}..HEAD"],
+                cwd=str(resolved_ws),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+            if diff_proc.returncode == 0:
+                diff_ok = True
+                if diff_proc.stdout:
+                    for rel_path in diff_proc.stdout.decode("utf-8", errors="replace").split(
+                        "\x00"
+                    ):
+                        _add_rel(rel_path)
+        if not diff_ok:
+            prev_proc = subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD~1"],
+                cwd=str(resolved_ws),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+            if prev_proc.returncode == 0:
+                diff_proc = subprocess.run(
+                    ["git", "diff", "--name-only", "-z", "HEAD~1..HEAD"],
+                    cwd=str(resolved_ws),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
+                )
+                if diff_proc.returncode == 0 and diff_proc.stdout:
+                    for rel_path in diff_proc.stdout.decode("utf-8", errors="replace").split(
+                        "\x00"
+                    ):
+                        _add_rel(rel_path)
+            elif not candidate_paths:
+                ls_proc = subprocess.run(
+                    ["git", "ls-files", "-z"],
+                    cwd=str(resolved_ws),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
+                )
+                if ls_proc.returncode == 0 and ls_proc.stdout:
+                    for rel_path in ls_proc.stdout.decode("utf-8", errors="replace").split("\x00"):
+                        _add_rel(rel_path)
+                        if len(candidate_paths) >= 400:
+                            break
+    else:
+        stack = [resolved_ws]
+        while stack and len(candidate_paths) < 400:
+            cur = stack.pop()
+            try:
+                entries = sorted(cur.iterdir(), key=lambda p: p.name)
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name.startswith(".") or entry.is_symlink():
+                    continue
+                if entry.is_dir():
+                    if entry.name.lower() not in _INFRA_GUARD_SKIP_DIRS:
+                        stack.append(entry)
+                elif entry.is_file() and entry.suffix.lower() in _INFRA_GUARD_SUFFIXES:
+                    seen_paths.add(entry)
+                    candidate_paths.append(entry)
+
+    hits: list[str] = []
+    for file_path in candidate_paths:
+        with suppress(OSError):
+            if file_path.stat().st_size > 1024 * 1024:
+                continue
+            rel_label = file_path.relative_to(resolved_ws).as_posix()
+            for line_no, raw_line in enumerate(
+                file_path.read_text(encoding="utf-8", errors="replace").splitlines(),
+                start=1,
+            ):
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if _RUNTIME_INFRA_REF_RE.search(raw_line):
+                    hits.append(f"`{rel_label}:{line_no}`: {stripped[:120]}")
+                    if len(hits) >= 5:
+                        return hits
+    return hits
+
 
 type ReferenceLandmarkKind = Literal[
     "oss_floor",
@@ -408,13 +581,15 @@ class ExplorerAgent(BaseAgent):
                     f"Quick check-in: this {step_noun} turn on #{active_id} has run for "
                     f"~{elapsed_min}m. Deep reading or planning is fine if you still need it; "
                     f"when you are ready to implement or run multi-minute scripts or experiments, "
-                    f"return to work via {exit_cmd}."
+                    f"return to work via {exit_cmd}. Share any general reusable profiler or "
+                    "bottleneck note in `runtime/infra/` so teammates can reuse it."
                 )
             return (
                 f"Quick check-in: this {step_noun} turn has run for ~{elapsed_min}m without an "
                 "open node. Deep reading or reasoning is fine if you still need it; if you are "
                 "ready to code or planning multi-minute scripts or experiments, call "
-                "`open_node(...)` to move into `work`."
+                "`open_node(...)` to move into `work`. Share any general reusable profiler or "
+                "bottleneck note in `runtime/infra/` so teammates can reuse it."
             )
         if step == ExplorerStep.WORK:
             target_clause = f" on #{active_id}" if active_id else ""
@@ -427,7 +602,9 @@ class ExplorerAgent(BaseAgent):
                 next_action = "stabilize your changes and settle the node via `submit_for_check`"
             return (
                 f"Time check{target_clause}: ~{elapsed_min}m elapsed with ~{remaining_min}m left "
-                f"before the turn cap. Please {next_action} cleanly before the limit."
+                f"before the turn cap. Please {next_action} cleanly before the limit. If you "
+                "wrote a general reusable profiler or bottleneck note, share it in "
+                "`runtime/infra/` (keeping your candidate workspace self-contained)."
             )
         return None
 
@@ -1098,6 +1275,9 @@ class ExplorerAgent(BaseAgent):
 
         slot.active_item_id = eid
         slot.turn_saw_baseline = True
+        opened_from_study = slot.state == ExplorerStep.STUDY
+        if opened_from_study:
+            self.workflow.checkpoint.study_rounds += 1
         consumed_direction = False
         if (
             slot.suggested_direction
@@ -1108,8 +1288,35 @@ class ExplorerAgent(BaseAgent):
         slot.suggested_direction = None
         slot.feedback = None
 
+        recent_siblings: list[str] = []
+        if not is_baseline:
+            target_parent_set = set(parents)
+            for peer_it in reversed(self.workflow.exploration_pool.list()):
+                peer_id = (peer_it.exploration_id or "").strip()
+                if not peer_id or peer_id == eid or peer_it.status == "rejected":
+                    continue
+                peer_parent_set = {
+                    p.strip().lstrip("#")
+                    for p in peer_it.parent_exploration_ids
+                    if isinstance(p, str) and p.strip().lstrip("#")
+                }
+                if peer_parent_set != target_parent_set:
+                    continue
+                opened_during_study = (
+                    study_started_at is not None
+                    and peer_it.started_at_seconds is not None
+                    and float(peer_it.started_at_seconds) >= float(study_started_at)
+                )
+                if peer_it.status in ACTIVE_EXPLORATION_STATUSES or opened_during_study:
+                    owner = peer_it.explorer_name or "peer"
+                    recent_siblings.append(
+                        f"#{peer_id} ({peer_it.status}, by {owner}): {peer_it.name}"
+                    )
+                    if len(recent_siblings) >= 6:
+                        break
+
         if should_queue:
-            if consumed_direction:
+            if consumed_direction or opened_from_study:
                 self.workflow.save_checkpoint()
             self.workflow.explorers.wake_all()
             out_queued: dict[str, object] = {
@@ -1121,10 +1328,12 @@ class ExplorerAgent(BaseAgent):
             }
             if restored_reclaimed_parent:
                 out_queued["restored_reclaimed_parent_workspace"] = True
+            if recent_siblings:
+                out_queued["recent_siblings"] = recent_siblings
             return out_queued
 
         self.step_next_state = ExplorerStep.WORK
-        if consumed_direction:
+        if consumed_direction or opened_from_study:
             self.workflow.save_checkpoint()
         self.workflow.explorers.wake_all()
         out_work: dict[str, object] = {
@@ -1135,6 +1344,8 @@ class ExplorerAgent(BaseAgent):
         }
         if restored_reclaimed_parent:
             out_work["restored_reclaimed_parent_workspace"] = True
+        if recent_siblings:
+            out_work["recent_siblings"] = recent_siblings
         return out_work
 
     # ------------------------------------------------------------------
@@ -1395,7 +1606,7 @@ class ExplorerAgent(BaseAgent):
         try:
             self.workflow.exploration_pool.enqueue_experiment_item(
                 eid,
-                requested_label=(evaluation_mode or "full").strip() or "full",
+                requested_label=(evaluation_mode or "").strip(),
                 min_run_seq=self.workflow.experiments.existing_disk_run_seq(eid),
                 updates=updates,
                 reset_experiment=archive_mode,
@@ -1491,6 +1702,30 @@ class ExplorerAgent(BaseAgent):
             )
         live_fp: str | None = None
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+            ws_path = Path(item.code_workspace_path)
+            if not for_retirement:
+                parent_commit: str | None = None
+                if item.provisioned_from_parent_id:
+                    with suppress(FileNotFoundError):
+                        p_item = self.workflow.exploration_pool.get(item.provisioned_from_parent_id)
+                        if p_item.code_workspace_path and Path(p_item.code_workspace_path).is_dir():
+                            parent_commit = await asyncio.to_thread(
+                                resolve_git_head,
+                                Path(p_item.code_workspace_path),
+                            )
+                infra_refs = await asyncio.to_thread(
+                    _find_runtime_infra_references,
+                    ws_path,
+                    parent_commit=parent_commit,
+                )
+                if infra_refs:
+                    refs_txt = "; ".join(infra_refs)
+                    raise ToolError(
+                        f"Candidate deliverable in `workspaces/{eid}/` must stay 100% "
+                        "self-contained and must not import or reference `runtime/infra/`. "
+                        "Copy any needed helper code directly into your candidate workspace "
+                        f"instead. Found reference(s): {refs_txt}"
+                    )
             await asyncio.to_thread(
                 ensure_pool_item_workspace_git_metadata,
                 self.workflow.exploration_pool,
@@ -1498,7 +1733,7 @@ class ExplorerAgent(BaseAgent):
             )
             live_fp = await asyncio.to_thread(
                 compute_workspace_fingerprint,
-                Path(item.code_workspace_path),
+                ws_path,
             )
 
         has_recorded_eval = bool(
@@ -1856,7 +2091,11 @@ class ExperimenterAgent(BaseAgent):
         """Atomically claim queued `candidate_ids` before launching runs (skip any `already_claimed_by`)."""
         if not candidate_ids:
             raise ToolError("Pass at least one candidate ID to `claim_experiment`.")
-        result = self.workflow.experiments.claim_candidates(self.agent_name, candidate_ids)
+        result = await asyncio.to_thread(
+            self.workflow.experiments.claim_candidates,
+            self.agent_name,
+            candidate_ids,
+        )
         claimed_raw = result.get("claimed")
         if isinstance(claimed_raw, list):
             for cid in claimed_raw:
@@ -1879,6 +2118,11 @@ class ExperimenterAgent(BaseAgent):
             batch.extend(results)
         if not batch:
             raise ToolError("Pass `result={...}` or non-empty `results=[...]` to `submit_result`.")
+        if any(entry.kind == "crashed" for entry in batch):
+            raise ToolError(
+                "`kind='crashed'` is reserved for host-recorded `return_experiment` failures; "
+                "use `return_experiment` for crashed runs or submit `canonical`/`diagnostic`."
+            )
 
         for entry in batch:
             self._record_turn_candidate_id(entry.candidate_id)

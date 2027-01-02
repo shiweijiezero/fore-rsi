@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import threading
@@ -1376,6 +1377,63 @@ def summarize_full_evaluation_durations(
     return float(median(durations)), len(durations)
 
 
+_DEAD_END_HEADING_RE = re.compile(r"^\s*#{1,6}\s*")
+_DEAD_END_LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+]|(?:\d+[.)]))\s+")
+_DEAD_END_BOILERPLATE_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"spot-check\s+retired(?:\s*\([^)]*\))?"
+    r"|spot-check\s+retirement(?:\s*\([^)]*\))?"
+    r"|checker\s+(?:conclusion|verdict|summary|feedback)"
+    r"|verdict|outcome|conclusion|summary|reason|rationale|status"
+    r"|retire(?:d)?|reject(?:ed)?"
+    r"|结论|判定|总结|原因|抽检退役"
+    r")\s*[:：\-—.]\s*",
+    re.IGNORECASE,
+)
+
+
+def _strip_dead_end_boilerplate(line: str) -> str:
+    """Strip Markdown emphasis/bullets and boilerplate verdict prefixes from one line."""
+    cleaned = _DEAD_END_LIST_PREFIX_RE.sub("", line.strip())
+    cleaned = cleaned.replace("**", "").replace("__", "").strip()
+    while True:
+        updated = _DEAD_END_BOILERPLATE_PREFIX_RE.sub("", cleaned).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return " ".join(cleaned.split())
+
+
+def _extract_clean_disproof_text(raw: str | None) -> str:
+    """Extract the first substantive physical disproof body line, skipping headings and boilerplate."""
+    if not raw or not raw.strip():
+        return ""
+    heading_fallback = ""
+    for raw_line in raw.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("```") or set(stripped) <= {"-", "=", "*", "_"}:
+            continue
+        if stripped.startswith("#"):
+            if not heading_fallback:
+                heading_body = _strip_dead_end_boilerplate(_DEAD_END_HEADING_RE.sub("", stripped))
+                if heading_body and heading_body.lower() not in {
+                    "verdict",
+                    "conclusion",
+                    "summary",
+                    "retire",
+                    "retired",
+                    "rejected",
+                    "rationale",
+                    "reason",
+                }:
+                    heading_fallback = heading_body
+            continue
+        body = _strip_dead_end_boilerplate(stripped)
+        if body:
+            return body
+    return heading_fallback
+
+
 def extract_dead_end_triples(
     items: Sequence[ExplorationItem],
     items_by_id: Mapping[str, ExplorationItem] | None = None,
@@ -1388,13 +1446,24 @@ def extract_dead_end_triples(
     for it in reversed(items):
         if it.status not in ("retired", "rejected") or it.exploration_id == BASELINE_ID:
             continue
-        reason = (
-            (it.branch_stop_reason or it.checker_conclusion or it.causal_notes or "")
-            .strip()
-            .splitlines()
+        short_reason = (
+            _extract_clean_disproof_text(it.branch_stop_reason)
+            or _extract_clean_disproof_text(it.checker_conclusion)
+            or _extract_clean_disproof_text(it.causal_notes)
+            or it.status
         )
-        short_reason = reason[0][:140] if reason else "retired"
-        parents = ",".join(f"#{pid}" for pid in it.parent_exploration_ids if pid in lookup) or "#0"
+        clean_parent_ids = list(
+            dict.fromkeys(
+                cleaned
+                for raw_pid in it.parent_exploration_ids
+                if isinstance(raw_pid, str) and (cleaned := raw_pid.strip().lstrip("#"))
+            )
+        )
+        if clean_parent_ids:
+            known = [f"#{pid}" for pid in clean_parent_ids if pid in lookup]
+            parents = ",".join(known) if known else ",".join(f"#{pid}" for pid in clean_parent_ids)
+        else:
+            parents = "root"
         out.append(f"#{it.exploration_id} ({it.name} <- {parents}): {short_reason}")
         if len(out) >= limit:
             break

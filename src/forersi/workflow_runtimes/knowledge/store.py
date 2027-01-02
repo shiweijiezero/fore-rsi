@@ -156,8 +156,6 @@ _PUBLIC_WINDOWS_DRIVE_LEAK_RE = re.compile(
     r")"
 )
 
-_MAX_SUMMARY_CHARS = 360
-_MAX_CATEGORY_OVERVIEW_CHARS = 180
 _MAX_ASSET_FILE_BYTES = 2 * 1024 * 1024
 _MAX_ENTRY_ASSETS_BYTES = 16 * 1024 * 1024
 
@@ -407,17 +405,6 @@ def parse_knowledge_markdown(
     )
 
 
-def _truncate_summary_text(text: str, max_chars: int) -> str:
-    """Truncate `text` to `max_chars` without collapsing mixed CJK+ASCII strings at early spaces."""
-    if len(text) <= max_chars:
-        return text
-    clipped = text[: max_chars - 1]
-    last_space = clipped.rfind(" ")
-    if last_space >= int(max_chars * 0.65):
-        clipped = clipped[:last_space]
-    return clipped.rstrip(" ,;:，；：") + "…"
-
-
 def extract_lead_summary(lead_paragraph: str) -> str:
     """Extract the opening `TL;DR` or lead paragraph below `# <Title>` as a single-line summary."""
     paragraph_lines: list[str] = []
@@ -460,7 +447,7 @@ def extract_lead_summary(lead_paragraph: str) -> str:
         collapsed = collapsed[m_tldr.end() :].strip()
         if prefix_text.count("**") % 2 == 1 and collapsed.endswith("**"):
             collapsed = collapsed[:-2].strip()
-    return _truncate_summary_text(collapsed, _MAX_SUMMARY_CHARS)
+    return collapsed
 
 
 def validate_knowledge_markdown(
@@ -2364,7 +2351,7 @@ def _read_existing_dir_index_metadata(
                 seen_body_list = True
             elif top_title is not None and not seen_body_list:
                 lead_lines.append(stripped)
-    lead_text = " ".join(" ".join(lead_lines).split())[:_MAX_CATEGORY_OVERVIEW_CHARS]
+    lead_text = " ".join(" ".join(lead_lines).split())
     return leading_comment, top_title, lead_text, subdir_entries, legacy_cat_titles
 
 
@@ -2377,8 +2364,7 @@ def _synthesize_directory_overview(
         labels = [art_title.strip() for _, art_title, _ in cards if art_title.strip()]
     if not labels:
         return ""
-    joined = "; ".join(labels[:3]) + (f" (+{len(labels) - 3} more)" if len(labels) > 3 else "")
-    return _truncate_summary_text(joined, _MAX_CATEGORY_OVERVIEW_CHARS)
+    return "; ".join(labels[:3]) + (f" (+{len(labels) - 3} more)" if len(labels) > 3 else "")
 
 
 def _dir_contains_any_card(directory: Path) -> bool:

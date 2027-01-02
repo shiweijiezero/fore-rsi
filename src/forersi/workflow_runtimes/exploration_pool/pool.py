@@ -30,6 +30,7 @@ from forersi.sessions.location import rebase_workspace_path_string
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.evaluation.report import (
     ExperimentResultRecord,
+    classify_experiment_result_metric_status,
     format_explorer_result_block,
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
@@ -683,7 +684,7 @@ class ExplorationPool:
         reset_experiment: Literal["retry", "advance"] | None = None,
         record_entry: str | None = None,
         parent_entries: Mapping[str, str] | None = None,
-        _enqueue: tuple[str, int] | None = None,
+        _enqueue: tuple[str | None, int] | None = None,
         **fields: object,
     ) -> ExplorationItem:
         """Update an exploration node, refresh `record.md`, and append follow-ups.
@@ -1020,6 +1021,7 @@ class ExplorationPool:
                     transition_to_exploring
                     and item.evaluation_step is None
                     and candidate_id != BASELINE_ID
+                    and any(rec.kind != "crashed" for rec in candidate_records)
                 ):
                     updates["evaluation_step"] = next_evaluation_step(database)
                 if transition_to_exploring and item.status in (
@@ -1111,7 +1113,7 @@ class ExplorationPool:
         self,
         exploration_id: str,
         *,
-        requested_label: str = "full",
+        requested_label: str = "",
         min_run_seq: int = 0,
         updates: Mapping[str, object] | None = None,
         reset_experiment: Literal["retry", "advance"] | None = None,
@@ -1124,7 +1126,7 @@ class ExplorationPool:
         `Experimenter` claim can race between status transition and queue metadata stamping.
         """
         eid = exploration_id.strip().lstrip("#")
-        label = (requested_label or "full").strip() or "full"
+        label = (requested_label or "").strip() or None
         return self.update(
             eid,
             updates,
@@ -1405,6 +1407,28 @@ class ExplorationPool:
                     target_conditions=target_conds,
                 )
             )
+            scrubbed_failed_values = False
+            cleaned_measurements = []
+            for row in new_measurements:
+                if (
+                    row.status == "failed"
+                    and row.value is not None
+                    and (target_conds is None or row.condition in target_conds)
+                ):
+                    scrubbed_failed_values = True
+                    if row.condition not in affected_conditions:
+                        affected_conditions.append(row.condition)
+                    prior_val = f"{row.value} {row.unit}".strip()
+                    tag = f"[invalidated failed ({prior_val}): {clean_reason}]"
+                    evidence = row.evidence or ""
+                    updated_evidence = evidence if tag in evidence else f"{evidence} {tag}".strip()
+                    cleaned_measurements.append(
+                        row.model_copy(update={"value": None, "evidence": updated_evidence})
+                    )
+                else:
+                    cleaned_measurements.append(row)
+            new_measurements = cleaned_measurements
+            active_changed = active_changed or scrubbed_failed_values
             removed_results = [
                 rec
                 for rec in item.experiment_results
@@ -1423,13 +1447,16 @@ class ExplorationPool:
             has_remaining_active_valid = any(m.status == "valid" for m in new_measurements) or (
                 not new_measurements
                 and any(
-                    r.kind == "canonical" and (not r.checks or all(r.checks.values()))
+                    classify_experiment_result_metric_status(r) == "valid"
                     for r in remaining_results
                 )
             )
             has_remaining_active_usable = any(
                 m.status in ("valid", "reference") for m in new_measurements
-            ) or bool(remaining_results)
+            ) or any(
+                classify_experiment_result_metric_status(r) in ("valid", "reference")
+                for r in remaining_results
+            )
             all_usable_gone = not has_remaining_active_usable
 
             orig_analysis = (

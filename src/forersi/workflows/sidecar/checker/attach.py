@@ -24,7 +24,7 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.exploration_pool import SETTLED_EXPLORATION_STATUSES
+from forersi.workflow_runtimes.exploration_pool.models import SETTLED_EXPLORATION_STATUSES
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.handoffs.roster import (
     MAX_ON_DEMAND_PARALLEL_CHECKERS,
@@ -121,6 +121,7 @@ class AttachedCheckerSidecar:
         self._inflight_spot_checks: dict[str, asyncio.Task[None]] = {}
         self._spot_check_retry_after: dict[str, float] = {}
         self._spot_check_fault_streaks: dict[str, int] = {}
+        self._spot_check_revise_messages: dict[str, str] = {}
         self._local_exploring_seconds: dict[str, float] = {}
         self._spot_check_wake = asyncio.Event()
         self.closing = False
@@ -566,7 +567,10 @@ class AttachedCheckerSidecar:
             if item.has_clean_experiment_result():
                 if has_stop_conditions:
                     return CheckerSeatPriority.FAST_OR_HIGH_VALUE
-                if item.measurements:
+                if any(
+                    m.status in ("valid", "reference") and m.value is not None
+                    for m in item.measurements
+                ):
                     return CheckerSeatPriority.FAST_OR_HIGH_VALUE
         if has_prior_review:
             return CheckerSeatPriority.RESUBMISSION
@@ -604,12 +608,96 @@ class AttachedCheckerSidecar:
             self._initial_sync_done = False
             return True
 
+    def _clear_spot_check_node_state(
+        self,
+        eid: str,
+        sub_wf: SidecarCheckerWorkflow | None,
+    ) -> bool:
+        """Remove all persisted and local spot-check cadence state for `eid`."""
+        mutated = False
+        if self._local_exploring_seconds.pop(eid, None) is not None:
+            mutated = True
+        self._spot_check_retry_after.pop(eid, None)
+        self._spot_check_fault_streaks.pop(eid, None)
+        self._spot_check_revise_messages.pop(eid, None)
+        if sub_wf is not None:
+            cp = sub_wf.checkpoint
+            for mapping in (
+                cp.spot_check_watermarks,
+                cp.spot_check_exploring_seconds,
+                cp.spot_check_next_due_seconds,
+                cp.spot_check_pass_streaks,
+                cp.spot_check_unread_revise,
+            ):
+                if mapping.pop(eid, None) is not None:
+                    mutated = True
+        return mutated
+
+    def _effective_spot_check_concurrency_limit(
+        self,
+        submission: TaskSubmission,
+        sub_wf: SidecarCheckerWorkflow | None,
+    ) -> int:
+        """Return max concurrent in-flight spot-checks (<= `checker_slots - 1` when `checker_slots >= 2`)."""
+        checker_slots: int | None
+        if sub_wf is not None:
+            raw_cap = sub_wf.agent_scheduler.max_concurrent_role(CheckerAgent)
+            checker_slots = None if raw_cap == "unlimited" else max(0, int(raw_cap))
+        else:
+            allocs = submission.agent_team.roles.get(CheckerAgent.role_name, ())
+            if any(a.quota == "unlimited" for a in allocs):
+                checker_slots = None
+            else:
+                checker_slots = sum(max(0, int(a.quota)) for a in allocs)
+        if checker_slots is None:
+            return max(1, MAX_ON_DEMAND_PARALLEL_CHECKERS - 1)
+        if checker_slots <= 0:
+            return 0
+        if checker_slots >= 2:
+            return checker_slots - 1
+        return 1
+
+    def _is_spot_check_revise_unconsumed(
+        self,
+        eid: str,
+        *,
+        author_agent: BaseAgent | None,
+        active_s: float,
+        unread_mark: float,
+    ) -> bool:
+        """Return `True` when a prior `revise` steer has not yet been consumed or progressed past."""
+        if active_s <= unread_mark:
+            return True
+        if author_agent is None:
+            return False
+        revise_key = f"spot_check_revise:{eid}"
+        revise_msg = self._spot_check_revise_messages.get(eid, "")
+        with suppress(Exception):
+            pending_msgs = self.parent.mailbox.peek_pending(author_agent.logical_seat_full_name)
+            if any(msg.coalesce_key == revise_key for msg in pending_msgs):
+                return True
+        for steer_entry in tuple(getattr(author_agent.agent_runtime, "steers", ()) or ()):
+            if not isinstance(steer_entry, dict):
+                continue
+            entry_msg = str(steer_entry.get("message") or "")
+            entry_sender = str(steer_entry.get("sender") or "")
+            if (revise_msg and revise_msg in entry_msg) or entry_sender.startswith("checkers/"):
+                return True
+        for inbox_entry in author_agent.pending_inbox():
+            if not isinstance(inbox_entry, str):
+                continue
+            if (revise_msg and revise_msg in inbox_entry) or "checkers/" in inbox_entry:
+                return True
+        return False
+
     async def _advance_spot_check_watermarks_after_review(self, check: PublicationCheck) -> None:
-        """Reset 30m spot-check watermarks on nodes just returned for `revise` (fresh pure-exploring window)."""
+        """Reset spot-check cadence on nodes returned for `revise`, and clean up settled nodes."""
         sub_wf = self.subworkflow
         if sub_wf is None:
             return
         dirty = False
+        interval_s = self._effective_spot_check_interval_seconds()
+        effective_interval = float(interval_s if interval_s > 0 else 1800)
         for verdict in check.verdicts:
             eid = verdict.exploration_item_id.strip().lstrip("#")
             if not eid:
@@ -621,14 +709,17 @@ class AttachedCheckerSidecar:
                         self._local_exploring_seconds.get(eid, 0.0),
                     )
                 )
-                sub_wf.checkpoint.spot_check_watermarks[eid] = exploring_s
+                sub_wf.checkpoint.spot_check_watermarks[eid] = round(exploring_s, 3)
+                sub_wf.checkpoint.spot_check_next_due_seconds[eid] = round(
+                    exploring_s + effective_interval, 3
+                )
+                sub_wf.checkpoint.spot_check_pass_streaks[eid] = 0
+                sub_wf.checkpoint.spot_check_unread_revise.pop(eid, None)
+                self._spot_check_revise_messages.pop(eid, None)
                 dirty = True
             else:
-                if sub_wf.checkpoint.spot_check_watermarks.pop(eid, None) is not None:
+                if self._clear_spot_check_node_state(eid, sub_wf):
                     dirty = True
-                if sub_wf.checkpoint.spot_check_exploring_seconds.pop(eid, None) is not None:
-                    dirty = True
-                self._local_exploring_seconds.pop(eid, None)
         if dirty:
             await sub_wf.record_active_checker_seats()
 
@@ -640,7 +731,7 @@ class AttachedCheckerSidecar:
         return max(0, int(rev.task_submission.constraints.checker_spot_check_interval_seconds))
 
     async def run_spot_check_scheduler(self) -> None:
-        """Event-driven background loop accumulating pure `exploring` active time for 30m spot-checks."""
+        """Event-driven background loop accumulating pure `exploring` active time for outcome-aware spot-checks."""
         last_tick_elapsed: float | None = None
         last_persist_mono = monotonic()
         while not self._is_stopping():
@@ -666,6 +757,15 @@ class AttachedCheckerSidecar:
 
             sub_wf = self.subworkflow
             watermarks = sub_wf.checkpoint.spot_check_watermarks if sub_wf is not None else {}
+            next_due_map = (
+                sub_wf.checkpoint.spot_check_next_due_seconds if sub_wf is not None else {}
+            )
+            pass_streaks_map = (
+                sub_wf.checkpoint.spot_check_pass_streaks if sub_wf is not None else {}
+            )
+            unread_revise_map = (
+                sub_wf.checkpoint.spot_check_unread_revise if sub_wf is not None else {}
+            )
             store_mutated = False
             if sub_wf is not None:
                 exploring_store = sub_wf.checkpoint.spot_check_exploring_seconds
@@ -687,24 +787,26 @@ class AttachedCheckerSidecar:
             now_mono = monotonic()
             items = await asyncio.to_thread(self.parent.exploration_pool.list)
             next_due_delta = float(interval_s)
-            active_eids: set[str] = set()
+            exploring_eids: set[str] = set()
+            all_pool_eids: set[str] = set()
+            max_spot_checks = self._effective_spot_check_concurrency_limit(submission, sub_wf)
             for item in items:
                 eid = (item.exploration_id or "").strip()
                 if not eid:
                     continue
+                all_pool_eids.add(eid)
                 if item.status in SETTLED_EXPLORATION_STATUSES:
-                    if exploring_store.pop(eid, None) is not None:
-                        store_mutated = True
-                    if (
-                        sub_wf is not None
-                        and sub_wf.checkpoint.spot_check_watermarks.pop(eid, None) is not None
-                    ):
+                    # Clean up cadence state once a node settles or retires.
+                    if self._clear_spot_check_node_state(eid, sub_wf):
                         store_mutated = True
                     continue
-                active_eids.add(eid)
+                if item.status != "exploring":
+                    # Pause accumulation while queued/experimenting/in BLIND_CHECK without wiping cadence.
+                    continue
+                if eid in self._active_review_ids:
+                    continue
+                exploring_eids.add(eid)
                 # Accumulate and trigger ONLY during pure active `exploring` (never queue/eval/pause/quota).
-                if item.status != "exploring" or eid in self._active_review_ids:
-                    continue
                 author_agent = self._resolve_active_explorer_for_node(eid)
                 if getattr(self.parent, "explorers", None) is not None and author_agent is None:
                     continue
@@ -717,6 +819,9 @@ class AttachedCheckerSidecar:
                 if delta > 0.0:
                     exploring_store[eid] = round(exploring_store.get(eid, 0.0) + delta, 3)
                     store_mutated = True
+                if int(pass_streaks_map.get(eid, 0)) >= 2:
+                    # Two clean passes (30m + 45m = 75m) complete periodic spot-checks on this node.
+                    continue
                 if eid in self._inflight_spot_checks:
                     continue
                 retry_at = self._spot_check_retry_after.get(eid)
@@ -724,25 +829,66 @@ class AttachedCheckerSidecar:
                     next_due_delta = min(next_due_delta, retry_at - now_mono)
                     continue
                 active_s = float(exploring_store.get(eid, 0.0))
-                last_wm = float(watermarks.get(eid, 0.0))
-                due_in = (last_wm + float(interval_s)) - active_s
+                if eid in next_due_map:
+                    next_due_s = float(next_due_map[eid])
+                else:
+                    last_wm = float(watermarks.get(eid, 0.0))
+                    next_due_s = last_wm + float(interval_s)
+                due_in = next_due_s - active_s
                 if due_in <= 0.0:
-                    task = asyncio.create_task(
-                        self._execute_node_spot_check(eid, active_work_seconds=active_s),
-                        name=f"spot-check-node-{eid}",
-                    )
-                    self._inflight_spot_checks[eid] = task
+                    unread_mark = unread_revise_map.get(eid)
+                    if unread_mark is not None:
+                        if self._is_spot_check_revise_unconsumed(
+                            eid,
+                            author_agent=author_agent,
+                            active_s=active_s,
+                            unread_mark=float(unread_mark),
+                        ):
+                            next_due_delta = min(next_due_delta, 15.0)
+                            continue
+                        if sub_wf is not None:
+                            sub_wf.checkpoint.spot_check_unread_revise.pop(eid, None)
+                            store_mutated = True
+                        self._spot_check_revise_messages.pop(eid, None)
+                    if len(self._inflight_spot_checks) < max_spot_checks:
+                        task = asyncio.create_task(
+                            self._execute_node_spot_check(eid, active_work_seconds=active_s),
+                            name=f"spot-check-node-{eid}",
+                        )
+                        self._inflight_spot_checks[eid] = task
+                    else:
+                        next_due_delta = min(next_due_delta, 5.0)
                 else:
                     next_due_delta = min(next_due_delta, due_in)
+
+            # Immediately cancel any in-flight spot-check whose node entered queued/experimenting/BLIND_CHECK or settled.
+            stale_inflight = [
+                eid for eid in tuple(self._inflight_spot_checks) if eid not in exploring_eids
+            ]
+            if stale_inflight:
+                await self.cancel_spot_check_for_nodes(stale_inflight)
+
             for stale_eid in tuple(self._spot_check_retry_after):
-                if stale_eid not in active_eids:
+                if stale_eid not in exploring_eids:
                     self._spot_check_retry_after.pop(stale_eid, None)
                     self._spot_check_fault_streaks.pop(stale_eid, None)
+            if sub_wf is not None:
+                cp = sub_wf.checkpoint
+                tracked_eids = (
+                    set(cp.spot_check_watermarks)
+                    | set(cp.spot_check_exploring_seconds)
+                    | set(cp.spot_check_next_due_seconds)
+                    | set(cp.spot_check_pass_streaks)
+                    | set(cp.spot_check_unread_revise)
+                )
+                for orphan_eid in tracked_eids - all_pool_eids - self._active_review_ids:
+                    if self._clear_spot_check_node_state(orphan_eid, sub_wf):
+                        store_mutated = True
             if sub_wf is not None and store_mutated and (now_mono - last_persist_mono) >= 60.0:
                 await sub_wf.record_active_checker_seats()
                 last_persist_mono = now_mono
 
-            sleep_for = max(5.0, min(15.0, next_due_delta))
+            sleep_for = 2.0 if self._inflight_spot_checks else max(5.0, min(15.0, next_due_delta))
             await self._sleep_spot_check(sleep_for)
 
     async def _sleep_spot_check(self, timeout: float) -> None:
@@ -810,23 +956,62 @@ class AttachedCheckerSidecar:
                     checkout_path=source_ws,
                     active_work_seconds=active_work_seconds,
                 )
+                # Re-verify the node is still actively exploring before applying any verdict.
+                try:
+                    post_item = pool.get(exploration_id)
+                except FileNotFoundError:
+                    return
+                if post_item.status != "exploring" or exploration_id in self._active_review_ids:
+                    return
                 retired_node = await self._apply_spot_check_verdict(
                     exploration_id,
                     verdict,
                     checker_name=checker.get_full_name(),
                 )
-                exploring_s = float(
-                    sub_wf.checkpoint.spot_check_exploring_seconds.get(
-                        exploration_id,
-                        active_work_seconds,
+                local_val = self._local_exploring_seconds.pop(exploration_id, 0.0)
+                if local_val > 0.0:
+                    sub_wf.checkpoint.spot_check_exploring_seconds[exploration_id] = round(
+                        sub_wf.checkpoint.spot_check_exploring_seconds.get(exploration_id, 0.0)
+                        + local_val,
+                        3,
                     )
+                exploring_s = max(
+                    active_work_seconds,
+                    float(sub_wf.checkpoint.spot_check_exploring_seconds.get(exploration_id, 0.0)),
                 )
+                interval_s = self._effective_spot_check_interval_seconds()
+                effective_interval = float(interval_s if interval_s > 0 else 1800)
                 if retired_node:
-                    sub_wf.checkpoint.spot_check_watermarks.pop(exploration_id, None)
-                    sub_wf.checkpoint.spot_check_exploring_seconds.pop(exploration_id, None)
-                    self._local_exploring_seconds.pop(exploration_id, None)
+                    self._clear_spot_check_node_state(exploration_id, sub_wf)
                 else:
-                    sub_wf.checkpoint.spot_check_watermarks[exploration_id] = exploring_s
+                    sub_wf.checkpoint.spot_check_exploring_seconds[exploration_id] = round(
+                        exploring_s, 3
+                    )
+                    sub_wf.checkpoint.spot_check_watermarks[exploration_id] = round(exploring_s, 3)
+                    if verdict.action == "pass":
+                        streak = (
+                            sub_wf.checkpoint.spot_check_pass_streaks.get(exploration_id, 0) + 1
+                        )
+                        sub_wf.checkpoint.spot_check_pass_streaks[exploration_id] = streak
+                        if streak == 1:
+                            sub_wf.checkpoint.spot_check_next_due_seconds[exploration_id] = round(
+                                exploring_s + 1.5 * effective_interval, 3
+                            )
+                        else:
+                            sub_wf.checkpoint.spot_check_next_due_seconds.pop(exploration_id, None)
+                        sub_wf.checkpoint.spot_check_unread_revise.pop(exploration_id, None)
+                        self._spot_check_revise_messages.pop(exploration_id, None)
+                    else:
+                        sub_wf.checkpoint.spot_check_pass_streaks[exploration_id] = 0
+                        sub_wf.checkpoint.spot_check_next_due_seconds[exploration_id] = round(
+                            exploring_s + effective_interval, 3
+                        )
+                        sub_wf.checkpoint.spot_check_unread_revise[exploration_id] = round(
+                            exploring_s, 3
+                        )
+                        self._spot_check_revise_messages[exploration_id] = (
+                            verdict.message or verdict.reason
+                        )
                 self._spot_check_retry_after.pop(exploration_id, None)
                 self._spot_check_fault_streaks.pop(exploration_id, None)
                 await sub_wf.record_active_checker_seats()
@@ -983,8 +1168,9 @@ class AttachedCheckerSidecar:
                     target_agent,
                     verdict.message,
                     sender=checker_name,
-                    steer=verdict.urgent,
+                    steer=True,
                     preempt=verdict.urgent,
+                    coalesce_key=f"spot_check_revise:{exploration_id}",
                 )
             return False
         if verdict.action == "retire":

@@ -55,7 +55,7 @@ __all__ = [
     "strip_evidence_locator",
 ]
 
-type ExperimentResultKind = Literal["canonical", "diagnostic", "early_stopped"]
+type ExperimentResultKind = Literal["canonical", "diagnostic", "early_stopped", "crashed"]
 type NonNegativeSeconds = Annotated[FiniteFloat, Field(ge=0)]
 
 PRIVATE_EVAL_CONTAINER_NAME = ".private_eval"
@@ -101,8 +101,20 @@ _ORDERED_METRICS_JSON_SCHEMA: dict[str, object] = {
 }
 
 
+_SUBMITTABLE_KIND_JSON_SCHEMA: dict[str, object] = {
+    "type": "string",
+    "enum": ["canonical", "diagnostic", "early_stopped"],
+    "description": (
+        "Required explicit result category: `'canonical'` for full protocol runs eligible for "
+        "`mature`, `'diagnostic'` for fast screens/probes/smoke/ablation slices (recorded as "
+        "`reference`), or `'early_stopped'` for runs stopped early before completion (recorded "
+        "as `reference`)."
+    ),
+}
+
+
 def _trim_result_record_validation_schema(schema: dict[str, JsonValue]) -> None:
-    """Keep the MCP tool schema concise: derived/host-bound fields stay out of LLM input schema."""
+    """Keep the MCP tool schema concise: derived/host-bound fields and host-only `kind='crashed'` stay out of LLM input schema."""
     props = schema.get("properties")
     if isinstance(props, dict):
         props.pop("metric_directions", None)
@@ -110,6 +122,14 @@ def _trim_result_record_validation_schema(schema: dict[str, JsonValue]) -> None:
         props.pop("workspace_fingerprint", None)
         props.pop("workspace_drifted", None)
         props.pop("attempt_seq", None)
+        kind_schema = props.get("kind")
+        if isinstance(kind_schema, dict) and isinstance(kind_enum := kind_schema.get("enum"), list):
+            kind_schema["enum"] = [entry for entry in kind_enum if entry != "crashed"]
+    defs = schema.get("$defs")
+    if isinstance(defs, dict):
+        kind_def = defs.get("ExperimentResultKind")
+        if isinstance(kind_def, dict) and isinstance(def_enum := kind_def.get("enum"), list):
+            kind_def["enum"] = [entry for entry in def_enum if entry != "crashed"]
 
 
 class ExperimentResultRecord(BaseModel):
@@ -144,12 +164,15 @@ class ExperimentResultRecord(BaseModel):
             "(for example `'fast_path_e2e'`, `'dev_150'`, `'blind_90'`, `'cuda_fp8'`, or `'ablation_1'`)."
         )
     )
-    kind: ExperimentResultKind = Field(
+    kind: Annotated[
+        ExperimentResultKind,
+        WithJsonSchema(_SUBMITTABLE_KIND_JSON_SCHEMA, mode="validation"),
+    ] = Field(
         description=(
             "Required explicit result category: `'canonical'` for full protocol runs eligible for "
             "`mature`, `'diagnostic'` for fast screens/probes/smoke/ablation slices (recorded as "
             "`reference`), or `'early_stopped'` for runs stopped early before completion (recorded "
-            "as `reference`)."
+            "as `reference`); `'crashed'` is reserved exclusively for host-recorded failures."
         ),
     )
     metrics: Annotated[
@@ -243,7 +266,7 @@ class ExperimentResultRecord(BaseModel):
                 if raw_early is False and not from_storage:
                     raise ValueError("`kind='early_stopped'` contradicts `early_stopped=False`.")
                 payload["early_stopped"] = True
-            elif kind_val in ("canonical", "diagnostic"):
+            elif kind_val in ("canonical", "diagnostic", "crashed"):
                 if raw_early is True:
                     if from_storage:
                         payload["kind"] = "early_stopped"
@@ -379,10 +402,8 @@ class ExperimentMetricResult(BaseModel):
 
     @model_validator(mode="after")
     def _check_value(self) -> Self:
-        if self.status == "valid" and self.value is None:
-            raise ValueError("A valid measurement requires a value.")
-        if self.status == "failed" and self.value is not None:
-            raise ValueError("A failed measurement cannot have a value.")
+        if self.status in ("valid", "reference") and self.value is None:
+            raise ValueError(f"A {self.status} measurement requires a finite value.")
         return self
 
 
@@ -395,8 +416,10 @@ def classify_experiment_result_metric_status(
     record: ExperimentResultRecord,
 ) -> Literal["valid", "reference", "failed"]:
     """Single source of truth classifying one `ExperimentResultRecord` into `valid`, `reference`, or `failed`."""
-    if record.workspace_drifted or (
-        record.checks and any(v is False for v in record.checks.values())
+    if (
+        record.kind == "crashed"
+        or record.workspace_drifted
+        or (record.checks and any(v is False for v in record.checks.values()))
     ):
         return "failed"
     return "valid" if record.kind == "canonical" else "reference"
@@ -606,8 +629,16 @@ def read_private_eval_hidden_detail_paths(
 
 def format_explorer_result_block(record: ExperimentResultRecord) -> str:
     """Format one `ExperimentResultRecord` as Explorer-safe prose without exposing `hidden_detail_paths`."""
-    all_checks_ok = all(record.checks.values()) if record.checks else True
-    fallback_msg = "Evaluation completed." if all_checks_ok else "Evaluation checks failed."
+    all_checks_ok = (
+        record.kind != "crashed"
+        and not record.workspace_drifted
+        and (all(record.checks.values()) if record.checks else True)
+    )
+    fallback_msg = (
+        "Evaluation crashed before producing results."
+        if record.kind == "crashed"
+        else ("Evaluation completed." if all_checks_ok else "Evaluation checks failed.")
+    )
     tag = f"[{record.label}]" if record.kind == "canonical" else f"[{record.label} | {record.kind}]"
     lines = [f"{tag} {record.summary.strip() or fallback_msg}"]
     if record.metrics:

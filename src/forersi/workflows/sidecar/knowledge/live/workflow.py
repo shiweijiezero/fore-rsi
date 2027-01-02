@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -63,6 +64,7 @@ __all__ = [
     "count_settled_nodes",
     "evaluate_live_wake",
     "has_settled_baseline",
+    "is_pure_acknowledgement_message",
     "normalize_focus_note",
     "resolve_last_positive_settled_count",
     "resolve_live_wake_reason",
@@ -70,6 +72,35 @@ __all__ = [
 
 _POSITIVE_SETTLED_STATUSES = ("mature", "reference")
 _ALL_SETTLED_STATUSES = ("mature", "reference", "retired")
+_PURE_ACK_MAX_CHARS = 80
+_PURE_ACK_PHRASE_RE = re.compile(
+    r"^(?:"
+    r"thanks(?:\s+(?:a\s+lot|so\s+much|very\s+much|again|for\s+(?:the\s+)?(?:tip|heads[\s-]up|note|update|info)))?"
+    r"|thank\s+you(?:\s+(?:so\s+much|very\s+much|again|for\s+(?:the\s+)?(?:tip|heads[\s-]up|note|update|info)))?"
+    r"|many\s+thanks|thx|ty|tysm"
+    r"|got\s+it|noted|ack|acknowledged|understood|roger|copy(?:\s+that)?"
+    r"|sounds\s+good|will\s+do|appreciate\s+it|much\s+appreciated|cheers|ok|okay|k"
+    r"|收到|好的|好哒|谢谢|多谢|感谢|明白|了解|知道了|收到谢谢|好的谢谢|感谢提醒|谢谢提醒"
+    r")$",
+    re.IGNORECASE,
+)
+_SUBSTANTIVE_TOKEN_RE = re.compile(r"(?:/|#\d+|`|\.py\b|\.md\b|\.sh\b|http://|https://)")
+
+
+def is_pure_acknowledgement_message(text: str | None) -> bool:
+    """Return `True` for short pure-courtesy replies (`Thanks`, `Got it`, `收到`) with zero technical content."""
+    cleaned = " ".join((text or "").strip().split())
+    if not cleaned or len(cleaned) > _PURE_ACK_MAX_CHARS:
+        return False
+    if _SUBSTANTIVE_TOKEN_RE.search(cleaned):
+        return False
+    stripped = cleaned.strip(" .!?,;~—-()[]\"'。！？，、～")
+    if not stripped:
+        return True
+    if _PURE_ACK_PHRASE_RE.match(stripped):
+        return True
+    parts = [p.strip() for p in re.split(r"[,;!！。，、]+", stripped) if p.strip()]
+    return bool(parts) and all(_PURE_ACK_PHRASE_RE.match(p) for p in parts)
 
 
 class SidecarKnowledgeLiveCheckpoint(KnowledgeCheckpointBase):
@@ -91,6 +122,7 @@ class LiveWakeEvaluation:
     positive_delta: int
     milestone_due: bool
     stall_due: bool = False
+    first_positive_due: bool = False
 
 
 def normalize_focus_note(raw_focus: str | None) -> str:
@@ -203,16 +235,23 @@ def evaluate_live_wake(
     effective_interval = (
         DEFAULT_KNOWLEDGE_CURATION_INTERVAL if kb_interval is None else max(0, int(kb_interval))
     )
+    first_positive_due = (
+        effective_interval > 0
+        and opening_pioneer_done
+        and max(0, last_positive_settled_count) == 0
+        and positive_settled_count >= 1
+    )
     positive_due = (
         effective_interval > 0 and opening_pioneer_done and positive_delta >= effective_interval
     )
     stall_due = (
         effective_interval > 0
         and opening_pioneer_done
+        and not first_positive_due
         and not positive_due
         and retired_delta >= effective_interval
     )
-    milestone_due = positive_due or stall_due
+    milestone_due = first_positive_due or positive_due or stall_due
     return LiveWakeEvaluation(
         settled_count=settled_count,
         positive_settled_count=positive_settled_count,
@@ -220,6 +259,7 @@ def evaluate_live_wake(
         positive_delta=positive_delta,
         milestone_due=milestone_due,
         stall_due=stall_due,
+        first_positive_due=first_positive_due,
     )
 
 
@@ -230,6 +270,7 @@ def resolve_live_wake_reason(
     closeout_due: bool = False,
     explicit_flush: bool = False,
     stall_due: bool = False,
+    first_positive_due: bool = False,
 ) -> str:
     """Resolve the canonical wake reason label shared by attached and standalone live loops."""
     if has_message:
@@ -240,6 +281,8 @@ def resolve_live_wake_reason(
         return "closeout_flush"
     if explicit_flush:
         return "explicit_flush"
+    if first_positive_due:
+        return "first_positive_gain_after_baseline"
     if stall_due:
         return "stall_streak_after_retirements"
     return "settled_milestone"
@@ -294,14 +337,39 @@ class SidecarKnowledgeLiveWorkflow(
         return True
 
     def has_pending_live_message(self) -> bool:
-        """Return `True` whenever any teammate, Watchdog, Coordinator, or operator message awaits."""
-        return bool(
+        """Return `True` whenever a substantive teammate, Watchdog, Coordinator, or operator message awaits."""
+        if (
             self.checkpoint.pending_feedback
             or self.checkpoint.pending_focuses
             or self.checkpoint.pending_wake_reasons
             or self.has_pending_lead_wakeup()
-            or self.mailbox.peek_pending(f"{self.lead_workgroup_name}/knowledge-1")
+        ):
+            return True
+        seat_key = f"{self.lead_workgroup_name}/knowledge-1"
+        pending = self.mailbox.peek_pending(seat_key)
+        if not pending:
+            return False
+        has_substantive = any(
+            msg.sender.startswith(("watchdogs/", "global/", "operator"))
+            or not is_pure_acknowledgement_message(msg.body)
+            for msg in pending
         )
+        if has_substantive:
+            return True
+        if not self.mailbox.read_only:
+            with suppress(OSError, RuntimeError, ValueError):
+                token, claimed = self.mailbox.claim_pending(seat_key, max_messages=len(pending))
+                if claimed:
+                    claimed_substantive = any(
+                        msg.sender.startswith(("watchdogs/", "global/", "operator"))
+                        or not is_pure_acknowledgement_message(msg.body)
+                        for msg in claimed
+                    )
+                    if claimed_substantive:
+                        self.mailbox.nack_messages(claim_token=token, notify=False)
+                        return True
+                    self.mailbox.ack_messages(claim_token=token)
+        return False
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Serve attached parent wakes, or monitor a `--reference` session standalone."""
@@ -374,6 +442,7 @@ class SidecarKnowledgeLiveWorkflow(
                     opening_due=opening_due,
                     closeout_due=not target_live and self.checkpoint.opening_pioneer_done,
                     stall_due=wake_eval.stall_due,
+                    first_positive_due=wake_eval.first_positive_due,
                 )
                 await self.curate_live_turn(
                     workspace_id,

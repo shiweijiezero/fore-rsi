@@ -679,7 +679,11 @@ def _active_conditions(
         (c, s)
         for c, s in by_c.items()
         if any(
-            app.baselines.get(k) is not None or any(o.measurement.value is not None for o in obs)
+            app.baselines.get(k) is not None
+            or any(
+                o.measurement.status in ("valid", "reference") and o.measurement.value is not None
+                for o in obs
+            )
             for k, obs in s
         )
     ]
@@ -962,13 +966,16 @@ def _render_measurements(
                 for it in cond.nodes:
                     eid = it.exploration_id or ""
                     olist = [r[2].get(eid) for r in ch_r]
+                    diag_keys = {
+                        (m.condition, m.metric) for m in it.diagnostic_failed_measurements()
+                    }
                     af = (
                         eid != BASELINE_ID
                         and len(olist) > 1
                         and all(
                             o is not None
                             and o.measurement.status == "failed"
-                            and o.measurement.value is None
+                            and (o.measurement.condition, o.measurement.metric) not in diag_keys
                             for o in olist
                         )
                     )
@@ -1076,6 +1083,19 @@ def _build_bench_skel(
                 default=None,
             )
             cells: dict[str, _PreCell] = {}
+
+            def _failed_cell(node_id: str, meas: object) -> Text:
+                node_obj = by_id.get(node_id)
+                if (
+                    node_obj is not None
+                    and meas in node_obj.diagnostic_failed_measurements()
+                    and (mval := getattr(meas, "value", None)) is not None
+                ):
+                    fmt = format_overview_number(mval)
+                    lbl = f"核验未通过 ({fmt})" if is_zh else f"Check failed ({fmt})"
+                    return _t(lbl, COLOR_AMBER)
+                return fail_c
+
             if base is not None:
                 sfx = (
                     f" ({tr('control #{source}').format(source=base.source.exploration_id)})"
@@ -1086,13 +1106,15 @@ def _build_bench_skel(
                     "baseline", base.value, format_overview_number(base.value), control_suffix=sfx
                 )
             elif (bo := omap.get(BASELINE_ID)) is not None and bo.measurement.status == "failed":
-                cells[BASELINE_ID] = _PreCell("static", static_cell=fail_c)
+                cells[BASELINE_ID] = _PreCell(
+                    "static", static_cell=_failed_cell(BASELINE_ID, bo.measurement)
+                )
             for eid, o in omap.items():
                 if eid == BASELINE_ID:
                     continue
                 m = o.measurement
                 if m.status == "failed":
-                    cells[eid] = _PreCell("static", static_cell=fail_c, has_obs=True)
+                    cells[eid] = _PreCell("static", static_cell=_failed_cell(eid, m), has_obs=True)
                     continue
                 vs = format_overview_number(m.value) if m.value is not None else "—"
                 if m.status == "reference":

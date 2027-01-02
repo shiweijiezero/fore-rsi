@@ -399,6 +399,7 @@ def _build_efficiency_yield_rows(
     retired = y.retired_count
     blocked = y.blocked_count
     failed_evals = y.failed_evals
+    check_failed_evals = y.check_failed_evals
     best_gain = y.best_gain
 
     pills: list[Text] = []
@@ -424,6 +425,8 @@ def _build_efficiency_yield_rows(
     fault_bits: list[str] = []
     if failed_evals:
         fault_bits.append(f"{failed_evals} {'评测失败' if zh else 'eval fail'}")
+    if check_failed_evals:
+        fault_bits.append(f"{check_failed_evals} {'核验未通过' if zh else 'check failed'}")
     if rejected:
         fault_bits.append(f"{rejected} {'审查驳回' if zh else 'rejected'}")
     if retired:

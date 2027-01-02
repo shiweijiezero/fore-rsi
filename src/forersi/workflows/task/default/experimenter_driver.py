@@ -33,6 +33,7 @@ import posixpath
 import re
 import shutil
 import signal
+import sqlite3
 import sys
 import threading
 import time
@@ -91,6 +92,9 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
+from forersi.workflow_runtimes.monitoring.session_snapshot import (
+    summarize_full_evaluation_durations,
+)
 from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
 
 from .checkpoint import EXPERIMENTERS_WORKGROUP_NAME, EvaluationMode
@@ -142,6 +146,7 @@ class ExperimenterSlot:
     running: bool = False
     turn_active: bool = False
     probing_unclaimed: bool = False
+    last_active_at: float = 0.0
     preferred_settings: tuple[ModelSettings, AllocationProfileTuple] | None = None
 
     @property
@@ -321,19 +326,119 @@ class ExperimenterDriver:
         *,
         worker_index: int | None = None,
     ) -> None:
-        """Wake sleeping Experimenter seat(s) safely across threads."""
+        """Wake sleeping Experimenter seat(s) safely across threads with least-recently-active fairness."""
 
         def _do_notify() -> None:
+            if worker_index is not None:
+                with self._state_lock:
+                    target = self._slot(worker_index)
+                target.wake_event.set()
+                return
+            if self.workflow.should_stop_execution():
+                with self._state_lock:
+                    all_slots = tuple(self._slots.values())
+                for slot in all_slots:
+                    slot.wake_event.set()
+                return
+            queue_items: Sequence[ExplorationItem] | None = None
+            with suppress(OSError, sqlite3.Error):
+                queue_items = self.workflow.exploration_pool.list_experiment_queue()
+            if queue_items is None:
+                with self._state_lock:
+                    all_slots = tuple(self._slots.values())
+                for slot in all_slots:
+                    slot.wake_event.set()
+                return
+            unclaimed_count = sum(
+                1 for it in queue_items if it.exploration_id and not it.experiment_claimed_by
+            )
+            claimed_logical_seats = {
+                _logical_seat_name(it.experiment_claimed_by)
+                for it in queue_items
+                if it.exploration_id and it.experiment_claimed_by
+            }
+            desired = self.workflow.authorized_experimenter_slots()
             with self._state_lock:
-                targets = (
-                    (self._slot(worker_index),)
-                    if worker_index is not None
-                    else tuple(self._slots.values())
-                )
+                must_wake: list[ExperimenterSlot] = []
+                idle_slots: list[ExperimenterSlot] = []
+                timer_slots: list[ExperimenterSlot] = []
+                for slot in self._slots.values():
+                    logical = _logical_seat_name(slot.seat_name)
+                    needs_direct_wake = (
+                        slot.worker_index >= desired
+                        or (not self.env_ready and slot.worker_index == 0)
+                        or logical in claimed_logical_seats
+                        or self._has_inbox_for(slot.agent, slot.seat_name)
+                        or (
+                            slot.agent is not None
+                            and (
+                                slot.agent.needs_boundary_seat_account_switch()
+                                or has_pending_turn1_briefing(slot.agent)
+                            )
+                        )
+                    )
+                    if needs_direct_wake:
+                        must_wake.append(slot)
+                        continue
+                    if not slot.running or slot.turn_active or slot.worker_index >= desired:
+                        continue
+                    if slot.worker_index > 0 and (not self.env_ready or self.study_in_progress):
+                        continue
+                    if logical in self._checkin_timers:
+                        timer_slots.append(slot)
+                    else:
+                        idle_slots.append(slot)
+
+                idle_slots.sort(key=lambda s: (s.last_active_at, s.worker_index))
+                selected_idle = idle_slots[: min(unclaimed_count, len(idle_slots))]
+                selected_timer: list[ExperimenterSlot] = []
+                if unclaimed_count > len(selected_idle) and not idle_slots and timer_slots:
+                    timer_slots.sort(key=lambda s: (s.last_active_at, s.worker_index))
+                    selected_timer = timer_slots[: unclaimed_count - len(selected_idle)]
+                must_wake.sort(key=lambda s: (s.last_active_at, s.worker_index))
+                targets = (*selected_idle, *selected_timer, *must_wake)
             for slot in targets:
                 slot.wake_event.set()
 
         self._run_on_loop_threadsafe(_do_notify)
+
+    def build_queue_empty_telemetry(self, seat_name: str) -> dict[str, object] | None:
+        """Return objective idle-queue stats when no unclaimed candidates remain, else `None`."""
+        queue_items = self.workflow.exploration_pool.list_experiment_queue()
+        if any(it.exploration_id and not it.experiment_claimed_by for it in queue_items):
+            return None
+        pool_items = self.workflow.exploration_pool.list()
+        baseline_eval_seconds: float | None = None
+        for it in pool_items:
+            if it.exploration_id == BASELINE_ID:
+                if (dur := it.total_experiment_seconds()) > 0:
+                    baseline_eval_seconds = round(float(dur), 1)
+                break
+        median_eval_seconds, completed_eval_count = summarize_full_evaluation_durations(pool_items)
+        payload: dict[str, object] = {
+            "queue_empty": True,
+            "infra_dir": str(self.workflow.infra_directory),
+            "completed_eval_count": completed_eval_count,
+        }
+        if baseline_eval_seconds is not None:
+            payload["baseline_eval_seconds"] = baseline_eval_seconds
+        if median_eval_seconds is not None:
+            payload["median_eval_seconds"] = round(median_eval_seconds, 1)
+        logical_seat = _logical_seat_name(seat_name)
+        has_own_claimed = any(
+            it.exploration_id
+            and it.experiment_claimed_by
+            and _logical_seat_name(it.experiment_claimed_by) == logical_seat
+            for it in queue_items
+        )
+        if not has_own_claimed:
+            payload["note"] = (
+                "No unclaimed candidates remain in the queue. You may conclude this turn now "
+                "to sleep at $0, or proactively upgrade shared evaluation tooling, profilers, "
+                f"or bottleneck notes in {self.workflow.infra_directory} if you spot "
+                "high-leverage speedup opportunities before concluding."
+            )
+        return payload
 
     def clear_pending_timers(self) -> None:
         """Clear in-memory check-in timers when the workflow reaches terminal stop."""
@@ -873,7 +978,7 @@ class ExperimenterDriver:
                         unit=unit,
                         direction=direction,
                         status=metric_status,
-                        value=None if metric_status == "failed" else val,
+                        value=None if (rec.workspace_drifted or rec.kind == "crashed") else val,
                         evidence=evidence,
                     )
 
@@ -991,6 +1096,12 @@ class ExperimenterDriver:
             if cid in next_run_dir_by_cid:
                 outcome["next_run_directory"] = next_run_dir_by_cid[cid]
             outcomes.append(outcome)
+        if (
+            not keep_queued
+            and outcomes
+            and (telemetry := self.build_queue_empty_telemetry(experimenter_name))
+        ):
+            outcomes[-1].update(telemetry)
         return outcomes, skipped_retired
 
     def return_experiment(
@@ -1016,34 +1127,98 @@ class ExperimenterDriver:
                 f"Candidate `#{eid}` is currently claimed by `{item.experiment_claimed_by}`; "
                 "coordinate directly instead of returning another seat's active run."
             )
-        restore_status = "exploring"
-        preserved_result = (
-            "\n\n".join(format_explorer_result_block(r) for r in item.experiment_results)
-            if item.experiment_results
-            else None
-        )
         returned_summary = (
             cleaned if cleaned.lower().startswith("returned:") else f"Returned: {cleaned}"
         )
-        has_eval_records = bool(
-            item.measurements or item.experiment_results or item.verified_workspace_fingerprint
+        live_fp: str | None = None
+        if item.code_workspace_path:
+            ws_path = Path(item.code_workspace_path)
+            live_fp = compute_workspace_fingerprint(ws_path) if ws_path.is_dir() else None
+        expected_fp = item.eval_start_fingerprint or item.submitted_workspace_fingerprint
+        drifted = bool(
+            (expected_fp is not None and (live_fp is None or live_fp != expected_fp))
+            or (item.code_workspace_path and live_fp is None)
         )
-        return_updates: dict[str, Any] = {
-            "status": restore_status,
-            "experiment_result": preserved_result,
-            "experiment_summary": returned_summary[:240],
-            "experimenter_name": experimenter_name,
-        }
-        if not has_eval_records:
-            return_updates["eval_start_fingerprint"] = None
-        self.workflow.exploration_pool.update(
-            eid,
-            return_updates,
+        elapsed_snapshot = round(self.workflow.task.elapsed_seconds, 3)
+        fallback_wall = (
+            round(max(1.0, elapsed_snapshot - item.experiment_started_at_elapsed), 3)
+            if (
+                item.experiment_started_at_elapsed is not None
+                and elapsed_snapshot >= item.experiment_started_at_elapsed
+            )
+            else None
+        )
+        label = (item.experiment_requested_label or "").strip() or "crashed"
+        crashed_record = ExperimentResultRecord(
+            candidate_id=eid,
+            label=label,
+            kind="crashed",
+            checks={"run_completed": False},
+            summary=cleaned,
+            elapsed_seconds=fallback_wall,
+            submitted_by=experimenter_name,
+            submitted_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            workspace_fingerprint=live_fp,
+            workspace_drifted=drifted,
+            attempt_seq=max(1, item.experiment_run_seq),
+        )
+
+        def _merge_return_in_transaction(
+            current_item: ExplorationItem,
+            all_records: list[ExperimentResultRecord],
+        ) -> dict[str, Any]:
+            if current_item.status not in _ACTIVE_EVAL_STATUSES:
+                raise ValueError(
+                    f"Candidate `#{eid}` is `{current_item.status}`, not awaiting evaluation."
+                )
+            if (
+                current_item.experiment_claimed_by
+                and _logical_seat_name(current_item.experiment_claimed_by) != caller_seat
+            ):
+                raise ValueError(
+                    f"Candidate `#{eid}` is currently claimed by "
+                    f"`{current_item.experiment_claimed_by}`; "
+                    "coordinate directly instead of returning another seat's active run."
+                )
+            tx_wall = (
+                round(max(1.0, elapsed_snapshot - current_item.experiment_started_at_elapsed), 3)
+                if (
+                    current_item.experiment_started_at_elapsed is not None
+                    and elapsed_snapshot >= current_item.experiment_started_at_elapsed
+                )
+                else fallback_wall
+            )
+            stamped_crashed = crashed_record.model_copy(
+                update={
+                    "attempt_seq": max(1, current_item.experiment_run_seq),
+                    "elapsed_seconds": tx_wall,
+                }
+            )
+            final_records = [*current_item.experiment_results, stamped_crashed]
+            return {
+                "status": "exploring",
+                "experiment_results": final_records,
+                "experiment_result": "\n\n".join(
+                    format_explorer_result_block(r) for r in final_records
+                ),
+                "experiment_summary": returned_summary[:240],
+                "experimenter_name": experimenter_name,
+                "verified_workspace_fingerprint": current_item.verified_workspace_fingerprint,
+            }
+
+        self.workflow.exploration_pool.append_experiment_results(
+            [crashed_record],
+            transition_to_exploring=True,
+            extra_updates_fn=_merge_return_in_transaction,
         )
         self._signal_item_event(eid)
         self.notify_queue()
+        self.workflow.request_report_refresh()
         self.workflow.explorers.wake_all()
-        return {"candidate_id": eid, "returned": True, "reason": cleaned}
+        out: dict[str, object] = {"candidate_id": eid, "returned": True, "reason": cleaned}
+        if telemetry := self.build_queue_empty_telemetry(experimenter_name):
+            out.update(telemetry)
+        return out
 
     def schedule_checkin(
         self,
@@ -1320,6 +1495,8 @@ class ExperimenterDriver:
                         state = ExperimenterStep.AWAIT_QUEUE
                         continue
                     self.study_in_progress = True
+                    with self._state_lock:
+                        slot.last_active_at = time.monotonic()
                     try:
                         agent = await self._ensure_worker_agent(worker_index, workspace_id, agent)
                         if await self._rotate_worker_if_needed(worker_index, agent) is None:
@@ -1364,6 +1541,8 @@ class ExperimenterDriver:
                                 agent = await self._rotate_worker_if_needed(worker_index, agent)
                     finally:
                         self.study_in_progress = False
+                        with self._state_lock:
+                            slot.last_active_at = time.monotonic()
                         self.notify_queue()
                     continue
 
@@ -1486,6 +1665,7 @@ class ExperimenterDriver:
                 # RUN_EXPERIMENT
                 with self._state_lock:
                     slot.turn_active = True
+                    slot.last_active_at = time.monotonic()
                     timer_before = self._checkin_timers.get(logical_seat)
                 try:
                     agent = await self._ensure_worker_agent(worker_index, workspace_id, agent)
@@ -1555,6 +1735,7 @@ class ExperimenterDriver:
                     with self._state_lock:
                         slot.turn_active = False
                         slot.probing_unclaimed = False
+                        slot.last_active_at = time.monotonic()
                     if agent is not None:
                         agent.reset_turn_tracking()
                     self.notify_queue()
@@ -1797,7 +1978,7 @@ class ExperimenterDriver:
                     "claimed_by": _logical_seat_name(item.experiment_claimed_by)
                     if item.experiment_claimed_by
                     else "",
-                    "requested_label": item.experiment_requested_label or "full",
+                    "requested_label": item.experiment_requested_label or "",
                     "estimated_seconds": est_sec,
                     "elapsed_seconds": elapsed_sec,
                     "parents": list(item.parent_exploration_ids),
@@ -1871,6 +2052,7 @@ class ExperimenterDriver:
         base_ctx: dict[str, object] = {
             "eval_worker_dir": wdir,
             "eval_workers_root": self.eval_workers_root(),
+            "infra_dir": wf.infra_directory,
             "private_eval_dir": self.private_eval_dir(),
             "peer_experimenters": self.peer_worker_dirs(agent.agent_name),
             "experiment_resources": experiment_resources,
@@ -1901,8 +2083,22 @@ class ExperimenterDriver:
         fault_guard: MemberTurnFaultGuard,
     ) -> tuple[bool, ExperimenterAgent | None]:
         expected = EXPERIMENTER_STATE_GRAPH.get(step).expected_tool_calls()
+
+        def _is_step_complete() -> bool:
+            if agent.made_progress_in_turn:
+                return True
+            calls = agent.step_tool_calls
+            return bool(
+                calls is not None and calls.expected is expected and calls.has_expected_tool_calls()
+            )
+
         try:
-            submitted = await agent.request_submission(prompt, expected, retry_prompt=retry_prompt)
+            submitted = await agent.request_submission(
+                prompt,
+                expected,
+                retry_prompt=retry_prompt,
+                is_step_complete=_is_step_complete,
+            )
             if not submitted:
                 if (
                     self.workflow.should_stop_execution()

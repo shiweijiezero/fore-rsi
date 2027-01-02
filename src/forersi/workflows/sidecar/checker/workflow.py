@@ -178,6 +178,7 @@ class SidecarCheckerWorkflow(
         self._checker_last_dispatched_at: dict[str, float] = {}
         self._checker_dispatch_counts: dict[str, int] = {}
         self._spawning_checkers: int = 0
+        self._spawning_spot_checks: int = 0
         self._spawning_family_reservations: list[str | None] = []
         self._seat_waiters: list[_CheckerSeatWaiter] = []
         self._seat_waiter_seq: int = 0
@@ -1108,6 +1109,7 @@ class SidecarCheckerWorkflow(
                 continue
 
             spawn_reservation_added = False
+            spot_spawn_reserved = False
             async with self._pool_condition:
                 if _seat_stopping():
                     raise asyncio.CancelledError(
@@ -1138,7 +1140,8 @@ class SidecarCheckerWorkflow(
                     priority == CheckerSeatPriority.SPOT_CHECK
                     and eff_cap_int is not None
                     and eff_cap_int >= 2
-                    and len(self._spot_check_checkers) >= max(1, eff_cap_int - 1)
+                    and (len(self._spot_check_checkers) + self._spawning_spot_checks)
+                    >= max(1, eff_cap_int - 1)
                 ):
                     await self._pool_condition.wait()
                     continue
@@ -1228,6 +1231,9 @@ class SidecarCheckerWorkflow(
                     )
                     if can_spawn and self._has_unreserved_free_cross_family_slot(eff_author_family):
                         self._spawning_checkers += 1
+                        if priority == CheckerSeatPriority.SPOT_CHECK:
+                            self._spawning_spot_checks += 1
+                            spot_spawn_reserved = True
                         self._spawning_family_reservations.append(eff_author_family)
                         spawn_reservation_added = True
                         with suppress(ValueError):
@@ -1264,6 +1270,9 @@ class SidecarCheckerWorkflow(
                             continue
                         else:
                             self._spawning_checkers += 1
+                            if priority == CheckerSeatPriority.SPOT_CHECK:
+                                self._spawning_spot_checks += 1
+                                spot_spawn_reserved = True
                             self._spawning_family_reservations.append(eff_author_family)
                             spawn_reservation_added = True
                             with suppress(ValueError):
@@ -1276,6 +1285,9 @@ class SidecarCheckerWorkflow(
                         await self._pool_condition.wait()
                         continue
                     self._spawning_checkers += 1
+                    if priority == CheckerSeatPriority.SPOT_CHECK:
+                        self._spawning_spot_checks += 1
+                        spot_spawn_reserved = True
                     self._spawning_family_reservations.append(None)
                     spawn_reservation_added = True
                     with suppress(ValueError):
@@ -1344,6 +1356,8 @@ class SidecarCheckerWorkflow(
             finally:
                 async with self._pool_condition:
                     self._spawning_checkers = max(0, self._spawning_checkers - 1)
+                    if spot_spawn_reserved:
+                        self._spawning_spot_checks = max(0, self._spawning_spot_checks - 1)
                     if spawn_reservation_added:
                         with suppress(ValueError):
                             self._spawning_family_reservations.remove(eff_author_family)

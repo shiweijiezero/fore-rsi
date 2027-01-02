@@ -177,6 +177,12 @@ class ReferenceSession:
         candidate = self.directory / "knowledge"
         return candidate if candidate.is_dir() else None
 
+    @property
+    def infra_dir(self) -> Path | None:
+        """Return `<directory>/runtime/infra` when present, else `None`."""
+        candidate = self.directory / WorkflowConfig.RUNTIME_DIR_NAME / "infra"
+        return candidate if candidate.is_dir() else None
+
 
 @dataclass(frozen=True)
 class SharedCache:
@@ -247,6 +253,7 @@ class BaseWorkflow(ABC):
         `self.session_directory`          — `<output-dir>/<session>/` (user-facing deliverables root)
         `self.runtime_directory`          — `<session>/runtime/` (host, harness, and task state)
         `self.workflow_runtime_directory` — `<session>/runtime/workflow/` (workflow checkpoints)
+        `self.infra_directory`            — `<session>/runtime/infra/` (shared session infra tools & notes)
         `self.cache_directory`            — `<cache-dir>/` (cross-session reusable cache root)
         `self.shared_cache`               — typed `SharedCache` view over `self.cache_directory`
 
@@ -319,6 +326,7 @@ class BaseWorkflow(ABC):
         self.research_directory = (self.runtime_directory / "research").resolve()
         self.research_repos_dir = self.research_directory / "repos"
         self.research_literature_dir = self.research_directory / "literature"
+        self.infra_directory = (self.runtime_directory / "infra").resolve()
         saved_record = read_session_workflow_record(self.session_directory)
         raw_saved_wd = saved_record.get("working_directory") if saved_record is not None else None
         resolved_saved_wd = (
@@ -507,7 +515,12 @@ class BaseWorkflow(ABC):
         return session_uuid, repo_root, repo_root
 
     def ensure_agent_working_directory(self) -> Path:
-        """Materialize `<user_state_dir>/session-cwds/<session_uuid>` and `.owner.json` on actual launch."""
+        """Materialize `<user_state_dir>/session-cwds/<session_uuid>`, `.owner.json`, and `runtime/infra/` on launch."""
+        if not self.storage_abandoned:
+            with suppress(OSError):
+                self.infra_directory.mkdir(
+                    mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
+                )
         if not self.binds_launch_repository_cwd:
             import psutil
 
@@ -1140,6 +1153,11 @@ class BaseWorkflow(ABC):
     async def run(self, workspace_id: str) -> WorkflowState:
         """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently."""
         self._event_loop = asyncio.get_running_loop()
+        if not self.storage_abandoned:
+            with suppress(OSError):
+                self.infra_directory.mkdir(
+                    mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
+                )
         try:
             return await execute_workflow_run(self, workspace_id)
         finally:
@@ -1452,6 +1470,11 @@ class BaseWorkflow(ABC):
                 session_dirs
                 if (session_dirs or self.session_directory.is_dir())
                 else (self.session_directory.resolve(),)
+            ),
+            *(
+                (self.infra_directory,)
+                if self.infra_directory.is_dir() and not self.infra_directory.is_symlink()
+                else ()
             ),
             self.cache_directory.expanduser().resolve(),
         ]

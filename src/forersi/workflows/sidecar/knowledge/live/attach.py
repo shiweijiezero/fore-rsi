@@ -3,11 +3,13 @@
 
 """Lean resident attachment mounting `SidecarKnowledgeLiveWorkflow` onto parent sessions.
 
-Pure event-driven wakeup lifecycle (zero wall-clock timers, zero idle polling):
-    1. Direct message from teammate / `Watchdog` / `Coordinator` / operator (or card disproof).
-    2. `#0` baseline first real measurement persisted (opening pioneer turn once), and thereafter
-       every `N` (default `5`, via `TaskConstraints.knowledge_curation_interval`; `0` = message-only)
-       new `mature`/`reference` settlements.
+Pure event-driven wakeup lifecycle (zero idle polling) with 60s non-urgent coalescing debounce:
+    1. Direct substantive message from teammate / `Watchdog` / `Coordinator` / operator (suppressing
+       pure-acknowledgement `"Thanks"` chatter).
+    2. `#0` baseline first real measurement (opening pioneer turn once), prompt wake on first
+       positive gain over `#0`, and thereafter every `N` (default `2`, via
+       `TaskConstraints.knowledge_curation_interval`; `0` = message-only) new `mature`/`reference`
+       settlements or stall streak.
 """
 
 from __future__ import annotations
@@ -48,6 +50,7 @@ from .workflow import (
     SidecarKnowledgeLiveWorkflow,
     evaluate_live_wake,
     has_settled_baseline,
+    is_pure_acknowledgement_message,
     normalize_focus_note,
     resolve_last_positive_settled_count,
     resolve_live_wake_reason,
@@ -61,12 +64,14 @@ if TYPE_CHECKING:
 __all__ = [
     "ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME",
     "CLOSEOUT_KNOWLEDGE_FLUSH_TIMEOUT_SECONDS",
+    "NON_URGENT_DEBOUNCE_SECONDS",
     "AttachedKnowledgeLiveSidecar",
     "build_knowledge_live_sidecar_submission",
 ]
 
 ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME = "sidecar-knowledge-live"
 CLOSEOUT_KNOWLEDGE_FLUSH_TIMEOUT_SECONDS = 300.0
+NON_URGENT_DEBOUNCE_SECONDS = 60.0
 
 
 class AttachedKnowledgeLiveSidecar:
@@ -76,6 +81,7 @@ class AttachedKnowledgeLiveSidecar:
         self.parent = parent
         self.wake_event = asyncio.Event()
         self.flush_event = asyncio.Event()
+        self._urgent_event = asyncio.Event()
         self._start_lock = asyncio.Lock()
         self._sync_lock = asyncio.Lock()
         self._curation_lock = asyncio.Lock()
@@ -110,12 +116,22 @@ class AttachedKnowledgeLiveSidecar:
         cleaned = message.strip()
         if not cleaned or not self.is_enabled():
             return False
+        is_oversight = sender.startswith(("watchdogs/", "global/", "operator"))
+        if not urgent and not is_oversight and is_pure_acknowledgement_message(cleaned):
+            logger.debug(
+                "Suppressed pure-acknowledgement peer message to knowledge-1 from {}: {!r}",
+                sender,
+                cleaned,
+            )
+            return False
         sub_wf = self.subworkflow
         note_reason = (
             "watchdog_guidance"
             if sender.startswith("watchdogs/") or urgent
             else "team_message_received"
         )
+        if urgent or is_oversight:
+            self._urgent_event.set()
         if sub_wf is not None and not sub_wf.shutting_down:
             await sub_wf.wake_lead_member(
                 note_reason,
@@ -154,6 +170,7 @@ class AttachedKnowledgeLiveSidecar:
         """Request an immediate `knowledge-1` pass with an optional colleague/Watchdog focus note."""
         if (cleaned := normalize_focus_note(scout_focus)) and cleaned not in self._pending_focuses:
             self._pending_focuses.append(cleaned)
+        self._urgent_event.set()
         self.flush_event.set()
         self.wake_event.set()
 
@@ -164,8 +181,66 @@ class AttachedKnowledgeLiveSidecar:
                 self._pending_focuses.append(cleaned)
             self.wake_event.set()
 
+    async def _should_debounce_non_urgent_wake(self) -> tuple[bool, bool]:
+        """Return `(should_run, should_debounce_60s)` for a non-urgent wake signal."""
+        from forersi.workflow_runtimes.mailbox import MessageDelivery
+
+        sub_wf = self.subworkflow
+        if sub_wf is None or sub_wf.shutting_down:
+            return True, False
+        if self.flush_event.is_set() or self._urgent_event.is_set():
+            return True, False
+        if (
+            sub_wf.checkpoint.pending_feedback
+            or "watchdog_guidance" in sub_wf.checkpoint.pending_wake_reasons
+        ):
+            return True, False
+        pending_mail = sub_wf.mailbox.peek_pending(f"{sub_wf.lead_workgroup_name}/knowledge-1")
+        if any(
+            msg.sender.startswith(("watchdogs/", "global/", "operator"))
+            or msg.delivery == MessageDelivery.PREEMPT_STEER
+            for msg in pending_mail
+        ):
+            return True, False
+
+        items = await asyncio.to_thread(self.parent.exploration_pool.list)
+        async with sub_wf._steering_lock:
+            baseline_positive, migrated = resolve_last_positive_settled_count(
+                sub_wf.checkpoint,
+                items,
+            )
+            if migrated:
+                sub_wf.save_checkpoint()
+        policy_fn = getattr(self.parent, "effective_exploration_policy", None)
+        policy = policy_fn() if callable(policy_fn) else None
+        raw_kb_interval = (
+            getattr(policy, "knowledge_curation_interval", None) if policy is not None else None
+        )
+        kb_interval = (
+            max(0, int(raw_kb_interval))
+            if isinstance(raw_kb_interval, int) and not isinstance(raw_kb_interval, bool)
+            else DEFAULT_KNOWLEDGE_CURATION_INTERVAL
+        )
+        baseline_settled = has_settled_baseline(items)
+        wake_eval = evaluate_live_wake(
+            items,
+            last_seen_settled_count=sub_wf.checkpoint.last_seen_settled_count,
+            last_positive_settled_count=baseline_positive,
+            opening_pioneer_done=sub_wf.checkpoint.opening_pioneer_done,
+            kb_interval=kb_interval,
+        )
+        opening_due = (
+            kb_interval > 0 and not sub_wf.checkpoint.opening_pioneer_done and baseline_settled
+        )
+        if opening_due or wake_eval.first_positive_due:
+            return True, False
+        has_message = bool(self._pending_focuses) or sub_wf.has_pending_live_message()
+        if not (has_message or wake_eval.milestone_due):
+            return False, False
+        return True, True
+
     async def run(self) -> None:
-        """Pure event-driven background loop sleeping at 0 CPU until woken by event or stop."""
+        """Pure event-driven background loop sleeping at 0 CPU with 60s non-urgent coalescing debounce."""
         self.wake_event.set()
         consecutive_errors = 0
         while not self._is_stopping():
@@ -175,9 +250,30 @@ class AttachedKnowledgeLiveSidecar:
                 self.parent.task.wait_for_stop(),
                 self._closing_event.wait(),
             )
+            if self._is_stopping():
+                return
             self.wake_event.clear()
+            should_run, should_debounce = await self._should_debounce_non_urgent_wake()
+            if not should_run:
+                continue
+            if should_debounce and NON_URGENT_DEBOUNCE_SECONDS > 0:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self.parent.wait_for_first_signal(
+                            self._urgent_event.wait(),
+                            self.flush_event.wait(),
+                            self.parent.stop_requested.wait(),
+                            self.parent.task.wait_for_stop(),
+                            self._closing_event.wait(),
+                        ),
+                        timeout=NON_URGENT_DEBOUNCE_SECONDS,
+                    )
+                if self._is_stopping():
+                    return
+                self.wake_event.clear()
             explicit = self.flush_event.is_set()
             self.flush_event.clear()
+            self._urgent_event.clear()
             try:
                 await self.maybe_curate(explicit_flush=explicit)
                 consecutive_errors = 0
@@ -381,6 +477,7 @@ class AttachedKnowledgeLiveSidecar:
                 closeout_due=closeout_due,
                 explicit_flush=explicit_flush,
                 stall_due=wake_eval.stall_due,
+                first_positive_due=wake_eval.first_positive_due,
             )
             env_net = os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
             if env_net in ("open", "search_only", "offline"):

@@ -353,6 +353,7 @@ class SessionYieldStats:
     stopped_count: int = 0
     top_stop_reason: tuple[str, int] | None = None
     failed_evals: int = 0
+    check_failed_evals: int = 0
     best_gain: float | None = None
     canonical_catalog: tuple[CatalogMetricEntry, ...] = ()
 
@@ -396,15 +397,33 @@ def summarize_session_yield(
     stopped_count = sum(stopped_reasons.values())
     top_stop_reason = stopped_reasons.most_common(1)[0] if stopped_reasons else None
     failed_evals = 0
+    check_failed_evals = 0
     for it in item_list:
         if it.experiment_results:
-            failed_evals += sum(
-                1
-                for rec in it.experiment_results
-                if classify_experiment_result_metric_status(rec) == "failed"
-            )
+            for rec in it.experiment_results:
+                if classify_experiment_result_metric_status(rec) != "failed":
+                    continue
+                has_diag_value = (
+                    rec.kind != "crashed"
+                    and not rec.workspace_drifted
+                    and any(
+                        isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
+                        for v in rec.metrics.values()
+                    )
+                )
+                if has_diag_value:
+                    check_failed_evals += 1
+                else:
+                    failed_evals += 1
         else:
-            failed_evals += sum(1 for m in it.measurements if m.status == "failed")
+            diag_ms = set(it.diagnostic_failed_measurements())
+            for m in it.measurements:
+                if m.status != "failed":
+                    continue
+                if m in diag_ms:
+                    check_failed_evals += 1
+                else:
+                    failed_evals += 1
 
     best_gain: float | None = None
     baseline_tag = f"#{BASELINE_ID}"
@@ -437,6 +456,7 @@ def summarize_session_yield(
         stopped_count=stopped_count,
         top_stop_reason=top_stop_reason,
         failed_evals=failed_evals,
+        check_failed_evals=check_failed_evals,
         best_gain=best_gain,
         canonical_catalog=canonical,
     )
@@ -462,7 +482,8 @@ def _filter_report_groups(
         for k, obs in groups.items()
         if any(o.exploration_id != BASELINE_ID or o.measurement.status == "valid" for o in obs)
         or not all(
-            o.measurement.value is not None
+            o.measurement.status == "reference"
+            and o.measurement.value is not None
             and not (o.measurement.scope and o.measurement.scope.strip().lower() != "global")
             and (
                 o.measurement.metric.strip().lower(),
@@ -1116,30 +1137,54 @@ def _experiment_outcome(item: ExplorationItem, is_zh: bool, paused: bool) -> str
     if item.experiment_summary:
         return item.experiment_summary
     if item.measurements:
+        if not any(m.status in ("valid", "reference") for m in item.measurements):
+            if diag_ms := item.diagnostic_failed_measurements():
+                fmt_val = format_report_metric_value(diag_ms[0].value)
+                return f"核验未通过 ({fmt_val})" if is_zh else f"Check failed ({fmt_val})"
+            return "评测失败" if is_zh else "Failed"
         return "见下方测量表" if is_zh else "See measurements"
     if item.experiment_results:
         parts: list[str] = []
         for rec in item.experiment_results[-3:]:
             tag = rec.label if rec.kind == "canonical" else f"{rec.label}|{rec.kind}"
             detail_bits: list[str] = []
-            if rec.checks:
+            if rec.kind == "crashed":
+                detail_bits.append("评测失败" if is_zh else "Failed")
+            elif rec.checks:
                 passed = sum(1 for ok in rec.checks.values() if ok)
                 total = len(rec.checks)
                 failed_names = [k for k, ok in rec.checks.items() if not ok]
                 if failed_names:
                     f_str = ", ".join(failed_names[:2])
-                    detail_bits.append(
-                        f"{passed}/{total} 项通过（失败: {f_str}）"
-                        if is_zh
-                        else f"{passed}/{total} checks passed (failed: {f_str})"
+                    first_metric_val = next(
+                        (
+                            format_report_metric_value(v)
+                            for v in rec.metrics.values()
+                            if isinstance(v, int | float)
+                            and not isinstance(v, bool)
+                            and math.isfinite(v)
+                        ),
+                        None,
                     )
+                    if not rec.workspace_drifted and first_metric_val is not None:
+                        detail_bits.append(
+                            f"核验未通过 ({first_metric_val}; {passed}/{total} 项通过, 失败: {f_str})"
+                            if is_zh
+                            else f"Check failed ({first_metric_val}; {passed}/{total} passed, failed: {f_str})"
+                        )
+                    else:
+                        detail_bits.append(
+                            f"{passed}/{total} 项通过（失败: {f_str}）"
+                            if is_zh
+                            else f"{passed}/{total} checks passed (failed: {f_str})"
+                        )
                 else:
                     detail_bits.append(
                         f"{passed}/{total} 项检查通过"
                         if is_zh
                         else f"{passed}/{total} checks passed"
                     )
-            if rec.metrics and not rec.checks:
+            if rec.metrics and not rec.checks and rec.kind != "crashed":
                 detail_bits.append(
                     ", ".join(
                         f"{k}={format_report_metric_value(v)}"
@@ -1390,9 +1435,13 @@ def _build_review_snapshot(
             )
         if y.failed_evals:
             dist_parts.append(
-                f"失败测量 {y.failed_evals} 次"
+                f"评测失败 {y.failed_evals} 次" if is_zh else f"{y.failed_evals} failed evals"
+            )
+        if y.check_failed_evals:
+            dist_parts.append(
+                f"核验未通过 {y.check_failed_evals} 次"
                 if is_zh
-                else f"{y.failed_evals} failed measurements"
+                else f"{y.check_failed_evals} check-failed evals"
             )
         if y.pending_cleanup_count:
             dist_parts.append(
