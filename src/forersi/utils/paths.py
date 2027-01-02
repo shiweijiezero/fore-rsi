@@ -728,6 +728,15 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
                 return any(entry.name.startswith(".nfs") for entry in os.scandir(target_path))
         return False
 
+    def _is_pure_nfs_silly_rename(target_path: str) -> bool:
+        if os.path.basename(target_path).startswith(".nfs"):
+            return True
+        if os.path.isdir(target_path):
+            with suppress(OSError):
+                entries = os.listdir(target_path)
+                return bool(entries) and all(entry.startswith(".nfs") for entry in entries)
+        return False
+
     def handle_remove_error(
         func: Callable[[str], object],
         failed_path: str,
@@ -748,6 +757,9 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
             ):
                 delay = next(nfs_delays, None)
                 if delay is None:
+                    if _is_pure_nfs_silly_rename(failed_path):
+                        # Transient NFS silly-rename file held open by a peer process; tolerate cleanly.
+                        return
                     break
                 time.sleep(delay)
                 try:
@@ -801,33 +813,6 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
                 except OSError as retry_exc:
                     current = retry_exc
                     continue
-            if (
-                os.name != "nt"
-                and isinstance(current, OSError)
-                and current.errno in (errno.EBUSY, errno.ENOTEMPTY)
-            ):
-                base_name = os.path.basename(failed_path)
-                is_nfs_silly_rename = base_name.startswith(".nfs")
-                if not is_nfs_silly_rename and os.path.isdir(failed_path):
-                    with suppress(OSError):
-                        entries = os.listdir(failed_path)
-                        is_nfs_silly_rename = bool(entries) and all(
-                            entry.startswith(".nfs") for entry in entries
-                        )
-                if is_nfs_silly_rename:
-                    delay = next(sharing_delays, None)
-                    if delay is not None:
-                        time.sleep(delay)
-                        try:
-                            func(failed_path)
-                            return
-                        except FileNotFoundError:
-                            return
-                        except OSError as retry_exc:
-                            current = retry_exc
-                            continue
-                    # Transient NFS silly-rename file held open by a peer process; tolerate cleanly.
-                    return
             break
         if ignore_errors:
             return

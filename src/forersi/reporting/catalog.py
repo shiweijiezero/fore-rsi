@@ -35,6 +35,13 @@ from forersi.workflow_runtimes.evaluation.metrics import (
     resolve_parent_metric_anchors,
 )
 from forersi.workflow_runtimes.exploration_pool.record_markdown import resolve_item_knowledge_refs
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    AUTH_STOP_KEYWORDS,
+    ROLLING_QUOTA_KEYWORDS,
+    is_controlled_operator_stop_reason,
+    is_parent_controlled_sidecar_stop_reason,
+    parse_quota_stop_actor_and_model,
+)
 from forersi.workflow_runtimes.types import is_os_io_error_text
 
 if TYPE_CHECKING:
@@ -91,84 +98,6 @@ STATUS_LABELS_EN: dict[str, str] = {
     "selecting": "selecting",
     "queued_for_experiment": "queued",
 }
-_ROLLING_QUOTA_KEYWORDS: tuple[str, ...] = (
-    "quota",
-    "allowance",
-    "billing limit",
-    "insufficient_quota",
-    "rate limit",
-    "usage limit",
-)
-_AUTH_STOP_KEYWORDS: tuple[str, ...] = (
-    "not signed in",
-    "credentials",
-    "authenticate",
-    "authentication",
-    "sign in",
-    "login",
-    "unauthorized",
-)
-_PARENT_CONTROLLED_SIDECAR_STOP_REASONS: tuple[str, ...] = (
-    "parent session closing",
-    "parent session stopping",
-    "watchdog disabled on parent session",
-    "live knowledge curation interval set to 0",
-    "manual knowledge flush finished while automatic interval is 0",
-    "manual knowledge pass finished while automatic interval is 0",
-    "checker role disabled on parent session",
-    "knowledge role disabled on parent session",
-    "checker quota set to 0 on parent session",
-    "knowledge quota set to 0 on parent session",
-)
-_QUOTA_MEMBER_MODEL_RE = re.compile(
-    r"(?:Model quota or billing limit reached on\s+([^\s(:.,]+)(?:\s*\(([^)]+)\))?"
-    r"|Model quota or billing limit reached for all configured\s+([A-Za-z0-9_-]+)\s+models"
-    r"|Per-harness budget reached\s*\(([^)]+)\))",
-    flags=re.IGNORECASE,
-)
-
-
-def _is_parent_controlled_sidecar_stop_reason(stop_reason: str | None) -> bool:
-    if not stop_reason:
-        return False
-    lower = " ".join(stop_reason.split()).strip().lower()
-    for prefix in ("paused by user request:", "paused by operator:", "stopped by operator:"):
-        if lower.startswith(prefix):
-            lower = lower.removeprefix(prefix).strip()
-            break
-    return lower.rstrip(".") in _PARENT_CONTROLLED_SIDECAR_STOP_REASONS
-
-
-def _is_controlled_operator_stop_reason(stop_reason: str | None) -> bool:
-    if stop_reason is None:
-        return False
-    lower = " ".join(stop_reason.split()).strip().lower()
-    if not lower:
-        return True
-    if _is_parent_controlled_sidecar_stop_reason(lower):
-        return True
-    return lower in (
-        "paused from ui",
-        "stopped from ui",
-        "paused by user",
-        "stopped by user",
-    ) or lower.startswith(
-        (
-            "paused by ",
-            "stopped by user",
-            "paused from ui",
-            "stopped from ui",
-        )
-    )
-
-
-def _parse_quota_stop_actor_and_model(raw_reason: str) -> tuple[str, str]:
-    match = _QUOTA_MEMBER_MODEL_RE.search(raw_reason)
-    if match is None:
-        return ("", "")
-    member = (match.group(1) or match.group(3) or "").strip()
-    model = (match.group(2) or match.group(4) or "").strip()
-    return (member, model)
 
 
 def collect_disproved_knowledge_cards(
@@ -355,25 +284,25 @@ def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
     if contains_cjk(cleaned):
         return outcome.strip()
     lower = cleaned.lower()
-    if _is_parent_controlled_sidecar_stop_reason(cleaned):
+    if is_parent_controlled_sidecar_stop_reason(cleaned):
         return "伴随子工作流已随父会话受控停用，检查点已保存。"
     if lower.startswith(("stopped by user", "stopped from ui")):
         return "已手动停止会话。"
-    if _is_controlled_operator_stop_reason(cleaned):
+    if is_controlled_operator_stop_reason(cleaned):
         return "已按用户请求暂停，检查点已保存。"
     if lower.startswith("workflow paused before completion"):
         return "会话在完成前已暂停，检查点已保存，可运行 `forersi resume` 继续。"
     if is_os_io_error_text(cleaned):
         return f"系统磁盘 / I/O 故障：{cleaned}"
-    if "per-harness budget reached" in lower or any(k in lower for k in _ROLLING_QUOTA_KEYWORDS):
-        _, model_name = _parse_quota_stop_actor_and_model(cleaned)
+    if "per-harness budget reached" in lower or any(k in lower for k in ROLLING_QUOTA_KEYWORDS):
+        _, model_name = parse_quota_stop_actor_and_model(cleaned)
         eta_m = QUOTA_RESET_ETA_RE.search(cleaned)
         eta_note = f"（预计 {compact_reset_eta(eta_m.group(1))} 后重置）" if eta_m else ""
         prefix = f"{model_name} 模型额度已用尽" if model_name else "当前模型额度已用尽"
         return (
             f"{prefix}{eta_note}，检查点已保存，额度恢复或切换模型后可运行 `forersi resume` 继续。"
         )
-    if any(k in lower for k in _AUTH_STOP_KEYWORDS):
+    if any(k in lower for k in AUTH_STOP_KEYWORDS):
         return "当前运行后端需要完成登录授权，登录后可运行 `forersi resume` 从断点恢复。"
     if any(k in lower for k in ("time budget", "time limit", "deadline")):
         return "已达到设定的运行时长上限，会话已保存并暂停。"

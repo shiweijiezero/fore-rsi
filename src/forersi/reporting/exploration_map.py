@@ -498,7 +498,11 @@ def _render_causal_table(
                 if it.status in ("mature", "reference") and it.checker_name
                 else (
                     it.branch_stop_reason
-                    or ("待 Checker 审核" if is_zh else "pending Checker review")
+                    or (
+                        ("待 Checker 审核" if is_zh else "pending Checker review")
+                        if it.status == "pending_confirmation"
+                        else "—"
+                    )
                 )
             )
         )
@@ -727,7 +731,7 @@ def _render_catalog(
     if not entries and not unmatched_landmarks:
         return []
     op, cp, sep = ("（", "）", "，") if is_zh else (" (", ")", ", ")
-    shown = entries[:limit]
+    shown = sorted(entries, key=lambda e: not e.is_canonical_series)[:limit]
 
     def _val_u(val: object, unit: str) -> str:
         t, u = format_catalog_metric_value(val), unit.strip()
@@ -826,7 +830,14 @@ def _render_catalog(
             )
             kind = str(lm.get("kind") or "").strip()
             if is_zh and kind:
-                kind = {"floor": "外部基线", "target": "目标参考"}.get(kind.lower(), kind)
+                kind = {
+                    "oss_floor": "开源基线",
+                    "official_reference": "官方参考",
+                    "leaderboard_target": "榜单目标",
+                    "theoretical_bound": "理论边界",
+                    "floor": "外部基线",
+                    "target": "目标参考",
+                }.get(kind.lower(), kind)
             kind_s = f", {kind}" if kind else ""
             lm_parts.append(f"{lbl} (`{cond} / {met}`={val_u}{kind_s})")
         lines.append(

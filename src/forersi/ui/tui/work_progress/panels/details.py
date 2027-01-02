@@ -250,9 +250,9 @@ class ProgressDetails(Vertical):
             OrderedDict()
         )
         self.file_errors: OrderedDict[Path, str] = OrderedDict()
-        self.mailbox_channel_cache: OrderedDict[str, tuple[tuple[int, str], RenderableType]] = (
-            OrderedDict()
-        )
+        self.mailbox_channel_cache: OrderedDict[
+            str, tuple[tuple[Path, str, int, str], RenderableType]
+        ] = OrderedDict()
         self.workspace_progress_cache: OrderedDict[
             Path, tuple[float, LiveWorkspaceProgress | None]
         ] = OrderedDict()
@@ -725,7 +725,11 @@ class ProgressDetails(Vertical):
                     fb = tr("Loading file…")
                     if e.key.startswith("mailbox:"):
                         cached_mb = self.mailbox_channel_cache.get(e.key)
-                        body = cached_mb[1] if cached_mb is not None else Text(fb, style="dim")
+                        mb_valid = cached_mb is not None and cached_mb[0][:2] == (
+                            self.app.session_directory,
+                            self.app.language,
+                        )
+                        body = cached_mb[1] if mb_valid else Text(fb, style="dim")
                     else:
                         body = self.render_disclosed_message_channel(e.path, fallback=fb)
                     parts.append(DisclosureBody(body, max_width=PROSE_MAX_WIDTH))
@@ -984,14 +988,14 @@ class ProgressDetails(Vertical):
             return (popped or err != prev_err, err)
 
     async def _cache_mailbox_channel(self, entry: SharedDocEntry) -> bool:
-        """Load and format one `mailbox.sqlite3` channel off-thread when its count/timestamp changed."""
-        sig = (entry.message_count, entry.latest_timestamp)
+        """Load and format one `mailbox.sqlite3` channel off-thread when its session/lang/count/timestamp changed."""
+        session_dir = self.app.session_directory
+        language = self.app.language
+        sig = (session_dir, language, entry.message_count, entry.latest_timestamp)
         prev = self.mailbox_channel_cache.get(entry.key)
         if prev is not None and prev[0] == sig:
             self.mailbox_channel_cache.move_to_end(entry.key)
             return False
-        session_dir = self.app.session_directory
-        language = self.app.language
         tr = self.app.tr
 
         def _load() -> str:

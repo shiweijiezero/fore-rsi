@@ -285,25 +285,6 @@ async def resume_existing_workflow(
         if observed_state == WorkflowState.UNKNOWN:
             raise CliUsageError(f"Session {name!r} has no known workflow state.")
 
-        if activate and "--account-pool" in supplied_options and config.workflow.account_pools:
-            from forersi.agent_runtimes.account_profiles import apply_cli_session_account_pools
-
-            apply_cli_session_account_pools(
-                session_dir,
-                config.workflow.account_pools,
-                default_harness=str(session.get("harness") or config.workflow.harness_or_default),
-            )
-        if activate and "--account-concurrency-cap" in supplied_options:
-            from forersi.agent_runtimes.account_profiles import (
-                set_session_account_concurrency_cap,
-            )
-
-            set_session_account_concurrency_cap(
-                session_dir,
-                config.workflow.account_concurrency_cap,
-                sync_coupled_sessions=True,
-            )
-
         if config.logging.file is not None:
             config.logging.file = validate_log_file_path(resolve_project_path(config.logging.file))
 
@@ -311,6 +292,27 @@ async def resume_existing_workflow(
         if observed_state == WorkflowState.RUNNING:
             if activate:
                 _apply_saved_session_budget_and_pause_state(config, session_dir)
+                default_harness = str(session.get("harness") or config.workflow.harness_or_default)
+                if "--account-pool" in supplied_options and config.workflow.account_pools:
+                    from forersi.agent_runtimes.account_profiles import (
+                        apply_cli_session_account_pools,
+                    )
+
+                    apply_cli_session_account_pools(
+                        session_dir,
+                        config.workflow.account_pools,
+                        default_harness=default_harness,
+                    )
+                if "--account-concurrency-cap" in supplied_options:
+                    from forersi.agent_runtimes.account_profiles import (
+                        set_session_account_concurrency_cap,
+                    )
+
+                    set_session_account_concurrency_cap(
+                        session_dir,
+                        config.workflow.account_concurrency_cap,
+                        sync_coupled_sessions=True,
+                    )
                 if "--account-profile" in supplied_options and config.workflow.account_profiles:
                     from forersi.agent_runtimes.account_profiles import (
                         apply_cli_session_account_profiles,
@@ -319,14 +321,21 @@ async def resume_existing_workflow(
                     apply_cli_session_account_profiles(
                         session_dir,
                         config.workflow.account_profiles,
-                        default_harness=str(
-                            session.get("harness") or config.workflow.harness_or_default
-                        ),
+                        default_harness=default_harness,
                     )
             from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS
 
             applied_live = (
-                frozenset({"--account-profile", "--budget", "--timeout", "--pause-after-cost"})
+                frozenset(
+                    {
+                        "--account-pool",
+                        "--account-concurrency-cap",
+                        "--account-profile",
+                        "--budget",
+                        "--timeout",
+                        "--pause-after-cost",
+                    }
+                )
                 if activate
                 else frozenset()
             )
@@ -381,9 +390,28 @@ async def resume_existing_workflow(
             )
             return False
 
-        # Validate budget/timeout limits before mutating disk, and apply account-profile +
+        # Validate budget/timeout limits before mutating disk, and apply account-pool/profile +
         # budget/pause mutations only after workflow/session checks pass.
         validate_saved_session_budget_limits(config, session_dir)
+        default_harness = str(session.get("harness") or config.workflow.harness_or_default)
+        if "--account-pool" in supplied_options and config.workflow.account_pools:
+            from forersi.agent_runtimes.account_profiles import apply_cli_session_account_pools
+
+            apply_cli_session_account_pools(
+                session_dir,
+                config.workflow.account_pools,
+                default_harness=default_harness,
+            )
+        if "--account-concurrency-cap" in supplied_options:
+            from forersi.agent_runtimes.account_profiles import (
+                set_session_account_concurrency_cap,
+            )
+
+            set_session_account_concurrency_cap(
+                session_dir,
+                config.workflow.account_concurrency_cap,
+                sync_coupled_sessions=True,
+            )
         if "--account-profile" in supplied_options and config.workflow.account_profiles:
             from forersi.agent_runtimes.account_profiles import (
                 apply_cli_session_account_profiles,
@@ -392,22 +420,21 @@ async def resume_existing_workflow(
             apply_cli_session_account_profiles(
                 session_dir,
                 config.workflow.account_profiles,
-                default_harness=str(session.get("harness") or config.workflow.harness_or_default),
+                default_harness=default_harness,
             )
-        await _prepare_resume_runtimes(
-            name,
-            config,
-            terminal,
-            session_dir,
-            workflow_spec=workflow_spec,
-            merged_workflow=merged_workflow,
-            post_auth_commit=lambda: _apply_saved_session_budget_and_pause_state(
-                config, session_dir
-            ),
-        )
-
         started = False
         try:
+            await _prepare_resume_runtimes(
+                name,
+                config,
+                terminal,
+                session_dir,
+                workflow_spec=workflow_spec,
+                merged_workflow=merged_workflow,
+                post_auth_commit=lambda: _apply_saved_session_budget_and_pause_state(
+                    config, session_dir
+                ),
+            )
             bind_session_storage(name, config.output_dir)
             workspace_id = await terminal.prepare()
             await start_interactive_host(

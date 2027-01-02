@@ -137,32 +137,6 @@ BudgetHarnessModal .account-quota {
     margin: 0 0 1 2;
 }
 
-BudgetHarnessModal #per-backend-caps-collapsible {
-    height: auto;
-    background: $background;
-    border: none;
-    padding: 0;
-    margin: 0 0 1 0;
-}
-
-BudgetHarnessModal #per-backend-caps-collapsible > CollapsibleTitle {
-    height: 1;
-    padding: 0;
-    background: $background;
-    color: $primary;
-    text-style: bold;
-}
-
-BudgetHarnessModal #per-backend-caps-collapsible > CollapsibleTitle:hover,
-BudgetHarnessModal #per-backend-caps-collapsible > CollapsibleTitle:focus {
-    background: $background;
-    color: $primary-lighten-1;
-}
-
-BudgetHarnessModal #per-backend-caps-collapsible > Contents {
-    padding: 1 0 0 0;
-}
-
 BudgetHarnessModal .harness-auth-row {
     layout: horizontal;
     height: auto;

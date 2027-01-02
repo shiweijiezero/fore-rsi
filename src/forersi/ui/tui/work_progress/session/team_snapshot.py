@@ -1662,8 +1662,6 @@ def _item_visual(
         if (inact and sp not in ("awaiting_quota", "awaiting_auth"))
         else ph_lbl
     )
-    if is_spot_checking and sp != "reviewing":
-        lbl = f"{lbl} · {'抽检中' if lang == 'zh' else 'Spot-checking'}"
     wrk = (
         live
         and not item.branch_stop_reason

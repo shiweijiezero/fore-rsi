@@ -558,7 +558,17 @@ class SessionReadModel:
             self._kb_entries_cache = tuple(self.knowledge_store.list_all())
             self._kb_entries_sig = kb_comb_sig
         knowledge_entries = self._kb_entries_cache
-        shared_entries = _list_session_shared_entries(session_dir, self.shared_docs)
+        mb_path = mailbox_db_path(session_dir)
+        shared_sig = (
+            session_dir,
+            _sw.file_stat_signature(mb_path),
+            _sw.file_stat_signature(Path(f"{mb_path}-wal")),
+            _dir_mtime_sig(_rt(session_dir) / "messages"),
+        )
+        if shared_sig != self._shared_docs_sig:
+            self._shared_docs_cache = _list_session_shared_entries(session_dir, self.shared_docs)
+            self._shared_docs_sig = shared_sig
+        shared_entries = self._shared_docs_cache
 
         timing_ctx = self._poll_timing(tick_bag, agent_states, checkpoint, subworkflows)
         workflow_name, supports_charts, workflow_state, stop_reason = _parse_wf(
@@ -972,10 +982,12 @@ class SessionReadModel:
             for p in (sorted(t_task.glob("revision_*.json")) if t_task.is_dir() else ())
         )
         db_path = tdir / "explorations" / "lineage.sqlite3"
+        t_wf_path = t_rt / WorkflowConfig.SESSION_RECORD_NAME
         sig = (
             tdir,
             delegated,
             rssh,
+            _sw.file_stat_signature(t_wf_path),
             _sw.file_stat_signature(t_rt / "workflow" / "checkpoint.json"),
             _sw.file_stat_signature(db_path),
             _sw.file_stat_signature(Path(f"{db_path}-wal")),
@@ -991,6 +1003,11 @@ class SessionReadModel:
             return self._res_cache[1]
         conf, online, dep = _rs.read_revision_resource_pools(tdir)
         tck = ckpt if not delegated else bag.json_obj(t_rt / "workflow" / "checkpoint.json")
+        t_wf = bag.wf(tdir)
+        target_live = (
+            t_wf is None
+            or str(t_wf.get("state") or "").strip().lower() == WorkflowState.RUNNING.value
+        )
         fb: Sequence[ExplorationItem] = () if delegated else self.items
         if not fb and (tdir / "explorations" / "lineage.sqlite3").is_file():
             with suppress(OSError, sqlite3.Error, ValueError, TypeError):
@@ -1014,6 +1031,7 @@ class SessionReadModel:
             raw_ckpt=tck,
             fallback_items=fb,
             host=host,
+            live=target_live,
         )
         self._res_cache = (sig, snap)
         return snap
@@ -1437,6 +1455,8 @@ def _enrich_oauth_pools(
         "stopped",
         "completed",
         "failed",
+        "interrupted",
+        "paused",
     )
 
     def _member_harness(member: Mapping[str, object]) -> str:
@@ -1728,7 +1748,7 @@ def _list_session_shared_entries(
                         title=ch.audience,
                         summary=ch.latest_summary,
                         group=ch.group,
-                        badge=f"{ch.message_count} msgs",
+                        badge="",
                         path=db_path,
                         root=db_path.parent,
                         is_markdown=True,

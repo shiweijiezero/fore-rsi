@@ -99,9 +99,7 @@ __all__ = [
     "focus_team_member_pane",
     "format_sidebar_workflow_status",
     "progress_pane_id",
-    "query_terminal_client_presence",
     "query_terminal_client_state",
-    "query_terminal_viewer_active",
     "render_masthead_cost_badge",
     "render_masthead_session_status",
     "render_pause_action_bar",
@@ -111,7 +109,7 @@ __all__ = [
     "sync_terminal_sidebar_model",
 ]
 
-type MastheadTabLabelsSig = tuple[UiLanguage, str, bool, bool, bool, bool]
+type MastheadTabLabelsSig = tuple[UiLanguage, str, bool, bool, bool, bool, bool]
 
 _WORKFLOW_TOKENS = {
     WorkflowState.STOPPED: "paused",
@@ -382,21 +380,6 @@ async def query_terminal_client_state(
     return None, False, None
 
 
-async def query_terminal_client_presence(
-    root_session_directory: Path,
-) -> tuple[bool, bool] | None:
-    """Return `(viewer_pane_active, any_attached_client)` from `session.snapshot`, or `None`."""
-    viewer_active, has_attached, _ = await query_terminal_client_state(root_session_directory)
-    if viewer_active is None:
-        return None
-    return (viewer_active, has_attached)
-
-
-async def query_terminal_viewer_active(root_session_directory: Path) -> bool | None:
-    viewer_active, _, _ = await query_terminal_client_state(root_session_directory)
-    return viewer_active
-
-
 async def sync_terminal_sidebar_model(
     root_session_directory: Path,
     *,
@@ -594,15 +577,16 @@ def sync_masthead_tab_labels(
         base_graph_label,
         is_checker_report,
         compact_u,
+        tight_p,
         ultra_3,
         narrow_l,
     )
+    if sig == prior_sig:
+        return sig
     with suppress(NoMatches, WrongType):
         app.query_one("#masthead", Horizontal).styles.padding = (0, 1 if tight_p else 2)
         for tid in _GRAPH_TAB_IDS:
             app.query_one(f"#{tid}", Tab).styles.padding = (0, 1 if tight_p else 2)
-    if sig == prior_sig:
-        return sig
 
     if compact_u and language != "zh":
         gl, tl, cl = (

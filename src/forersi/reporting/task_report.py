@@ -34,6 +34,7 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.prompt_renderer import render_prompt
+from forersi.workflow_runtimes.evaluation.report import classify_experiment_result_metric_status
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
@@ -394,14 +395,16 @@ def summarize_session_yield(
     )
     stopped_count = sum(stopped_reasons.values())
     top_stop_reason = stopped_reasons.most_common(1)[0] if stopped_reasons else None
-    failed_evals = sum(
-        1 for it in item_list for m in it.measurements if m.status == "failed"
-    ) + sum(
-        1
-        for it in item_list
-        for rec in it.experiment_results
-        if rec.kind == "early_stopped" or any(not ok for ok in rec.checks.values())
-    )
+    failed_evals = 0
+    for it in item_list:
+        if it.experiment_results:
+            failed_evals += sum(
+                1
+                for rec in it.experiment_results
+                if classify_experiment_result_metric_status(rec) == "failed"
+            )
+        else:
+            failed_evals += sum(1 for m in it.measurements if m.status == "failed")
 
     best_gain: float | None = None
     baseline_tag = f"#{BASELINE_ID}"
@@ -506,50 +509,68 @@ def _render_comparisons(
         base_meta = replace(base_meta, total_explorations=total_explorations)
 
     sorted_entries = sorted(groups.items())
-    # Lock declared task primary `target_metrics` ahead of auxiliary metrics with tiered matching
+    # Greedily lock at most 1 best-matching series per declared global non-retired target metric
     # (Tier 0 exact 4-tuple -> Tier 1 case-insensitive `(condition, metric)` -> Tier 2 case-insensitive
-    # `metric` -> Tier 3 auxiliary metrics by `-valid_count, key`) without altering display order.
-    exact_target_rank: dict[ComparisonKey, int] = {}
-    cond_metric_target_rank: dict[tuple[str, str], int] = {}
-    metric_target_rank: dict[str, int] = {}
-    for item in items:
-        if item.status == "rejected":
-            continue
-        for target in item.target_metrics:
-            tkey = target.comparison_key()
-            if tkey not in exact_target_rank:
-                exact_target_rank[tkey] = len(exact_target_rank)
-            cm_key = (target.condition.strip().lower(), target.metric.strip().lower())
-            if cm_key not in cond_metric_target_rank:
-                cond_metric_target_rank[cm_key] = len(cond_metric_target_rank)
-            m_key = target.metric.strip().lower()
-            if m_key not in metric_target_rank:
-                metric_target_rank[m_key] = len(metric_target_rank)
-
-    def _chart_series_sort_key(
-        kv: tuple[ComparisonKey, list[Observation]],
-    ) -> tuple[int, int, int, ComparisonKey]:
-        key, observations = kv
-        condition, metric, _unit, _direction = key
-        valid_count = sum(
+    # `metric`), preventing multi-slice fan-out on one metric from crowding out the second primary target.
+    valid_counts: dict[ComparisonKey, int] = {
+        key: sum(
             1
             for o in observations
             if o.exploration_id != BASELINE_ID and o.measurement.status == "valid"
         )
-        if key in exact_target_rank:
-            return (0, exact_target_rank[key], -valid_count, key)
-        cm_key = (condition.strip().lower(), metric.strip().lower())
-        if cm_key in cond_metric_target_rank:
-            return (1, cond_metric_target_rank[cm_key], -valid_count, key)
-        m_key = metric.strip().lower()
-        if m_key in metric_target_rank:
-            return (2, metric_target_rank[m_key], -valid_count, key)
-        return (3, 0, -valid_count, key)
-
-    chart_keys = {
-        key
-        for key, _ in sorted(sorted_entries, key=_chart_series_sort_key)[:MAX_REPORT_CHART_SERIES]
+        for key, observations in sorted_entries
     }
+    ordered_targets: list[ComparisonKey] = []
+    seen_targets: set[ComparisonKey] = set()
+    for item in items:
+        if item.status in ("retired", "rejected"):
+            continue
+        for target in item.target_metrics:
+            if target.scope and target.scope.strip().lower() != "global":
+                continue
+            tkey = target.comparison_key()
+            if tkey not in seen_targets:
+                seen_targets.add(tkey)
+                ordered_targets.append(tkey)
+
+    locked_keys: list[ComparisonKey] = []
+    locked_set: set[ComparisonKey] = set()
+    for tkey in ordered_targets:
+        if len(locked_keys) >= MAX_REPORT_CHART_SERIES:
+            break
+        t_cond = tkey[0].strip().lower()
+        t_metric = tkey[1].strip().lower()
+        best_match: tuple[int, int, ComparisonKey] | None = None
+        for key, _ in sorted_entries:
+            if key in locked_set:
+                continue
+            if key == tkey:
+                tier = 0
+            elif (key[0].strip().lower(), key[1].strip().lower()) == (t_cond, t_metric):
+                tier = 1
+            elif key[1].strip().lower() == t_metric:
+                tier = 2
+            else:
+                continue
+            cand = (tier, -valid_counts[key], key)
+            if best_match is None or cand < best_match:
+                best_match = cand
+        if best_match is not None:
+            chosen = best_match[2]
+            locked_keys.append(chosen)
+            locked_set.add(chosen)
+
+    if len(locked_keys) < MAX_REPORT_CHART_SERIES:
+        remaining_entries = [
+            key
+            for key, _ in sorted(
+                ((k, obs) for k, obs in sorted_entries if k not in locked_set),
+                key=lambda kv: (-valid_counts[kv[0]], kv[0]),
+            )
+        ]
+        locked_keys.extend(remaining_entries[: MAX_REPORT_CHART_SERIES - len(locked_keys)])
+
+    chart_keys = set(locked_keys)
 
     pending_jobs: list[dict[str, object]] = []
     digests_updates: dict[str, str] = {}
@@ -697,7 +718,11 @@ def _build_exploration_rows(
             or (
                 ("Checker 已批准入树" if is_zh else "Checker approved")
                 if item.status in ("mature", "reference") and item.checker_name
-                else ("待 Checker 审核" if is_zh else "pending Checker review")
+                else (
+                    ("待 Checker 审核" if is_zh else "pending Checker review")
+                    if item.status == "pending_confirmation"
+                    else None
+                )
             )
         )
         rows.append(

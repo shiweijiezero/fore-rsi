@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import shutil
 import time
@@ -229,6 +230,8 @@ async def run_workflow_cognitive_check(
 async def resolve_check_harness(config: Config) -> CanonicalHarness:
     """Resolve an installed, signed-in CLI harness for Layer-2 pre-flight walkthrough."""
     model = (config.workflow.entry_model or "").strip() or None
+    require_budget = config.budget is not None
+    required_effort = config.workflow.entry_effort
     if config.workflow.harness is not None:
         harness = canonical_harness_name(config.workflow.harness)
         if not await get_agent_runtime_class(harness).ensure_ephemeral_standby(model=model):
@@ -240,7 +243,7 @@ async def resolve_check_harness(config: Config) -> CanonicalHarness:
         "anthropic": ("claude",),
         "openai": ("pi", "codex"),
     }
-    detected = detect_default_harness()
+    detected = await asyncio.to_thread(detect_default_harness)
     raw_order = (
         *(("pi",) if model and "/" in model else ()),
         *(family_harnesses.get(infer_model_family("", model), ()) if model else ()),
@@ -251,10 +254,27 @@ async def resolve_check_harness(config: Config) -> CanonicalHarness:
         canonical_harness_name(raw_name.lower()) for raw_name in raw_order if raw_name
     ):
         runtime_cls = get_agent_runtime_class(candidate)
-        if runtime_cls.supports_ephemeral_subagent and await runtime_cls.ensure_ephemeral_standby(
-            model=model
+        if not runtime_cls.supports_ephemeral_subagent:
+            continue
+        if require_budget and not runtime_cls.supports_ephemeral_budget:
+            continue
+        if (
+            required_effort is not None
+            and required_effort not in HARNESS_SUPPORTED_EFFORTS[candidate]
         ):
+            continue
+        if await runtime_cls.ensure_ephemeral_standby(model=model):
             return candidate
+    if require_budget or required_effort is not None:
+        constraints: list[str] = []
+        if require_budget:
+            constraints.append("--budget")
+        if required_effort is not None:
+            constraints.append(f"--effort {required_effort!r}")
+        raise RuntimeError(
+            f"No signed-in ForeRSI CLI harness supports {' and '.join(constraints)}; "
+            "pass `--harness` explicitly or `--static-only`."
+        )
     raise RuntimeError("No signed-in ForeRSI CLI harness available; pass `--static-only`.")
 
 
@@ -345,7 +365,7 @@ def build_source_walkthrough_prompt(
             str(item).strip() for item in (knowledge or bundle.knowledge) if str(item).strip()
         )
     )
-    rendered = render_prompt_from_dirs(
+    return render_prompt_from_dirs(
         "workflow_check/walkthrough.j2",
         (_PROMPTS_DIR,),
         {
@@ -364,15 +384,3 @@ def build_source_walkthrough_prompt(
             "knowledge": list(effective_knowledge),
         },
     ).strip()
-    mount_lines: list[str] = []
-    if effective_skills:
-        mount_lines.append(
-            "- Mounted `--skill`: " + ", ".join(f"`{skill}`" for skill in effective_skills)
-        )
-    if effective_knowledge:
-        mount_lines.append(
-            "- Mounted `--knowledge`: " + ", ".join(f"`{kb}`" for kb in effective_knowledge)
-        )
-    if mount_lines:
-        rendered = f"{rendered}\n\n## Mounted Skills & Knowledge\n" + "\n".join(mount_lines)
-    return rendered

@@ -285,7 +285,7 @@ def verify_workflow_templates(
     workflow_name: str,
     prompts_dirs: Sequence[Path],
 ) -> tuple[int, list[str]]:
-    """Verify `.j2` syntax, registered filters/tests, static links, and `{% block %}` overrides."""
+    """Verify `.j2` syntax, registered filters/tests, recursive links, and top-level `{% block %}` overrides."""
     resolved_dirs = tuple(
         dict.fromkeys(Path(path).resolve() for path in prompts_dirs if Path(path).is_dir())
     )
@@ -293,66 +293,80 @@ def verify_workflow_templates(
         return 0, []
     prompt_env = build_prompt_environment(resolved_dirs)
     seen_templates: set[str] = set()
+    pending: deque[tuple[str, Path | None]] = deque()
     issues: list[str] = []
 
     for root in resolved_dirs:
         for template_path in sorted(root.rglob("*.j2")):
             relative_name = template_path.relative_to(root).as_posix()
-            if relative_name in seen_templates:
-                continue
-            seen_templates.add(relative_name)
-            tag = f"[{workflow_name}::{relative_name}]"
-            try:
-                tree = prompt_env.parse(
-                    template_path.read_text(encoding="utf-8"),
-                    name=relative_name,
-                    filename=str(template_path),
+            if relative_name not in seen_templates:
+                seen_templates.add(relative_name)
+                pending.append((relative_name, template_path))
+
+    while pending:
+        relative_name, template_path = pending.popleft()
+        tag = f"[{workflow_name}::{relative_name}]"
+        try:
+            if template_path is not None:
+                source_text = template_path.read_text(encoding="utf-8")
+                filename = str(template_path)
+            else:
+                if prompt_env.loader is None:
+                    continue
+                source_text, raw_filename, _ = prompt_env.loader.get_source(
+                    prompt_env, relative_name
                 )
+                filename = raw_filename or relative_name
+            tree = prompt_env.parse(source_text, name=relative_name, filename=filename)
+        except (OSError, TemplateError) as error:
+            issues.append(f"{tag} Jinja2 AST syntax error: {error}")
+            continue
+        issues.extend(
+            f"{tag} Unregistered filter `| {filter_node.name}`."
+            for filter_node in tree.find_all(jnodes.Filter)
+            if filter_node.name not in prompt_env.filters
+        )
+        issues.extend(
+            f"{tag} Unregistered test `is {test_node.name}`."
+            for test_node in tree.find_all(jnodes.Test)
+            if test_node.name not in prompt_env.tests
+        )
+        if prompt_env.loader is None:
+            continue
+        for link in tree.find_all(_TEMPLATE_LINK_NODES):
+            target = getattr(link, "template", None)
+            if not (isinstance(target, jnodes.Const) and isinstance(target.value, str)) or getattr(
+                link, "ignore_missing", False
+            ):
+                continue
+            target_name = target.value
+            try:
+                prompt_env.loader.get_source(prompt_env, target_name)
             except TemplateError as error:
-                issues.append(f"{tag} Jinja2 AST syntax error: {error}")
+                issues.append(f"{tag} Broken template ref `{target_name}`: {error}")
                 continue
-            issues.extend(
-                f"{tag} Unregistered filter `| {filter_node.name}`."
-                for filter_node in tree.find_all(jnodes.Filter)
-                if filter_node.name not in prompt_env.filters
-            )
-            issues.extend(
-                f"{tag} Unregistered test `is {test_node.name}`."
-                for test_node in tree.find_all(jnodes.Test)
-                if test_node.name not in prompt_env.tests
-            )
-            if prompt_env.loader is None:
-                continue
-            for link in tree.find_all(_TEMPLATE_LINK_NODES):
-                target = getattr(link, "template", None)
-                if not (
-                    isinstance(target, jnodes.Const) and isinstance(target.value, str)
-                ) or getattr(link, "ignore_missing", False):
-                    continue
-                try:
-                    prompt_env.loader.get_source(prompt_env, target.value)
-                except TemplateError as error:
-                    issues.append(f"{tag} Broken template ref `{target.value}`: {error}")
-                    continue
-                if isinstance(link, jnodes.Extends):
-                    parent_blocks, cycle_path, chain_errors = _inspect_extends_chain(
-                        prompt_env,
-                        relative_name,
-                        target.value,
+            if target_name not in seen_templates:
+                seen_templates.add(target_name)
+                pending.append((target_name, None))
+            if isinstance(link, jnodes.Extends):
+                parent_blocks, cycle_path, chain_errors = _inspect_extends_chain(
+                    prompt_env,
+                    relative_name,
+                    target_name,
+                )
+                if chain_errors:
+                    issues.extend(f"{tag} {err}" for err in chain_errors)
+                if cycle_path is not None:
+                    issues.append(
+                        f"{tag} Cyclic template inheritance detected: {' -> '.join(cycle_path)}."
                     )
-                    if chain_errors:
-                        issues.extend(f"{tag} {err}" for err in chain_errors)
-                    if cycle_path is not None:
+                elif not chain_errors:
+                    top_level_blocks = {
+                        node.name for node in tree.body if isinstance(node, jnodes.Block)
+                    }
+                    if dead_blocks := (top_level_blocks - parent_blocks):
                         issues.append(
-                            f"{tag} Cyclic template inheritance detected: {' -> '.join(cycle_path)}."
-                        )
-                    elif not chain_errors and (
-                        dead_blocks := (
-                            {block.name for block in tree.find_all(jnodes.Block)} - parent_blocks
-                        )
-                    ):
-                        issues.append(
-                            f"{tag} Dead block override(s) {sorted(dead_blocks)} in `{target.value}`."
+                            f"{tag} Dead block override(s) {sorted(dead_blocks)} in `{target_name}`."
                         )
     return len(seen_templates), list(dict.fromkeys(issues))
 
@@ -398,13 +412,12 @@ def _inspect_extends_chain(
     return blocks, cycle, errors
 
 
-def _resolve_coupled_inner_package_dir(
+def _resolve_coupled_inner_workflow_spec(
     workflow_cls: type[BaseWorkflow],
     *,
     task_text: str,
-    builtins: Mapping[str, Any],
     reference_workflow_specs: Sequence[str] = (),
-) -> Path | None:
+) -> str | None:
     hook = getattr(workflow_cls.resolve_coupled_inner_workflow_spec, "__func__", None)
     base_hook = getattr(BaseWorkflow.resolve_coupled_inner_workflow_spec, "__func__", None)
     if hook is None or hook is base_hook:
@@ -413,13 +426,89 @@ def _resolve_coupled_inner_package_dir(
         task_text=task_text,
         reference_workflow_specs=reference_workflow_specs,
     )
-    if not inner_spec:
-        return None
-    if inner_spec in builtins:
-        return builtins[inner_spec].package_dir.resolve()
-    if local_dir := loader.resolve_local_workflow_directory(inner_spec):
-        return local_dir.resolve()
-    return None
+    return inner_spec or None
+
+
+def _collect_recursive_workflow_source_dirs(
+    workflow_cls: type[BaseWorkflow],
+    *,
+    builtins: Mapping[str, Any],
+    task_text: str,
+    reference_workflow_specs: Sequence[str] = (),
+    extra_companion_roles: Sequence[str] = (),
+    visited_classes: set[type[BaseWorkflow]] | None = None,
+) -> list[Path]:
+    """Recursively collect source directories across MRO bases, companion sidecars, and coupled inners."""
+    seen = visited_classes if visited_classes is not None else set()
+    if workflow_cls in seen:
+        return []
+    seen.add(workflow_cls)
+    collected: list[Path] = []
+
+    for base_cls in inspect.getmro(workflow_cls):
+        if base_cls not in (object, BaseWorkflow) and getattr(
+            base_cls, "__module__", ""
+        ).startswith("forersi.workflows."):
+            with suppress(OSError, TypeError):
+                if (source_file := inspect.getsourcefile(base_cls)) and Path(
+                    source_file
+                ).resolve().parent.is_dir():
+                    collected.append(Path(source_file).resolve().parent)
+
+    companion_roles = sorted(
+        {
+            *map(str, getattr(workflow_cls, "companion_role_names", ())),
+            *map(str, extra_companion_roles),
+        }
+    )
+    for companion_role in companion_roles:
+        sidecar_name = loader.companion_sidecar_workflow_name(companion_role)
+        if not sidecar_name or sidecar_name not in builtins:
+            continue
+        collected.append(builtins[sidecar_name].package_dir.resolve())
+        with suppress(Exception):
+            sidecar_cls = loader.load_workflow_class(sidecar_name)
+            collected.extend(
+                _collect_recursive_workflow_source_dirs(
+                    sidecar_cls,
+                    builtins=builtins,
+                    task_text=task_text,
+                    reference_workflow_specs=reference_workflow_specs,
+                    visited_classes=seen,
+                )
+            )
+
+    if inner_spec := _resolve_coupled_inner_workflow_spec(
+        workflow_cls,
+        task_text=task_text,
+        reference_workflow_specs=reference_workflow_specs,
+    ):
+        if inner_spec in builtins:
+            collected.append(builtins[inner_spec].package_dir.resolve())
+        elif local_dir := loader.resolve_local_workflow_directory(inner_spec):
+            collected.append(local_dir.resolve())
+        loaded_inner_cls: type[BaseWorkflow] | None = None
+        try:
+            loaded_inner_cls = loader.load_workflow_class(inner_spec)
+            collected.extend(
+                _collect_recursive_workflow_source_dirs(
+                    loaded_inner_cls,
+                    builtins=builtins,
+                    task_text=task_text,
+                    reference_workflow_specs=reference_workflow_specs,
+                    visited_classes=seen,
+                )
+            )
+        except Exception:
+            pass
+        finally:
+            if loaded_inner_cls is not None and loaded_inner_cls.__module__.startswith(
+                loader.DYNAMIC_WORKFLOW_PACKAGE_PREFIX
+            ):
+                loader._remove_package_from_sys_modules(
+                    loaded_inner_cls.__module__.split(".", 1)[0]
+                )
+    return collected
 
 
 def _close_workflow_sync(workflow_obj: BaseWorkflow) -> None:
@@ -570,7 +659,7 @@ def _verify_loaded_workflow(
                 skip_template_dirs=prompts_dirs,
             )
             violations.extend(f"[{workflow_name}::hygiene] {item}" for item in hygiene.violations)
-        elif single_source_file is not None:
+        elif include_hygiene and single_source_file is not None:
             hygiene = check_workflow_hygiene(
                 single_source_file.parent,
                 target_paths=(single_source_file,),
@@ -580,7 +669,11 @@ def _verify_loaded_workflow(
             violations.extend(f"[{workflow_name}::hygiene] {item}" for item in hygiene.violations)
 
         prompt_env = build_prompt_environment(prompts_dirs) if prompts_dirs else None
-        if prompt_env is not None and prompt_env.loader is not None:
+        if not prompts_dirs and workflow_obj.agent_roles:
+            violations.append(
+                f"[{workflow_name}] No existing prompt directories configured in `prompts_dirs`."
+            )
+        elif prompt_env is not None and prompt_env.loader is not None:
             for role_name, role_cls in workflow_obj.agent_roles.items():
                 template_dir = getattr(role_cls, "system_template_dir", None) or role_name.lower()
                 system_template = f"{template_dir}/system.j2"
@@ -604,13 +697,20 @@ def _verify_loaded_workflow(
             workflow_obj=workflow_obj,
             import_errors=discovery_errors,
         ):
-            role_suffix = graph.name.rpartition("/")[2].strip().lower()
+            role_candidates = tuple(
+                dict.fromkeys(
+                    seg.strip().lower()
+                    for seg in (graph.name.rpartition("/")[2], graph.name.partition("/")[0])
+                    if seg.strip()
+                )
+            )
             graph_exits = {tool for spec in graph.specs.values() for tool in spec.exit_tools}
             matched_role, matched_tools = next(
                 (
                     (name, set(tools))
+                    for candidate in role_candidates
                     for name, tools in role_schemas.items()
-                    if name.lower() == role_suffix
+                    if name.lower() == candidate
                 ),
                 ("Team", None),
             )
@@ -676,26 +776,17 @@ def _verify_loaded_workflow(
         source_dirs: list[Path] = (
             [package_dir.resolve()] if (package_dir and package_dir.is_dir()) else []
         )
-        for base_cls in inspect.getmro(type(workflow_obj)):
-            if base_cls not in (object, BaseWorkflow) and getattr(
-                base_cls, "__module__", ""
-            ).startswith("forersi.workflows."):
-                with suppress(OSError, TypeError):
-                    if (source_file := inspect.getsourcefile(base_cls)) and Path(
-                        source_file
-                    ).resolve().parent.is_dir():
-                        source_dirs.append(Path(source_file).resolve().parent)
-        for companion_role in sorted(map(str, getattr(workflow_obj, "companion_role_names", ()))):
-            sidecar_name = loader.companion_sidecar_workflow_name(companion_role)
-            if sidecar_name and sidecar_name in builtins:
-                source_dirs.append(builtins[sidecar_name].package_dir.resolve())
-        if inner_dir := _resolve_coupled_inner_package_dir(
-            workflow_cls,
-            task_text=task_text,
-            builtins=builtins,
-            reference_workflow_specs=reference_workflow_specs,
-        ):
-            source_dirs.append(inner_dir)
+        source_dirs.extend(
+            _collect_recursive_workflow_source_dirs(
+                type(workflow_obj),
+                builtins=builtins,
+                task_text=task_text,
+                reference_workflow_specs=reference_workflow_specs,
+                extra_companion_roles=tuple(
+                    map(str, getattr(workflow_obj, "companion_role_names", ()))
+                ),
+            )
+        )
         source_dirs.extend(prompts_dirs)
         source_dirs.append(Path(__file__).resolve().parents[1] / "standards")
 

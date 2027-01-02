@@ -413,7 +413,7 @@ def _populate_parser(
         metavar="PATH",
         help="Parent directory storing <output-dir>/<session>/ (default: ./outputs).",
     )
-    if "cache_and_budget" in features:
+    if "cache_and_budget" in features and not check_mode:
         add(
             session_group,
             "--cache-dir",
