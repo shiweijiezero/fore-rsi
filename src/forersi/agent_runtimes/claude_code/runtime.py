@@ -11,15 +11,15 @@ import shlex
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Literal
 from uuid import UUID, uuid4
 
 from starlette.requests import Request
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from forersi.agent_runtimes.account_profiles import (
     SIGNED_OUT_PROFILE_ID,
@@ -164,6 +164,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         )
         self.tool_mcp.custom_route("/inputs", methods=["GET"])(self.open_inputs)
         self.tool_mcp.custom_route("/turn", methods=["POST"])(self.on_turn_event)
+        self.tool_mcp.custom_route("/headless-steer", methods=["POST"])(self.on_headless_steer)
+        self.headless_steer_sentinel: Path = self.get_agent_file_path(".steer-pending")
         self.profile_environment: dict[str, str] = {}
         self.conversation_id: str | None = None
         self.changed = asyncio.Condition()
@@ -311,6 +313,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         *,
         system_prompt: str | None,
         disable_slash_commands_when_no_skills: bool = True,
+        headless: bool = False,
     ) -> tuple[list[str], Path, Path]:
         """Bind the member's Claude session/context state and return `(common_options, profile, instructions)`."""
         profile = resolve_profile_config_dir(
@@ -388,6 +391,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         )
         if self.subagent_read_only:
             _inject_claude_read_only_subagent_hook(settings_payload)
+        if headless:
+            self.profile_environment["FORERSI_CLAUDE_HEADLESS"] = "1"
+            self.profile_environment["FORERSI_CLAUDE_STEER_SENTINEL"] = str(
+                self.headless_steer_sentinel.resolve()
+            )
+            _inject_claude_headless_steer_hook(settings_payload)
         if settings_payload:
             write_private_text(
                 settings_file,
@@ -417,8 +426,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS: ClassVar[float] = 15.0
     HEADLESS_INTERRUPT_TIMEOUT_SECONDS: ClassVar[float] = 2.5
     HEADLESS_STREAM_POLL_INTERVAL_SECONDS: ClassVar[float] = 30.0
-    HEADLESS_IDLE_STALL_TIMEOUT_SECONDS: ClassVar[float] = 900.0
-    HEADLESS_TOOL_STALL_TIMEOUT_SECONDS: ClassVar[float] = 1_800.0
     HEADLESS_POST_EXIT_LINGER_SECONDS: ClassVar[float] = 20.0
     HEADLESS_LEADER_EXIT_TIMEOUT_SECONDS: ClassVar[float] = 3.0
     HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS: ClassVar[float] = 2.0
@@ -476,6 +483,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         common_options, profile, instructions = self.prepare_claude_command_options(
             system_prompt=self.effective_system_prompt(),
             disable_slash_commands_when_no_skills=True,
+            headless=True,
         )
         options = [
             "-p",
@@ -590,6 +598,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                                 self.steers.clear()
                                 self.steers.extend(remaining_after_merge)
                                 self._emit_steer_accepted(accepted_entries)
+                                self._sync_headless_steer_sentinel()
                     except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
                         _close_headless_stdin(process)
                     (
@@ -782,6 +791,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.headless_subagent_tool_ids.clear()
         self.headless_compacting = False
         self._headless_control_error_ids.clear()
+        self._sync_headless_steer_sentinel()
         self.changed.notify_all()
 
     def _requeue_preempted_unstarted_prompt(
@@ -904,8 +914,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     ) -> tuple[bool, str, MessageDeliveryMode, str | None]:
         """Read NDJSON turns from a persistent `claude` daemon, parking at 0 CPU between turns.
 
-        Non-preemptive `STEER_ADVISORY` prompts wait until the active turn's `result` boundary and
-        write sequentially onto `process.stdin`, maintaining strict 1-to-1 turn/result framing.
+        Non-preemptive `STEER_ADVISORY` prompts inject mid-turn via the zero-Python-fast-path
+        `PostToolUse` hook, with the `result` boundary preserved as sequential stdin fallback.
         """
         stdout = process.stdout
         assert stdout is not None
@@ -913,8 +923,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         active_mode: MessageDeliveryMode = initial_mode
         result_error: str | None = None
         buffer = bytearray()
-        last_activity_mono = time.monotonic()
-        last_stdout_mono = last_activity_mono
+        last_stdout_mono = time.monotonic()
         post_exit_seen_mono: float | None = None
         while True:
             poll_timeout = (
@@ -925,6 +934,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             try:
                 chunk = await asyncio.wait_for(stdout.read(16384), timeout=poll_timeout)
             except TimeoutError:
+                if process.returncode is not None:
+                    return True, active_prompt, active_mode, result_error
                 now = time.monotonic()
                 if self.step_completed:
                     if post_exit_seen_mono is None:
@@ -937,25 +948,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     if (now - latest_activity) >= self.HEADLESS_POST_EXIT_LINGER_SECONDS:
                         async with self.changed:
                             self.complete_step_requested = True
+                            self._sync_headless_steer_sentinel()
                             self.changed.notify_all()
                         return True, active_prompt, active_mode, None
                     continue
                 post_exit_seen_mono = None
-                if self.headless_in_flight_tool_ids or self.headless_subagent_tool_ids:
-                    tool_silent = now - last_stdout_mono
-                    if tool_silent >= self.HEADLESS_TOOL_STALL_TIMEOUT_SECONDS:
-                        raise TimeoutError(
-                            f"Claude Code headless turn stalled with silent in-flight "
-                            f"tool/subagent for {tool_silent:.0f}s."
-                        ) from None
-                    last_activity_mono = now
-                    continue
-                idle_elapsed = now - last_activity_mono
-                if idle_elapsed >= self.HEADLESS_IDLE_STALL_TIMEOUT_SECONDS:
-                    raise TimeoutError(
-                        f"Claude Code headless turn stalled with no stream or tool "
-                        f"activity for {idle_elapsed:.0f}s."
-                    ) from None
                 continue
             if not chunk:
                 if buffer:
@@ -972,9 +969,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         )
                         return False, active_prompt, active_mode, None
                 return True, active_prompt, active_mode, result_error
-            now = time.monotonic()
-            last_activity_mono = now
-            last_stdout_mono = now
+            last_stdout_mono = time.monotonic()
             buffer.extend(chunk)
             while (nl := buffer.find(b"\n")) != -1:
                 raw_line = bytes(buffer[:nl]).decode("utf-8", errors="replace")
@@ -994,9 +989,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     if next_turn is None:
                         return False, active_prompt, active_mode, None
                     active_prompt, active_mode = next_turn
-                    woke_mono = time.monotonic()
-                    last_activity_mono = woke_mono
-                    last_stdout_mono = woke_mono
+                    last_stdout_mono = time.monotonic()
                     post_exit_seen_mono = None
 
     async def _settle_headless_daemon_result(
@@ -1026,6 +1019,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             if self.failure is not None or (not self.has_ready_steers and not self.queue):
                 self.workflow_turn = None
                 self.awaiting_start_deadline = None
+            self._sync_headless_steer_sentinel()
             self.changed.notify_all()
 
     async def _park_and_dispatch_next_headless_turn(
@@ -1214,6 +1208,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             saw_tool = True
                             tool_id = str(block.get("id") or f"anon-{time.monotonic_ns()}-{idx}")
                             tool_name = str(block.get("name") or "") or None
+                            if tool_id not in self.headless_in_flight_tool_ids:
+                                self.record_tool_call(tool_name)
                             self.headless_in_flight_tool_ids.add(tool_id)
                             if tool_name in ("Task", "Agent"):
                                 self.headless_subagent_tool_ids.add(tool_id)
@@ -1311,6 +1307,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if process is not None:
             _close_headless_stdin(process)
         await stop_headless_runner(task, process, job)
+        with suppress(OSError):
+            self.headless_steer_sentinel.unlink(missing_ok=True)
         async with self.changed:
             self.headless_in_flight_tool_ids.clear()
             self.headless_subagent_tool_ids.clear()
@@ -1478,6 +1476,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.pending_delivery = "steer"
                     self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
                     self.headless_runner_task = asyncio.create_task(self.run_headless_turn_loop())
+                self._sync_headless_steer_sentinel()
                 self.changed.notify_all()
             if process is not None:
                 await self._interrupt_headless_turn(
@@ -1488,8 +1487,60 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     annotate_tree_kill=True,
                 )
 
-    async def abort_and_archive_turn(self) -> bool:
-        """Kill any hung Claude process tree out-of-band on turn timeout and archive `.session` to history."""
+    def stall_timeout_category(self) -> Literal["background", "tool", "idle"]:
+        """Classify active Claude Code wait state for centralized headless stall monitoring."""
+        if (
+            self.headless_compacting
+            or self.headless_in_flight_tool_ids
+            or self.headless_subagent_tool_ids
+        ):
+            return "tool"
+        return "idle"
+
+    def _sync_headless_steer_sentinel(self) -> None:
+        """Keep `<member>.steer-pending` synced with buffered headless advisory steers."""
+        sentinel = self.headless_steer_sentinel
+        should_exist = (
+            self.headless_active
+            and not self.closed
+            and self.has_ready_steers
+            and not self.headless_preempt_requested
+            and not self.complete_step_requested
+            and not self.has_preempt_steer()
+        )
+        if should_exist:
+            with suppress(OSError):
+                sentinel.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                sentinel.touch(exist_ok=True)
+        else:
+            with suppress(OSError):
+                sentinel.unlink(missing_ok=True)
+
+    def clear_steers(self) -> None:
+        """Release buffered steers and remove the headless `PostToolUse` steer sentinel."""
+        super().clear_steers()
+        with suppress(OSError):
+            self.headless_steer_sentinel.unlink(missing_ok=True)
+
+    def remove_steers_matching(self, predicate: Callable[[Mapping[str, object]], bool]) -> int:
+        """Remove matching buffered steers and keep the headless `PostToolUse` sentinel synced."""
+        removed = super().remove_steers_matching(predicate)
+        if removed:
+            self._sync_headless_steer_sentinel()
+        return removed
+
+    def accept_prompt(self) -> None:
+        """Commit the current handoff and keep the headless steer sentinel in sync."""
+        super().accept_prompt()
+        self._sync_headless_steer_sentinel()
+
+    def notify_step_completed(self, *, exit_tool_name: str | None = None) -> None:
+        """Mark step completion and remove any pending headless advisory steer sentinel."""
+        super().notify_step_completed(exit_tool_name=exit_tool_name)
+        self._sync_headless_steer_sentinel()
+
+    async def abort_and_archive_turn(self, *, reason: str | None = None) -> bool:
+        """Kill any hung Claude process tree out-of-band on turn timeout/abort and archive `.session` to history."""
         async with self.lifecycle, self.preempt_lock:
             had_in_flight_turn = (
                 self.turn_in_progress
@@ -1527,12 +1578,16 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 if not finalized:
                     async with self.message_lock:
                         await self.finalize_aborted_pane_and_permits()
+                with suppress(OSError):
+                    self.headless_steer_sentinel.unlink(missing_ok=True)
+                clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else ""
+                failure_msg = (
+                    f"Claude Code workflow turn terminated ({clean_reason})."
+                    if clean_reason
+                    else "Claude Code workflow turn terminated by wall-clock turn timeout abort."
+                )
                 async with self.changed:
-                    self.failure = (
-                        "Claude Code workflow turn terminated by wall-clock turn timeout abort."
-                        if had_in_flight_turn
-                        else None
-                    )
+                    self.failure = failure_msg if had_in_flight_turn else None
                     self.active_turn = None
                     self.workflow_turn = None
                     self.pending_delivery = None
@@ -1646,6 +1701,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 self.pending_delivery = mode
                 self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
                 self.headless_runner_task = asyncio.create_task(self.run_headless_turn_loop())
+            self._sync_headless_steer_sentinel()
             self.changed.notify_all()
 
     @property
@@ -1728,6 +1784,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     and (force or not self.headless_in_flight_tool_ids)
                 ):
                     self.complete_step_requested = True
+                    self._sync_headless_steer_sentinel()
                     if (
                         self.active_turn is not None
                         and self.headless_process is not None
@@ -1998,10 +2055,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     if event["reason"] not in {"answer", "steered", "completed_step"}:
                         self.failure = f"Claude Code turn ended: {event['reason']}"
             elif kind == "tool_start":
+                tool_name = str(event.get("toolName") or "") or None
                 self.record_stream_activity(assistant_output=False)
+                self.record_tool_call(tool_name)
                 if self.step_completed:
                     self.notify_post_completion_tool_call(
-                        tool_name=str(event.get("toolName") or "") or None,
+                        tool_name=tool_name,
                         tool_call_id=str(event.get("toolUseId") or "") or None,
                     )
             elif kind == "compacted":
@@ -2024,6 +2083,38 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             with suppress(OSError):
                 await asyncio.to_thread(self.snapshot_active_transcript)
         return Response(status_code=200)
+
+    async def on_headless_steer(self, request: Request) -> Response:
+        """Atomically drain ready headless advisory steers for Claude's `PostToolUse` hook."""
+        _ = request
+        async with self.changed:
+            if (
+                not self.headless_active
+                or self.closed
+                or not self.has_ready_steers
+                or self.headless_preempt_requested
+                or self.complete_step_requested
+                or self.has_preempt_steer()
+            ):
+                self._sync_headless_steer_sentinel()
+                return JSONResponse({})
+            messages = [
+                text.strip()
+                for text in self.drain_unconsumed_steers()
+                if isinstance(text, str) and text.strip()
+            ]
+            self._sync_headless_steer_sentinel()
+            self.changed.notify_all()
+        if not messages:
+            return JSONResponse({})
+        return JSONResponse(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": "\n\n".join(messages),
+                }
+            }
+        )
 
     async def disconnect(self, stream_token: object | None = None) -> None:
         """Detach the matching stream, preserve unsent steers, and wake all turn waiters.
@@ -2341,6 +2432,62 @@ def _inject_claude_read_only_subagent_hook(settings_payload: dict[str, object]) 
     pre_tool_use = list(existing) if isinstance(existing, list) else []
     pre_tool_use.append(hook_entry)
     hooks["PreToolUse"] = pre_tool_use
+    settings_payload["hooks"] = hooks
+
+
+_CLAUDE_HEADLESS_STEER_HOOK_SCRIPT = (
+    "import json,os,sys;"
+    "from urllib.parse import urlsplit;"
+    "from urllib.request import ProxyHandler,Request,build_opener;"
+    "exec("
+    "'try:\\n'"
+    "' raw=sys.stdin.read()\\n'"
+    "' d=json.loads(raw) if raw.lstrip().startswith(chr(123)) else {}\\n'"
+    "' sub=isinstance(d,dict) and any(d.get(k) for k in "
+    "(\\'agent_id\\',\\'agentId\\',\\'is_subagent\\',\\'isSubagent\\',\\'subagent_type\\',\\'agent_type\\'))\\n'"
+    "' p=os.environ.get(\\'FORERSI_MCP_ADDRESS_FILE\\',\\'\\').strip()\\n'"
+    "' if not sub and p and os.path.isfile(p):\\n'"
+    "'  with open(p,encoding=\\'utf-8\\') as fh: a=urlsplit(fh.read().strip())\\n'"
+    "'  if a.scheme==\\'http\\' and a.hostname==\\'127.0.0.1\\' and a.port:\\n'"
+    "'   u=f\\'http://127.0.0.1:{a.port}{a.path.rsplit(chr(47),1)[0]}/headless-steer\\'\\n'"
+    "'   req=Request(u,data=b\\'{}\\',headers={\\'Content-Type\\':\\'application/json\\'},method=\\'POST\\')\\n'"
+    "'   with build_opener(ProxyHandler({})).open(req,timeout=2.0) as resp: "
+    "body=resp.read().decode(\\'utf-8\\',\\'replace\\').strip()\\n'"
+    "'   if body.startswith(chr(123)): print(body)\\n'"
+    "'except Exception: pass\\n'"
+    ")"
+)
+
+
+def _inject_claude_headless_steer_hook(settings_payload: dict[str, object]) -> None:
+    """Inject a zero-Python-fast-path `hooks.PostToolUse` hook for headless advisory steers."""
+    argv = [sys.executable, "-I", "-S", "-c", _CLAUDE_HEADLESS_STEER_HOOK_SCRIPT]
+    if os.name == "nt":
+        py_cmd = subprocess.list2cmdline(argv)
+        command = (
+            'if "%FORERSI_CLAUDE_HEADLESS%"=="1" '
+            'if not "%FORERSI_CLAUDE_STEER_SENTINEL%"=="" '
+            'if exist "%FORERSI_CLAUDE_STEER_SENTINEL%" '
+            f"{py_cmd}"
+        )
+    else:
+        py_cmd = shlex.join(argv)
+        command = (
+            '[ "${FORERSI_CLAUDE_HEADLESS:-}" = "1" ] '
+            '&& [ -n "${FORERSI_CLAUDE_STEER_SENTINEL:-}" ] '
+            '&& [ -f "$FORERSI_CLAUDE_STEER_SENTINEL" ] '
+            f"|| exit 0; exec {py_cmd}"
+        )
+    hook_entry: dict[str, object] = {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": command}],
+    }
+    raw_hooks = settings_payload.get("hooks")
+    hooks: dict[str, object] = dict(raw_hooks) if isinstance(raw_hooks, dict) else {}
+    existing = hooks.get("PostToolUse")
+    post_tool_use = list(existing) if isinstance(existing, list) else []
+    post_tool_use.append(hook_entry)
+    hooks["PostToolUse"] = post_tool_use
     settings_payload["hooks"] = hooks
 
 

@@ -19,7 +19,7 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import prune_covered_directories, remove_directory_tree
+from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_agent import (
     BaseCoordinatorAgent,
@@ -62,10 +62,13 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     ensure_git_repo_initialized,
     inside_directory,
+    remove_provisioned_workspace,
+    resolve_git_head,
 )
 from forersi.workflow_runtimes.workspaces.reclamation import (
     ensure_pool_item_workspace_git_metadata,
     provision_workspace_from_parent,
+    resolve_parent_checkout_source,
 )
 
 from .checkpoint import EvaluationMode
@@ -372,6 +375,61 @@ class ExplorerAgent(BaseAgent):
         """Wake `ExplorerPoolDriver` when a direct peer or oversight message arrives."""
         _ = sender
         self.workflow.explorers.wake_all()
+
+    def soft_timeout_wrapup_ratio(self, *, step: str) -> float | None:
+        """Return the soft wrap-up reminder ratio (`0.25` in `study`/`reflect`, `0.75` in `work`)."""
+        if step in (ExplorerStep.STUDY, ExplorerStep.REFLECT):
+            return 0.25
+        if step == ExplorerStep.WORK:
+            return 0.75
+        return None
+
+    def build_soft_timeout_wrapup_message(
+        self,
+        *,
+        step: str,
+        elapsed_seconds: float,
+        timeout_seconds: float,
+    ) -> str | None:
+        """Compose a plain, non-destructive wrap-up reminder for long `study`, `reflect`, or `work` turns."""
+        elapsed_min = max(1, round(elapsed_seconds / 60.0))
+        remaining_min = max(1, round(max(0.0, timeout_seconds - elapsed_seconds) / 60.0))
+        slot = self.bound_slot
+        active_id = slot.active_item_id if slot is not None else None
+        if step in (ExplorerStep.STUDY, ExplorerStep.REFLECT):
+            exit_cmd = (
+                "`complete_reflection(next_step='work')`"
+                if step == ExplorerStep.REFLECT
+                else "`complete_study(next_step='work')`"
+            )
+            step_noun = "reflection" if step == ExplorerStep.REFLECT else "study"
+            if active_id is not None:
+                return (
+                    f"Quick check-in: this {step_noun} turn on #{active_id} has run for "
+                    f"~{elapsed_min}m. Deep reading or planning is fine if you still need it; "
+                    f"when you are ready to implement or run multi-minute scripts or experiments, "
+                    f"return to work via {exit_cmd}."
+                )
+            return (
+                f"Quick check-in: this {step_noun} turn has run for ~{elapsed_min}m without an "
+                "open node. Deep reading or reasoning is fine if you still need it; if you are "
+                "ready to code or planning multi-minute scripts or experiments, call "
+                "`open_node(...)` to move into `work`."
+            )
+        if step == ExplorerStep.WORK:
+            target_clause = f" on #{active_id}" if active_id else ""
+            if self.workflow.has_team_experimenter():
+                next_action = (
+                    "stabilize your changes and either queue evaluation via `submit_experiment` "
+                    "or settle the node via `submit_for_check`"
+                )
+            else:
+                next_action = "stabilize your changes and settle the node via `submit_for_check`"
+            return (
+                f"Time check{target_clause}: ~{elapsed_min}m elapsed with ~{remaining_min}m left "
+                f"before the turn cap. Please {next_action} cleanly before the limit."
+            )
+        return None
 
     @asynccontextmanager
     async def _claim_step_exit(self, tool_name: str) -> AsyncGenerator[None]:
@@ -925,43 +983,73 @@ class ExplorerAgent(BaseAgent):
             try:
                 if is_baseline and explicit_ws is not None:
                     target_ws = explicit_ws
-                else:
+                    if inside_directory(target_ws, self.workflow.workspaces_directory):
+                        await asyncio.to_thread(ensure_git_repo_initialized, target_ws)
+                elif chosen_parent is None:
                     target_ws = (self.workflow.workspaces_directory / str(eid)).resolve()
                     created_workspace_dir = not target_ws.exists()
                     target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
-                self.workflow.exploration_pool.update(eid, code_workspace_path=str(target_ws))
-
-                if is_baseline and inside_directory(target_ws, self.workflow.workspaces_directory):
                     await asyncio.to_thread(ensure_git_repo_initialized, target_ws)
-
-                if not is_baseline and chosen_parent is not None:
+                else:
+                    target_ws = (self.workflow.workspaces_directory / str(eid)).resolve()
+                    created_workspace_dir = not target_ws.exists()
                     primary_parent_id_resolved = chosen_parent
                     resolved_target_ws = target_ws
 
-                    def _maybe_restore_reclaimed_parent() -> bool:
+                    def _provision_child_workspace() -> bool:
                         if resolved_target_ws.is_dir() and any(resolved_target_ws.iterdir()):
+                            if resolve_git_head(resolved_target_ws) is None:
+                                ensure_git_repo_initialized(resolved_target_ws)
                             return False
                         try:
                             parent_item = self.workflow.exploration_pool.get(
                                 primary_parent_id_resolved
                             )
-                        except FileNotFoundError:
+                        except FileNotFoundError as error:
+                            raise ToolError(str(error)) from error
+                        parent_ws_path = (
+                            Path(parent_item.code_workspace_path).resolve()
+                            if parent_item.code_workspace_path
+                            else None
+                        )
+                        parent_is_external = bool(
+                            parent_ws_path is not None
+                            and not inside_directory(
+                                parent_ws_path, self.workflow.session_directory
+                            )
+                        )
+                        parent_source = resolve_parent_checkout_source(
+                            self.workflow.exploration_pool,
+                            primary_parent_id_resolved,
+                            exclude_workspace=resolved_target_ws,
+                        )
+                        if parent_source is None:
+                            resolved_target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
+                            ensure_git_repo_initialized(resolved_target_ws)
                             return False
-                        parent_ws = parent_item.code_workspace_path
-                        if parent_ws and Path(parent_ws).is_dir():
-                            return False
-                        restored = provision_workspace_from_parent(
+                        parent_had_live_dir = bool(
+                            parent_ws_path is not None and parent_ws_path.is_dir()
+                        )
+                        provisioned = provision_workspace_from_parent(
                             self.workflow.exploration_pool,
                             primary_parent_id_resolved,
                             resolved_target_ws,
                             overwrite_non_empty=False,
+                            read_only_source=parent_is_external,
                         )
-                        resolved_target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
-                        return restored
+                        if not provisioned:
+                            remove_provisioned_workspace(resolved_target_ws)
+                            raise ToolError(
+                                f"Failed to provision workspace `{resolved_target_ws}` from "
+                                f"parent `#{primary_parent_id_resolved}`."
+                            )
+                        if resolve_git_head(resolved_target_ws) is None:
+                            ensure_git_repo_initialized(resolved_target_ws)
+                        return not parent_had_live_dir
 
-                    restored_reclaimed_parent = await asyncio.to_thread(
-                        _maybe_restore_reclaimed_parent
-                    )
+                    restored_reclaimed_parent = await asyncio.to_thread(_provision_child_workspace)
+
+                self.workflow.exploration_pool.update(eid, code_workspace_path=str(target_ws))
 
                 if should_queue:
                     committed_item = self.workflow.exploration_pool.get(eid)
@@ -985,10 +1073,28 @@ class ExplorerAgent(BaseAgent):
                 slot.experiment_return_step = None
                 with suppress(OSError, ValueError):
                     self.workflow.exploration_pool.delete_orphan_item(eid)
-                if created_workspace_dir and target_ws is not None and target_ws.is_dir():
+                if (
+                    created_workspace_dir
+                    and target_ws is not None
+                    and inside_directory(target_ws, self.workflow.workspaces_directory)
+                ):
                     with suppress(OSError):
-                        remove_directory_tree(target_ws, ignore_errors=True)
+                        remove_provisioned_workspace(target_ws)
                 raise
+
+        study_started_at, prenode_work_s = self.workflow.explorers.consume_slot_prenode_timing(slot)
+        timing_updates: dict[str, Any] = {}
+        if study_started_at is not None:
+            timing_updates["study_started_at_seconds"] = study_started_at
+        if prenode_work_s > 0:
+            timing_updates["active_work_seconds"] = round(prenode_work_s, 3)
+        if timing_updates:
+            self.workflow.exploration_pool.update(eid, timing_updates)
+        self.workflow.flush_explorer_prenode_usage(
+            self.workgroup.workgroup_name,
+            self.agent_name,
+            eid,
+        )
 
         slot.active_item_id = eid
         slot.turn_saw_baseline = True
@@ -1206,13 +1312,39 @@ class ExplorerAgent(BaseAgent):
             elif item.verified_workspace_fingerprint is not None:
                 updates["verified_workspace_fingerprint"] = None
         current_fp_val = updates.get("submitted_workspace_fingerprint")
-        matches_verified = bool(
-            item.verified_workspace_fingerprint
-            and (
-                current_fp_val == item.verified_workspace_fingerprint
-                if item.code_workspace_path
-                else True
+        matches_clean_diagnostic = bool(
+            item.experiment_results
+            and any(
+                r.kind == "diagnostic"
+                and not r.workspace_drifted
+                and (not r.checks or all(r.checks.values()))
+                and (
+                    (
+                        current_fp_val is not None
+                        and (
+                            r.workspace_fingerprint == current_fp_val
+                            or (
+                                r.workspace_fingerprint is None
+                                and item.eval_start_fingerprint == current_fp_val
+                            )
+                        )
+                    )
+                    if item.code_workspace_path
+                    else True
+                )
+                for r in item.experiment_results
             )
+        )
+        matches_verified = bool(
+            (
+                item.verified_workspace_fingerprint
+                and (
+                    current_fp_val == item.verified_workspace_fingerprint
+                    if item.code_workspace_path
+                    else True
+                )
+            )
+            or matches_clean_diagnostic
         )
         item_preview = item.model_copy(
             update={k: v for k, v in updates.items() if k in ExplorationItem.model_fields}
@@ -1251,7 +1383,10 @@ class ExplorerAgent(BaseAgent):
             and matches_verified
             and (
                 any(m.status != "failed" and m.value is not None for m in item.measurements)
-                or any(not r.checks or all(r.checks.values()) for r in item.experiment_results)
+                or any(
+                    not r.workspace_drifted and (not r.checks or all(r.checks.values()))
+                    for r in item.experiment_results
+                )
             )
         )
         archive_mode: Literal["retry", "advance"] | None = (

@@ -81,6 +81,7 @@ __all__ = [
     "collect_single_member_usage",
     "encode_member_stem",
     "estimate_call_cost",
+    "fold_same_pool_subworkflow_by_node",
     "format_model_rate",
     "format_token_count",
     "format_usd",
@@ -98,6 +99,40 @@ __all__ = [
 ]
 
 
+_SAME_POOL_NODE_SIDECAR_WORKFLOWS: frozenset[str] = frozenset({"sidecar-checker"})
+
+
+def _is_same_pool_node_sidecar(name: str, workflow_name: str = "") -> bool:
+    """Return whether an attached subworkflow shares the parent's exploration-pool `#ID` namespace."""
+    return (
+        name.strip().lower() in _SAME_POOL_NODE_SIDECAR_WORKFLOWS
+        or workflow_name.strip().lower() in _SAME_POOL_NODE_SIDECAR_WORKFLOWS
+    )
+
+
+def fold_same_pool_subworkflow_by_node(
+    sub_name: str,
+    workflow_name: str,
+    sub_by_node: Mapping[str, TokenUsage],
+    *,
+    by_node: dict[str, TokenUsage],
+    watermarks: dict[str, TokenUsage],
+) -> None:
+    """Fold same-pool sidecar `by_node` totals into `by_node` via monotonic `subworkflow_node/` watermarks."""
+    if not sub_by_node or not _is_same_pool_node_sidecar(sub_name, workflow_name):
+        return
+    for raw_nid, sub_node_usage in sub_by_node.items():
+        nid = str(raw_nid).strip()
+        if not nid:
+            continue
+        node_wm_key = f"subworkflow_node/{sub_name}/{nid}"
+        prior_wm = watermarks.get(node_wm_key, TokenUsage())
+        delta = sub_node_usage.subtract(prior_wm)
+        if delta.total_tokens > 0 or delta.cost_usd > 0.0:
+            watermarks[node_wm_key] = prior_wm.add(delta)
+            by_node[nid] = by_node.get(nid, TokenUsage()).add(delta)
+
+
 @dataclass(frozen=True, slots=True)
 class SubworkflowUsageComponent:
     """Raw usage summary collected from one attached child subworkflow directory."""
@@ -105,6 +140,7 @@ class SubworkflowUsageComponent:
     name: str
     node_id: str | None
     summary: SessionUsageSummary
+    workflow_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -117,6 +153,7 @@ class SessionUsageSummary:
     by_harness: dict[str, TokenUsage] = field(default_factory=dict)
     by_node: dict[str, TokenUsage] = field(default_factory=dict)
     member_watermarks: dict[str, TokenUsage] = field(default_factory=dict)
+    pending_prenode_by_seat: dict[str, TokenUsage] = field(default_factory=dict)
     members: tuple[MemberUsage, ...] = ()
     sealed_members: tuple[MemberUsage, ...] = ()
     unpriced_models: tuple[str, ...] = ()
@@ -155,6 +192,10 @@ class SessionUsageSummary:
         if self.member_watermarks:
             payload["member_watermarks"] = {
                 key: usage.to_dict() for key, usage in self.member_watermarks.items()
+            }
+        if self.pending_prenode_by_seat:
+            payload["pending_prenode_by_seat"] = {
+                seat: usage.to_dict() for seat, usage in self.pending_prenode_by_seat.items()
             }
         if self.sealed_members:
             payload["sealed_members"] = [member.to_dict() for member in self.sealed_members]
@@ -209,6 +250,7 @@ class SessionUsageSummary:
             by_harness=parsed_by_harness,
             by_node=parse_usage_map(raw.get("by_node")),
             member_watermarks=parse_usage_map(raw.get("member_watermarks")),
+            pending_prenode_by_seat=parse_usage_map(raw.get("pending_prenode_by_seat")),
             members=members,
             sealed_members=sealed_members,
             unpriced_models=unpriced,
@@ -302,6 +344,7 @@ def collect_live_session_components(
                     name=binding.name,
                     node_id=binding.node_id,
                     summary=sub_summary,
+                    workflow_name=binding.workflow_name,
                 )
             )
     return live_members, subworkflows, exp_seconds, exp_unit_seconds
@@ -505,6 +548,14 @@ def collect_session_usage(
                             binding.node_id, TokenUsage()
                         ).add(delta)
                         resolved_watermarks[legacy_wm_key] = prior_wm.add(delta)
+            elif not binding.node_id and sub_summary.by_node:
+                fold_same_pool_subworkflow_by_node(
+                    binding.name,
+                    binding.workflow_name,
+                    sub_summary.by_node,
+                    by_node=resolved_by_node,
+                    watermarks=resolved_watermarks,
+                )
     if saved is not None and not has_subworkflows:
         exp_seconds = max(exp_seconds, saved.experiment_seconds)
         exp_unit_seconds = max(exp_unit_seconds, saved.experiment_unit_seconds)
@@ -514,6 +565,7 @@ def collect_session_usage(
         merged_members,
         by_node=resolved_by_node,
         member_watermarks=resolved_watermarks,
+        pending_prenode_by_seat=saved.pending_prenode_by_seat if saved is not None else None,
         sealed_members=saved.sealed_members if saved is not None else (),
         active_seconds=resolved_active,
         experiment_seconds=exp_seconds,
@@ -596,6 +648,7 @@ def build_session_usage_summary(
     *,
     by_node: Mapping[str, TokenUsage] | None = None,
     member_watermarks: Mapping[str, TokenUsage] | None = None,
+    pending_prenode_by_seat: Mapping[str, TokenUsage] | None = None,
     sealed_members: Sequence[MemberUsage] = (),
     active_seconds: float | None = None,
     experiment_seconds: int = 0,
@@ -642,6 +695,11 @@ def build_session_usage_summary(
             by_model[model_name] = by_model[model_name].add(model_usage)
             if model_usage.unpriced_tokens > 0:
                 unpriced_models.add(model_name)
+    clean_pending_prenode = {
+        seat: usage
+        for seat, usage in (pending_prenode_by_seat or {}).items()
+        if seat and (usage.total_tokens > 0 or usage.cost_usd > 0.0)
+    }
     return SessionUsageSummary(
         total=total,
         by_role=sort_usage_map(by_role),
@@ -649,6 +707,7 @@ def build_session_usage_summary(
         by_harness=sort_usage_map(by_harness),
         by_node=sort_usage_map(dict(by_node or {})),
         member_watermarks=dict(member_watermarks or {}),
+        pending_prenode_by_seat=clean_pending_prenode,
         members=tuple(ordered_members),
         sealed_members=tuple(sealed_members),
         unpriced_models=tuple(sorted(unpriced_models)),

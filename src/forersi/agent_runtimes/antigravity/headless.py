@@ -113,6 +113,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 runtime.headless_awaiting_background = False
                 runtime.headless_stop_error = None
                 runtime.headless_in_flight_steps.clear()
+                runtime._observed_headless_tool_keys.clear()
                 runtime.changed.notify_all()
 
             executable = runtime.headless_executable or await runtime.ensure_installed()
@@ -487,8 +488,6 @@ def build_agy_headless_command(
 
 HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS = 15.0
 HEADLESS_STREAM_POLL_INTERVAL_SECONDS = 30.0
-HEADLESS_IDLE_STALL_TIMEOUT_SECONDS = 900.0
-HEADLESS_TOOL_STALL_TIMEOUT_SECONDS = 1_800.0
 HEADLESS_POST_EXIT_LINGER_SECONDS = 20.0
 HEADLESS_LEADER_EXIT_TIMEOUT_SECONDS = 3.0
 HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS = 2.0
@@ -564,6 +563,7 @@ async def _handle_headless_turn_result_stdin(
                 runtime.headless_stop_error = None
                 runtime.headless_awaiting_background = False
                 runtime.headless_in_flight_steps.clear()
+                runtime._observed_headless_tool_keys.clear()
                 runtime.changed.notify_all()
             else:
                 runtime.clear_steers()
@@ -642,6 +642,7 @@ async def _handle_headless_turn_result_stdin(
                 runtime.headless_awaiting_background = False
                 runtime.headless_stop_error = None
                 runtime.headless_in_flight_steps.clear()
+                runtime._observed_headless_tool_keys.clear()
                 runtime.active_process_started_wall = time.time()
                 runtime.changed.notify_all()
             else:
@@ -773,30 +774,6 @@ async def consume_agy_headless_stdout(
                     )
                 continue
             post_exit_seen_mono = None
-            silent_seconds = now - latest_activity
-            if runtime.headless_in_flight_steps or runtime.headless_awaiting_background:
-                if silent_seconds >= HEADLESS_TOOL_STALL_TIMEOUT_SECONDS:
-                    _close_headless_stdin(process)
-                    return _HeadlessStreamOutcome(
-                        result_error=(
-                            "Antigravity headless turn stalled with silent in-flight "
-                            f"tool/subagent for {silent_seconds:.0f}s."
-                        ),
-                        exited_from_park=False,
-                        active_prompt=active_prompt,
-                        active_mode=active_mode,
-                    )
-            elif silent_seconds >= HEADLESS_IDLE_STALL_TIMEOUT_SECONDS:
-                _close_headless_stdin(process)
-                return _HeadlessStreamOutcome(
-                    result_error=(
-                        "Antigravity headless turn stalled with no stream or tool "
-                        f"activity for {silent_seconds:.0f}s."
-                    ),
-                    exited_from_park=False,
-                    active_prompt=active_prompt,
-                    active_mode=active_mode,
-                )
             continue
         if not chunk:
             if buffer:
@@ -892,6 +869,9 @@ async def apply_agy_headless_stream_line(
                 if "step_index" in step
                 else (step.get("tool_name") or step_type or "tool")
             )
+            if step_key not in runtime._observed_headless_tool_keys:
+                runtime._observed_headless_tool_keys.add(step_key)
+                runtime.record_tool_call(str(step.get("tool_name") or "") or None)
             if state == "ACTIVE":
                 runtime.headless_in_flight_steps.add(step_key)
             else:

@@ -186,9 +186,11 @@ def _format_item_expectation_reconciliation_line(item: ExplorationItem) -> str:
             )
             if len(bits) >= 3:
                 break
-    if item.expected_duration_seconds and item.experiment_duration_seconds is not None:
+    act_d = item.total_experiment_seconds()
+    if item.expected_duration_seconds and (
+        act_d > 0 or item.experiment_duration_seconds is not None
+    ):
         exp_d = int(item.expected_duration_seconds)
-        act_d = int(item.experiment_duration_seconds)
         if exp_d > 0:
             if act_d == exp_d:
                 dur_tag = "on target"

@@ -5,6 +5,7 @@
 
 import asyncio
 import inspect
+import math
 import random
 import sqlite3
 import time
@@ -188,6 +189,20 @@ class _TurnWallClockTimeoutError(TimeoutError):
     """Internal marker raised when a turn attempt exceeds its wall-clock `turn_timeout_seconds`."""
 
 
+_STATUS_POLL_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "manage_task",
+        "command_status",
+        "taskoutput",
+        "task_output",
+        "bashoutput",
+        "bash_output",
+        "check_command_status",
+        "get_task_status",
+    }
+)
+
+
 @dataclass(slots=True)
 class _SubmissionLoopState:
     """Mutable per-step submission and recovery state threaded across `execute_locked_submission`."""
@@ -238,6 +253,11 @@ class BaseAgent:
     turn_soft_wrapup_ratio: ClassVar[float | None] = None
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
+    HEADLESS_STALL_POLL_INTERVAL_SECONDS: ClassVar[float] = 30.0
+    HEADLESS_IDLE_STALL_TIMEOUT_SECONDS: ClassVar[float] = 900.0
+    HEADLESS_TOOL_STALL_TIMEOUT_SECONDS: ClassVar[float] = 1_800.0
+    HEADLESS_BACKGROUND_STALL_TIMEOUT_SECONDS: ClassVar[float] = 3_600.0
+    CONSECUTIVE_STATUS_POLL_STEER_THRESHOLD: ClassVar[int] = 10
     POST_EXIT_SETTLE_GRACE_SECONDS: ClassVar[float] = 90.0
     POST_EXIT_INTERRUPT_SETTLE_SECONDS: ClassVar[float] = 10.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
@@ -282,6 +302,9 @@ class BaseAgent:
         self._turn_compaction_baseline: int = 0
         self._stream_compactions_in_turn: int = 0
         self._in_workflow_turn_wait: bool = False
+        self.consecutive_status_poll_calls: int = 0
+        self._status_poll_soft_steer_sent: bool = False
+        self._status_poll_alert_event: asyncio.Event = asyncio.Event()
         self.observed_call_count: int = 0
         self.observed_conversation_key: str = ""
         self._turns_settled_in_window: int = 0
@@ -392,6 +415,7 @@ class BaseAgent:
         self.agent_runtime.on_entry_pane_activated = self.promote_paused_entry_state
         self.agent_runtime.on_compaction_completed = self._on_runtime_compaction_completed
         self.agent_runtime.on_prompt_usage_observed = self._on_runtime_prompt_usage_observed
+        self.agent_runtime.on_tool_call_observed = self._on_runtime_tool_call_observed
         self.agent_runtime.on_seal_discarded_usage = self._seal_discarded_usage_snapshot
         self.agent_runtime.on_steer_accepted = self._on_runtime_steer_accepted
         self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
@@ -1948,6 +1972,11 @@ class BaseAgent:
             await self.set_state(AgentState.RUNNING)
         return True
 
+    def soft_timeout_wrapup_ratio(self, *, step: str) -> float | None:
+        """Return the fraction of `turn_timeout_seconds` at which to send a non-preemptive wrap-up steer."""
+        _ = step
+        return self.turn_soft_wrapup_ratio
+
     def build_soft_timeout_wrapup_message(
         self,
         *,
@@ -1958,6 +1987,64 @@ class BaseAgent:
         """Return an optional non-destructive wrap-up steer sent before wall-clock turn timeout."""
         _ = step, elapsed_seconds, timeout_seconds
         return None
+
+    def _on_runtime_tool_call_observed(self, tool_name: str | None) -> None:
+        """Track consecutive status-polling calls during an active turn to catch polling storms."""
+        if not self._in_workflow_turn_wait or not tool_name:
+            return
+        normalized = tool_name.strip().lower()
+        if not normalized:
+            return
+        if normalized in _STATUS_POLL_TOOL_NAMES:
+            self.consecutive_status_poll_calls += 1
+            if (
+                not self._status_poll_soft_steer_sent
+                and self.consecutive_status_poll_calls
+                >= self.CONSECUTIVE_STATUS_POLL_STEER_THRESHOLD
+            ):
+                self._status_poll_alert_event.set()
+        else:
+            self.consecutive_status_poll_calls = 0
+
+    async def _record_turn_timeout_diagnostic_safe(
+        self,
+        *,
+        step: str,
+        elapsed_seconds: float,
+        timeout_seconds: float,
+        soft_wrapup_sent: bool,
+    ) -> None:
+        """Persist and notify turn-timeout diagnostics without masking timeout propagation."""
+        try:
+            diagnostic_path = await asyncio.to_thread(
+                self.record_turn_timeout_diagnostic,
+                step=step,
+                elapsed_seconds=elapsed_seconds,
+                timeout_seconds=timeout_seconds,
+                soft_wrapup_sent=soft_wrapup_sent,
+            )
+        except Exception as diag_error:
+            logger.warning(
+                "Failed to persist timeout diagnostic for {} during `{}`: {}",
+                self.get_full_name(),
+                step,
+                diag_error,
+            )
+            return
+        try:
+            self.on_turn_timeout_diagnostic_recorded(
+                step=step,
+                elapsed_seconds=elapsed_seconds,
+                timeout_seconds=timeout_seconds,
+                diagnostic_path=diagnostic_path,
+            )
+        except Exception as notify_error:
+            logger.warning(
+                "Failed to notify timeout diagnostic for {} during `{}`: {}",
+                self.get_full_name(),
+                step,
+                notify_error,
+            )
 
     def record_turn_timeout_diagnostic(
         self,
@@ -2001,6 +2088,9 @@ class BaseAgent:
         ephemeral_workflow_steers: set[str] = set()
         self._turn_compaction_baseline = self.observed_compaction_events
         self._stream_compactions_in_turn = 0
+        self.consecutive_status_poll_calls = 0
+        self._status_poll_soft_steer_sent = False
+        self._status_poll_alert_event.clear()
         self._in_workflow_turn_wait = True
 
         async def log_pending_turn() -> None:
@@ -2078,30 +2168,159 @@ class BaseAgent:
                 step_label,
             )
 
+        async def watch_consecutive_status_polling() -> None:
+            await self._status_poll_alert_event.wait()
+            if (
+                self._status_poll_soft_steer_sent
+                or self.base_workflow.shutting_down
+                or self.agent_runtime.closed
+                or self.agent_runtime.step_completed
+                or self.state != AgentState.RUNNING
+            ):
+                return
+            self._status_poll_soft_steer_sent = True
+            poll_count = self.consecutive_status_poll_calls
+            nudge = (
+                f"Advisory note: You have issued {poll_count} consecutive status-polling "
+                "tool calls without intervening reads, edits, or commands. Stop polling in a "
+                "tight loop: wait reactively for completion notifications or move on to "
+                "productive work (or submit your step if ready)."
+            )
+            ephemeral_workflow_steers.add(nudge)
+            try:
+                if not self.base_workflow.storage_abandoned:
+                    await asyncio.to_thread(
+                        record_dispatched_turn_sender,
+                        self.base_workflow.session_directory,
+                        self.workgroup.workgroup_name,
+                        self.agent_name,
+                        nudge,
+                        "workflow",
+                    )
+                await self.agent_runtime.send_message(
+                    nudge,
+                    mode="steer",
+                    sender="workflow",
+                    preempt_background_wait=False,
+                )
+                logger.info(
+                    "Delivered consecutive status-polling advisory steer to {} after {} consecutive polls",
+                    self.get_full_name(),
+                    poll_count,
+                )
+            except TURN_RUNTIME_EXCEPTIONS as error:
+                logger.debug(
+                    "Could not deliver status-polling advisory steer to {}: {}",
+                    self.get_full_name(),
+                    error,
+                )
+
+        async def monitor_headless_stall() -> tuple[str, float, float]:
+            while True:
+                await asyncio.sleep(self.HEADLESS_STALL_POLL_INTERVAL_SECONDS)
+                rt = self.agent_runtime
+                if (
+                    not rt.headless_active
+                    or rt.closed
+                    or rt.step_completed
+                    or getattr(rt, "abort_in_progress", False)
+                ):
+                    continue
+                category = rt.stall_timeout_category()
+                if category == "background":
+                    stall_limit = self.HEADLESS_BACKGROUND_STALL_TIMEOUT_SECONDS
+                elif category == "tool" or self.active_subagent_count() > 0:
+                    stall_limit = self.HEADLESS_TOOL_STALL_TIMEOUT_SECONDS
+                    if category == "idle":
+                        category = "tool"
+                else:
+                    stall_limit = self.HEADLESS_IDLE_STALL_TIMEOUT_SECONDS
+                latest_activity = max(started, rt.last_stream_activity_at or 0.0)
+                silent_seconds = time.monotonic() - latest_activity
+                if silent_seconds >= stall_limit:
+                    return category, silent_seconds, stall_limit
+
         watcher = asyncio.create_task(log_pending_turn())
         stray_tool_watcher = asyncio.create_task(
             self.agent_runtime.watch_post_completion_tool_calls()
         )
-        soft_wrapup_task: asyncio.Task[None] | None = None
-        if (
-            effective_timeout is not None
-            and effective_timeout > 0
-            and self.turn_soft_wrapup_ratio is not None
-            and 0.0 < self.turn_soft_wrapup_ratio < 1.0
-        ):
-            soft_wrapup_task = asyncio.create_task(
-                send_soft_timeout_wrapup(
-                    effective_timeout * self.turn_soft_wrapup_ratio,
-                    effective_timeout,
-                )
-            )
+        status_poll_watcher = asyncio.create_task(watch_consecutive_status_polling())
         settled_cleanly = False
         timed_out = False
+        timeout_reason: str | None = None
+        timeout_limit_seconds = effective_timeout or 0.0
         timeout_step_label = (
             self.active_step_calls.expected.step
             if self.active_step_calls is not None
             else (self.active_step_name or "unscoped")
         )
+        soft_wrapup_task: asyncio.Task[None] | None = None
+        wrapup_ratio = self.soft_timeout_wrapup_ratio(step=timeout_step_label)
+        if (
+            effective_timeout is not None
+            and effective_timeout > 0
+            and wrapup_ratio is not None
+            and 0.0 < wrapup_ratio < 1.0
+        ):
+            soft_wrapup_task = asyncio.create_task(
+                send_soft_timeout_wrapup(
+                    effective_timeout * wrapup_ratio,
+                    effective_timeout,
+                )
+            )
+
+        async def _await_runtime_settle_or_stall() -> None:
+            nonlocal timed_out, timeout_step_label, timeout_reason, timeout_limit_seconds
+            settle_task = asyncio.create_task(self.agent_runtime.wait_for_settle())
+            stall_task = asyncio.create_task(monitor_headless_stall())
+            try:
+                done, _ = await asyncio.wait(
+                    (settle_task, stall_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if settle_task in done:
+                    stall_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await stall_task
+                    await settle_task
+                    return
+                category, silent_seconds, stall_limit = await stall_task
+                if self.agent_runtime.step_completed:
+                    await settle_task
+                    return
+                settle_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await settle_task
+                timed_out = True
+                timeout_reason = f"headless_{category}_stall"
+                timeout_limit_seconds = stall_limit
+                calls = self.active_step_calls
+                step_label = (
+                    calls.expected.step
+                    if calls is not None
+                    else (self.active_step_name or "unscoped")
+                )
+                timeout_step_label = step_label
+                elapsed_on_timeout = time.monotonic() - started
+                await self._record_turn_timeout_diagnostic_safe(
+                    step=step_label,
+                    elapsed_seconds=elapsed_on_timeout,
+                    timeout_seconds=stall_limit,
+                    soft_wrapup_sent=soft_wrapup_sent,
+                )
+                raise _TurnWallClockTimeoutError(
+                    f"{self.get_full_name()} ({self.agent_runtime.harness_name}) headless turn "
+                    f"stalled in `{category}` state with no stream activity for "
+                    f"{silent_seconds:.0f}s (limit={stall_limit:.0f}s) during `{step_label}`; "
+                    "terminated wedged runtime process tree."
+                )
+            finally:
+                pending = [t for t in (settle_task, stall_task) if not t.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
         try:
             if effective_timeout is not None and effective_timeout > 0:
                 try:
@@ -2113,18 +2332,18 @@ class BaseAgent:
                                 asyncio.get_running_loop().time()
                                 + self.POST_EXIT_SETTLE_GRACE_SECONDS
                             )
-                            current_when = turn_deadline.when()
-                            if current_when is None or post_exit_deadline < current_when:
-                                turn_deadline.reschedule(post_exit_deadline)
+                            turn_deadline.reschedule(post_exit_deadline)
 
                         disarm_task = asyncio.create_task(_bound_timeout_on_step_complete())
                         try:
-                            await self.agent_runtime.wait_for_settle()
+                            await _await_runtime_settle_or_stall()
                         finally:
                             disarm_task.cancel()
                             with suppress(asyncio.CancelledError):
                                 await disarm_task
                 except TimeoutError as exc:
+                    if isinstance(exc, _TurnWallClockTimeoutError):
+                        raise
                     if turn_deadline.expired():
                         if self.agent_runtime.step_completed:
                             logger.warning(
@@ -2149,6 +2368,7 @@ class BaseAgent:
                                 await self._suspend_lingering_completed_turn()
                         else:
                             timed_out = True
+                            timeout_limit_seconds = effective_timeout
                             calls = self.active_step_calls
                             step_label = (
                                 calls.expected.step
@@ -2157,36 +2377,12 @@ class BaseAgent:
                             )
                             timeout_step_label = step_label
                             elapsed_on_timeout = time.monotonic() - started
-                            try:
-                                diagnostic_path = await asyncio.to_thread(
-                                    self.record_turn_timeout_diagnostic,
-                                    step=step_label,
-                                    elapsed_seconds=elapsed_on_timeout,
-                                    timeout_seconds=effective_timeout,
-                                    soft_wrapup_sent=soft_wrapup_sent,
-                                )
-                            except Exception as diag_error:
-                                logger.warning(
-                                    "Failed to persist timeout diagnostic for {} during `{}`: {}",
-                                    self.get_full_name(),
-                                    step_label,
-                                    diag_error,
-                                )
-                            else:
-                                try:
-                                    self.on_turn_timeout_diagnostic_recorded(
-                                        step=step_label,
-                                        elapsed_seconds=elapsed_on_timeout,
-                                        timeout_seconds=effective_timeout,
-                                        diagnostic_path=diagnostic_path,
-                                    )
-                                except Exception as notify_error:
-                                    logger.warning(
-                                        "Failed to notify timeout diagnostic for {} during `{}`: {}",
-                                        self.get_full_name(),
-                                        step_label,
-                                        notify_error,
-                                    )
+                            await self._record_turn_timeout_diagnostic_safe(
+                                step=step_label,
+                                elapsed_seconds=elapsed_on_timeout,
+                                timeout_seconds=effective_timeout,
+                                soft_wrapup_sent=soft_wrapup_sent,
+                            )
                             raise _TurnWallClockTimeoutError(
                                 f"{self.get_full_name()} exceeded unattended turn wall-clock timeout "
                                 f"({effective_timeout:.0f}s) during `{step_label}`; terminated hung "
@@ -2195,11 +2391,11 @@ class BaseAgent:
                     else:
                         raise
             else:
-                await self.agent_runtime.wait_for_settle()
+                await _await_runtime_settle_or_stall()
             settled_cleanly = not timed_out
         finally:
             self._in_workflow_turn_wait = False
-            helpers: list[asyncio.Task[Any]] = [watcher, stray_tool_watcher]
+            helpers: list[asyncio.Task[Any]] = [watcher, stray_tool_watcher, status_poll_watcher]
             if soft_wrapup_task is not None:
                 helpers.append(soft_wrapup_task)
             for helper in helpers:
@@ -2218,26 +2414,22 @@ class BaseAgent:
                         )
             finally:
                 if ephemeral_workflow_steers and self.agent_runtime.steers:
-                    remaining_steers = [
-                        entry
-                        for entry in self.agent_runtime.steers
-                        if not (
+                    self.agent_runtime.remove_steers_matching(
+                        lambda entry: (
                             str(entry.get("sender") or "") == "workflow"
                             and str(entry.get("message") or "") in ephemeral_workflow_steers
                         )
-                    ]
-                    if len(remaining_steers) != len(self.agent_runtime.steers):
-                        self.agent_runtime.steers.clear()
-                        self.agent_runtime.steers.extend(remaining_steers)
+                    )
                 if timed_out and self.agent_runtime.steers:
                     rescued_steers = list(self.agent_runtime.steers)
-                    self.agent_runtime.steers.clear()
+                    self.agent_runtime.clear_steers()
                     self._rescue_unconsumed_steers(rescued_steers)
                 try:
                     if timed_out:
                         await self._abort_timed_out_turn(
-                            timeout_seconds=effective_timeout or 0.0,
+                            timeout_seconds=timeout_limit_seconds,
                             step_label=timeout_step_label,
+                            reason=timeout_reason,
                         )
                 finally:
                     self.collect_undelivered_messages(turn_settled=settled_cleanly)
@@ -2276,14 +2468,24 @@ class BaseAgent:
         *,
         timeout_seconds: float,
         step_label: str = "unscoped",
+        reason: str | None = None,
     ) -> None:
         """Terminate a hung runtime process tree out-of-band, preserve heritage, and rebind entry pane."""
-        self.cancel_active_subagent_tasks(reason="turn wall-clock timeout")
-        logger.warning(
-            "{} exceeded unattended turn timeout ({:.0f}s); killing runtime process tree and archiving transcript",
-            self.get_full_name(),
-            timeout_seconds,
-        )
+        clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else ""
+        self.cancel_active_subagent_tasks(reason=clean_reason or "turn wall-clock timeout")
+        if clean_reason:
+            logger.warning(
+                "{} hit headless stall guard ({}, limit={:.0f}s); killing runtime process tree and archiving transcript",
+                self.get_full_name(),
+                clean_reason,
+                timeout_seconds,
+            )
+        else:
+            logger.warning(
+                "{} exceeded unattended turn timeout ({:.0f}s); killing runtime process tree and archiving transcript",
+                self.get_full_name(),
+                timeout_seconds,
+            )
         await self.cancel_active_ephemeral_subagents()
         rt = self.agent_runtime
         if not rt.closed:
@@ -2295,7 +2497,7 @@ class BaseAgent:
             async with self.preempt_lock:
                 try:
                     with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                        archived = await rt.abort_and_archive_turn()
+                        archived = await rt.abort_and_archive_turn(reason=clean_reason or None)
                 finally:
                     with suppress(OSError, ValueError, sqlite3.Error):
                         await self.base_workflow.record_member_turn_usage_async(
@@ -2317,13 +2519,18 @@ class BaseAgent:
                             self,
                             extra_transcript_files=pre_abort_files,
                         )
+                    briefing_reason = (
+                        f"{clean_reason}:{step_label}"
+                        if clean_reason
+                        else f"turn_timeout_abort:{step_label}"
+                    )
                     with suppress(OSError, sqlite3.Error, ValueError):
                         await asyncio.to_thread(
                             write_pending_turn1_briefing,
                             self.base_workflow.workflow_runtime_directory,
                             self.get_full_name(),
                             kind="boundary",
-                            reason=f"turn_timeout_abort:{step_label}",
+                            reason=briefing_reason,
                             role=self.role_name,
                             planned=False,
                         )
@@ -2337,9 +2544,12 @@ class BaseAgent:
             with suppress(*TURN_RUNTIME_EXCEPTIONS):
                 await self.set_state(self.idle_state)
 
-    async def abort_cancelled_turn(self, *, reason: str = "turn_cancelled") -> None:
+    async def abort_cancelled_turn(self, *, reason: str | None = None) -> None:
         """Idempotently abort and archive an active CLI turn on cancellation, releasing permits and resetting state."""
-        self.cancel_active_subagent_tasks(reason=reason)
+        effective_reason = (
+            reason.strip() if isinstance(reason, str) and reason.strip() else "turn_cancelled"
+        )
+        self.cancel_active_subagent_tasks(reason=effective_reason)
         with suppress(TimeoutError):
             async with asyncio.timeout(self.PREEMPT_SUBAGENT_CANCEL_TIMEOUT_SECONDS):
                 await self.cancel_active_ephemeral_subagents()
@@ -2356,7 +2566,7 @@ class BaseAgent:
                     self.release_inflight_mailbox_claims()
                     try:
                         with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                            await rt.abort_and_archive_turn()
+                            await rt.abort_and_archive_turn(reason=effective_reason)
                         did_abort = True
                     finally:
                         with suppress(OSError, ValueError, sqlite3.Error):
@@ -3545,6 +3755,18 @@ class BaseAgent:
                 pre_clock_seconds=slice_pre_clock,
                 is_intervention=was_intervention,
             )
+            clean_pre_clock = (
+                max(0.0, float(slice_pre_clock)) if math.isfinite(float(slice_pre_clock)) else 0.0
+            )
+            emitted_duration = max(0.0, float(slice_end) - float(slice_start)) + clean_pre_clock
+            if emitted_duration > 0.0:
+                emitted_node_ids = tuple(dict.fromkeys(nid for nid in slice_node_ids if nid))
+                self.base_workflow.on_turn_active_work_committed(
+                    self,
+                    node_ids=emitted_node_ids,
+                    duration_seconds=emitted_duration,
+                    step=step_name,
+                )
 
     def observe_turn_prompt_tokens(
         self,
@@ -4342,6 +4564,7 @@ class BaseAgent:
             is_exit_tool = (
                 step_tool_calls is not None and tool.__name__ in step_tool_calls.expected.tools
             )
+            self._on_runtime_tool_call_observed(tool.__name__)
             self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
 
             async def _invoke_and_record() -> Any:

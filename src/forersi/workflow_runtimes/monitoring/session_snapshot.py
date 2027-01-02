@@ -34,6 +34,7 @@ from forersi.agent_runtimes.usage.summary import (
 from forersi.agent_runtimes.usage.transcript_heritage import (
     format_transcript_file_stats,
     materialize_transcript_text_view,
+    resolve_logical_seat_identity,
 )
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -142,6 +143,7 @@ class MemberSnapshot:
     effort: str = ""
     subworkflow: str = ""
     harness: str = ""
+    prenode_study_elapsed_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,6 +432,31 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
             )
         )
 
+    slot_cycle_started_at: dict[str, float] = {}
+    ckpt_path = (
+        resolved
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "checkpoint.json"
+    )
+    if ckpt_path.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            raw_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            raw_cycles = (
+                raw_ckpt.get("slot_cycle_started_at") if isinstance(raw_ckpt, dict) else None
+            )
+            if isinstance(raw_cycles, dict):
+                for raw_seat, raw_started in raw_cycles.items():
+                    if (
+                        isinstance(raw_seat, str)
+                        and raw_seat.strip()
+                        and isinstance(raw_started, int | float)
+                        and not isinstance(raw_started, bool)
+                        and math.isfinite(float(raw_started))
+                        and float(raw_started) >= 0.0
+                    ):
+                        slot_cycle_started_at[raw_seat.strip()] = float(raw_started)
+
     members: list[MemberSnapshot] = []
     for row in read_agent_state_rows(resolved, include_subworkflows=True):
         full = str(row.get("member") or "").strip()
@@ -451,20 +478,47 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         tool_calls = (
             int(raw_tools) if isinstance(raw_tools, int) and not isinstance(raw_tools, bool) else 0
         )
+        role_str = str(row.get("role") or "").strip()
+        state_str = str(row.get("state") or "unknown").strip()
+        step_str = str(row.get("step") or "").strip()
+        sub_str = str(row.get("subworkflow") or "").strip()
+        prenode_study_elapsed: float | None = None
+        if (
+            not sub_str
+            and not item_ids
+            and state_str not in ("retired", "failed")
+            and usage.active_seconds is not None
+        ):
+            wg_part = str(row.get("workgroup") or "").strip()
+            ag_part = str(row.get("agent") or "").strip() or full
+            logical_seat = resolve_logical_seat_identity(wg_part, ag_part)[1]
+            cycle_start = slot_cycle_started_at.get(logical_seat)
+            if cycle_start is None and (
+                role_str == "Explorer"
+                and state_str == "running"
+                and step_str.lower() in ("study", "reflect")
+                and turn_ts is not None
+            ):
+                cycle_start = turn_ts
+            if cycle_start is not None and usage.active_seconds >= cycle_start:
+                prenode_study_elapsed = round(
+                    max(0.0, float(usage.active_seconds) - float(cycle_start)), 1
+                )
         members.append(
             MemberSnapshot(
                 member=full,
-                role=str(row.get("role") or "").strip(),
-                state=str(row.get("state") or "unknown").strip(),
-                step=str(row.get("step") or "").strip(),
+                role=role_str,
+                state=state_str,
+                step=step_str,
                 item_ids=item_ids,
                 turn_started_at_seconds=turn_ts,
                 transcript_path=str(row.get("transcript_path") or "").strip(),
                 tool_calls=tool_calls,
                 model=str(row.get("model") or "").strip(),
                 effort=str(row.get("effort") or "").strip(),
-                subworkflow=str(row.get("subworkflow") or "").strip(),
+                subworkflow=sub_str,
                 harness=str(row.get("harness") or "").strip(),
+                prenode_study_elapsed_seconds=prenode_study_elapsed,
             )
         )
 
@@ -961,6 +1015,14 @@ def format_session_snapshot(
             turn_clause = _format_turn_age_clause(
                 m, snapshot=snapshot, sub_elapsed_cache=sub_elapsed_cache
             )
+            prenode_clause = ""
+            if m.prenode_study_elapsed_seconds is not None and not m.item_ids:
+                p_secs = m.prenode_study_elapsed_seconds
+                prenode_clause = (
+                    f", pre-node study {int(p_secs // 60)}m"
+                    if p_secs >= 60.0
+                    else f", pre-node study {round(p_secs)}s"
+                )
             sub_clause = f" ({m.subworkflow})" if m.subworkflow else ""
             tx_clause = ""
             if m.transcript_path:
@@ -986,7 +1048,7 @@ def format_session_snapshot(
                     tx_clause = f", transcript `{m.transcript_path}`"
             lines.append(
                 f"  - `{m.member}`{sub_clause} ({m.role or 'seat'}, {m.state}{step_clause}"
-                f"{turn_clause}{item_clause}, {m.tool_calls} tool call(s){tx_clause})"
+                f"{turn_clause}{prenode_clause}{item_clause}, {m.tool_calls} tool call(s){tx_clause})"
             )
 
     focus_set = {cid.strip().lstrip("#") for cid in focus_node_ids if cid.strip()}
@@ -1308,12 +1370,7 @@ def summarize_full_evaluation_durations(
 ) -> tuple[float | None, int]:
     """Return `(median_seconds, sample_count)` for completed evaluations."""
     _ = active_seconds
-    durations = [
-        float(it.experiment_duration_seconds)
-        for it in items
-        if isinstance(it.experiment_duration_seconds, int | float)
-        and it.experiment_duration_seconds > 0
-    ]
+    durations = [float(dur) for it in items if (dur := it.total_experiment_seconds()) > 0]
     if not durations:
         return None, 0
     return float(median(durations)), len(durations)

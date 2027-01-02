@@ -78,7 +78,7 @@ from forersi.ui.tui.work_progress.panels.tables import (
     render_aligned_table,
     render_header_bar,
 )
-from forersi.ui.tui.work_progress.session.node_timing import ActiveNodePhase, NodePhaseTimings
+from forersi.ui.tui.work_progress.session.node_timing import NodePhaseTimings
 from forersi.ui.tui.work_progress.session.subworkflows import NodeInnerSession
 from forersi.ui.tui.work_progress.session.team_snapshot import resolve_provisional_visual
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
@@ -1187,29 +1187,70 @@ def _phase_timing_line(details: ProgressDetails, status: str | None, t: NodePhas
     if not (
         t.active_phase
         or t.total_seconds > 0
+        or t.has_study_history
+        or t.has_work_history
         or t.has_exploring_history
         or t.has_queued_history
         or t.has_experiment_history
         or t.has_review_history
     ):
         return Text()
-    colors: dict[ActiveNodePhase, str] = {
-        "exploring": f"bold {COLOR_BLUE}",
-        "queued": f"bold {COLOR_AMBER}",
-        "experimenting": f"bold {COLOR_SKY}",
-        "reviewing": f"bold {COLOR_SKY}",
-    }
-    entries: tuple[tuple[ActiveNodePhase, str, int, bool], ...] = (
-        ("exploring", tr("Explore"), t.exploring_seconds, t.has_exploring_history),
-        ("queued", tr("Queue"), t.queued_seconds, t.has_queued_history),
-        ("experimenting", tr("Experiment"), t.experiment_seconds, t.has_experiment_history),
-        ("reviewing", tr("Review"), t.review_seconds, t.has_review_history),
+    work_secs = (
+        t.work_seconds
+        if (t.has_study_history or t.has_work_history or t.study_seconds > 0)
+        else t.exploring_seconds
+    )
+    has_work_hist = (
+        t.has_work_history
+        if (t.has_study_history or t.has_work_history or t.study_seconds > 0)
+        else t.has_exploring_history
+    )
+    entries: tuple[tuple[str, str, int, bool, bool, str], ...] = (
+        (
+            "studying",
+            "调研" if zh else "Study",
+            t.study_seconds,
+            t.has_study_history,
+            t.active_phase == "exploring" and t.active_study,
+            f"bold {COLOR_BLUE}",
+        ),
+        (
+            "exploring",
+            tr("Explore"),
+            work_secs,
+            has_work_hist,
+            t.active_phase == "exploring" and not t.active_study,
+            f"bold {COLOR_BLUE}",
+        ),
+        (
+            "queued",
+            tr("Queue"),
+            t.queued_seconds,
+            t.has_queued_history,
+            t.active_phase == "queued",
+            f"bold {COLOR_AMBER}",
+        ),
+        (
+            "experimenting",
+            tr("Experiment"),
+            t.experiment_seconds,
+            t.has_experiment_history,
+            t.active_phase == "experimenting",
+            f"bold {COLOR_SKY}",
+        ),
+        (
+            "reviewing",
+            tr("Review"),
+            t.review_seconds,
+            t.has_review_history,
+            t.active_phase == "reviewing",
+            f"bold {COLOR_SKY}",
+        ),
     )
     ln = Text()
-    for i, (pk, lbl, secs, hist) in enumerate(entries):
+    for i, (pk, lbl, secs, hist, act, active_style) in enumerate(entries):
         if i:
             ln.append("   ")
-        act = t.active_phase == pk
         est = ""
         if (
             pk == "experimenting"
@@ -1220,7 +1261,7 @@ def _phase_timing_line(details: ProgressDetails, status: str | None, t: NodePhas
             et = format_minute_duration(t.estimated_experiment_seconds)
             est = f" (预计 {et})" if zh else f" (est. {et})"
         if act:
-            ln.append(f"{lbl} {format_minute_duration(secs)}", style=colors[pk])
+            ln.append(f"{lbl} {format_minute_duration(secs)}", style=active_style)
             if est:
                 ln.append(est, style=COLOR_SKY)
         elif hist:

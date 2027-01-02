@@ -37,6 +37,16 @@ type _Iv = tuple[float, float]
 
 _EXP_KINDS = frozenset({"working", "supervising", "execution"})
 _REV_KINDS = frozenset({"reviewing", "verification"})
+_STUDY_STEPS = frozenset(
+    {
+        "study",
+        "reflect",
+        "study_primary",
+        "study_framework",
+        "study_environment",
+        "survey_and_screen",
+    }
+)
 _ACTIVE_TIMED = frozenset(
     {
         "exploring",
@@ -106,6 +116,14 @@ class ActivityIndex:
     closed_review: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
     multi_review: Mapping[str, float] = field(default_factory=dict)
     closed_prenode: Mapping[tuple[str, str, int], tuple[_Iv, ...]] = field(default_factory=dict)
+    closed_study: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
+    closed_study_direct: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
+    multi_study: Mapping[str, float] = field(default_factory=dict)
+    closed_work: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
+    multi_work: Mapping[str, float] = field(default_factory=dict)
+    transferred_prenode: Mapping[
+        str, tuple[tuple[tuple[str, str, int], float, tuple[_Iv, ...]], ...]
+    ] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +140,11 @@ class NodePhaseTimings:
     has_queued_history: bool = False
     has_experiment_history: bool = False
     has_review_history: bool = False
+    study_seconds: int = 0
+    work_seconds: int = 0
+    has_study_history: bool = False
+    has_work_history: bool = False
+    active_study: bool = False
 
     def display_signature(self) -> tuple[object, ...]:
         est = self.estimated_experiment_seconds
@@ -138,6 +161,11 @@ class NodePhaseTimings:
             self.has_queued_history,
             self.has_experiment_history,
             self.has_review_history,
+            minute_display_bucket(self.study_seconds),
+            minute_display_bucket(self.work_seconds),
+            self.has_study_history,
+            self.has_work_history,
+            self.active_study,
         )
 
 
@@ -166,6 +194,15 @@ class SessionPhaseTimingContext:
         default_factory=dict
     )
     prenode_settled_by_seat: Mapping[tuple[str, str, int], float] = field(default_factory=dict)
+    closed_study_by_node: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
+    multi_study_credit_by_node: Mapping[str, float] = field(default_factory=dict)
+    closed_work_by_node: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
+    multi_work_credit_by_node: Mapping[str, float] = field(default_factory=dict)
+    live_study_turn_starts_by_node: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
+    slot_cycle_started_at_by_seat: Mapping[tuple[str, str, int], float] = field(
+        default_factory=dict
+    )
+    slot_prenode_work_by_seat: Mapping[tuple[str, str, int], float] = field(default_factory=dict)
 
     def lease_status_signature(
         self,
@@ -245,10 +282,21 @@ class LiveActiveClock:
 
 
 def index_activity_records(
-    records: Sequence[Any], *, has_ledger_file: bool = False
+    records: Sequence[Any],
+    *,
+    has_ledger_file: bool = False,
+    prenode_settled_by_seat: Mapping[tuple[str, str, int], float] | None = None,
 ) -> ActivityIndex:
     exp_iv: dict[str, list[_Iv]] = defaultdict(list)
     exp_m: dict[str, float] = defaultdict(float)
+    study_iv: dict[str, list[_Iv]] = defaultdict(list)
+    study_direct_iv: dict[str, list[_Iv]] = defaultdict(list)
+    study_m: dict[str, float] = defaultdict(float)
+    work_iv: dict[str, list[_Iv]] = defaultdict(list)
+    work_m: dict[str, float] = defaultdict(float)
+    transferred_pre: dict[str, list[tuple[tuple[str, str, int], float, tuple[_Iv, ...]]]] = (
+        defaultdict(list)
+    )
     meas_iv: dict[str, list[_Iv]] = defaultdict(list)
     lead_meas_iv: dict[str, list[_Iv]] = defaultdict(list)
     in_iv: dict[str, list[_Iv]] = defaultdict(list)
@@ -264,12 +312,21 @@ def index_activity_records(
             if r.kind in _EXP_KINDS:
                 pre_iv[sk] = _merge_interval(pre_iv[sk], r.start_seconds, r.end_seconds)
             continue
-        pre_iv.pop(sk, None)
         n, share = len(r.node_ids), (r.end_seconds - r.start_seconds) / len(r.node_ids)
         kind, rlow = r.kind, r.role.lower()
+        step_low = str(getattr(r, "step", "") or "").strip().lower()
         if kind in _REV_KINDS or rlow == "checker":
-            iv_map, m_map = rev_iv, rev_m
-        elif kind == "measuring" or rlow == "experimenter":
+            pre_iv.pop(sk, None)
+            if n == 1:
+                rev_iv[r.node_ids[0]] = _merge_interval(
+                    rev_iv[r.node_ids[0]], r.start_seconds, r.end_seconds
+                )
+            else:
+                for nid in r.node_ids:
+                    rev_m[nid] += share
+            continue
+        if kind == "measuring" or rlow == "experimenter":
+            pre_iv.pop(sk, None)
             if n == 1:
                 tgt = in_iv if r.step == "inline_fast_screen" else meas_iv
                 tgt[r.node_ids[0]] = _merge_interval(
@@ -281,17 +338,39 @@ def index_activity_records(
                         lead_meas_iv[nid], r.start_seconds, r.end_seconds
                     )
             continue
-        elif kind in _EXP_KINDS:
-            iv_map, m_map = exp_iv, exp_m
-        else:
+        if kind not in _EXP_KINDS:
+            pre_iv.pop(sk, None)
             continue
+
         if n == 1:
-            iv_map[r.node_ids[0]] = _merge_interval(
-                iv_map[r.node_ids[0]], r.start_seconds, r.end_seconds
-            )
+            nid = r.node_ids[0]
+            pending_pre = pre_iv.pop(sk, None)
+            if pending_pre:
+                if prenode_settled_by_seat is not None:
+                    wm = float(prenode_settled_by_seat.get(sk, 0.0))
+                    if wm > 0.0 and r.start_seconds > wm:
+                        pending_pre = [(max(s, wm), e) for s, e in pending_pre if e > wm + 1e-3]
+                if pending_pre:
+                    transferred_pre[nid].append((sk, float(r.start_seconds), tuple(pending_pre)))
+                    for ps, pe in pending_pre:
+                        study_iv[nid] = _merge_interval(study_iv[nid], ps, pe)
+                        exp_iv[nid] = _merge_interval(exp_iv[nid], ps, pe)
+            exp_iv[nid] = _merge_interval(exp_iv[nid], r.start_seconds, r.end_seconds)
+            if step_low in _STUDY_STEPS:
+                study_iv[nid] = _merge_interval(study_iv[nid], r.start_seconds, r.end_seconds)
+                study_direct_iv[nid] = _merge_interval(
+                    study_direct_iv[nid], r.start_seconds, r.end_seconds
+                )
+            else:
+                work_iv[nid] = _merge_interval(work_iv[nid], r.start_seconds, r.end_seconds)
         else:
+            pre_iv.pop(sk, None)
             for nid in r.node_ids:
-                m_map[nid] += share
+                exp_m[nid] += share
+                if step_low in _STUDY_STEPS:
+                    study_m[nid] += share
+                else:
+                    work_m[nid] += share
 
     return ActivityIndex(
         bool(records) or has_ledger_file,
@@ -303,6 +382,12 @@ def index_activity_records(
         {k: tuple(v) for k, v in rev_iv.items()},
         dict(rev_m),
         {k: tuple(v) for k, v in pre_iv.items() if v},
+        {k: tuple(v) for k, v in study_iv.items()},
+        {k: tuple(v) for k, v in study_direct_iv.items()},
+        dict(study_m),
+        {k: tuple(v) for k, v in work_iv.items()},
+        dict(work_m),
+        {k: tuple(v) for k, v in transferred_pre.items() if v},
     )
 
 
@@ -321,9 +406,12 @@ def build_phase_timing_context(
         else None
     )
     live_turns: dict[str, list[tuple[ActiveNodePhase, float]]] = defaultdict(list)
+    live_study_turns: dict[str, list[float]] = defaultdict(list)
     q_starts: dict[str, tuple[float | None, float | None]] = {}
     rec_q: dict[str, float] = {}
     pre_set: dict[tuple[str, str, int], float] = {}
+    cycle_starts: dict[tuple[str, str, int], float] = {}
+    prenode_work: dict[tuple[str, str, int], float] = {}
 
     if isinstance(raw_checkpoint, Mapping):
         if (ls := _opt_nonneg(raw_checkpoint.get("prenode_settled_at_elapsed"))) and ls > 0.0:
@@ -344,6 +432,38 @@ def build_phase_timing_context(
                         bare or v.strip(),
                     )
                     pre_set[sk] = max(pre_set.get(sk, 0.0), ls)
+        if isinstance(ps_map := raw_checkpoint.get("prenode_settled_by_seat"), Mapping):
+            for raw_seat, raw_wm in ps_map.items():
+                if (
+                    isinstance(raw_seat, str)
+                    and raw_seat.strip()
+                    and (wm := _opt_nonneg(raw_wm)) is not None
+                    and wm > 0.0
+                ):
+                    wh, bare = split_member_reference(raw_seat)
+                    sk = _seat_key(wh or "explorers", bare or raw_seat.strip())
+                    pre_set[sk] = max(pre_set.get(sk, 0.0), wm)
+        if isinstance(cs_map := raw_checkpoint.get("slot_cycle_started_at"), Mapping):
+            for raw_seat, raw_cs in cs_map.items():
+                if (
+                    isinstance(raw_seat, str)
+                    and raw_seat.strip()
+                    and (cs := _opt_nonneg(raw_cs)) is not None
+                ):
+                    wh, bare = split_member_reference(raw_seat)
+                    sk = _seat_key(wh or "explorers", bare or raw_seat.strip())
+                    cycle_starts[sk] = cs
+        if isinstance(pw_map := raw_checkpoint.get("slot_prenode_work_seconds"), Mapping):
+            for raw_seat, raw_pw in pw_map.items():
+                if (
+                    isinstance(raw_seat, str)
+                    and raw_seat.strip()
+                    and (pw := _opt_nonneg(raw_pw)) is not None
+                    and pw > 0.0
+                ):
+                    wh, bare = split_member_reference(raw_seat)
+                    sk = _seat_key(wh or "explorers", bare or raw_seat.strip())
+                    prenode_work[sk] = pw
         raw_slots = raw_checkpoint.get("explorer_pool_slots")
         for e in raw_slots if isinstance(raw_slots, list) else ():
             if (
@@ -396,6 +516,38 @@ def build_phase_timing_context(
             if phase:
                 for eid in cids:
                     live_turns[eid].append((phase, ts))
+                    if phase == "exploring" and step_val in _STUDY_STEPS:
+                        live_study_turns[eid].append(ts)
+
+    closed_exploring = activity_index.closed_exploring
+    closed_study = activity_index.closed_study
+    if pre_set and activity_index.transferred_prenode:
+        rebuilt_study: dict[str, tuple[_Iv, ...]] = dict(activity_index.closed_study)
+        rebuilt_exp: dict[str, tuple[_Iv, ...]] = dict(activity_index.closed_exploring)
+        for nid, transfers in activity_index.transferred_prenode.items():
+            study_ivs = list(activity_index.closed_study_direct.get(nid, ()))
+            exp_ivs = list(activity_index.closed_work.get(nid, ()))
+            for s, e in study_ivs:
+                exp_ivs = _merge_interval(exp_ivs, s, e)
+            for sk, bound_start, raw_pre_ivs in transfers:
+                wm = pre_set.get(sk, 0.0)
+                if wm > 0.0 and bound_start > wm:
+                    kept_pre = [(max(s, wm), e) for s, e in raw_pre_ivs if e > wm + 1e-3]
+                else:
+                    kept_pre = list(raw_pre_ivs)
+                for ps, pe in kept_pre:
+                    study_ivs = _merge_interval(study_ivs, ps, pe)
+                    exp_ivs = _merge_interval(exp_ivs, ps, pe)
+            if study_ivs:
+                rebuilt_study[nid] = tuple(study_ivs)
+            else:
+                rebuilt_study.pop(nid, None)
+            if exp_ivs:
+                rebuilt_exp[nid] = tuple(exp_ivs)
+            else:
+                rebuilt_exp.pop(nid, None)
+        closed_study = rebuilt_study
+        closed_exploring = rebuilt_exp
 
     leases = extract_active_leases_from_snapshots(raw_checkpoint)
     return SessionPhaseTimingContext(
@@ -403,7 +555,7 @@ def build_phase_timing_context(
         saved_elapsed,
         anchor,
         active_windows,
-        activity_index.closed_exploring,
+        closed_exploring,
         activity_index.multi_exploring,
         activity_index.closed_measuring,
         activity_index.closed_lead_measuring,
@@ -416,6 +568,13 @@ def build_phase_timing_context(
         leases,
         activity_index.closed_prenode,
         pre_set,
+        closed_study,
+        activity_index.multi_study,
+        activity_index.closed_work,
+        activity_index.multi_work,
+        {k: tuple(v) for k, v in live_study_turns.items()},
+        cycle_starts,
+        prenode_work,
     )
 
 
@@ -738,6 +897,10 @@ def resolve_node_phase_timings(
             active_phase = "exploring"
 
     closed_exploring = list(context.closed_exploring_by_node.get(item_id, ()))
+    closed_study = list(context.closed_study_by_node.get(item_id, ()))
+    closed_work = list(context.closed_work_by_node.get(item_id, ()))
+    if not closed_study and not closed_work and closed_exploring:
+        closed_work = list(closed_exploring)
     closed_measuring = context.closed_measuring_by_node.get(item_id, ())
     closed_lead_measuring = context.closed_lead_measuring_by_node.get(item_id, ())
     closed_inline = context.closed_inline_measuring_by_node.get(item_id, ())
@@ -747,25 +910,42 @@ def resolve_node_phase_timings(
     is_live_inline = bool(
         node_is_live and active_lease and active_lease.is_inline_fast_screen and not standby
     )
+    live_study_starts = context.live_study_turn_starts_by_node.get(item_id, ())
+    has_live_study = bool(active_phase == "exploring" and live_study_starts)
 
-    # 1. Exploring (carving out nested inline fast screens)
-    exploring_intervals = list(closed_exploring)
+    # 1. Exploring = Study + Work (carving out nested inline fast screens)
+    study_intervals = list(closed_study)
+    work_intervals = list(closed_work)
     if (active_phase == "exploring" or is_live_inline) and live_seconds is not None:
         if explore_starts := [ts for phase, ts in live_turns if phase == "exploring"]:
+            study_ts_set = set(live_study_starts)
             for start_ts in explore_starts:
                 if live_seconds > start_ts:
-                    exploring_intervals = _merge_interval(
-                        exploring_intervals, start_ts, live_seconds
-                    )
+                    if start_ts in study_ts_set:
+                        study_intervals = _merge_interval(study_intervals, start_ts, live_seconds)
+                    else:
+                        work_intervals = _merge_interval(work_intervals, start_ts, live_seconds)
         elif (
-            not exploring_intervals
+            not study_intervals
+            and not work_intervals
             and item.started_at_seconds is not None
             and item.total_experiment_seconds() == 0
-            and live_seconds > float(item.started_at_seconds)
         ):
-            exploring_intervals = _merge_interval(
-                exploring_intervals, float(item.started_at_seconds), live_seconds
-            )
+            if item.study_started_at_seconds is not None and float(
+                item.study_started_at_seconds
+            ) < float(item.started_at_seconds):
+                study_intervals = _merge_interval(
+                    study_intervals,
+                    float(item.study_started_at_seconds),
+                    float(item.started_at_seconds),
+                )
+            if live_seconds > float(item.started_at_seconds):
+                work_intervals = _merge_interval(
+                    work_intervals, float(item.started_at_seconds), live_seconds
+                )
+    exploring_intervals = list(study_intervals)
+    for ws, we in work_intervals:
+        exploring_intervals = _merge_interval(exploring_intervals, ws, we)
     carveouts = list(closed_inline)
     for meas_start, meas_end in closed_measuring:
         if any(
@@ -791,14 +971,24 @@ def resolve_node_phase_timings(
         and live_seconds > inline_start
     ):
         carveouts = _merge_interval(carveouts, inline_start, live_seconds)
-    if exploring_intervals and carveouts:
-        exploring_intervals = _subtract_1d(exploring_intervals, carveouts)
-    if exploring_intervals or context.multi_exploring_credit_by_node.get(item_id, 0.0) > 0.0:
-        exploring_float = _sum_ivs(exploring_intervals) + float(
-            context.multi_exploring_credit_by_node.get(item_id, 0.0)
-        )
+    if carveouts:
+        if study_intervals:
+            study_intervals = _subtract_1d(study_intervals, carveouts)
+        if work_intervals:
+            work_intervals = _subtract_1d(work_intervals, carveouts)
+    if study_intervals and work_intervals:
+        work_intervals = _subtract_1d(work_intervals, study_intervals)
+
+    multi_study = float(context.multi_study_credit_by_node.get(item_id, 0.0))
+    multi_work = float(context.multi_work_credit_by_node.get(item_id, 0.0))
+    multi_exp = float(context.multi_exploring_credit_by_node.get(item_id, 0.0))
+    if multi_study == 0.0 and multi_work == 0.0 and multi_exp > 0.0:
+        multi_work = multi_exp
+    if study_intervals or work_intervals or multi_exp > 0.0:
+        study_float = _sum_ivs(study_intervals) + multi_study
+        work_float = _sum_ivs(work_intervals) + multi_work
     elif not context.has_activity_ledger:
-        exploring_float = max(
+        total_exp_float = max(
             0.0,
             float(
                 item.node_duration_seconds(live_seconds if active_phase == "exploring" else None)
@@ -806,16 +996,37 @@ def resolve_node_phase_timings(
             )
             - float(item.total_experiment_seconds()),
         )
-    elif (
-        item.active_work_seconds is not None
-        and not closed_measuring
-        and not closed_inline
-        and not closed_review
-        and item.total_experiment_seconds() == 0
-    ):
-        exploring_float = float(item.active_work_seconds)
+        if (
+            item.study_started_at_seconds is not None
+            and item.started_at_seconds is not None
+            and float(item.started_at_seconds) > float(item.study_started_at_seconds)
+        ):
+            study_float = min(
+                total_exp_float,
+                float(item.started_at_seconds) - float(item.study_started_at_seconds),
+            )
+            work_float = max(0.0, total_exp_float - study_float)
+        else:
+            study_float = 0.0
+            work_float = total_exp_float
+    elif item.active_work_seconds is not None and item.active_work_seconds > 0.0:
+        total_exp_float = float(item.active_work_seconds)
+        if (
+            item.study_started_at_seconds is not None
+            and item.started_at_seconds is not None
+            and float(item.started_at_seconds) > float(item.study_started_at_seconds)
+        ):
+            study_float = min(
+                total_exp_float,
+                float(item.started_at_seconds) - float(item.study_started_at_seconds),
+            )
+            work_float = max(0.0, total_exp_float - study_float)
+        else:
+            study_float = 0.0
+            work_float = total_exp_float
     else:
-        exploring_float = 0.0
+        study_float = 0.0
+        work_float = 0.0
 
     # 2. Experiment & honest estimate (never auto-inflated; Experimenter updates via schedule_checkin)
     raw_estimate = (
@@ -955,10 +1166,25 @@ def resolve_node_phase_timings(
         context.multi_review_credit_by_node.get(item_id, 0.0)
     )
 
-    exploring_secs = max(0, round(exploring_float))
+    study_secs = max(0, round(study_float))
+    work_secs = max(0, round(work_float))
+    exploring_secs = study_secs + work_secs
     queued_secs = max(0, round(queued_float))
     experiment_secs = max(0, round(experiment_float))
     review_secs = max(0, round(review_float))
+    has_study_hist = bool(study_intervals) or multi_study > 0.0 or study_secs > 0 or has_live_study
+    has_work_hist = (
+        bool(work_intervals)
+        or multi_work > 0.0
+        or work_secs > 0
+        or (active_phase == "exploring" and not has_live_study)
+        or (
+            not item.reused_from
+            and status in ("exploring", "approved")
+            and item.started_at_seconds is not None
+            and not has_live_study
+        )
+    )
     return NodePhaseTimings(
         exploring_secs,
         queued_secs,
@@ -968,13 +1194,7 @@ def resolve_node_phase_timings(
         estimated_exp,
         active_phase,
         standby,
-        active_phase == "exploring"
-        or exploring_secs > 0
-        or (
-            not item.reused_from
-            and status in ("exploring", "approved")
-            and item.started_at_seconds is not None
-        ),
+        has_study_hist or has_work_hist,
         active_phase == "queued" or status == "queued_for_experiment" or standby or queued_secs > 0,
         active_phase == "experimenting"
         or (item.status == "experimenting" and not standby)
@@ -983,6 +1203,11 @@ def resolve_node_phase_timings(
         or status == "pending_confirmation"
         or subphase in ("reviewing", "queued_for_review")
         or review_secs > 0,
+        study_secs,
+        work_secs,
+        has_study_hist,
+        has_work_hist,
+        has_live_study,
     )
 
 
@@ -1001,14 +1226,16 @@ def resolve_provisional_elapsed_seconds(
     wm = context.prenode_settled_by_seat.get(sk, 0.0)
     ivs = [(max(s, wm), e) for s, e in context.closed_prenode_by_seat.get(sk, ()) if e > wm + 1e-3]
     effective_clock = live_active_seconds if show_live_progress else context.saved_elapsed
+    active_start = turn_started_at_seconds
     if (
-        turn_started_at_seconds is not None
+        active_start is not None
         and effective_clock is not None
-        and effective_clock > max(turn_started_at_seconds, wm)
+        and effective_clock > max(active_start, wm)
     ):
-        ivs = _merge_interval(ivs, max(turn_started_at_seconds, wm), effective_clock)
-    tot = max(0, round(_sum_ivs(ivs)))
-    return (tot, (show_live_progress and turn_started_at_seconds is not None) or tot > 0)
+        ivs = _merge_interval(ivs, max(active_start, wm), effective_clock)
+    recorded_prenode = float(context.slot_prenode_work_by_seat.get(sk, 0.0))
+    tot = max(0, round(max(_sum_ivs(ivs), recorded_prenode)))
+    return (tot, (show_live_progress and active_start is not None) or tot > 0)
 
 
 def _merge_interval(intervals: Sequence[_Iv], start: float, end: float) -> list[_Iv]:
@@ -1184,7 +1411,15 @@ def _completed_round_secs(
     tot = float(item.total_experiment_seconds())
     if exclude_open and item.status in ("queued_for_experiment", "experimenting"):
         ma = float(item.measured_at_seconds) if item.measured_at_seconds is not None else None
-        keep_cur = (
+        prior_stage_completed = (
+            bool(item.experiment_results)
+            and item.experiment_run_seq > max(r.attempt_seq for r in item.experiment_results)
+        ) or (
+            ma is not None
+            and item.experiment_started_at_elapsed is not None
+            and ma <= float(item.experiment_started_at_elapsed) + 1.0
+        )
+        keep_cur = prior_stage_completed or (
             ma is not None
             and bool(c_exp)
             and (ma < c_exp[-1][1] + 2.0 or _is_nested_eval(ma, db_exp, c_exp, c_in))

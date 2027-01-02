@@ -109,6 +109,7 @@ def _trim_result_record_validation_schema(schema: dict[str, JsonValue]) -> None:
         props.pop("metric_units", None)
         props.pop("workspace_fingerprint", None)
         props.pop("workspace_drifted", None)
+        props.pop("attempt_seq", None)
 
 
 class ExperimentResultRecord(BaseModel):
@@ -218,6 +219,11 @@ class ExperimentResultRecord(BaseModel):
     workspace_drifted: bool = Field(
         default=False,
         description="True when workspace contents drifted relative to the enqueued snapshot during evaluation.",
+    )
+    attempt_seq: int = Field(
+        default=0,
+        ge=0,
+        description="Host-assigned monotonic evaluation attempt sequence (`>= 1` on new runs, `0` on legacy rows).",
     )
 
     @model_validator(mode="before")

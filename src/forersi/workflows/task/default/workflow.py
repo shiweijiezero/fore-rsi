@@ -724,6 +724,32 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             sender=sender,
         )
 
+    def on_turn_active_work_committed(
+        self,
+        agent: BaseAgent,
+        *,
+        node_ids: Sequence[str],
+        duration_seconds: float,
+        step: str = "",
+    ) -> None:
+        """Attribute completed Explorer turn work to SQLite `active_work_seconds` or pre-node buffer."""
+        _ = step
+        if (
+            self.storage_abandoned
+            or agent.role_name != ExplorerAgent.role_name
+            or duration_seconds <= 0.0
+        ):
+            return
+        clean_ids = tuple(
+            dict.fromkeys(nid.strip().lstrip("#") for nid in node_ids if nid and nid.strip())
+        )
+        if clean_ids:
+            share = float(duration_seconds) / len(clean_ids)
+            for eid in clean_ids:
+                self.exploration_pool.increment_active_work_seconds(eid, share)
+        else:
+            self.explorers.record_prenode_work_seconds(agent, float(duration_seconds))
+
     def on_coordinator_resumed(self) -> None:
         """Wake `Explorer` and `Experimenter` pools after `Coordinator.resume_workflow`."""
         if self.explorers.reset_slot_fault_counters():

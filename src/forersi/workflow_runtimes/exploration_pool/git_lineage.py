@@ -40,11 +40,15 @@ from forersi.utils.paths import (
 from forersi.workflow_runtimes.exploration_pool.models import SETTLED_EXPLORATION_STATUSES
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.workspaces.provisioning import (
+    ALWAYS_SKIPPED_UNTRACKED_DIRS,
+    MAX_SNAPSHOT_UNTRACKED_FILE_BYTES,
+    MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES,
     acquire_git_worktree_lock,
     clean_git_subprocess_env,
     compute_workspace_fingerprint,
     ensure_workspace_git_metadata,
     has_nested_git_marker,
+    has_valid_owned_git_metadata,
     init_standalone_git_from_fetch,
     inside_directory,
     is_git_working_tree_dirty,
@@ -104,8 +108,6 @@ LINEAGE_LOCK_FILENAME = "lineage.lock"
 SESSION_SNAPSHOT_REF_PREFIX = "refs/forersi/sessions/"
 SAFE_NODE_REF_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-MAX_SNAPSHOT_UNTRACKED_FILE_BYTES = 256 * 1024 * 1024
-MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES = 512 * 1024 * 1024
 LINEAGE_LOCK_TIMEOUT_SECONDS = 180.0
 SNAPSHOT_CACHE_VERSION = 1
 
@@ -689,7 +691,14 @@ def snapshot_portable_git_lineage(session_root: Path) -> bool:
             # Never re-attach `.git` metadata to a settled checkout that already has an immutable
             # `node-<id>` snapshot ref: a missing `.git` on an already-snapshotted checkout indicates
             # a partially deleted tree that must never be re-snapshotted over its immutable ref.
-            if repair_settled_workspaces_git_metadata(items, skip_ids=already_snapshotted_ids) > 0:
+            if (
+                repair_settled_workspaces_git_metadata(
+                    items,
+                    skip_ids=already_snapshotted_ids,
+                    session_root=resolved_session,
+                )
+                > 0
+            ):
                 existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
                 if session_ns_read is not None:
                     for common_dir in dict.fromkeys(git_common_by_id.values()):
@@ -1087,9 +1096,11 @@ def repair_settled_workspaces_git_metadata(
     items: Sequence[ExplorationItem],
     *,
     skip_ids: Collection[str] = (),
+    session_root: Path | None = None,
 ) -> int:
-    """Repair missing `.git` pointers on settled populated workspaces when the pool is Git-backed."""
+    """Repair missing or copied `.git` pointers on settled session-local populated workspaces."""
     skipped = set(skip_ids)
+    resolved_session = session_root.resolve() if session_root is not None else None
     git_checkout_by_id: dict[str, Path] = {}
     missing_git_items: list[tuple[ExplorationItem, Path]] = []
     for item in items:
@@ -1099,12 +1110,13 @@ def repair_settled_workspaces_git_metadata(
         if not is_populated_checkout_directory(raw_path):
             continue
         resolved = raw_path.resolve()
-        if (resolved / ".git").exists():
+        if has_valid_owned_git_metadata(resolved):
             git_checkout_by_id[item.exploration_id] = resolved
         elif (
             item.status in SETTLED_EXPLORATION_STATUSES
             and not item.cleanup_pending
             and item.exploration_id not in skipped
+            and (resolved_session is None or inside_directory(resolved, resolved_session))
         ):
             missing_git_items.append((item, resolved))
     if not git_checkout_by_id or not missing_git_items:
@@ -1782,7 +1794,9 @@ def inspect_snapshot_working_tree(
             )
         if xy[0] in ("A", "C", "R"):
             staged_added_paths.append(rel_posix)
-        if is_ignored_fingerprint_rel_path(rel_posix, untracked=is_untracked):
+        if is_ignored_fingerprint_rel_path(
+            rel_posix, untracked=is_untracked, skipped_dirs=ALWAYS_SKIPPED_UNTRACKED_DIRS
+        ):
             continue
         candidate = safe_checkout_entry(resolved, rel_posix)
         if candidate is None:
@@ -1835,7 +1849,9 @@ def collect_validated_extra_paths(
         if decoded.endswith("/"):
             return None if skip_oversized else f"nested directory or git repository `{decoded}`"
         rel_posix = Path(decoded).as_posix()
-        if rel_posix in seen or is_ignored_fingerprint_rel_path(rel_posix, untracked=untracked):
+        if rel_posix in seen or is_ignored_fingerprint_rel_path(
+            rel_posix, untracked=untracked, skipped_dirs=ALWAYS_SKIPPED_UNTRACKED_DIRS
+        ):
             return None
         candidate = safe_checkout_entry(resolved, rel_posix)
         if candidate is None:
