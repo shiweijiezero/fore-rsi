@@ -23,6 +23,7 @@ from forersi.agent_runtimes.ephemeral import (
 )
 from forersi.agent_runtimes.isolation import apply_loopback_no_proxy
 from forersi.utils.paths import write_private_text
+from forersi.utils.process import shield_async_cleanup
 
 from .auth_gate import (
     invalidate_agy_headless_auth,
@@ -80,6 +81,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             --> settle `workflow_turn_active` once queues drain (or latch `runtime.failure`)
     """
     current_task = asyncio.current_task()
+    cancelled = False
     try:
         while not runtime.closed:
             async with runtime.changed:
@@ -209,7 +211,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     except asyncio.CancelledError:
                         cleanup_cancelled = True
                 try:
-                    await terminate_ephemeral_tree(process, job)
+                    await shield_async_cleanup(terminate_ephemeral_tree(process, job))
                 except asyncio.CancelledError:
                     cleanup_cancelled = True
                 if not body_aborted and not cleanup_cancelled:
@@ -240,6 +242,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 runtime.headless_process = None
                 runtime.headless_job = None
                 runtime.headless_in_flight_steps.clear()
+                runtime.headless_awaiting_background = False
                 runtime.subagents.clear_pending_spawns()
                 if not cleanup_cancelled:
                     try:
@@ -309,6 +312,22 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 runtime.notify_auth_required(True)
             if runtime.on_model_selection_changed is not None:
                 runtime.on_model_selection_changed()
+    except asyncio.CancelledError:
+        cancelled = True
+        async with runtime.changed:
+            runtime.pending_delivery = None
+            runtime.awaiting_turn_start = False
+            runtime.awaiting_start_deadline = None
+            runtime.active_turn = False
+            runtime.workflow_turn_active = False
+            runtime.completed_step_cancelled = False
+            runtime.headless_steer_preempted = False
+            runtime.headless_awaiting_background = False
+            runtime.headless_stop_error = None
+            runtime.headless_in_flight_steps.clear()
+            runtime.subagents.clear_pending_spawns()
+            runtime.changed.notify_all()
+        raise
     except Exception as error:
         await asyncio.to_thread(runtime.sync_owned_conversations)
         async with runtime.changed:
@@ -331,7 +350,8 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 runtime.headless_runner_task = None
                 runtime.pending_delivery = None
                 if (
-                    not runtime.closed
+                    not cancelled
+                    and not runtime.closed
                     and runtime.headless_active
                     and runtime.failure is None
                     and (runtime.queue or runtime.has_ready_steers)

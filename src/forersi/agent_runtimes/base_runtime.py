@@ -41,7 +41,6 @@ from forersi.agent_runtimes.account_profiles import (
     is_burst_rate_limit_fault,
     is_non_oauth_auth_mode,
     is_non_oauth_session_auth,
-    list_account_profiles,
     list_session_enabled_profiles,
     parse_burst_retry_delay_seconds,
     probe_session_api_key_pool,
@@ -355,7 +354,6 @@ class AgentRuntime(ABC):
         self.on_seal_discarded_usage: Callable[[MemberUsage | None], None] | None = None
         self.on_steer_accepted: Callable[[Sequence[str]], None] | None = None
         self.ephemeral_subagent_count: Callable[[], int] | None = None
-        self._pending_steer_claim_token: str | None = None
         self._frozen_delegate_subagent_flag: bool | None = None
         self.subagent_read_only: bool = False
         self.tool_mcp_host = tool_mcp_host
@@ -737,6 +735,12 @@ class AgentRuntime(ABC):
                         else:
                             if not self.is_entry_pane:
                                 await manager.acquire_headless_turn_permit(self)
+                            try:
+                                await self.open_headless_turn()
+                            except BaseException:
+                                if not self.is_entry_pane:
+                                    manager.release_turn_permit(self)
+                                raise
                             return
                     else:
                         if not self.is_entry_pane and self.has_live_pane_process():
@@ -1225,18 +1229,18 @@ class AgentRuntime(ABC):
 
         Called by `BaseAgent.send_message` after prepending queued workflow notices. Validates
         non-empty input and normalizes `(mode, preempt_background_wait)` once before delegating to
-        each harness's `_deliver_message(message, delivery, sender=sender)`.
+        each harness's `_deliver_message(message, delivery, sender=sender, claim_token=...)`.
         """
         delivery = resolve_delivery_mode(mode, preempt_background_wait=preempt_background_wait)
         if not message.strip():
             raise ValueError(f"{self.harness_name} requires a non-empty {delivery.value} message.")
-        previous_token = self._pending_steer_claim_token
-        if delivery is DeliveryMode.STEER_ADVISORY and claim_token:
-            self._pending_steer_claim_token = claim_token
-        try:
-            await self._deliver_message(message, delivery, sender=sender)
-        finally:
-            self._pending_steer_claim_token = previous_token
+        effective_claim_token = claim_token if delivery is DeliveryMode.STEER_ADVISORY else None
+        await self._deliver_message(
+            message,
+            delivery,
+            sender=sender,
+            claim_token=effective_claim_token,
+        )
 
     @abstractmethod
     async def _deliver_message(
@@ -1245,6 +1249,7 @@ class AgentRuntime(ABC):
         delivery: DeliveryMode,
         *,
         sender: str = "workflow",
+        claim_token: str | None = None,
     ) -> None:
         """Harness-specific delivery for `DeliveryMode.{QUEUE,STEER_ADVISORY,STEER_PREEMPT}`."""
 
@@ -1262,11 +1267,8 @@ class AgentRuntime(ABC):
             entry: SteerMessage = {"sender": sender, "message": message}
             if preempt:
                 entry["preempt"] = True
-            effective_token = (
-                claim_token if claim_token is not None else self._pending_steer_claim_token
-            )
-            if effective_token:
-                entry["claim_token"] = effective_token
+            if claim_token:
+                entry["claim_token"] = claim_token
             self.steers.append(entry)
         else:
             self.queue.append(message)
@@ -1713,46 +1715,6 @@ class AgentRuntime(ABC):
         )
         return (profile_id, generation, stamp_ns, cred_tag)
 
-    def _scrub_thinking_for_credential_change(
-        self,
-        prior_stamp: tuple[str, int, int, str] | None,
-        current_stamp: tuple[str, int, int, str],
-    ) -> None:
-        """Scrub cross-org thinking signatures strictly after stopping the old process and before resume."""
-        if prior_stamp is None:
-            return
-        normalized = normalize_budget_harness_key(self.harness_name)
-        if normalized not in ("claude", "pi"):
-            return
-        old_pid, _, _, old_tag = prior_stamp
-        new_pid, _, _, new_tag = current_stamp
-        if old_tag != new_tag and (
-            old_tag.startswith("api_key:") or new_tag.startswith("api_key:")
-        ):
-            sanitize_cross_org_thinking_signatures(
-                normalized,
-                self.workflow_directory,
-                self.workgroup_name,
-                self.agent_name,
-                force=True,
-            )
-            return
-        if (
-            old_pid != new_pid
-            and old_pid != SIGNED_OUT_PROFILE_ID
-            and new_pid != SIGNED_OUT_PROFILE_ID
-        ):
-            by_id = {p.profile_id: p for p in list_account_profiles(normalized)}
-            sanitize_cross_org_thinking_signatures(
-                normalized,
-                self.workflow_directory,
-                self.workgroup_name,
-                self.agent_name,
-                old_profile=by_id.get(old_pid),
-                new_profile=by_id.get(new_pid),
-                force=(old_pid not in by_id or new_pid not in by_id),
-            )
-
     @staticmethod
     def _credential_stamp_requires_reload(
         launched: tuple[str, int, int, str],
@@ -1995,8 +1957,6 @@ class AgentRuntime(ABC):
             prior_stamp = self.launched_profile_stamp
             was_dormant = self.dormant
             target_dormant = (not self.is_entry_pane) or was_dormant
-            prior_stamp = self.launched_profile_stamp
-            current_stamp = self.current_credential_stamp()
             if self.pane_id is not None:
                 self.current_pane_state = initial_state
                 await self.tool_mcp_host.publish(
@@ -2005,9 +1965,6 @@ class AgentRuntime(ABC):
                 )
                 async with self.preempt_lock, self.message_lock:
                     await self.suspend_to_dormant_pane()
-                await asyncio.to_thread(
-                    self._scrub_thinking_for_credential_change, prior_stamp, current_stamp
-                )
                 if target_dormant:
                     await self._scrub_cross_org_thinking_if_credential_changed(
                         prior_stamp=prior_stamp
@@ -2022,9 +1979,6 @@ class AgentRuntime(ABC):
                 return True
             async with self.preempt_lock, self.message_lock:
                 await self.release_runtime(fast=True)
-            await asyncio.to_thread(
-                self._scrub_thinking_for_credential_change, prior_stamp, current_stamp
-            )
             await self.open_runtime(
                 self.workspace_id,
                 initial_state=initial_state,
@@ -2442,6 +2396,9 @@ class AgentRuntime(ABC):
 
     def refresh_agent_config(self) -> None:
         """Sync on-disk role/instruction files when `self.agent_config` is updated mid-session."""
+        launched_skills = getattr(self, "launched_skill_directories", None)
+        if launched_skills is not None and launched_skills != self.skill_directories:
+            self._frozen_accessible_directories = None
 
     def launch_environment(self) -> Mapping[str, str | None]:
         """Return extra environment variables (`None` to unset) persisted on this member's terminal pane.
@@ -3030,6 +2987,20 @@ class AgentRuntime(ABC):
         return await cls.can_open_standby(model=model, session_dir=session_dir)
 
     @classmethod
+    async def resolve_ephemeral_model(
+        cls,
+        executable: Path,
+        *,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
+        context_scope_root: Path | None = None,
+        session_dir: Path | None = None,
+    ) -> str | None:
+        """Resolve the effective model identifier used by `run_ephemeral_subagent`."""
+        _ = executable, timeout_seconds, context_scope_root, session_dir
+        return model.strip() if model and model.strip() else None
+
+    @classmethod
     async def run_ephemeral_subagent(
         cls,
         executable: Path,
@@ -3207,9 +3178,8 @@ class AgentRuntime(ABC):
 
                 resolved_model: str | None = None
                 if max_cost_usd is not None:
-                    budget_runtime = cast(BudgetCapableEphemeralRuntime, cls)
                     try:
-                        resolved_model = await budget_runtime.resolve_ephemeral_model(
+                        resolved_model = await cls.resolve_ephemeral_model(
                             executable,
                             model=model,
                             timeout_seconds=remaining_timeout,

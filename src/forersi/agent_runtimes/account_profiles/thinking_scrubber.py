@@ -62,11 +62,12 @@ def sanitize_cross_org_thinking_signatures(
 ) -> int:
     """Scrub incompatible cross-org thinking blocks and signatures from Pi and Claude JSONL (#20/#27).
 
-    Called by `account_pool._commit_seat_profile_lease` whenever a seat switches OAuth profiles,
-    and by `AgentRuntime` under `self.lifecycle` before resuming on changed credentials.
+    Called by `AgentRuntime` under `self.lifecycle` strictly after the old harness process stops
+    and before resuming on changed credentials.
     Returns the total number of stripped thinking blocks and signature fields across rewritten files.
-    When `raise_on_error=True`, re-raises the first `(OSError, UnicodeError)` after attempting all
-    targets so callers can defer advancing their credential-identity marker until scrubbing completes.
+    When `raise_on_error=True`, re-raises the first `(OSError, TimeoutError, UnicodeError)` after
+    attempting all targets so callers can defer advancing their credential-identity marker until
+    scrubbing completes.
     """
     normalized = normalize_budget_harness_key(harness_key)
     if workflow_directory is None or (
@@ -111,7 +112,7 @@ def sanitize_cross_org_thinking_signatures(
                 drop_all_thinking=drop_all_thinking,
                 sync_claude_native=(normalized == "claude"),
             )
-        except (OSError, UnicodeError) as error:
+        except (OSError, TimeoutError, UnicodeError) as error:
             if first_error is None:
                 first_error = error
     if raise_on_error and first_error is not None:
@@ -126,7 +127,7 @@ def _scrub_single_jsonl_locked(
     sync_claude_native: bool,
 ) -> int:
     lock_file = resolved.parent / f".{resolved.name}.scrub.lock"
-    with suppress(OSError, TimeoutError, UnicodeError), exclusive_file_lock(lock_file):
+    with exclusive_file_lock(lock_file):
         if not resolved.is_file():
             return 0
         lines = resolved.read_text(encoding="utf-8").splitlines()
@@ -153,7 +154,6 @@ def _scrub_single_jsonl_locked(
         if sync_claude_native:
             _sync_unlinked_claude_native_copy(resolved, rewritten_text)
         return file_removed
-    return 0
 
 
 def _write_preserving_hardlink(path: Path, text: str) -> None:

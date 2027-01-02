@@ -61,7 +61,7 @@ from forersi.agent_runtimes.isolation import (
 from forersi.agent_runtimes.pi.ephemeral import PiEphemeralStreamAccumulator
 from forersi.agent_runtimes.pi.usage import resolve_active_pi_transcript
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
-from forersi.agent_runtimes.usage.pricing import load_pricing_overrides
+from forersi.agent_runtimes.usage.pricing import int_field, load_pricing_overrides
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV
 from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
@@ -141,6 +141,7 @@ class PiAgentRuntime(AgentRuntime):
         self.launched_max_subagents: int | None = agent_config.max_subagents
         self.launched_system_prompt: str | None = None
         self.launched_skill_directories: tuple[Path, ...] = ()
+        self._launched_playwright_mcp_url: str | None = None
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job: WindowsProcessJob | None = None
         self._rpc_reader_task: asyncio.Task[None] | None = None
@@ -406,6 +407,8 @@ class PiAgentRuntime(AgentRuntime):
         ]
         if self.agent_config.max_subagents == 0:
             excluded_tools.append("subagent")
+        if self.subagent_read_only:
+            excluded_tools.extend(["edit", "write"])
         launch_arguments = [
             "--name",
             self.session_display_name,
@@ -483,6 +486,7 @@ class PiAgentRuntime(AgentRuntime):
             extra_overrides=self.launch_environment(),
             isolation_mode="default",
         )
+        self._launched_playwright_mcp_url = environment.get("FORERSI_PLAYWRIGHT_MCP_URL") or None
         self._reset_rpc_runtime_state()
         process, job = await spawn_headless_tree(
             command,
@@ -529,8 +533,10 @@ class PiAgentRuntime(AgentRuntime):
             with suppress(asyncio.CancelledError, OSError):
                 await reader
         self._in_flight_tool_ids.clear()
+        self._in_flight_subagent_tool_ids.clear()
         self.remote_compacting = False
         self.remote_idle = True
+        self._launched_playwright_mcp_url = None
         async with self._rpc_changed:
             self._rpc_changed.notify_all()
 
@@ -544,7 +550,25 @@ class PiAgentRuntime(AgentRuntime):
         """Issue native `new_session` on the warm `pi --mode rpc` daemon, then archive prior `.jsonl`."""
         if not self.has_live_headless_process() or self.turn_active:
             return None
+        if self.allow_playwright_mcp and (
+            not self._launched_playwright_mcp_url
+            or self._launched_playwright_mcp_url != self.playwright_mcp_url
+        ):
+            return None
+        old_active = self._active_session_file.resolve() if self._active_session_file else None
         prior_files = self._active_session_candidates()
+        # Clear per-session compaction watermark and transient RPC state BEFORE `new_session`.
+        self.live_auto_compact_tokens = None
+        self.pending_settled_seq = None
+        self._settled_aborted = False
+        self._settled_error = None
+        self._last_run_error = None
+        self._input_required = None
+        self._completed_step_abort = False
+        self._preempt_abort = False
+        self._in_flight_tool_ids.clear()
+        self._in_flight_subagent_tool_ids.clear()
+        self.remote_compacting = False
         try:
             resp = await self._rpc_request("new_session", timeout=self.readiness_timeout_seconds)
             if isinstance(resp, dict) and resp.get("cancelled") is True:
@@ -552,13 +576,16 @@ class PiAgentRuntime(AgentRuntime):
             state = await self._rpc_request("get_state", timeout=self.readiness_timeout_seconds)
             self._sync_rpc_state(state)
             new_active = self._active_session_file.resolve() if self._active_session_file else None
-            archived = await self._archive_session_files(
+            if new_active is None or (
+                old_active is not None
+                and os.path.normcase(str(new_active)) == os.path.normcase(str(old_active))
+            ):
+                await self.stop_headless_process()
+                return None
+            return await self._archive_session_files(
                 candidates=prior_files,
                 exclude=new_active,
             )
-            self.live_auto_compact_tokens = None
-            self.pending_settled_seq = None
-            return archived
         except (OSError, TimeoutError, RuntimeError):
             await self.stop_headless_process()
             return None
@@ -671,9 +698,7 @@ class PiAgentRuntime(AgentRuntime):
                     await self._rpc_request("abort", timeout=2.0)
                     async with asyncio.timeout(2.0), self._rpc_changed:
                         await self._rpc_changed.wait_for(
-                            lambda: (
-                                self._rpc_eof or self._settled_seq > before_seq or self.remote_idle
-                            )
+                            lambda: self._rpc_eof or self._settled_seq > before_seq
                         )
                     if self.has_live_headless_process():
                         after = self._settled_seq
@@ -692,8 +717,12 @@ class PiAgentRuntime(AgentRuntime):
                                 self._settled_aborted = False
                                 self._settled_error = None
                                 self.remote_idle = True
-                            elif self.pending_settled_seq is not None:
-                                self.pending_settled_seq = max(self.pending_settled_seq, after)
+                            else:
+                                self._settled_aborted = False
+                                self._settled_error = None
+                                self.remote_idle = False
+                                if self.pending_settled_seq is not None:
+                                    self.pending_settled_seq = max(self.pending_settled_seq, after)
                         async with self._rpc_changed:
                             self._rpc_changed.notify_all()
                         return
@@ -732,6 +761,9 @@ class PiAgentRuntime(AgentRuntime):
                         self.pending_settled_seq = after
                         self.remote_idle = True
                     else:
+                        self._settled_aborted = False
+                        self._settled_error = None
+                        self.remote_idle = False
                         self.pending_settled_seq = after
                 async with self._rpc_changed:
                     self._rpc_changed.notify_all()
@@ -777,6 +809,7 @@ class PiAgentRuntime(AgentRuntime):
 
     def refresh_agent_config(self) -> None:
         """Refresh instructions and schedule restart when the live daemon needs new launch settings."""
+        super().refresh_agent_config()
         if self.sync_profile_reload_if_needed():
             self.on_session_credentials_updated()
         instructions = self.get_agent_file_path(".instructions.md")
@@ -821,6 +854,8 @@ class PiAgentRuntime(AgentRuntime):
 
     def native_active_subagents(self) -> int:
         """Return the number of native Pi subagent tool calls currently in flight via RPC."""
+        if not self.has_live_headless_process():
+            return 0
         return len(self._in_flight_subagent_tool_ids)
 
     def has_active_foreground_work(self) -> bool:
@@ -938,8 +973,10 @@ class PiAgentRuntime(AgentRuntime):
         delivery: DeliveryMode,
         *,
         sender: str = "workflow",
+        claim_token: str | None = None,
     ) -> None:
         """Dispatch `message` over native `pi --mode rpc` stdio (headless) or `forersi-terminal` (TUI)."""
+        _ = claim_token
         if delivery is DeliveryMode.STEER_PREEMPT:
             await self._preempt_active_turn(message, sender=sender)
             return
@@ -985,6 +1022,9 @@ class PiAgentRuntime(AgentRuntime):
                         async with self._rpc_changed:
                             self._rpc_changed.notify_all()
                     else:
+                        self._settled_aborted = False
+                        self._settled_error = None
+                        self.remote_idle = False
                         self.pending_settled_seq = after
                         self.remote_idle = False
                 return
@@ -1422,6 +1462,7 @@ class PiAgentRuntime(AgentRuntime):
                 self._rpc_eof = True
                 self.remote_compacting = False
                 self._in_flight_tool_ids.clear()
+                self._in_flight_subagent_tool_ids.clear()
                 self.remote_idle = True
                 self._fail_pending_rpc_futures("Headless Pi RPC process exited.")
                 async with self._rpc_changed:
@@ -1454,10 +1495,16 @@ class PiAgentRuntime(AgentRuntime):
             return
 
         if kind == "tool_execution_start":
-            tool_id = str(frame.get("toolCallId") or f"tool-{len(self._in_flight_tool_ids)}")
+            tool_name = str(frame.get("toolName") or "").strip() or None
+            raw_tool_id = str(frame.get("toolCallId") or "").strip() or None
+            tool_id = raw_tool_id or f"tool-{len(self._in_flight_tool_ids)}"
             self._in_flight_tool_ids.add(tool_id)
-            if str(frame.get("toolName") or "").strip().lower() == "subagent":
+            if (tool_name or "").lower() == "subagent":
                 self._in_flight_subagent_tool_ids.add(tool_id)
+            self.notify_post_completion_tool_call(
+                tool_name=tool_name,
+                tool_call_id=raw_tool_id,
+            )
             self.record_stream_activity(assistant_output=False)
             return
 
@@ -1485,6 +1532,7 @@ class PiAgentRuntime(AgentRuntime):
         if kind == "compaction_end":
             self.remote_compacting = False
             self.record_stream_activity(assistant_output=False)
+            self.notify_compaction_completed()
             return
 
         if kind == "message_end":
@@ -1496,6 +1544,14 @@ class PiAgentRuntime(AgentRuntime):
                     )
                 else:
                     self._last_run_error = None
+                if isinstance(usage := msg.get("usage"), dict):
+                    prompt_tokens = (
+                        max(0, int_field(usage, "input"))
+                        + max(0, int_field(usage, "cacheRead"))
+                        + max(0, int_field(usage, "cacheWrite"))
+                    )
+                    if prompt_tokens > 0:
+                        self.notify_prompt_usage(prompt_tokens)
             self.record_stream_activity(assistant_output=True)
             return
 
@@ -1783,7 +1839,6 @@ class PiAgentRuntime(AgentRuntime):
             "exit_plan_mode",
             "subagent",
         ]
-        has_extra_dirs = any(Path(item).exists() for item in extra_directories)
         resolved_skill_dirs = tuple(
             dict.fromkeys(
                 Path(item).expanduser().resolve()
@@ -1795,11 +1850,7 @@ class PiAgentRuntime(AgentRuntime):
         for skill_dir in resolved_skill_dirs:
             skill_flags.extend(["--skill", str(skill_dir)])
         if read_only:
-            tool_flags = (
-                ["--tools", "read,grep,find,ls"]
-                if (has_extra_dirs or resolved_skill_dirs)
-                else ["--no-tools"]
-            )
+            tool_flags = ["--tools", "read,grep,find,ls"]
         else:
             tool_flags = ["--exclude-tools", ",".join(excluded)]
         context_extension = stage_runtime_asset(

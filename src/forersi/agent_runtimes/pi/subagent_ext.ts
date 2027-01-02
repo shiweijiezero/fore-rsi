@@ -30,7 +30,6 @@ import { Type } from "typebox";
 const DEFAULT_MAX_SUBAGENTS = 10;
 const PER_TASK_OUTPUT_CAP = 50 * 1024;
 const TRUNCATION_NOTICE_RESERVE = 256;
-const ACTIVE_SUBAGENTS_GLOBAL_KEY = "__forersiPiActiveSubagents";
 const READ_ONLY_TOOLS = "read,grep,find,ls";
 const EXCLUDED_CHILD_TOOLS = [
   "ask_question",
@@ -120,10 +119,6 @@ function readMaxSubagents(): number {
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isFinite(parsed)) return DEFAULT_MAX_SUBAGENTS;
   return Math.max(0, parsed);
-}
-
-function setGlobalActiveSubagents(count: number): void {
-  (globalThis as Record<string, unknown>)[ACTIVE_SUBAGENTS_GLOBAL_KEY] = Math.max(0, count);
 }
 
 function emptyUsage(): UsageStats {
@@ -276,7 +271,7 @@ function normalizeThinkingLevel(raw: string | undefined): string | undefined {
 function isOpusModel(model: string | undefined): boolean {
   const cleaned = model?.trim().toLowerCase();
   if (!cleaned) return false;
-  return /(?:^|[/:_-])opus(?:$|[/:_-]|\d)/i.test(cleaned) || cleaned.includes("claude-opus");
+  return /(?:^|[^a-z])opus(?:$|[^a-z])/i.test(cleaned);
 }
 
 function readConfiguredPiProviders(): Set<string> {
@@ -321,9 +316,25 @@ function readConfiguredPiProviders(): Set<string> {
           ? (parsed.providers as Record<string, unknown>)
           : parsed;
       if (customProviders && typeof customProviders === "object") {
-        for (const rawProvider of Object.keys(customProviders)) {
+        for (const [rawProvider, rawConfig] of Object.entries(customProviders)) {
           const provider = rawProvider.trim().toLowerCase();
-          if (provider === "google" || provider === "google-gemini-cli") {
+          if (provider !== "google" && provider !== "google-gemini-cli") continue;
+          if (!rawConfig || typeof rawConfig !== "object") continue;
+          const rawApiKey = (rawConfig as Record<string, unknown>).apiKey;
+          if (typeof rawApiKey !== "string") continue;
+          const trimmedKey = rawApiKey.trim();
+          if (!trimmedKey) continue;
+          let resolvedKey = trimmedKey;
+          if (trimmedKey.startsWith("$")) {
+            const envName = trimmedKey.slice(1).replace(/^\{|\}$/g, "").trim();
+            resolvedKey = envName ? (process.env[envName]?.trim() ?? "") : "";
+          } else if (
+            /^[A-Z][A-Z0-9_]*$/.test(trimmedKey) &&
+            process.env[trimmedKey] !== undefined
+          ) {
+            resolvedKey = process.env[trimmedKey]?.trim() ?? "";
+          }
+          if (resolvedKey) {
             providers.add(provider);
           }
         }
@@ -413,7 +424,6 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 
   const updateActiveCount = (delta: number) => {
     activeCount = Math.max(0, activeCount + delta);
-    setGlobalActiveSubagents(activeCount);
   };
 
   const acquireSlot = async (limit: number, signal?: AbortSignal): Promise<boolean> => {
@@ -456,7 +466,6 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
     }
     activeChildren.clear();
     activeCount = 0;
-    setGlobalActiveSubagents(0);
   });
 
   pi.on("tool_result", (event) => {

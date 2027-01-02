@@ -255,8 +255,11 @@ def load_pricing_overrides() -> dict[str, ModelPricing]:
                 continue
             pricing = parse_pricing_entry(entry)
             if pricing is not None:
-                for slug in pricing_slug_candidates(key):
-                    parsed[slug] = pricing
+                candidates = pricing_slug_candidates(key)
+                if candidates:
+                    parsed[candidates[0]] = pricing
+                    for slug in candidates[1:]:
+                        parsed.setdefault(slug, pricing)
     with PRICING_CACHE_LOCK:
         PRICING_FILE_CACHE[path] = (mtime_ns, parsed)
     return parsed

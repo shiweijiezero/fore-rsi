@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from forersi.agent_runtimes.account_profiles import (
+    CredentialMode,
     apply_harness_profile_environment,
     describe_session_auth,
     harness_launch_environment_overrides,
@@ -409,7 +410,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         )
         from forersi.agent_runtimes.account_profiles import is_agy_adc_auth_enabled
 
-        adc_enabled = is_agy_adc_auth_enabled()
+        adc_enabled = (
+            self.session_auth_mode() == CredentialMode.DEFAULT and is_agy_adc_auth_enabled()
+        )
         profile_overrides = (
             {}
             if adc_enabled
@@ -702,6 +705,8 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     async def open_headless_turn(self) -> bool:
         """Prepare PTY-less `agy --print --output-format stream-json` execution for background turns."""
+        if self.has_live_headless_process():
+            return True
         self.headless_executable = await self.ensure_installed()
         self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
         self.subagents.reset_watermark(self.conversation_files())
@@ -727,6 +732,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.transcript_published = False
         self.expected_launch_id = None
         self._seen_headless_checkpoint_keys.clear()
+        self._read_only_defined_subagents.clear()
         self.subagents.reset_watermark(watermark_files)
 
     def archive_active_id_file(self, current_id: str | None = None) -> bool:
@@ -917,6 +923,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         delivery: DeliveryMode,
         *,
         sender: str = "workflow",
+        claim_token: str | None = None,
     ) -> None:
         """Enqueue `message` for idle queue / advisory steer, or preempt the active turn."""
         if delivery is DeliveryMode.STEER_PREEMPT:
@@ -944,7 +951,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     raise RuntimeError("Antigravity member has no active workflow turn to steer.")
                 if mode == "queue":
                     self.failure = None
-                self.enqueue_prompt(message, mode, sender)
+                self.enqueue_prompt(message, mode, sender, claim_token=claim_token)
                 if self.headless_runner_task is None or self.headless_runner_task.done():
                     self.awaiting_turn_start = True
                     self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
@@ -967,7 +974,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     raise RuntimeError("Antigravity member has no active workflow turn to steer.")
                 if mode == "queue":
                     self.failure = None
-                self.enqueue_prompt(message, mode, sender)
+                self.enqueue_prompt(message, mode, sender, claim_token=claim_token)
                 self.changed.notify_all()
 
     def pop_headless_stop_error(self) -> str | None:
@@ -1621,6 +1628,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def refresh_agent_config(self) -> None:
         """Update `.agents/skills.json` and role rule (freezing resumed prefix) and schedule restart on drift."""
+        super().refresh_agent_config()
         if (
             self.launched_directories != self.accessible_directories()
             or self.launched_skill_directories != self.skill_directories
