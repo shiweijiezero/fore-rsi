@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .attach import ATTACHED_WATCHDOG_SIDECAR_NAME, run_attached_watchdog_sidecar
-    from .checkpoint import WATCHDOG_CAUSAL_RESET_FILENAME, SidecarWatchdogCheckpoint
+    from .checkpoint import SidecarWatchdogCheckpoint
     from .tools import (
         CoordinatorAgent,
         NodeInvalidation,
@@ -26,7 +26,6 @@ __all__ = [
     "ATTACHED_WATCHDOG_SIDECAR_NAME",
     "PACKAGE_DIR",
     "PROMPTS_DIR",
-    "WATCHDOG_CAUSAL_RESET_FILENAME",
     "CoordinatorAgent",
     "NodeInvalidation",
     "SidecarWatchdogCheckpoint",
@@ -49,10 +48,10 @@ def __getattr__(name: str) -> object:
         from . import attach
 
         return getattr(attach, name)
-    if name in ("WATCHDOG_CAUSAL_RESET_FILENAME", "SidecarWatchdogCheckpoint"):
+    if name == "SidecarWatchdogCheckpoint":
         from . import checkpoint
 
-        return getattr(checkpoint, name)
+        return checkpoint.SidecarWatchdogCheckpoint
     if name in (
         "CoordinatorAgent",
         "NodeInvalidation",

@@ -883,10 +883,55 @@ class SidecarCheckerWorkflow(
             if slot_cap is None:
                 return True
             free_cross += max(0, slot_cap - occupied[CheckerAgent, settings])
-        reserved_same = sum(
-            1 for res_excl in self._spawning_family_reservations if res_excl == excluded_family
+        reserved_competing = sum(
+            1
+            for res_excl in self._spawning_family_reservations
+            if res_excl is None or res_excl == excluded_family
         )
-        return free_cross > reserved_same
+        return free_cross > reserved_competing
+
+    def _has_free_cross_family_slot_after_evicting(
+        self,
+        excluded_family: str,
+        evict_member: CheckerAgent,
+    ) -> bool:
+        """Verify evicting `evict_member` actually frees a cross-family slot or borrowable donor."""
+        from collections import Counter
+
+        sched = self.agent_scheduler
+        if not sched.has_healthy_role_quota(CheckerAgent):
+            return False
+        occupied = Counter(sched.active_agents.values())
+        evict_slot = sched.active_agents.get(evict_member)
+        if evict_slot is not None and occupied[evict_slot] > 0:
+            occupied[evict_slot] -= 1
+            if occupied[evict_slot] <= 0:
+                del occupied[evict_slot]
+        role_cap = sched.max_role_slots(CheckerAgent)
+        if (
+            role_cap is not None
+            and sum(c for (r, _), c in occupied.items() if r is CheckerAgent) >= role_cap
+        ):
+            return False
+        for settings, spec in tuple(sched._slots.get(CheckerAgent, {}).items()):
+            if (
+                sched.is_pair_exhausted(settings[0], settings[1])
+                or infer_model_family(settings[0], settings[1]) == excluded_family
+            ):
+                continue
+            if spec.quota == 0:
+                if sched.can_borrow_zero_quota_checker_donor(
+                    CheckerAgent,
+                    settings,
+                    occupied=occupied,
+                    excluded_family=excluded_family,
+                ):
+                    return True
+                continue
+            slot_cap = sched.max_role_slots(CheckerAgent, spec.quota, settings=settings)
+            if slot_cap is None or occupied[CheckerAgent, settings] < slot_cap:
+                return True
+        return False
 
     def _should_yield_to_earlier_waiter(
         self,
@@ -1200,7 +1245,15 @@ class SidecarCheckerWorkflow(
                         if has_live_cross or (self._spawning_checkers > 0 and has_cross_slot):
                             await self._pool_condition.wait()
                             continue
-                        if not can_spawn and idle and has_cross_slot:
+                        if (
+                            not can_spawn
+                            and idle
+                            and has_cross_slot
+                            and self._has_free_cross_family_slot_after_evicting(
+                                eff_author_family,
+                                idle[0],
+                            )
+                        ):
                             evict_same_family = idle[0]
                             self._busy_checkers.add(evict_same_family)
                         elif idle:
@@ -1298,9 +1351,13 @@ class SidecarCheckerWorkflow(
                         _record_seat_claim(spawned)
                         self.checkpoint.checker_name = spawned.agent_name
                     self._pool_condition.notify_all()
-                if spawned is not None and self.attached_parent is not None:
-                    await self.record_active_checker_seats()
             assert spawned is not None
+            if self.attached_parent is not None:
+                try:
+                    await self.record_active_checker_seats()
+                except BaseException:
+                    await asyncio.shield(self.release_checker_seat(spawned))
+                    raise
             return spawned
 
     async def release_checker_seat(self, checker: CheckerAgent) -> bool:

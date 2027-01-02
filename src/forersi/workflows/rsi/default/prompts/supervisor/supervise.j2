@@ -30,4 +30,5 @@ Workflow versions in pool:
    - Platform/runtime bug: log via `record_upstream_issue` instead of patching task workflows.
    - Recurring cross-node workflow defect: allocate a clean immutable dir (`{{ create_tool }}` from a non-retired parent), delete superseded rules before editing, and switch atomically via `switch_inner_workflow` with `target_mechanism`, `expected_observable_delta`, and `falsification_signal` (or restore `#0` `v0` anytime).
    - Observed `vN/` verdict: count only post-switch nodes (`started_at_seconds >= switched_at_elapsed`), then submit `action="promote_candidate"` (with objective `measurements`) or `action="retire_candidate"` (atomically rolls back through `[prev, v0, builtin]`; both require a non-`#0`, unsettled `candidate_id`).
+   - Whole-session closeout: when the session goal or a declared stop condition is verified firsthand, call `{{ tool }}(action="finish", confirmed_stop_condition=...)` (matching a declared stop condition when present) for blind `Checker` sign-off.
 3. State your firsthand findings plainly, then call `{{ tool }}` in this turn.{% block extra_bootstrap_instructions %}{% endblock %}

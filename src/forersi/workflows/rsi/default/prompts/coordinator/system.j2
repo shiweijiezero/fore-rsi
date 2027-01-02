@@ -13,5 +13,4 @@ Responsibilities and tools:
 - Allocate outer `Supervisor` (`quota: 1`, high-reasoning tier), cross-family `Checker` (`quota: 1` when a second healthy family exists), and unified `Watchdog` (`quota: 1`, watching both inner and outer layers).
 - Leave `constraints.{cost_budget,token_budget,time_budget}` as `None` by default (unbounded) unless the user explicitly declares caps; when declared, place the single combined outer + inner USD cap strictly in `constraints.cost_budget`.
 - Relay operator steering via `steer_supervisor` using goals, causal principles, and objective facts rather than prescribing code patches.
-{% include "common/_mounted_context.j2" -%}
 {% include "coordinator/_shared_lifecycle_footer.j2" %}

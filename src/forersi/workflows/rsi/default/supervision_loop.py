@@ -178,7 +178,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         or workflow.has_pending_lead_wakeup()
     )
     if bootstrap_mode == "sleep":
-        workflow.checkpoint.pending_wake_reasons.clear()
         workflow.save_checkpoint()
         state = RsiStep.SLEEP_MONITOR_INNER
     elif bootstrap_mode == "supervise":
@@ -194,11 +193,14 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     else:
         state = RsiStep.SUPERVISE
 
-    wake_reasons = _drain_wake_reasons(workflow, ("initial_supervision_entry",))
-    feedback, workflow.checkpoint.pending_feedback = workflow.checkpoint.pending_feedback, None
+    wake_reasons: list[str] = []
+    feedback: str | None = None
     last_pre_paused_alert: tuple[str, ...] | None = None
-    if feedback is not None:
-        workflow.save_checkpoint()
+    if state == RsiStep.SUPERVISE:
+        wake_reasons = _drain_wake_reasons(workflow, ("initial_supervision_entry",))
+        feedback, workflow.checkpoint.pending_feedback = workflow.checkpoint.pending_feedback, None
+        if feedback is not None:
+            workflow.save_checkpoint()
 
     while not (
         workflow.shutting_down or workflow.stop_requested.is_set() or workflow.task.should_stop
@@ -592,49 +594,39 @@ async def _apply_decision(
         workflow.publish_agent_states()
 
     if verdict.approved:
-        workflow.checkpoint.first_lap_hypothesis = None
-        if workflow.checkpoint.observing_candidate_id == cid:
+        if cid is not None and workflow.checkpoint.observing_candidate_id == cid:
             workflow.checkpoint.observing_candidate_id = None
-        if cid:
-            item = workflow.exploration_pool.get(cid)
-            workflow.exploration_pool.update(
-                cid,
-                status="mature",
-                analysis_summary=decision.analysis_summary,
-                checker_conclusion=verdict.reason,
-                experiment_summary=decision.experiment_summary,
-                measurements=decision.measurements or item.measurements,
-                checker_name=checker.get_full_name(),
-                checker_model=checker.agent_runtime.agent_config.model,
-            )
+            workflow.checkpoint.first_lap_hypothesis = None
+        if cid and cid != BASELINE_ID:
+            with suppress(FileNotFoundError):
+                item = workflow.exploration_pool.get(cid)
+                if item.status == "pending_confirmation":
+                    workflow.exploration_pool.update(
+                        cid,
+                        status="mature",
+                        analysis_summary=decision.analysis_summary or item.analysis_summary,
+                        checker_conclusion=verdict.reason,
+                        experiment_summary=decision.experiment_summary or item.experiment_summary,
+                        measurements=decision.measurements or item.measurements,
+                        checker_name=checker.get_full_name(),
+                        checker_model=checker.agent_runtime.agent_config.model,
+                    )
         supervisor.active_candidate_id = None
         if (
             verdict.confirmed_stop_condition
             or decision.finalize_session
             or decision.action == "finish"
         ):
-            ok_close, close_fb = await workflow.await_coordinator_closeout_verdict(
+            await workflow.await_coordinator_closeout_verdict(
                 candidate_id=cid,
                 stop_condition=verdict.confirmed_stop_condition
                 or decision.confirmed_stop_condition,
                 evidence=verdict.reason,
                 summary=f"Blind Checker approved closeout on #{cid or '0'}: {verdict.reason}",
             )
-            if ok_close:
-                workflow.checkpoint.current_stage = None
-                workflow.save_checkpoint()
-                return True, RsiStep.BLIND_CHECK, None, []
-            queued_fb, workflow.checkpoint.pending_feedback = (
-                workflow.checkpoint.pending_feedback,
-                None,
-            )
-            rej_reasons = _drain_wake_reasons(workflow, ("coordinator_closeout_rejected",))
-            return (
-                False,
-                _enter_stage(workflow, RsiStep.BLIND_CHECK, RsiStep.SUPERVISE),
-                _merge_feedback(queued_fb, close_fb),
-                rej_reasons,
-            )
+            workflow.checkpoint.current_stage = None
+            workflow.save_checkpoint()
+            return True, RsiStep.BLIND_CHECK, None, []
         await workflow.rotate_lead_if_needed(supervisor)
         return (
             False,
@@ -810,6 +802,7 @@ async def _run_blind_checker(
                     or operator_intent_file_path(workflow.session_directory),
                     "principle_paths": resolve_principle_paths(("code_review", "code_style")),
                     "active_inner_session": workflow.checkpoint.active_inner_session,
+                    "inner_session_directory": inner_dir,
                     "output_directory": workflow.session_directory.parent.resolve(),
                     "author_claim_path": author_claim_path,
                     "prior_checker_feedback_path": prior_checker_feedback_path,
@@ -1011,7 +1004,11 @@ async def _sleep_until_event_wakeup(
                     )
 
             if was_running and inner_state != WorkflowState.RUNNING:
-                return [f"inner_session_{inner_state.value}"], None, None
+                return (
+                    [f"inner_session_{inner_state.value}"],
+                    None,
+                    (str(inner_dir), inner_state.value),
+                )
             if inner_state == WorkflowState.RUNNING:
                 was_running = True
                 last_pre_paused_alert = None
@@ -1060,17 +1057,18 @@ async def _sleep_until_event_wakeup(
 def _resolve_active_inner_dir(workflow: RsiDefaultWorkflow) -> Path | None:
     if not workflow.checkpoint.active_inner_session:
         return None
-    target = resolve_monitored_session_target(
-        workflow.session_directory.parent.resolve(), workflow.checkpoint.active_inner_session
-    )[2].resolve()
-    return (
-        target
-        if target.is_dir()
-        and target != workflow.session_directory.resolve()
-        and target not in workflow.reference_session_directories()
-        and is_owned_by_outer_session(target, workflow.session_directory)
-        else None
-    )
+    with suppress(OSError, ValueError):
+        target = resolve_monitored_session_target(
+            workflow.session_directory.parent.resolve(), workflow.checkpoint.active_inner_session
+        )[2].resolve()
+        if (
+            target.is_dir()
+            and target != workflow.session_directory.resolve()
+            and target not in workflow.reference_session_directories()
+            and is_owned_by_outer_session(target, workflow.session_directory)
+        ):
+            return target
+    return None
 
 
 def _drain_wake_reasons(workflow: RsiDefaultWorkflow, base: Sequence[str]) -> list[str]:

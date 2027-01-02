@@ -8,7 +8,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 - Target: `{{ "whole-session finish sign-off" if (is_finish is defined and is_finish) else (("workflow candidate #" ~ candidate.exploration_id ~ " (" ~ candidate.name ~ ")") if (candidate is defined and candidate) else "workflow candidate") }}`
 {% if candidate_review_dir is defined and candidate_review_dir %}- Isolated read-only candidate snapshot: `{{ candidate_review_dir }}`{% if candidate is defined and candidate %} (parents: {{ candidate.parent_exploration_ids | human_list(prefix="#", code=true) }}){% endif %}
 {% endif %}{% if baseline_path is defined and baseline_path %}- Isolated read-only `v0` baseline (`#0`): `{{ baseline_path }}`
-{% endif %}- Active inner session: `{{ (active_inner_session | default(none)) or "none" }}`{% if output_directory is defined and output_directory %} (root `{{ output_directory }}`){% endif %}.
+{% endif %}- Active inner session: `{{ (active_inner_session | default(none)) or "none" }}`{% if inner_session_directory is defined and inner_session_directory %} (`{{ inner_session_directory }}`){% elif output_directory is defined and output_directory %} (root `{{ output_directory }}`){% endif %}.
 {% if operator_intent_path is defined and operator_intent_path %}- Task charter: `{{ operator_intent_path }}`
 {% endif %}{% if principle_paths is defined and principle_paths %}- Standards: {{ principle_paths | human_list(code=true) }}
 {% endif %}{% if stop_conditions is defined and stop_conditions %}- Stop conditions: {{ stop_conditions | human_list(code=true) }}

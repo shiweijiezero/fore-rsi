@@ -6,17 +6,15 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
-import os
 import sqlite3
 import time
+from collections.abc import Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import psutil
 from loguru import logger
 from pydantic import ValidationError
 
@@ -25,7 +23,7 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
     exclusive_file_lock,
-    replace_path,
+    safe_expanduser,
     write_private_text,
 )
 from forersi.utils.prompt_renderer import merge_prompts
@@ -79,7 +77,7 @@ from .checkpoint import (
     DEFAULT_PATROL_INTERVAL_SECONDS,
     MAX_PATROL_INTERVAL_SECONDS,
     MIN_PATROL_INTERVAL_SECONDS,
-    WATCHDOG_CAUSAL_RESET_FILENAME,
+    SidecarWatchdogCheckpoint,
     WatchdogActionKind,
     format_watchdog_self_telemetry,
 )
@@ -95,11 +93,36 @@ __all__ = [
     "run_watchdog_loop",
 ]
 
-_WATCHDOG_INBOX_FILENAME = "watchdog_inbox.jsonl"
 _WATCHDOG_WAKE_QUEUE_FILENAME = "watchdog_wake_queue.jsonl"
 _OPENING_POLL_SECONDS = 3.0
 _INNER_WAKE_POLL_SECONDS = 5.0
 _WATCHDOG_REFLECTION_INTERVAL = 5
+
+
+def _is_session_process_running(rec: object) -> bool:
+    """Return True only when a persisted session record is RUNNING with a live OS process identity."""
+    return (
+        isinstance(rec, dict)
+        and str(rec.get("state") or "").strip().lower() == WorkflowState.RUNNING.value
+        and WorkflowRunner.has_valid_process_identity(
+            rec.get("pid"),
+            rec.get("process_created_at"),
+        )
+    )
+
+
+def _requeue_non_scheduled_wake_reasons(
+    checkpoint: SidecarWatchdogCheckpoint,
+    wake_reasons: Sequence[str],
+) -> None:
+    """Preserve non-scheduled wake reasons across transient retries or model failovers."""
+    for reason in wake_reasons:
+        if (
+            reason
+            and reason != "scheduled_patrol"
+            and reason not in checkpoint.pending_wake_reasons
+        ):
+            checkpoint.pending_wake_reasons.append(reason)
 
 
 def _consume_watchdog_wake_queue(
@@ -331,19 +354,22 @@ async def _wait_for_watchdog_patrol(
                         reasons.append(urgent_reason)
 
         inner_dir_for_baseline = workflow.resolve_managed_inner_session_dir(target_dir)
-        if (
-            parent is not None
-            and inner_dir_for_baseline is not None
-            and inner_dir_for_baseline.is_dir()
-        ):
-            inner_wake_reasons = await asyncio.to_thread(
+        if parent is not None:
+            for queue_reason in await asyncio.to_thread(
                 _consume_watchdog_wake_queue,
-                inner_dir_for_baseline,
-                prefix="inner:",
-            )
-            for inner_reason in inner_wake_reasons:
-                if inner_reason not in reasons:
-                    reasons.append(inner_reason)
+                target_dir,
+            ):
+                if queue_reason not in reasons:
+                    reasons.append(queue_reason)
+            if inner_dir_for_baseline is not None and inner_dir_for_baseline.is_dir():
+                inner_wake_reasons = await asyncio.to_thread(
+                    _consume_watchdog_wake_queue,
+                    inner_dir_for_baseline,
+                    prefix="inner:",
+                )
+                for inner_reason in inner_wake_reasons:
+                    if inner_reason not in reasons:
+                        reasons.append(inner_reason)
 
         if reasons:
             return list(dict.fromkeys(reasons))
@@ -441,7 +467,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
 
         if standalone_one_shot:
             rec = WorkflowRunner.read_workflow_session(target_dir)
-            target_live = isinstance(rec, dict) and rec.get("state") == WorkflowState.RUNNING.value
+            target_live = _is_session_process_running(rec)
             wake_reasons = (
                 await _wait_for_watchdog_patrol(workflow, target_dir)
                 if target_live
@@ -588,6 +614,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     quota_error,
                     required_roles=(WatchdogAgent,),
                 ):
+                    _requeue_non_scheduled_wake_reasons(workflow.checkpoint, wake_reasons)
                     continue
                 raise
             except AgentTurnError as turn_err:
@@ -600,6 +627,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 await isolate_local_worker_fault(watchdog, reason=f"watchdog_review: {turn_err}")
                 if standalone_one_shot:
                     raise
+                _requeue_non_scheduled_wake_reasons(workflow.checkpoint, wake_reasons)
                 cooldown_until = time.time() + 120.0
                 workflow.checkpoint.next_check_at_epoch = cooldown_until
                 workflow.checkpoint.fault_backoff_until_epoch = cooldown_until
@@ -617,6 +645,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 ):
                     if watchdog.agent_name in watchdog.workgroup.agents:
                         await watchdog.workgroup.discard_member(watchdog)
+                    _requeue_non_scheduled_wake_reasons(workflow.checkpoint, wake_reasons)
                     rapid_retry_streak += 1
                     await _sleep_until_signal(
                         workflow,
@@ -704,6 +733,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 rev_num,
                 exc,
             )
+            _requeue_non_scheduled_wake_reasons(workflow.checkpoint, wake_reasons)
             cooldown_until = time.time() + 60.0
             workflow.checkpoint.next_check_at_epoch = cooldown_until
             workflow.checkpoint.fault_backoff_until_epoch = cooldown_until
@@ -711,7 +741,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
 
         if standalone_one_shot:
             rec = WorkflowRunner.read_workflow_session(target_dir)
-            if not isinstance(rec, dict) or rec.get("state") != WorkflowState.RUNNING.value:
+            if not _is_session_process_running(rec):
                 return
 
 
@@ -722,23 +752,8 @@ async def _maybe_rotate_or_reset_watchdog(
     *,
     workspace_id: str,
 ) -> WatchdogAgent:
-    """Apply outer causal reset if requested, or unified lossless 2x512K-55% shift rotation."""
-    reset_marker = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / WATCHDOG_CAUSAL_RESET_FILENAME
-    if reset_marker.is_file():
-        note = ""
-        with suppress(OSError):
-            note = reset_marker.read_text(encoding="utf-8", errors="replace").strip()
-            reset_marker.unlink(missing_ok=True)
-        workflow.checkpoint.reset_for_causal_replacement()
-        await watchdog.reset_conversation(preserve_heritage=False)
-        if note:
-            watchdog.add_to_inbox(
-                format_direct_speaker_note("supervisor", note),
-                sender="supervisor",
-                coalesce_key="causal_reset",
-            )
-        return watchdog
-
+    """Apply unified lossless shift rotation when the Watchdog seat reaches its rotation boundary."""
+    _ = target_dir
     if await workflow.rotate_lead_if_needed(watchdog, allow_active_worktree_relay=True):
         return await workflow.ensure_lead_member(workspace_id)
     return watchdog
@@ -779,11 +794,27 @@ async def _apply_watchdog_decision(
             text_out = sanitize_private_eval_text(text_out, private_eval_dir=pdir)
         return sanitize_private_eval_text(text_out)
 
+    resolved_private_dirs = tuple(pdir.expanduser().resolve(strict=False) for pdir in private_dirs)
+
     def _is_private_path_str(raw_path: str) -> bool:
-        return contains_private_eval_reference(raw_path) or any(
+        if contains_private_eval_reference(raw_path) or any(
             contains_private_eval_reference(raw_path, private_eval_dir=pdir)
             for pdir in private_dirs
-        )
+        ):
+            return True
+        with suppress(OSError, RuntimeError, ValueError):
+            resolved = safe_expanduser(raw_path).resolve(strict=False)
+            resolved_str = str(resolved)
+            if contains_private_eval_reference(resolved_str):
+                return True
+            if any(
+                resolved == pdir
+                or resolved.is_relative_to(pdir)
+                or contains_private_eval_reference(resolved_str, private_eval_dir=pdir)
+                for pdir in resolved_private_dirs
+            ):
+                return True
+        return False
 
     # 1. Direct natural human messages to any seat (independent high-priority Watchdog channel).
     for idx, msg_entry in enumerate(decision.messages, start=1):
@@ -875,59 +906,78 @@ async def _apply_watchdog_decision(
         if outer_whole_ids or outer_label_map:
             reason_text = "; ".join(outer_reasons)
             repair_hook = getattr(parent, "execute_watchdog_pool_repair", None)
+            effective_whole: list[str] = []
+            effective_partial: dict[str, list[str]] = {}
+            rollback_notes: list[str] = []
             if callable(repair_hook):
-                hook_params = inspect.signature(repair_hook).parameters
-                if "invalidate_node_labels" in hook_params:
-                    await repair_hook(
-                        invalidate_node_ids=outer_whole_ids,
-                        demote_mature_node_ids=outer_whole_ids,
-                        role_quotas={},
-                        reason=reason_text,
-                        invalidate_node_labels=outer_label_map,
-                    )
-                else:
-                    if outer_whole_ids:
-                        await repair_hook(
-                            invalidate_node_ids=outer_whole_ids,
-                            demote_mature_node_ids=outer_whole_ids,
-                            role_quotas={},
-                            reason=reason_text,
-                        )
-                    if outer_label_map and outer_pool is not None:
-                        for nid, lbls in outer_label_map.items():
-                            with suppress(OSError, sqlite3.Error, ValueError):
-                                outer_pool.invalidate_measurements(
-                                    nid,
-                                    reason_text,
-                                    conditions=lbls,
-                                    retire=False,
-                                    invalidated_by=watchdog.get_full_name(),
-                                )
+                repair_res = await repair_hook(
+                    invalidate_node_ids=outer_whole_ids,
+                    demote_mature_node_ids=(),
+                    role_quotas={},
+                    reason=reason_text,
+                    invalidate_node_labels=outer_label_map,
+                )
+                if isinstance(repair_res, dict):
+                    raw_inv = repair_res.get("invalidated_node_ids")
+                    if isinstance(raw_inv, list):
+                        effective_whole = [str(nid) for nid in raw_inv if str(nid)]
+                    raw_part = repair_res.get("partially_invalidated")
+                    if isinstance(raw_part, dict):
+                        effective_partial = {
+                            str(k): [str(x) for x in v]
+                            for k, v in raw_part.items()
+                            if isinstance(v, list) and v
+                        }
+                    raw_rb = repair_res.get("rollback_notes")
+                    if isinstance(raw_rb, list):
+                        rollback_notes = [str(n) for n in raw_rb if str(n).strip()]
             elif outer_pool is not None:
                 for nid in outer_whole_ids:
-                    with suppress(OSError, sqlite3.Error, ValueError):
+                    try:
                         outer_pool.invalidate_measurements(
                             nid,
                             reason_text,
                             retire=True,
                             invalidated_by=watchdog.get_full_name(),
                         )
+                        effective_whole.append(nid)
+                    except (OSError, sqlite3.Error, ValueError) as inv_err:
+                        logger.warning("Watchdog invalidation of #{} failed: {}", nid, inv_err)
                 for nid, lbls in outer_label_map.items():
-                    with suppress(OSError, sqlite3.Error, ValueError):
-                        outer_pool.invalidate_measurements(
+                    try:
+                        affected_lbls = outer_pool.invalidate_measurements(
                             nid,
                             reason_text,
                             conditions=lbls,
                             retire=False,
                             invalidated_by=watchdog.get_full_name(),
                         )
-            report_lines.append(
-                f"- Invalidated nodes (reversible SQLite backup saved): {reason_text}"
-            )
-            if outer_pool is not None:
+                        if affected_lbls:
+                            effective_partial[nid] = affected_lbls
+                    except (OSError, sqlite3.Error, ValueError) as inv_err:
+                        logger.warning(
+                            "Watchdog label invalidation of #{} ({}) failed: {}",
+                            nid,
+                            lbls,
+                            inv_err,
+                        )
+            effective_all_ids = list(dict.fromkeys([*effective_whole, *effective_partial]))
+            if effective_all_ids:
+                applied_parts: list[str] = [f"#{nid}" for nid in effective_whole]
+                applied_parts.extend(
+                    f"#{nid} labels={lbls}" for nid, lbls in effective_partial.items()
+                )
+                report_lines.append(
+                    f"- Invalidated nodes ({', '.join(applied_parts)}; reversible SQLite backup saved): {reason_text}"
+                )
+            else:
+                report_lines.append(f"- No outer node invalidations took effect for: {reason_text}")
+            for rb_note in rollback_notes:
+                report_lines.append(f"- Rollback status: {rb_note}")
+            if outer_pool is not None and effective_all_ids:
                 affected = find_affected_descendants(
                     outer_pool.list(),
-                    [*outer_whole_ids, *outer_label_map],
+                    effective_all_ids,
                 )
                 if affected:
                     desc_txt = ", ".join(
@@ -942,10 +992,8 @@ async def _apply_watchdog_decision(
         if (inner_whole_ids or inner_label_map) and resolved_inner_dir is not None:
             reason_text = "; ".join(inner_reasons)
             inner_rec = WorkflowRunner.read_workflow_session(resolved_inner_dir)
-            inner_running = (
-                isinstance(inner_rec, dict)
-                and str(inner_rec.get("state") or "").strip().lower() == WorkflowState.RUNNING.value
-            )
+            inner_running = _is_session_process_running(inner_rec)
+            inner_applied_ids: list[str] = []
             if inner_running:
                 await asyncio.to_thread(
                     _enqueue_cross_process_watchdog_action,
@@ -958,32 +1006,55 @@ async def _apply_watchdog_decision(
                         "reason": reason_text,
                     },
                 )
+                inner_applied_ids = list(dict.fromkeys([*inner_whole_ids, *inner_label_map]))
+                report_lines.append(
+                    f"- Enqueued inner node invalidations (reversible SQLite backup saved on delivery): {reason_text}"
+                )
             else:
                 inner_pool_rw = ExplorationPool(resolved_inner_dir)
                 for nid in inner_whole_ids:
-                    with suppress(OSError, sqlite3.Error, ValueError):
+                    try:
                         inner_pool_rw.invalidate_measurements(
                             nid,
                             reason_text,
                             retire=True,
                             invalidated_by=watchdog.get_full_name(),
                         )
+                        inner_applied_ids.append(nid)
+                    except (OSError, sqlite3.Error, ValueError) as inv_err:
+                        logger.warning(
+                            "Inner Watchdog invalidation of #{} failed: {}", nid, inv_err
+                        )
                 for nid, lbls in inner_label_map.items():
-                    with suppress(OSError, sqlite3.Error, ValueError):
-                        inner_pool_rw.invalidate_measurements(
+                    try:
+                        affected_lbls = inner_pool_rw.invalidate_measurements(
                             nid,
                             reason_text,
                             conditions=lbls,
                             retire=False,
                             invalidated_by=watchdog.get_full_name(),
                         )
-            report_lines.append(
-                f"- Invalidated inner nodes (reversible SQLite backup saved): {reason_text}"
-            )
-            if inner_pool_ro is not None:
+                        if affected_lbls and nid not in inner_applied_ids:
+                            inner_applied_ids.append(nid)
+                    except (OSError, sqlite3.Error, ValueError) as inv_err:
+                        logger.warning(
+                            "Inner Watchdog label invalidation of #{} ({}) failed: {}",
+                            nid,
+                            lbls,
+                            inv_err,
+                        )
+                if inner_applied_ids:
+                    report_lines.append(
+                        f"- Invalidated inner nodes (reversible SQLite backup saved): {reason_text}"
+                    )
+                else:
+                    report_lines.append(
+                        f"- No inner node invalidations took effect for: {reason_text}"
+                    )
+            if inner_pool_ro is not None and inner_applied_ids:
                 affected_inner = find_affected_descendants(
                     inner_pool_ro.list(),
-                    [*inner_whole_ids, *inner_label_map],
+                    inner_applied_ids,
                 )
                 if affected_inner:
                     desc_txt = ", ".join(
@@ -1009,11 +1080,7 @@ async def _apply_watchdog_decision(
                 continue
             if layer_name == "inner" and resolved_inner_dir is not None:
                 inner_rec = WorkflowRunner.read_workflow_session(resolved_inner_dir)
-                inner_running = (
-                    isinstance(inner_rec, dict)
-                    and str(inner_rec.get("state") or "").strip().lower()
-                    == WorkflowState.RUNNING.value
-                )
+                inner_running = _is_session_process_running(inner_rec)
                 if inner_running:
                     await asyncio.to_thread(
                         _enqueue_cross_process_watchdog_action,
@@ -1025,15 +1092,21 @@ async def _apply_watchdog_decision(
                             "reason": restore_reason,
                         },
                     )
-                    restored_ok = True
+                    report_lines.append(
+                        f"- Enqueued inner node `#{nid}` restoration from SQLite backup."
+                    )
                 else:
                     restored_ok = await asyncio.to_thread(
                         ExplorationPool(resolved_inner_dir).restore_node,
                         nid,
                         reason=restore_reason,
                     )
-                if restored_ok:
-                    report_lines.append(f"- Restored inner node `#{nid}` from SQLite backup.")
+                    if restored_ok:
+                        report_lines.append(f"- Restored inner node `#{nid}` from SQLite backup.")
+                    else:
+                        report_lines.append(
+                            f"- Failed to restore inner node `#{nid}` from SQLite backup."
+                        )
             elif outer_pool is not None:
                 restored_ok = await asyncio.to_thread(
                     outer_pool.restore_node,
@@ -1041,7 +1114,15 @@ async def _apply_watchdog_decision(
                     reason=restore_reason,
                 )
                 if restored_ok:
+                    parent.request_report_refresh()
+                    parent.notify_knowledge_curation_progress()
+                    if callable(save_async := getattr(parent, "save_checkpoint_async", None)):
+                        await save_async()
+                    elif callable(save_sync := getattr(parent, "save_checkpoint", None)):
+                        save_sync()
                     report_lines.append(f"- Restored node `#{nid}` from SQLite backup.")
+                else:
+                    report_lines.append(f"- Failed to restore node `#{nid}` from SQLite backup.")
 
     # 4. Adjust role quotas / halt low-ROI sidecars.
     if decision.role_quotas and parent is not None:
@@ -1058,14 +1139,22 @@ async def _apply_watchdog_decision(
         quota_reason = decision.summary.strip() or "Watchdog role quota adjustment"
         if outer_quotas:
             repair_hook = getattr(parent, "execute_watchdog_pool_repair", None)
+            updated_outer: dict[str, object] = {}
             if callable(repair_hook):
-                await repair_hook(
+                repair_res = await repair_hook(
                     invalidate_node_ids=(),
                     demote_mature_node_ids=(),
                     role_quotas=outer_quotas,
                     reason=quota_reason,
                 )
-            report_lines.append(f"- Adjusted role quotas: {outer_quotas}")
+                if isinstance(repair_res, dict) and isinstance(
+                    repair_res.get("updated_role_quotas"), dict
+                ):
+                    updated_outer = dict(repair_res["updated_role_quotas"])
+            if updated_outer:
+                report_lines.append(f"- Adjusted role quotas: {updated_outer}")
+            else:
+                report_lines.append(f"- Role quota adjustment had no effect for: {outer_quotas}")
         if inner_quotas and resolved_inner_dir is not None:
             await asyncio.to_thread(
                 _enqueue_cross_process_watchdog_action,
@@ -1077,7 +1166,7 @@ async def _apply_watchdog_decision(
                     "reason": quota_reason,
                 },
             )
-            report_lines.append(f"- Adjusted inner role quotas: {inner_quotas}")
+            report_lines.append(f"- Enqueued inner role quota adjustments: {inner_quotas}")
 
     # 6. Record verified platform issues into `<session>/upstream_issues.md`.
     cleaned_grad = _redact_public_text((decision.upstream_graduation_note or "").strip())
@@ -1287,19 +1376,6 @@ async def _deliver_watchdog_message_on_workflow(
                 notify_int()
         return delivered
 
-    # Idle, unstarted, or reclaimed Checker sidecar: wake live or buffer until startup.
-    if wg_prefix == "checkers" or short.startswith("checker"):
-        checker_sidecar = getattr(parent, "checker_sidecar", None)
-        enqueue_fn = getattr(checker_sidecar, "enqueue_watchdog_note", None)
-        if callable(enqueue_fn):
-            return bool(await enqueue_fn(plain_text, urgent=urgent, sender=sender))
-        checker_wf = getattr(checker_sidecar, "subworkflow", None) if checker_sidecar else None
-        if checker_wf is not None and callable(
-            wake_fn := getattr(checker_wf, "wake_lead_member", None)
-        ):
-            await wake_fn("watchdog_guidance", plain_text, steer=urgent, sender=sender)
-            return True
-
     # Fallback to parent's saved/uninstantiated seat steering hook.
     steer_hook = getattr(parent, "execute_watchdog_steers", None)
     if callable(steer_hook):
@@ -1348,150 +1424,29 @@ def _enqueue_cross_process_watchdog_action(inner_dir: Path, payload: dict[str, o
 
 
 async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
-    """Atomically claim and execute outer `Watchdog` actions from `mailbox.sqlite3` (plus legacy JSONL)."""
+    """Atomically claim and execute outer `Watchdog` actions from `mailbox.sqlite3`."""
     total_delivered = 0
-    # 1. Drain unified SQLite WAL `control_commands` channel in strict FIFO order.
     claim_token, commands = parent.mailbox.claim_commands(
         CONTROL_CHANNEL_WATCHDOG_INNER,
         limit=64,
     )
-    if commands:
-        processed_ids: list[int] = []
-        try:
-            for idx, cmd in enumerate(commands, start=1):
-                if await _execute_cross_process_watchdog_action(parent, cmd.payload, idx=idx):
-                    total_delivered += 1
-                processed_ids.append(cmd.command_id)
-        except BaseException:
-            if processed_ids:
-                parent.mailbox.ack_commands(command_ids=processed_ids)
-            unprocessed_ids = [c.command_id for c in commands if c.command_id not in processed_ids]
-            if unprocessed_ids:
-                parent.mailbox.nack_commands(command_ids=unprocessed_ids)
-            raise
-        parent.mailbox.ack_commands(claim_token=claim_token)
-
-    # 2. Backward-compatibility fallback for any legacy `watchdog_inbox.jsonl` written pre-upgrade.
-    inbox_path = (
-        parent.session_directory
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / _WATCHDOG_INBOX_FILENAME
-    )
-    processing_prefix = f"{_WATCHDOG_INBOX_FILENAME}.processing."
-    candidate_files: list[Path] = []
-
-    if inbox_path.parent.is_dir():
-        now_s = time.time()
-        with suppress(OSError):
-            for entry in sorted(inbox_path.parent.iterdir()):
-                if not entry.name.startswith(processing_prefix) or not entry.is_file():
-                    continue
-                tail = entry.name[len(processing_prefix) :]
-                pid_str, _, _ = tail.partition(".")
-                owner_alive = False
-                if pid_str.isdigit():
-                    old_pid = int(pid_str)
-                    if old_pid == os.getpid():
-                        owner_alive = True
-                    else:
-                        with suppress(OSError, ValueError):
-                            owner_alive = bool(psutil.pid_exists(old_pid))
-                try:
-                    age_s = now_s - entry.stat().st_mtime
-                except OSError:
-                    continue
-                if not owner_alive or age_s > 60.0:
-                    recovered = inbox_path.with_name(
-                        f"{processing_prefix}{os.getpid()}.{time.time_ns()}"
-                    )
-                    try:
-                        replace_path(entry, recovered)
-                        candidate_files.append(recovered)
-                    except OSError:
-                        continue
-
-    if inbox_path.is_file():
-        processing_path = inbox_path.with_name(f"{processing_prefix}{os.getpid()}.{time.time_ns()}")
-        try:
-            replace_path(inbox_path, processing_path)
-            candidate_files.append(processing_path)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            logger.warning("Failed to claim cross-process watchdog inbox {}: {}", inbox_path, exc)
-
-    for processing_path in candidate_files:
-        total_delivered += await _drain_claimed_watchdog_inbox_file(
-            parent,
-            inbox_path=inbox_path,
-            processing_path=processing_path,
-        )
-    return total_delivered
-
-
-async def _drain_claimed_watchdog_inbox_file(
-    parent: TaskPoolWorkflow,
-    *,
-    inbox_path: Path,
-    processing_path: Path,
-) -> int:
-    try:
-        raw_text = await asyncio.to_thread(
-            processing_path.read_text,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except OSError as exc:
-        logger.warning("Failed to read claimed watchdog inbox {}: {}", processing_path, exc)
+    if not commands:
         return 0
-
-    lines = raw_text.splitlines()
-    processed_count = 0
-    delivered_count = 0
+    processed_ids: list[int] = []
     try:
-        for idx, line in enumerate(lines, start=1):
-            stripped = line.strip()
-            if not stripped:
-                processed_count = idx
-                continue
-            try:
-                payload = json.loads(stripped)
-            except json.JSONDecodeError:
-                processed_count = idx
-                continue
-            if not isinstance(payload, dict):
-                processed_count = idx
-                continue
-            if await _execute_cross_process_watchdog_action(parent, payload, idx=idx):
-                delivered_count += 1
-            processed_count = idx
+        for idx, cmd in enumerate(commands, start=1):
+            if await _execute_cross_process_watchdog_action(parent, cmd.payload, idx=idx):
+                total_delivered += 1
+            processed_ids.append(cmd.command_id)
     except BaseException:
-        remaining_lines = [ln for ln in lines[processed_count:] if ln.strip()]
-        if remaining_lines:
-            encoded = ("\n".join(remaining_lines) + "\n").encode("utf-8")
-            requeued = False
-            with suppress(OSError):
-                inbox_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                fd = os.open(inbox_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                try:
-                    os.write(fd, encoded)
-                    requeued = True
-                finally:
-                    os.close(fd)
-            if requeued:
-                with suppress(OSError):
-                    processing_path.unlink(missing_ok=True)
-            else:
-                with suppress(OSError):
-                    write_private_text(processing_path, "\n".join(remaining_lines) + "\n")
-        else:
-            with suppress(OSError):
-                processing_path.unlink(missing_ok=True)
+        if processed_ids:
+            parent.mailbox.ack_commands(command_ids=processed_ids)
+        unprocessed_ids = [c.command_id for c in commands if c.command_id not in processed_ids]
+        if unprocessed_ids:
+            parent.mailbox.nack_commands(command_ids=unprocessed_ids)
         raise
-    with suppress(OSError):
-        processing_path.unlink(missing_ok=True)
-    return delivered_count
+    parent.mailbox.ack_commands(claim_token=claim_token)
+    return total_delivered
 
 
 async def _execute_cross_process_watchdog_action(
@@ -1529,34 +1484,13 @@ async def _execute_cross_process_watchdog_action(
         if (not node_ids and not node_labels) or not callable(repair_hook):
             return False
         try:
-            hook_params = inspect.signature(repair_hook).parameters
-            if "invalidate_node_labels" in hook_params:
-                await repair_hook(
-                    invalidate_node_ids=node_ids,
-                    demote_mature_node_ids=node_ids,
-                    role_quotas={},
-                    reason=reason,
-                    invalidate_node_labels=node_labels,
-                )
-            else:
-                if node_ids:
-                    await repair_hook(
-                        invalidate_node_ids=node_ids,
-                        demote_mature_node_ids=node_ids,
-                        role_quotas={},
-                        reason=reason,
-                    )
-                pool = getattr(parent, "exploration_pool", None)
-                if node_labels and pool is not None:
-                    for cid, lbls in node_labels.items():
-                        with suppress(FileNotFoundError):
-                            pool.invalidate_measurements(
-                                cid,
-                                f"Watchdog invalidated label(s) {', '.join(lbls)}: {reason}",
-                                conditions=lbls,
-                                retire=False,
-                                invalidated_by=sender,
-                            )
+            await repair_hook(
+                invalidate_node_ids=node_ids,
+                demote_mature_node_ids=(),
+                role_quotas={},
+                reason=reason,
+                invalidate_node_labels=node_labels,
+            )
             return True
         except (ValidationError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
             logger.opt(exception=True).warning(
@@ -1581,7 +1515,10 @@ async def _execute_cross_process_watchdog_action(
         try:
             if await asyncio.to_thread(pool.restore_node, raw_nid, reason=reason):
                 parent.request_report_refresh()
-                if callable(save_fn := getattr(parent, "save_checkpoint", None)):
+                parent.notify_knowledge_curation_progress()
+                if callable(save_async := getattr(parent, "save_checkpoint_async", None)):
+                    await save_async()
+                elif callable(save_fn := getattr(parent, "save_checkpoint", None)):
                     save_fn()
                 return True
         except (ValidationError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:

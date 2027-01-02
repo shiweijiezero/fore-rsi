@@ -571,17 +571,12 @@ class WatchdogAgent(BaseAgent):
                 )
                 role_map = targets.inner_roles if resolved_layer == "inner" else targets.outer_roles
                 target_role = role_map.get(resolved_seat, _infer_role_from_seat(resolved_seat))
-                is_explorer_target = (
-                    target_role == "Explorer"
-                    or resolved_seat.lower().startswith("explorers/")
-                    or resolved_seat.rsplit("/", 1)[-1].lower().startswith("explorer")
-                )
-                if is_explorer_target and _text_leaks_private_eval(
-                    entry.message, private_eval_dirs
+                if target_role not in {"Experimenter", "Checker", "Watchdog"} and (
+                    _text_leaks_private_eval(entry.message, private_eval_dirs)
                 ):
                     raise ToolError(
-                        f"Message to Explorer `{resolved_seat}` must not mention or leak "
-                        "`.private_eval` or `runtime/private_eval` paths; summarize only "
+                        f"Message to {target_role or 'seat'} `{resolved_seat}` must not mention "
+                        "or leak `.private_eval` or `runtime/private_eval` paths; summarize only "
                         "public aggregate findings."
                     )
                 resolved_messages.append(
@@ -603,8 +598,8 @@ class WatchdogAgent(BaseAgent):
         if decision.invalidate_nodes:
             outer_items = read_pool_items_safe(target_dir) if target_dir is not None else []
             inner_items = read_pool_items_safe(inner_dir) if inner_dir is not None else []
-            outer_ids = {it.exploration_id for it in outer_items if it.exploration_id}
-            inner_ids = {it.exploration_id for it in inner_items if it.exploration_id}
+            outer_by_id = {it.exploration_id: it for it in outer_items if it.exploration_id}
+            inner_by_id = {it.exploration_id: it for it in inner_items if it.exploration_id}
             resolved_invalidations: list[NodeInvalidation] = []
             outer_inv_ids: list[str] = []
             inner_inv_ids: list[str] = []
@@ -621,9 +616,14 @@ class WatchdogAgent(BaseAgent):
                         "`invalidate_nodes`; pass `labels=['<label>']` (or `label='<label>'`) "
                         "to invalidate specific bug-inflated labels on `#0` without retiring `#0`."
                     )
+                if entry.layer == "inner" and inner_dir is None:
+                    raise ToolError(
+                        f"`invalidate_nodes` entry `#{entry.node_id}` specified `layer='inner'`, "
+                        "but this session has no managed inner session."
+                    )
                 layer: _WatchdogTargetLayer = entry.layer or "outer"
                 if inner_dir is not None and entry.layer is None:
-                    in_outer, in_inner = entry.node_id in outer_ids, entry.node_id in inner_ids
+                    in_outer, in_inner = entry.node_id in outer_by_id, entry.node_id in inner_by_id
                     if in_inner and not in_outer:
                         layer = "inner"
                     elif in_outer and not in_inner:
@@ -636,6 +636,29 @@ class WatchdogAgent(BaseAgent):
                     else:
                         raise ToolError(
                             f"Node `#{entry.node_id}` was not found in either outer or inner exploration pools."
+                        )
+                target_map = inner_by_id if layer == "inner" else outer_by_id
+                target_item = target_map.get(entry.node_id)
+                if target_item is None:
+                    raise ToolError(
+                        f"Node `#{entry.node_id}` was not found in the `{layer}` exploration pool."
+                    )
+                if entry.labels:
+                    available_labels = {
+                        m.condition.strip()
+                        for m in target_item.measurements
+                        if m.condition and m.condition.strip()
+                    } | {
+                        rec.label.strip()
+                        for rec in target_item.experiment_results
+                        if rec.label and rec.label.strip()
+                    }
+                    missing_labels = [lbl for lbl in entry.labels if lbl not in available_labels]
+                    if missing_labels:
+                        raise ToolError(
+                            f"`invalidate_nodes` label(s) {missing_labels!r} do not match any "
+                            f"recorded measurement/result on `#{entry.node_id}` "
+                            f"(available: {sorted(available_labels)!r})."
                         )
                 resolved_invalidations.append(entry.model_copy(update={"layer": layer}))
                 if layer == "inner":
@@ -656,8 +679,28 @@ class WatchdogAgent(BaseAgent):
                         affected_descendants.append(f"inner:#{desc.exploration_id} ({desc.status})")
 
         if decision.role_quotas:
+            parent = self.workflow.attached_parent
+            allowed_outer_roles: set[str] | None = None
+            if parent is not None:
+                allowed_outer_roles = (
+                    set(parent.agent_roles) | set(parent.companion_role_names)
+                ) - {"Coordinator"}
+            allowed_inner_roles: set[str] | None = None
+            if inner_dir is not None and inner_dir.is_dir():
+                from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+                with suppress(OSError, ValueError, KeyError, TypeError):
+                    inner_cls = WorkflowRunner.resolve_saved_workflow_class(inner_dir)
+                    allowed_inner_roles = (
+                        set(inner_cls.agent_roles) | set(inner_cls.companion_role_names)
+                    ) - {"Coordinator"}
             resolved_quotas: list[WatchdogRoleQuota] = []
             for entry in decision.role_quotas:
+                if entry.layer == "inner" and inner_dir is None:
+                    raise ToolError(
+                        f"`role_quotas` entry for `{entry.role}` specified `layer='inner'`, "
+                        "but this session has no managed inner session."
+                    )
                 q_layer: _WatchdogTargetLayer = entry.layer or "outer"
                 if inner_dir is not None and entry.layer is None:
                     if entry.role in ("Explorer", "Experimenter", "Knowledge"):
@@ -669,6 +712,14 @@ class WatchdogAgent(BaseAgent):
                             "Both outer and inner sessions run a `Checker`; specify "
                             "`layer='inner'` or `layer='outer'` on `WatchdogRoleQuota`."
                         )
+                allowed_for_layer = (
+                    allowed_inner_roles if q_layer == "inner" else allowed_outer_roles
+                )
+                if allowed_for_layer is not None and entry.role not in allowed_for_layer:
+                    raise ToolError(
+                        f"`role_quotas` role `{entry.role}` is not a valid adjustable role on "
+                        f"the `{q_layer}` layer (allowed: {sorted(allowed_for_layer)!r})."
+                    )
                 resolved_quotas.append(entry.model_copy(update={"layer": q_layer}))
             decision = decision.model_copy(update={"role_quotas": resolved_quotas})
 

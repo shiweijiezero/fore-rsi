@@ -91,7 +91,6 @@ class SidecarKnowledgeDistillWorkflow(
                 "primary_node_lines": primary_lines,
                 "record_claim_lines": record_lines,
             },
-            register_lines=(f"- Reference session(s): {', '.join(f'`{d}`' for d in ref_dirs)}",),
             mode_label="Reference knowledge distillation",
         )
         await update_knowledge_checkpoint(
