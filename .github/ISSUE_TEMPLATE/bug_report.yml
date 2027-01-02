@@ -25,7 +25,7 @@ body:
     attributes:
       label: ForeRSI version or commit SHA
       description: Output of `forersi --version` (or `git rev-parse --short HEAD` for editable source installs).
-      placeholder: "0.1.1"
+      placeholder: "0.1.2"
     validations:
       required: true
 

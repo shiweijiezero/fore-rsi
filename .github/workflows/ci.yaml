@@ -114,7 +114,7 @@ jobs:
         env:
           TERMINAL: ${{ steps.changes.outputs.terminal }}
         run: |
-          uv sync --frozen --no-install-project
+          uv sync --locked --no-install-project
           if [ "$TERMINAL" = "true" ]; then
             uvx pre-commit run --all-files --show-diff-on-failure
           else

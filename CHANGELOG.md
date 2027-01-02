@@ -11,6 +11,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.2] - 2027-01-02
+
+### Added
+
+- Unified SQLite WAL mailbox (`mailbox.sqlite3`): consolidated 18 fragmented inter-agent, steer, and Watchdog wakeup channels into two-phase `PENDING -> IN_FLIGHT -> ACKED/NACK` delivery with rotation-safe `logical_seat` addressing, `PRAGMA data_version` cross-process wakeups, and symmetric 4-harness delivery and preemption.
+- Dual-form packaged knowledge bundles and FTS5 schema v5: replaced legacy probe scripts and `code_refs.md` conventions with flat `<topic>/<slug>.md` cards and `<topic>/<slug>/<slug>.md` companion bundles across 42 curated exemplar cards, BM25 field-weighted search, two-event `sidecar-knowledge-live` wakeups, and single-round batch blind review in `distill`/`survey`.
+- Native 4-harness subagent symmetry (`max_subagents=10`): added the native Pi plugin (`subagent_ext.ts`) integrated with Pi RPC tracking, unified Pi usage accounting, real-time `/model` family synchronization, and hardened `tool_stdio` concurrency and cancellation.
+- Per-process exclusive OAuth lease files (`leases/<host>--<pid>--<session_hash>.json`) with 60s heartbeats, zero warm-session auto-preemption, single-seat manual TUI Pin without ghost PID leases, and strict API-key vs OAuth credential isolation across all four harnesses (preserving custom `*_BASE_URL` and plural `*_API_KEYS` failover).
+
+### Changed
+
+- Unified `sidecar-checker` around 30m pure-`exploring` `spot_check` reviews and direct blind-`Checker` `stop_confirmation` closeout, removing the redundant `Coordinator.VERIFY_CLOSEOUT` approval gate and dead transitional closeout paths across runtimes, TUI, and docs.
+- Redesigned `rsi-default` around an event-driven `Supervisor` loop with atomic workflow switching, safe rollback, and `upstream_issues.md` handoffs.
+- Replaced dot-file mailboxes and external harness scrapers with native `herdr.sock` IPC, 0/1 binary host lifecycle, explicit `.remote-controls.jsonl` (`req_id` ACK), and a stdlib-only SSH bridge (`sessions/`).
+- Rebuilt `AgentScheduler` around an in-memory `ExhaustionLedger` with `quota_epoch` pulse protection, replaced `tyro` with stdlib `argparse` subparsers, moved Textual `Work progress` onto declarative widgets and Python-owned sidebar state, and slimmed built-in inference skills (`profile-stage-bottlenecks` multi-backend streaming rewrite) and `forersi-maintain` skill plumbing.
+- Subtracted over 13,500 net lines of unused upstream Herdr subsystems from the embedded Rust `terminal/` crate and achieved a net codebase reduction of more than 42,000 lines across Waves 1–7.
+
+### Fixed
+
+- Completed a 20-stream pre-release hardening audit across task/RSI/sidecar workflows, exploration pool lineage and `.private_eval` isolation, account leases and 4-harness runtimes, session portability and NFS host-heartbeat safety, TUI/reporting/utils (`process.py`, `paths.py`, `math_text.py`, cached `prompt_renderer.py`), and cross-OS Rust `terminal/` safety (Linux, macOS, Windows).
+- Fixed CI lockfile enforcement (`uv sync --locked --no-install-project`) and removed stale `agent-client-protocol` lockfile entries.
+
 ## [0.1.1] - 2027-01-01
 
 ### Added
@@ -58,7 +80,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Initial public release of ForeRSI with multi-agent workflow runtime, isolated workspace provisioning, SQLite exploration pool, built-in terminal multiplexer, and CLI entry points (`forersi`, `fore-rsi`, `frsi`).
 
-[Unreleased]: https://github.com/shiweijiezero/fore-rsi/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/shiweijiezero/fore-rsi/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/shiweijiezero/fore-rsi/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/shiweijiezero/fore-rsi/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/shiweijiezero/fore-rsi/compare/v0.0.1...v0.1.0
 [0.0.1]: https://github.com/shiweijiezero/fore-rsi/releases/tag/v0.0.1
