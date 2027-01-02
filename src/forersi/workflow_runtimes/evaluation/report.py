@@ -6,7 +6,7 @@
 Owns `ExperimentResultRecord`, the universal, verdict-free record an `Experimenter` submits for
 a candidate under any free-form `label` (such as `"fast"`, `"dev_150"`, `"blind_90"`, `"cuda_fp8"`,
 or `"ablation_1"`), together with privileged per-candidate lookup of `hidden_detail_paths`
-(`.private_eval/<session>/results.jsonl`) and structured metric models read by saved sessions.
+(`.private_eval/<session>/results_index.jsonl`) and structured metric models read by saved sessions.
 """
 
 from __future__ import annotations
@@ -60,6 +60,10 @@ type NonNegativeSeconds = Annotated[FiniteFloat, Field(ge=0)]
 
 PRIVATE_EVAL_CONTAINER_NAME = ".private_eval"
 PRIVATE_EVAL_RESULTS_INDEX_FILENAME = "results_index.jsonl"
+_PRIVATE_EVAL_BOUNDARY_RE = re.compile(
+    r"(?:^|[\s`'\"(\[,;:/\\])private_eval/",
+    re.IGNORECASE,
+)
 _PRIVATE_EVAL_TEXT_PATH_RE = re.compile(
     r"(?:(?:[A-Za-z]:)?(?:[\\/][^\s`'\"()\[\],;<>]+)*[\\/])?"
     r"(?:\.private_eval|runtime[\\/]private_eval|private_eval)"
@@ -404,10 +408,7 @@ def contains_private_eval_reference(
     if (
         PRIVATE_EVAL_CONTAINER_NAME in normalized
         or "runtime/private_eval" in normalized
-        or "/private_eval/" in normalized
-        or normalized.startswith("private_eval/")
-        or " private_eval/" in normalized
-        or "`private_eval/" in normalized
+        or _PRIVATE_EVAL_BOUNDARY_RE.search(normalized) is not None
     ):
         return True
     if private_eval_dir is not None:

@@ -720,12 +720,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.experiments.notify_queue()
 
     def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
-        """Wake attached Watchdog in-process and mirror urgent/external wakes to `watchdog_wake_queue.jsonl`."""
+        """Wake attached Watchdog in-process; mirror to `watchdog_wake_queue.jsonl` only without a local Watchdog."""
         super().request_watchdog_review(reason, urgent=urgent)
         cleaned = " ".join(reason.split()).strip()
         if not cleaned or self.storage_abandoned:
             return
-        if urgent or not self.watchdog_sidecar_running:
+        if not self.watchdog_sidecar_running:
             queue_path = self.workflow_runtime_directory / "watchdog_wake_queue.jsonl"
             row = {
                 "timestamp_utc": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -2048,82 +2048,95 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         outcome: CheckerOutcome | None = None,
         analysis_summary: str = "",
         conclusion_markdown: str | None = None,
+        allow_drifted_retirement: bool = False,
     ) -> None:
         """Validate workspace integrity, anti-TOCTOU fingerprints, and fast-screen/holdout promotion gates.
 
         When `outcome is None` (called as a pre-check by `submit_for_check`), enforces real
         workspace existence and drift checks immediately so drifted checkouts never waste a blind
-        Checker turn. When `outcome` is `'mature'` or `'reference'`, enforces promotion and
-        measurement-alignment invariants.
+        Checker turn, while never deadlocking the sole `retire` exit when no Experimenter is
+        available to re-run or `allow_drifted_retirement=True` is passed. When `outcome` is
+        `'mature'` or `'reference'`, enforces hard promotion and measurement-alignment invariants.
         """
         _ = analysis_summary, conclusion_markdown
         if outcome in ("retire", "revise"):
             return
+
+        can_reevaluate = self.has_team_experimenter() and self.authorized_experimenter_slots() > 0
+        bypass_precheck_drift = outcome is None and (allow_drifted_retirement or not can_reevaluate)
+        retire_hint = (
+            " Or pass `for_retirement=True` to `submit_for_check` if abandoning this branch for "
+            "blind Checker `retire`."
+            if outcome is None
+            else ""
+        )
 
         action_label = (
             "submit"
             if outcome is None
             else ("promote" if outcome == "mature" else f"settle as `{outcome}`")
         )
-        if item.drifted_during_measurement():
+        if not bypass_precheck_drift and item.drifted_during_measurement():
             raise WorkflowValidationError(
                 f"Cannot {action_label} `#{item.exploration_id}` because its workspace "
                 "fingerprint drifted from the evaluated checkout "
                 f"(`eval_start={item.eval_start_fingerprint}`, "
                 f"`submitted={item.submitted_workspace_fingerprint}`, "
                 f"`verified={item.verified_workspace_fingerprint}`). Re-evaluate the current "
-                "checkout via `submit_experiment` first."
+                f"checkout via `submit_experiment` first.{retire_hint}"
             )
 
         live_fp: str | None = None
         if item.code_workspace_path:
             ws_dir = Path(item.code_workspace_path).expanduser()
             if not ws_dir.is_dir():
-                raise WorkflowValidationError(
-                    f"Cannot {action_label} `#{item.exploration_id}` because its checkout "
-                    f"`{item.code_workspace_path}` is missing on disk."
-                )
-            has_eval_evidence = bool(
-                item.verified_workspace_fingerprint
-                or item.eval_start_fingerprint
-                or item.submitted_workspace_fingerprint
-                or item.measurements
-                or item.experiment_results
-            )
-            if has_eval_evidence:
-                live_fp = compute_workspace_fingerprint(ws_dir.resolve())
-                if (
+                if not bypass_precheck_drift:
+                    raise WorkflowValidationError(
+                        f"Cannot {action_label} `#{item.exploration_id}` because its checkout "
+                        f"`{item.code_workspace_path}` is missing on disk.{retire_hint}"
+                    )
+            else:
+                has_eval_evidence = bool(
                     item.verified_workspace_fingerprint
-                    and live_fp != item.verified_workspace_fingerprint
-                ):
-                    raise WorkflowValidationError(
-                        f"Cannot {action_label} `#{item.exploration_id}` because live "
-                        f"checkout `{ws_dir}` (`{live_fp}`) was modified after measurement "
-                        f"(`verified={item.verified_workspace_fingerprint}`). Re-evaluate or "
-                        "revert unmeasured edits first."
-                    )
-                if (
-                    item.eval_start_fingerprint
-                    and (item.measurements or item.experiment_results)
-                    and live_fp != item.eval_start_fingerprint
-                ):
-                    raise WorkflowValidationError(
-                        f"Cannot {action_label} `#{item.exploration_id}` because live "
-                        f"checkout `{ws_dir}` (`{live_fp}`) differs from the evaluated snapshot "
-                        f"(`eval_start={item.eval_start_fingerprint}`). Re-evaluate or revert "
-                        "unmeasured edits first."
-                    )
-                if (
-                    item.submitted_workspace_fingerprint
-                    and (outcome is not None or item.measurements or item.experiment_results)
-                    and live_fp != item.submitted_workspace_fingerprint
-                ):
-                    raise WorkflowValidationError(
-                        f"Cannot {action_label} `#{item.exploration_id}` because live "
-                        f"checkout `{ws_dir}` (`{live_fp}`) was modified after submission "
-                        f"(`submitted={item.submitted_workspace_fingerprint}`). Re-evaluate or "
-                        "revert unmeasured edits first."
-                    )
+                    or item.eval_start_fingerprint
+                    or item.submitted_workspace_fingerprint
+                    or item.measurements
+                    or item.experiment_results
+                )
+                if has_eval_evidence and not bypass_precheck_drift:
+                    live_fp = compute_workspace_fingerprint(ws_dir.resolve())
+                    if (
+                        item.verified_workspace_fingerprint
+                        and live_fp != item.verified_workspace_fingerprint
+                    ):
+                        raise WorkflowValidationError(
+                            f"Cannot {action_label} `#{item.exploration_id}` because live "
+                            f"checkout `{ws_dir}` (`{live_fp}`) was modified after measurement "
+                            f"(`verified={item.verified_workspace_fingerprint}`). Re-evaluate or "
+                            f"revert unmeasured edits first.{retire_hint}"
+                        )
+                    if (
+                        item.eval_start_fingerprint
+                        and (item.measurements or item.experiment_results)
+                        and live_fp != item.eval_start_fingerprint
+                    ):
+                        raise WorkflowValidationError(
+                            f"Cannot {action_label} `#{item.exploration_id}` because live "
+                            f"checkout `{ws_dir}` (`{live_fp}`) differs from the evaluated snapshot "
+                            f"(`eval_start={item.eval_start_fingerprint}`). Re-evaluate or revert "
+                            f"unmeasured edits first.{retire_hint}"
+                        )
+                    if (
+                        item.submitted_workspace_fingerprint
+                        and (outcome is not None or item.measurements or item.experiment_results)
+                        and live_fp != item.submitted_workspace_fingerprint
+                    ):
+                        raise WorkflowValidationError(
+                            f"Cannot {action_label} `#{item.exploration_id}` because live "
+                            f"checkout `{ws_dir}` (`{live_fp}`) was modified after submission "
+                            f"(`submitted={item.submitted_workspace_fingerprint}`). Re-evaluate or "
+                            f"revert unmeasured edits first.{retire_hint}"
+                        )
 
         if outcome is None:
             return
@@ -2157,8 +2170,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 f"Cannot promote `#{item.exploration_id}` to `mature` without settled "
                 "measurements or objective experiment results from `Experimenter`."
             )
-        if has_measurements and not any(
-            m.status == "valid" and m.value is not None for m in item.measurements
+        if (
+            not has_results
+            and has_measurements
+            and not any(m.status == "valid" and m.value is not None for m in item.measurements)
         ):
             raise WorkflowValidationError(
                 f"Cannot promote `#{item.exploration_id}` to `mature` when recorded "

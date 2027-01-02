@@ -240,7 +240,10 @@ class WatchdogDecision(BaseModel):
     )
     invalidate_nodes: list[NodeInvalidation] = Field(
         default_factory=list,
-        description="Nodes to invalidate reversibly with firsthand evidence (never `#0`).",
+        description=(
+            "Nodes or specific labels to invalidate reversibly with firsthand evidence "
+            "(`#0` requires explicit `label`/`labels` so `#0` is never retired)."
+        ),
     )
     restore_node_ids: list[SingleLineText] = Field(
         default_factory=list,
@@ -478,6 +481,13 @@ class WatchdogAgent(BaseAgent):
                 "`summary` is published to Explorer-visible Watchdog reports and must not mention "
                 "or leak `.private_eval` or `runtime/private_eval` paths."
             )
+        if decision.upstream_graduation_note and _text_leaks_private_eval(
+            decision.upstream_graduation_note, private_eval_dirs
+        ):
+            raise ToolError(
+                "`upstream_graduation_note` is written to Explorer-visible `upstream_issues.md` "
+                "and must not mention or leak `.private_eval` or `runtime/private_eval` paths."
+            )
 
         if self.workflow.attached_parent is None:
             if decision.has_intervention:
@@ -599,6 +609,12 @@ class WatchdogAgent(BaseAgent):
             outer_inv_ids: list[str] = []
             inner_inv_ids: list[str] = []
             for entry in decision.invalidate_nodes:
+                if _text_leaks_private_eval(entry.evidence, private_eval_dirs):
+                    raise ToolError(
+                        f"`invalidate_nodes` evidence for `#{entry.node_id}` is persisted to "
+                        "Explorer-visible `record.md` and Watchdog reports and must not mention "
+                        "or leak `.private_eval` or `runtime/private_eval` paths."
+                    )
                 if entry.node_id == BASELINE_ID and not entry.labels:
                     raise ToolError(
                         f"Cannot retire baseline node `#{BASELINE_ID}` wholesale via "

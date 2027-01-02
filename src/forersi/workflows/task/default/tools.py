@@ -974,6 +974,8 @@ class ExplorerAgent(BaseAgent):
                     return_step=ExplorerStep.WORK,
                 )
         except BaseException:
+            self.step_next_state = None
+            slot.experiment_return_step = None
             with suppress(OSError, ValueError):
                 self.workflow.exploration_pool.delete_orphan_item(eid)
             if created_workspace_dir and target_ws is not None and target_ws.is_dir():
@@ -1258,6 +1260,7 @@ class ExplorerAgent(BaseAgent):
         external_refs: list[str] | None = None,
         knowledge_refs: list[str] | None = None,
         reusable_contributions: list[str] | None = None,
+        for_retirement: bool = False,
     ) -> dict[str, object]:
         """Submit your active node `#N` to independent `BLIND_CHECK` for `mature`, `reference`, `retire`, or `revise`."""
         async with self._claim_step_exit("submit_for_check"):
@@ -1269,6 +1272,7 @@ class ExplorerAgent(BaseAgent):
                 external_refs=external_refs,
                 knowledge_refs=knowledge_refs,
                 reusable_contributions=reusable_contributions,
+                for_retirement=for_retirement,
             )
 
     async def _execute_submit_for_check(
@@ -1281,6 +1285,7 @@ class ExplorerAgent(BaseAgent):
         external_refs: list[str] | None,
         knowledge_refs: list[str] | None,
         reusable_contributions: list[str] | None,
+        for_retirement: bool = False,
     ) -> dict[str, object]:
         slot = self.bound_slot
         if slot is None or slot.active_item_id is None:
@@ -1339,8 +1344,17 @@ class ExplorerAgent(BaseAgent):
                 Path(item.code_workspace_path),
             )
 
-        # Pre-check against the UNMODIFIED recorded fingerprints/drift state so
-        # `submit_for_check` never masks a recorded drift fact or wastes a blind Checker turn.
+        has_recorded_eval = bool(
+            item.measurements or item.experiment_results or item.verified_workspace_fingerprint
+        )
+        if not has_recorded_eval:
+            if item.eval_start_fingerprint is not None:
+                updates["eval_start_fingerprint"] = None
+            if live_fp is not None:
+                updates["submitted_workspace_fingerprint"] = live_fp
+
+        # Pre-check against the UNMODIFIED recorded fingerprints/drift state whenever real
+        # measurements/results exist so `submit_for_check` never masks a recorded drift fact.
         preview_item = item.model_copy(
             update={k: v for k, v in updates.items() if k in ExplorationItem.model_fields}
         )
@@ -1350,19 +1364,12 @@ class ExplorerAgent(BaseAgent):
                 preview_item,
                 analysis_summary=cleaned_summary,
                 conclusion_markdown=record_markdown(preview_item),
+                allow_drifted_retirement=for_retirement,
             )
         except ValueError as error:
             raise ToolError(str(error)) from error
 
-        has_recorded_eval = bool(
-            item.measurements
-            or item.experiment_results
-            or item.verified_workspace_fingerprint
-            or item.eval_start_fingerprint
-        )
-        if live_fp is not None and (
-            item.submitted_workspace_fingerprint is None or not has_recorded_eval
-        ):
+        if live_fp is not None and item.submitted_workspace_fingerprint is None:
             updates["submitted_workspace_fingerprint"] = live_fp
 
         updates["status"] = "pending_confirmation"

@@ -427,11 +427,19 @@ class ExperimenterDriver:
                 if item.experiment_results
                 else None
             )
+            has_eval_records = bool(
+                item.measurements or item.experiment_results or item.verified_workspace_fingerprint
+            )
+            drain_updates: dict[str, Any] = {
+                "status": "exploring",
+                "experiment_result": preserved_result,
+                "experiment_summary": returned_summary,
+            }
+            if not has_eval_records:
+                drain_updates["eval_start_fingerprint"] = None
             self.workflow.exploration_pool.update(
                 item.exploration_id,
-                status="exploring",
-                experiment_result=preserved_result,
-                experiment_summary=returned_summary,
+                drain_updates,
             )
             drained.append(item.exploration_id)
             self._signal_item_event(item.exploration_id)
@@ -905,12 +913,20 @@ class ExperimenterDriver:
         returned_summary = (
             cleaned if cleaned.lower().startswith("returned:") else f"Returned: {cleaned}"
         )
+        has_eval_records = bool(
+            item.measurements or item.experiment_results or item.verified_workspace_fingerprint
+        )
+        return_updates: dict[str, Any] = {
+            "status": restore_status,
+            "experiment_result": preserved_result,
+            "experiment_summary": returned_summary[:240],
+            "experimenter_name": experimenter_name,
+        }
+        if not has_eval_records:
+            return_updates["eval_start_fingerprint"] = None
         self.workflow.exploration_pool.update(
             eid,
-            status=restore_status,
-            experiment_result=preserved_result,
-            experiment_summary=returned_summary[:240],
-            experimenter_name=experimenter_name,
+            return_updates,
         )
         self._signal_item_event(eid)
         self.notify_queue()
@@ -1155,6 +1171,9 @@ class ExperimenterDriver:
                         state == ExperimenterStep.AWAIT_QUEUE and not has_active_work
                     )
                     if should_park:
+                        with self._state_lock:
+                            slot.turn_active = False
+                            slot.probing_unclaimed = False
                         await self._release_seat_claims_and_timer(logical_seat)
                         if desired == 0:
                             await asyncio.to_thread(self.drain_queue_when_zero_experimenter_quota)
@@ -1295,8 +1314,8 @@ class ExperimenterDriver:
 
                         if should_wake:
                             slot.turn_active = True
-                            slot.probing_unclaimed = bool(
-                                unclaimed and not own_claimed and (new_queue or not timer_due)
+                            slot.probing_unclaimed = bool(new_queue) or bool(
+                                unclaimed and not own_claimed and not timer_due
                             )
 
                     if should_wake:
@@ -1417,7 +1436,11 @@ class ExperimenterDriver:
                 EXPERIMENTER_STATE_GRAPH.validate_transition(state, ExperimenterStep.AWAIT_QUEUE)
                 state = ExperimenterStep.AWAIT_QUEUE
         finally:
-            slot.running = False
+            with self._state_lock:
+                slot.running = False
+                slot.turn_active = False
+                slot.probing_unclaimed = False
+            self.notify_queue()
 
     async def rotate_over_quota_idle_agents(self) -> None:
         """Retire idle over-quota `Experimenter` workers and release scheduler capacity."""

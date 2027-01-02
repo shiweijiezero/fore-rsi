@@ -331,7 +331,11 @@ async def _wait_for_watchdog_patrol(
                         reasons.append(urgent_reason)
 
         inner_dir_for_baseline = workflow.resolve_managed_inner_session_dir(target_dir)
-        if inner_dir_for_baseline is not None and inner_dir_for_baseline.is_dir():
+        if (
+            parent is not None
+            and inner_dir_for_baseline is not None
+            and inner_dir_for_baseline.is_dir()
+        ):
             inner_wake_reasons = await asyncio.to_thread(
                 _consume_watchdog_wake_queue,
                 inner_dir_for_baseline,
@@ -340,10 +344,6 @@ async def _wait_for_watchdog_patrol(
             for inner_reason in inner_wake_reasons:
                 if inner_reason not in reasons:
                     reasons.append(inner_reason)
-        elif parent is None and target_dir.is_dir():
-            for ext_reason in await asyncio.to_thread(_consume_watchdog_wake_queue, target_dir):
-                if ext_reason not in reasons:
-                    reasons.append(ext_reason)
 
         if reasons:
             return list(dict.fromkeys(reasons))
@@ -760,6 +760,31 @@ async def _apply_watchdog_decision(
     _ = snapshot
     report_lines: list[str] = []
 
+    private_dirs = tuple(
+        dict.fromkeys(
+            p
+            for sdir in (target_dir, resolved_inner_dir)
+            if sdir is not None
+            for p in (
+                private_eval_directory_for_session(sdir),
+                resolve_existing_private_eval_directory(sdir),
+            )
+            if p is not None
+        )
+    )
+
+    def _redact_public_text(raw_text: str) -> str:
+        text_out = raw_text
+        for pdir in private_dirs:
+            text_out = sanitize_private_eval_text(text_out, private_eval_dir=pdir)
+        return sanitize_private_eval_text(text_out)
+
+    def _is_private_path_str(raw_path: str) -> bool:
+        return contains_private_eval_reference(raw_path) or any(
+            contains_private_eval_reference(raw_path, private_eval_dir=pdir)
+            for pdir in private_dirs
+        )
+
     # 1. Direct natural human messages to any seat (independent high-priority Watchdog channel).
     for idx, msg_entry in enumerate(decision.messages, start=1):
         plain_text = strip_self_speaker_prefix(watchdog.get_full_name(), msg_entry.message)
@@ -827,6 +852,7 @@ async def _apply_watchdog_decision(
                 )
                 continue
             label_tag = f" labels={clean_labels}" if clean_labels else ""
+            safe_evidence = _redact_public_text(entry.evidence)
             if target_layer == "inner":
                 if clean_labels:
                     bucket = inner_label_map.setdefault(nid, [])
@@ -835,7 +861,7 @@ async def _apply_watchdog_decision(
                             bucket.append(lbl)
                 elif nid not in inner_whole_ids:
                     inner_whole_ids.append(nid)
-                inner_reasons.append(f"inner:#{nid}{label_tag}: {entry.evidence}")
+                inner_reasons.append(f"inner:#{nid}{label_tag}: {safe_evidence}")
             else:
                 if clean_labels:
                     bucket = outer_label_map.setdefault(nid, [])
@@ -844,7 +870,7 @@ async def _apply_watchdog_decision(
                             bucket.append(lbl)
                 elif nid not in outer_whole_ids:
                     outer_whole_ids.append(nid)
-                outer_reasons.append(f"#{nid}{label_tag}: {entry.evidence}")
+                outer_reasons.append(f"#{nid}{label_tag}: {safe_evidence}")
 
         if outer_whole_ids or outer_label_map:
             reason_text = "; ".join(outer_reasons)
@@ -1054,14 +1080,17 @@ async def _apply_watchdog_decision(
             report_lines.append(f"- Adjusted inner role quotas: {inner_quotas}")
 
     # 6. Record verified platform issues into `<session>/upstream_issues.md`.
-    cleaned_grad = (decision.upstream_graduation_note or "").strip()
+    cleaned_grad = _redact_public_text((decision.upstream_graduation_note or "").strip())
     if cleaned_grad and parent is not None:
+        public_inspected_paths = [
+            p for p in decision.inspected_paths if not _is_private_path_str(p)
+        ]
         grad_path = await asyncio.to_thread(
             parent.record_upstream_graduation_note,
             cleaned_grad,
             source=watchdog.get_full_name(),
             review_number=review_number,
-            inspected_paths=decision.inspected_paths,
+            inspected_paths=public_inspected_paths,
         )
         report_lines.append(f"- Recorded platform gap in `{grad_path}`: {cleaned_grad}")
 
@@ -1082,32 +1111,10 @@ async def _apply_watchdog_decision(
         report_num = reports.next_available_review_number(watchdog.agent_name, review_number)
         draft_path = reports.start_review(watchdog.agent_name, report_num)
 
-        private_dirs = tuple(
-            dict.fromkeys(
-                p
-                for sdir in (target_dir, resolved_inner_dir)
-                if sdir is not None
-                for p in (
-                    private_eval_directory_for_session(sdir),
-                    resolve_existing_private_eval_directory(sdir),
-                )
-                if p is not None
-            )
-        )
-
-        def _redact_public_text(raw_text: str) -> str:
-            text_out = raw_text
-            for pdir in private_dirs:
-                text_out = sanitize_private_eval_text(text_out, private_eval_dir=pdir)
-            return sanitize_private_eval_text(text_out)
-
         safe_inspected: list[str] = []
         redacted_private_count = 0
         for raw_p in decision.inspected_paths:
-            if contains_private_eval_reference(raw_p) or any(
-                contains_private_eval_reference(raw_p, private_eval_dir=pdir)
-                for pdir in private_dirs
-            ):
+            if _is_private_path_str(raw_p):
                 redacted_private_count += 1
             else:
                 safe_inspected.append(f"`{raw_p}`")
@@ -1514,7 +1521,10 @@ async def _execute_cross_process_watchdog_action(
                 lbls = [str(lbl).strip() for lbl in raw_v if str(lbl).strip()]
                 if lbls:
                     node_labels[cid] = lbls
-        reason = str(payload.get("reason") or "Watchdog node invalidation").strip()
+        reason = sanitize_private_eval_text(
+            str(payload.get("reason") or "Watchdog node invalidation").strip(),
+            private_eval_dir=private_eval_directory_for_session(parent.session_directory),
+        )
         repair_hook = getattr(parent, "execute_watchdog_pool_repair", None)
         if (not node_ids and not node_labels) or not callable(repair_hook):
             return False
