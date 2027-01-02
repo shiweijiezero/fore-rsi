@@ -14,9 +14,11 @@ if TYPE_CHECKING:
         PublicationCandidateSpec,
         PublicationCheck,
         PublicationVerdict,
+        SpotCheckAction,
+        SpotCheckVerdict,
         TaskStopConfirmation,
     )
-    from .workflow import SidecarCheckerWorkflow
+    from .workflow import CheckerSeatPriority, SidecarCheckerWorkflow
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROMPTS_DIR = (PACKAGE_DIR / "prompts").resolve()
@@ -28,20 +30,23 @@ __all__ = [
     "AttachedCheckerSidecar",
     "CheckerNextStep",
     "CheckerOutcome",
+    "CheckerSeatPriority",
     "PublicationCandidateSpec",
     "PublicationCheck",
     "PublicationVerdict",
     "SidecarCheckerWorkflow",
+    "SpotCheckAction",
+    "SpotCheckVerdict",
     "TaskStopConfirmation",
 ]
 
 
 def __getattr__(name: str) -> object:
     """Lazily resolve `SidecarCheckerWorkflow`, `AttachedCheckerSidecar`, and verdict schemas."""
-    if name == "SidecarCheckerWorkflow":
-        from .workflow import SidecarCheckerWorkflow
+    if name in ("SidecarCheckerWorkflow", "CheckerSeatPriority"):
+        from . import workflow
 
-        return SidecarCheckerWorkflow
+        return getattr(workflow, name)
     if name in ("ATTACHED_SIDECAR_NAME", "AttachedCheckerSidecar"):
         from . import attach
 
@@ -52,6 +57,8 @@ def __getattr__(name: str) -> object:
         "PublicationCandidateSpec",
         "PublicationCheck",
         "PublicationVerdict",
+        "SpotCheckAction",
+        "SpotCheckVerdict",
         "TaskStopConfirmation",
     ):
         from . import checker

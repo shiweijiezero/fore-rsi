@@ -43,7 +43,6 @@ from forersi.config import (
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
     exclusive_file_lock,
-    safe_expanduser,
     write_private_text,
 )
 from forersi.utils.prompt_renderer import merge_prompts
@@ -52,7 +51,6 @@ from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_loop import (
     CoordinatorStep,
     clear_coordinator_events,
-    drain_coordinator_notices,
     write_coordinator_register,
 )
 from forersi.workflow_runtimes.exploration_pool.task import (
@@ -69,7 +67,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_latest_task_revision_with_number,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.handoffs.briefing import write_pending_turn1_briefing
+from forersi.workflow_runtimes.handoffs.briefing import (
+    has_pending_turn1_briefing,
+    write_pending_turn1_briefing,
+)
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentStepSubmissionError,
@@ -170,9 +171,6 @@ class BaseCoordinatorAgent(BaseAgent):
         self._rotation_backoff_until = 0.0
         self._rotation_failure_count = 0
         self.active_coordinator_event_ids: tuple[str, ...] = ()
-        self.active_closeout_candidate_id: str | None = None
-        self.active_closeout_intent_revision: int | None = None
-        self.verify_closeout_in_flight = False
         tools = [register_agent_tool(tool, workflow=workflow) for tool in coordinator_tools]
         for builtin_tool in (
             self.get_session_overview,
@@ -184,12 +182,7 @@ class BaseCoordinatorAgent(BaseAgent):
         if not any(tool.__name__ == rotate_coordinator_session.__name__ for tool in tools):
             tools.append(register_agent_tool(rotate_coordinator_session, coordinator=self))
         if workflow.is_resident_coordinator_enabled():
-            tools.extend(
-                [
-                    register_agent_tool(self.complete_escalation_arbitration),
-                    register_agent_tool(self.complete_closeout_verification),
-                ]
-            )
+            tools.append(register_agent_tool(self.complete_escalation_arbitration))
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         startup_env_snapshot = (
             _build_startup_environment_snapshot(workflow)
@@ -334,166 +327,6 @@ class BaseCoordinatorAgent(BaseAgent):
         )
         return {"arbitrated": True, "summary": cleaned_summary}
 
-    async def complete_closeout_verification(
-        self,
-        approved: bool,
-        summary: str,
-        *,
-        inspected_primary_paths: list[str] | None = None,
-        followup_directions: list[str] | None = None,
-    ) -> dict[str, object]:
-        """Settle `VERIFY_CLOSEOUT` by approving final closeout hooks + `TaskStop` or returning gaps to workers."""
-        cleaned_summary, cleaned_directions = self._prepare_coordinator_settlement(
-            "complete_closeout_verification", summary, followup_directions
-        )
-        if not self.workflow.has_pending_closeout_request():
-            if not approved:
-                effective_dirs = cleaned_directions or [cleaned_summary]
-                self.workflow.enqueue_coordinator_followup_directions(
-                    effective_dirs,
-                    source_summary=cleaned_summary,
-                )
-                await asyncio.to_thread(
-                    record_operator_intent,
-                    self.workflow.session_directory,
-                    source="Coordinator closeout follow-up",
-                    note=(
-                        f"Hold off on closing out: items still open:\n{cleaned_summary}\n"
-                        + "\n".join(f"- {d}" for d in effective_dirs)
-                    ),
-                )
-                await self.workflow.relay_operator_intent_update(
-                    f"Hold off on closing out: items still open:\n{cleaned_summary}",
-                    sender=self.get_full_name(),
-                )
-                await self._finalize_coordinator_settlement(
-                    CoordinatorStep.VERIFY_CLOSEOUT,
-                    "VERIFY_CLOSEOUT (rejected_for_followup)",
-                    cleaned_summary,
-                )
-                return {
-                    "approved": False,
-                    "stale": True,
-                    "summary": cleaned_summary,
-                    "followup_directions": effective_dirs,
-                }
-            if self.active_coordinator_event_ids:
-                self.workflow.record_settled_coordinator_events(self.active_coordinator_event_ids)
-                self.workflow.save_checkpoint()
-            return {
-                "approved": False,
-                "stale": True,
-                "summary": cleaned_summary,
-                "reason": "No pending closeout request remains active (already settled or cleared).",
-            }
-        if approved:
-            pending_intents = await drain_coordinator_notices(self.workflow, self)
-            current_intent_rev = await asyncio.to_thread(
-                read_operator_intent_revision,
-                self.workflow.session_directory,
-            )
-            intent_rev_advanced = (
-                self.active_closeout_intent_revision is not None
-                and current_intent_rev > self.active_closeout_intent_revision
-            )
-            if pending_intents or intent_rev_advanced:
-                self.active_closeout_intent_revision = current_intent_rev
-                intent_path = operator_intent_file_path(self.workflow.session_directory)
-                notice_clause = (
-                    f" New notice(s): {'; '.join(ev.summary for ev in pending_intents)}."
-                    if pending_intents
-                    else ""
-                )
-                raise ToolError(
-                    "New operator steering arrived while auditing closeout."
-                    f"{notice_clause} Read `{intent_path}` first before approving closeout, "
-                    "and call `complete_closeout_verification(approved=False, ...)` with follow-up "
-                    "directions if the new requirement is not yet satisfied."
-                )
-        cleaned_paths = [p.strip() for p in (inspected_primary_paths or ()) if p and p.strip()]
-        if approved and not cleaned_paths:
-            raise ToolError(
-                "`complete_closeout_verification(approved=True)` requires at least one non-empty "
-                "`inspected_primary_paths` entry naming the primary deliverables or artifacts "
-                "verified on disk."
-            )
-
-        def _missing_inspected_path() -> str | None:
-            for raw_path in cleaned_paths:
-                resolved = safe_expanduser(raw_path)
-                if not resolved.is_absolute():
-                    resolved = (self.workflow.session_directory / resolved).resolve()
-                if not resolved.exists():
-                    return raw_path
-            return None
-
-        if cleaned_paths and (missing_path := await asyncio.to_thread(_missing_inspected_path)):
-            raise ToolError(
-                f"`inspected_primary_paths` entry `{missing_path}` does not exist on disk."
-            )
-        if not approved and not cleaned_directions:
-            cleaned_directions = [cleaned_summary]
-        verified_cid = self.active_closeout_candidate_id
-        current_pending_cid = self.workflow.pending_closeout_candidate_id()
-        concurrent_newer_closeout = (
-            not approved
-            and verified_cid is not None
-            and current_pending_cid is not None
-            and current_pending_cid != verified_cid
-        )
-        saved_pending_fields: dict[str, object] = {}
-        ckpt = getattr(self.workflow, "checkpoint", None)
-        if concurrent_newer_closeout and ckpt is not None:
-            for field_name in (
-                "pending_closeout_due",
-                "pending_closeout_candidate_id",
-                "pending_closeout_stop_condition",
-                "pending_closeout_evidence",
-                "pending_stop_condition",
-                "pending_stop_evidence",
-            ):
-                if hasattr(ckpt, field_name):
-                    saved_pending_fields[field_name] = getattr(ckpt, field_name)
-        result = await self.workflow.apply_coordinator_closeout_verdict(
-            approved=bool(approved),
-            summary=cleaned_summary,
-            followup_directions=cleaned_directions,
-        )
-        restored_pending = False
-        if saved_pending_fields and ckpt is not None:
-            for field_name, field_value in saved_pending_fields.items():
-                if getattr(ckpt, field_name, None) != field_value:
-                    setattr(ckpt, field_name, field_value)
-                    restored_pending = True
-        recorded_missing = bool(
-            self.active_coordinator_event_ids
-            and not self.workflow.settled_coordinator_event_ids().issuperset(
-                self.active_coordinator_event_ids
-            )
-        )
-        if recorded_missing:
-            self.workflow.record_settled_coordinator_events(self.active_coordinator_event_ids)
-        if verified_cid and isinstance(result, dict):
-            result = {**result, "candidate_id": verified_cid}
-        await asyncio.to_thread(
-            write_coordinator_register,
-            self.workflow,
-            active_state=CoordinatorStep.VERIFY_CLOSEOUT,
-        )
-        if restored_pending or recorded_missing:
-            self.workflow.save_checkpoint()
-        return result
-
-    async def close(self, *, retire: bool = True) -> None:
-        """Cancel any pending operator rotation task before closing the Coordinator runtime."""
-        task = self._operator_rotation_task
-        self._operator_rotation_task = None
-        if task is not None and not task.done() and task is not asyncio.current_task():
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-        await super().close(retire=retire)
-
     def coordinator_rotation_notice(self) -> str | None:
         """Return a natural rotation heads-up when Coordinator reaches its compaction watermark."""
         if self.operator_rotation_requested or self.operator_rotation_in_flight:
@@ -576,7 +409,7 @@ class BaseCoordinatorAgent(BaseAgent):
         """Refresh `coordinator_register.md` and return a concise Coordinator rotation note."""
         write_coordinator_register(
             self.workflow,
-            active_state=CoordinatorStep.RESIDENT_WATCH,
+            active_state=CoordinatorStep.SUPERVISE,
         )
         return (
             "Operator-confirmed Coordinator refresh: preserve exact user preferences without "
@@ -590,6 +423,64 @@ class BaseCoordinatorAgent(BaseAgent):
         """Refresh `coordinator_register.md` and return the Coordinator store-recovery note."""
         return self.build_coordinator_handoff_note()
 
+    async def _deliver_rotation_handoff_greeting_locked(self) -> bool:
+        """Send the Turn-1 post-rotation greeting under `foreground_turn_lock` with quota failover and backoff."""
+        handoff_prompt = (
+            "Your Coordinator conversation was refreshed. Follow your Turn-1 handoff "
+            "briefing above and post one short natural sentence letting the user know "
+            "the refreshed window is ready."
+        )
+        for attempt in range(_MAX_ROTATION_HANDOFF_ATTEMPTS):
+            try:
+                await self.execute_locked_submission(
+                    handoff_prompt,
+                    expected=None,
+                    step="coordinator_handoff",
+                )
+                self._rotation_failure_count = 0
+                self._rotation_backoff_until = 0.0
+                self.workflow.publish_agent_states()
+                return True
+            except TURN_RUNTIME_EXCEPTIONS as error:
+                if attempt + 1 < _MAX_ROTATION_HANDOFF_ATTEMPTS and (
+                    await self.try_recover_coordinator_quota(error)
+                ):
+                    continue
+                self._rotation_failure_count += 1
+                backoff = min(300.0, 15.0 * (2 ** (self._rotation_failure_count - 1)))
+                self._rotation_backoff_until = time.monotonic() + backoff
+                logger.warning(
+                    "Coordinator handoff turn failed for {} (backoff {:.0f}s): {}",
+                    self.get_full_name(),
+                    backoff,
+                    error,
+                )
+                return False
+        return False
+
+    async def retry_pending_rotation_handoff(self) -> bool:
+        """Retry an unconsumed post-rotation Turn-1 greeting without resetting the fresh window again."""
+        if (
+            self.operator_rotation_in_flight
+            or self.workflow.shutting_down
+            or time.monotonic() < self._rotation_backoff_until
+        ):
+            return False
+        self.operator_rotation_in_flight = True
+        try:
+            async with self.foreground_turn_lock:
+                if (
+                    self.workflow.shutting_down
+                    or self.agent_runtime.closed
+                    or self.agent_runtime.is_operator_turn_busy()
+                ):
+                    return False
+                if not await asyncio.to_thread(has_pending_turn1_briefing, self):
+                    return False
+                return await self._deliver_rotation_handoff_greeting_locked()
+        finally:
+            self.operator_rotation_in_flight = False
+
     async def execute_operator_confirmed_rotation(self) -> bool:
         """Archive the degraded Coordinator transcript, persist Class-1 heritage, rebind, and greet.
 
@@ -598,7 +489,7 @@ class BaseCoordinatorAgent(BaseAgent):
                 --> `reset_conversation(allow_operator_chat_reset=True, before_rebind=...)`
                     (holds `agent_runtime.lifecycle` atomically across suspend, heritage/briefing
                     persistence, and entry-pane rebind)
-                --> `execute_locked_submission("coordinator_handoff")` with quota recovery & backoff
+                --> `_deliver_rotation_handoff_greeting_locked()` with quota recovery & backoff
         """
         if (
             self.operator_rotation_in_flight
@@ -639,39 +530,7 @@ class BaseCoordinatorAgent(BaseAgent):
                 )
                 if not reset_ok:
                     return False
-
-                handoff_prompt = (
-                    "Your Coordinator conversation was refreshed. Follow your Turn-1 handoff "
-                    "briefing above and post one short natural sentence letting the user know "
-                    "the refreshed window is ready."
-                )
-                for attempt in range(_MAX_ROTATION_HANDOFF_ATTEMPTS):
-                    try:
-                        await self.execute_locked_submission(
-                            handoff_prompt,
-                            expected=None,
-                            step="coordinator_handoff",
-                        )
-                        self._rotation_failure_count = 0
-                        self._rotation_backoff_until = 0.0
-                        self.workflow.publish_agent_states()
-                        return True
-                    except TURN_RUNTIME_EXCEPTIONS as error:
-                        if attempt + 1 < _MAX_ROTATION_HANDOFF_ATTEMPTS and (
-                            await self.try_recover_coordinator_quota(error)
-                        ):
-                            continue
-                        self._rotation_failure_count += 1
-                        backoff = min(300.0, 15.0 * (2 ** (self._rotation_failure_count - 1)))
-                        self._rotation_backoff_until = time.monotonic() + backoff
-                        logger.warning(
-                            "Coordinator handoff turn failed for {} (backoff {:.0f}s): {}",
-                            self.get_full_name(),
-                            backoff,
-                            error,
-                        )
-                        return False
-                return False
+                return await self._deliver_rotation_handoff_greeting_locked()
         except TURN_RUNTIME_EXCEPTIONS as error:
             self._rotation_failure_count += 1
             backoff = min(300.0, 15.0 * (2 ** (self._rotation_failure_count - 1)))
@@ -1840,7 +1699,7 @@ async def commit_coordinator_task_submission(
         await asyncio.to_thread(
             write_coordinator_register,
             workflow,
-            active_state=CoordinatorStep.RESIDENT_WATCH,
+            active_state=CoordinatorStep.SUPERVISE,
         )
     except (OSError, sqlite3.Error, ValueError) as error:
         logger.warning(
