@@ -3,13 +3,14 @@
 
 """Lean resident attachment mounting `SidecarKnowledgeLiveWorkflow` onto parent sessions.
 
-Event-driven wakeup lifecycle with 30-minute auto-reset routine cadence:
+Event-driven monotonic wakeup lifecycle with 30-minute auto-reset routine cadence:
     1. Immediate bypass: `#0` baseline opening pass, direct substantive 1-to-1 messages from
        teammates / `Watchdog` / `Coordinator` / operator (suppressing pure `"Thanks"` chatter),
        and explicit `flush_knowledge_curation=true` calls (each resetting the 30m timer).
-    2. Routine progress batching: once 30m have elapsed since the last curation pass (when
-       `knowledge_curation_interval > 0`; `0` = message-only), any new settled node or
-       `runtime/research/` addition wakes one batched pass; zero progress stays at $0.
+    2. Routine progress batching: wakes on first positive gain over `#0`, every `N` (default `2`,
+       via `TaskConstraints.knowledge_curation_interval`; `0` = message/flush-only) unseen settled
+       outcomes tracked monotonically via `seen_settled_node_ids`, OR once 30m have elapsed with
+       any new settlement or `runtime/research/` addition; zero progress stays at $0.
 """
 
 from __future__ import annotations
@@ -53,7 +54,6 @@ from .workflow import (
     has_settled_baseline,
     is_pure_acknowledgement_message,
     normalize_focus_note,
-    resolve_last_positive_settled_count,
     resolve_live_wake_reason,
 )
 
@@ -95,7 +95,6 @@ class AttachedKnowledgeLiveSidecar:
         self._closing_event = asyncio.Event()
 
     def is_enabled(self) -> bool:
-        """Return `True` when `Knowledge` sidecar is active or enabled on the parent task revision."""
         if self.closing or self._closing_event.is_set():
             return False
         rev = self.parent.task.current_task
@@ -110,7 +109,6 @@ class AttachedKnowledgeLiveSidecar:
         urgent: bool = False,
         sender: str = "watchdogs/watchdog-1",
     ) -> bool:
-        """Deliver a Watchdog/teammate note immediately if running, or persist to `mailbox.sqlite3`."""
         from forersi.workflow_runtimes.mailbox import MessageDelivery
 
         cleaned = message.strip()
@@ -163,7 +161,6 @@ class AttachedKnowledgeLiveSidecar:
         )
 
     def notify_progress(self) -> None:
-        """Wake the background coroutine when `#0` records results, a node settles, or a message arrives."""
         self.wake_event.set()
 
     def _enqueue_focus_command(self, focus: str) -> None:
@@ -215,13 +212,6 @@ class AttachedKnowledgeLiveSidecar:
         research_count = await asyncio.to_thread(
             count_research_corpus_entries, self.parent.session_directory
         )
-        async with sub_wf._steering_lock:
-            baseline_positive, migrated = resolve_last_positive_settled_count(
-                sub_wf.checkpoint,
-                items,
-            )
-            if migrated:
-                sub_wf.save_checkpoint()
         policy_fn = getattr(self.parent, "effective_exploration_policy", None)
         policy = policy_fn() if callable(policy_fn) else None
         raw_kb_interval = (
@@ -235,8 +225,7 @@ class AttachedKnowledgeLiveSidecar:
         baseline_settled = has_settled_baseline(items)
         wake_eval = evaluate_live_wake(
             items,
-            last_seen_settled_count=sub_wf.checkpoint.last_seen_settled_count,
-            last_positive_settled_count=baseline_positive,
+            seen_settled_node_ids=sub_wf.checkpoint.seen_settled_node_ids,
             opening_pioneer_done=sub_wf.checkpoint.opening_pioneer_done,
             kb_interval=kb_interval,
             last_curation_completed_at=sub_wf.checkpoint.last_curation_completed_at_epoch,
@@ -254,7 +243,7 @@ class AttachedKnowledgeLiveSidecar:
         return False, False, wake_eval.next_due_in_seconds
 
     async def run(self) -> None:
-        """Event-driven background loop with 30m auto-reset routine cadence and immediate event bypass."""
+        """Event-driven background loop with monotonic events, 30m auto-reset cadence, and immediate bypass."""
         self.wake_event.set()
         consecutive_errors = 0
         pending_cadence_timeout: float | None = None
@@ -356,7 +345,6 @@ class AttachedKnowledgeLiveSidecar:
         *,
         timeout_seconds: float = CLOSEOUT_KNOWLEDGE_FLUSH_TIMEOUT_SECONDS,
     ) -> bool:
-        """Run one bounded final pass on normal session completion if new outcomes settled since last turn."""
         if self._parent_blocked_by_budget_quota_or_stop():
             return False
         self.flush_event.clear()
@@ -412,7 +400,7 @@ class AttachedKnowledgeLiveSidecar:
         explicit_flush: bool = False,
         allow_proactive_scouting: bool = True,
     ) -> bool:
-        """Start `sidecar-knowledge-live` at 0 tokens and run strictly on message or `#0`/milestone events."""
+        """Start `sidecar-knowledge-live` at 0 tokens and run strictly on monotonic events."""
         async with self._curation_lock:
             if self._parent_blocked_by_budget_quota_or_stop():
                 return False
@@ -439,14 +427,6 @@ class AttachedKnowledgeLiveSidecar:
                 return False
 
             items = await asyncio.to_thread(self.parent.exploration_pool.list)
-            async with sub_wf._steering_lock:
-                baseline_positive, migrated = resolve_last_positive_settled_count(
-                    sub_wf.checkpoint,
-                    items,
-                )
-                if migrated:
-                    sub_wf.save_checkpoint()
-
             policy_fn = getattr(self.parent, "effective_exploration_policy", None)
             policy = policy_fn() if callable(policy_fn) else None
             raw_kb_interval = (
@@ -463,8 +443,7 @@ class AttachedKnowledgeLiveSidecar:
             )
             wake_eval = evaluate_live_wake(
                 items,
-                last_seen_settled_count=sub_wf.checkpoint.last_seen_settled_count,
-                last_positive_settled_count=baseline_positive,
+                seen_settled_node_ids=sub_wf.checkpoint.seen_settled_node_ids,
                 opening_pioneer_done=sub_wf.checkpoint.opening_pioneer_done,
                 kb_interval=kb_interval,
                 last_curation_completed_at=sub_wf.checkpoint.last_curation_completed_at_epoch,
@@ -483,7 +462,7 @@ class AttachedKnowledgeLiveSidecar:
                 not allow_proactive_scouting
                 and explicit_flush
                 and (
-                    wake_eval.settled_delta > 0
+                    bool(wake_eval.unseen_settled_ids)
                     or (
                         kb_interval > 0
                         and not sub_wf.checkpoint.opening_pioneer_done
@@ -526,8 +505,7 @@ class AttachedKnowledgeLiveSidecar:
                 sub_wf.active_workspace_id,
                 wake_reason=wake_reason,
                 focuses=tuple(sub_wf.list_pending_focuses()),
-                settled_count=wake_eval.settled_count,
-                positive_settled_count=wake_eval.positive_settled_count,
+                settled_node_ids=wake_eval.settled_node_ids,
                 research_entries_count=wake_eval.research_entries_count,
                 network_reachability=net_state,
                 baseline_settled=baseline_settled,
@@ -537,13 +515,11 @@ class AttachedKnowledgeLiveSidecar:
             return outcome.published
 
     def resolve_parent_prompts(self) -> tuple[Path, ...]:
-        """Resolve active parent or live `runtime/active_workflow.json` overlay prompt roots."""
         active_hook = getattr(self.parent, "active_prompts_dirs", None)
         raw = active_hook() if callable(active_hook) else self.parent.prompts_dirs
         return tuple(Path(p).resolve() for p in raw)
 
     async def sync_with_parent(self, revision: TaskRevision | None = None) -> None:
-        """Synchronize latest parent `TaskRevision`, `Knowledge` quota, exhaustion, and prompts."""
         async with self._sync_lock:
             sub_wf = self.subworkflow
             if sub_wf is None or sub_wf.shutting_down or self.closing:
@@ -582,7 +558,6 @@ class AttachedKnowledgeLiveSidecar:
             await sync_workflow_sidebar_panes(sub_wf)
 
     async def close(self, *, completed: bool = False) -> None:
-        """Stop the resident `SidecarKnowledgeLiveWorkflow` cleanly when parent exits."""
         self.closing = True
         self._closing_event.set()
         self.wake_event.set()

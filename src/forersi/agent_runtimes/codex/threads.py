@@ -25,6 +25,9 @@ from forersi.agent_runtimes.account_profiles import (
     default_harness_config_dir,
     resolve_profile_config_dir,
 )
+from forersi.agent_runtimes.account_profiles.thinking_scrubber import (
+    strip_codex_encrypted_content_fields as _strip_encrypted_content_fields,
+)
 from forersi.agent_runtimes.usage.store import mirror_transcript_file
 from forersi.sessions.location import owns_native_harness_storage
 from forersi.sessions.manager import (
@@ -161,25 +164,6 @@ def recorded_member_sqlite_home(workflow: Path, record: Path) -> Path | None:
     if row is None or not row[0]:
         return None
     return Path(str(row[0])).expanduser()
-
-
-def _strip_encrypted_content_fields(payload: object) -> bool:
-    """Recursively drop OpenAI Workspace-bound `encrypted_content` keys while preserving `summary`."""
-    mutated = False
-    if isinstance(payload, dict):
-        if "encrypted_content" in payload:
-            payload.pop("encrypted_content", None)
-            if payload.get("type") == "reasoning" and not isinstance(payload.get("summary"), list):
-                payload["summary"] = []
-            mutated = True
-        for value in payload.values():
-            if _strip_encrypted_content_fields(value):
-                mutated = True
-    elif isinstance(payload, list):
-        for entry in payload:
-            if _strip_encrypted_content_fields(entry):
-                mutated = True
-    return mutated
 
 
 def sanitize_codex_thread_encrypted_content(

@@ -423,9 +423,9 @@ forersi resume --session /data/runs/sglang-round1
 
 已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，各自保存运行状态与轨迹，其中 `sidecar-knowledge-live` 将纯 Markdown 知识卡片直接维护于 `<session>/knowledge/`：
 
-- Watchdog 增量熔断与周期反思：运行平稳时按自调度巡检节奏零 Token 休眠，健康巡检留空 `summary` 保持静默免打扰。常规巡检核对原始代码差异、退出码、待测队列积压、算力空置下的干磨、预期对比测量轨迹，并周期性审视全局健康度（头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比），在发现偏航或异常时用客观事实纠偏并修正无效池记录。
-- 30 分钟纯 `exploring` 在途 `Checker` 抽检（`spot_check`）：当单个活跃分支累计纯 `exploring` 活跃时长达到 `checker_spot_check_interval_seconds`（默认 `1800` 秒即 30 分钟，设为 `0` 可关闭）时，触发一次非阻塞零上下文盲审抽检（给出 `pass`、`revise` 或 `retire` 结论，不改写未退役节点状态），既保护稳步推进的训练或深度开发，也能及早纠偏或止损空转搜索。
-- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 首次实测后运行首轮整理，随后仅在收到队友 / `Watchdog` / `Coordinator` 直达消息或累计每 `N=5` 个新正向（`mature`/`reference`）节点结算时按事件唤醒（零壁钟定时轮询）。`knowledge-1` 直接在 `<session>/knowledge/` 原地编辑卡片（以 `TL;DR` 开篇并按需跳过空节），校验符号链接、相对链接与 25 KB 单卡上限，并原子重建各级 `index.md`，由 `Watchdog` 异步对照原始证据与卡片自身质量抽查卡片。
+- Watchdog 增量熔断与全权限监督：运行平稳时按自调度巡检节奏零 Token 休眠，健康巡检留空 `report` 保持静默免打扰。常规巡检核对原始代码差异、退出码、待测队列积压、算力空置下的干磨、预期对比测量轨迹与自身开销自检（头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比）；日常优先以客观事实与原则纠偏，同时保留完整写权限（`writable=True`），必要时可直接修复损坏的 `runtime/`、`infra/`、工作区文件或无效池记录。
+- 30 分钟长跑活跃节点 `Watchdog` 监督：当单个活跃 `exploring` 节点累计满 30 分钟（以及此后每满 +30 分钟）仍未结案时，事件立即唤醒 `sidecar-watchdog` 亲查代码、产物与轨迹（多节点超时时可并行派出只读子代理），保护单调向好的真实训练或深度开发，对可恢复偏航直接发消息纠偏，对空转死循环或作弊分支直接通过 `retire_active_nodes` 退场止损。
+- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 首次实测后运行首轮整理，随后在收到队友 / `Watchdog` / `Coordinator` 直达消息、累计每 `N=2` 个新正向（`mature`/`reference`）节点结算、或有新结算/调研进展且满 30 分钟自动重置周期时唤醒。`knowledge-1` 直接在 `<session>/knowledge/` 原地编辑卡片（以 `TL;DR` 开篇并按需跳过空节），校验符号链接、相对链接与 32,000 字符主卡上限，并原子重建各级 `index.md`，由 `Watchdog` 异步对照原始证据与卡片自身质量抽查卡片。
 - 非阻塞盲区拓荒：`#0` 与 `reference_landmarks.json` 就绪后触发一次有界首轮拓荒，并在收到队友 / `Watchdog` / `Coordinator` 直接请求或累计正向结算里程碑时再次拓荒（先检查 `runtime/research/` 避免与 `Explorer` 重复拉取；`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`）。
 - 外部独立运行：可用 `sidecar-watchdog --reference` 体检任意会话，用 `sidecar-knowledge-distill` 提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文。
 

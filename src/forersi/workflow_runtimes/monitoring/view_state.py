@@ -3,9 +3,9 @@
 
 """Single-writer `runtime/view_state.json` snapshot and canonical EN/ZH display projection.
 
-Owns the single canonical mapping from workflow/member states, wait targets, workgroups, inner
-sidecars, and incremental `抽检中` (`spot_checking`) overlays into immutable view snapshots shared
-by the runtime writer, Textual TUI, and Python-to-Rust `ForeRsiSidebarModel` publisher.
+Owns the single canonical mapping from workflow/member states, wait targets, workgroups, and inner
+sidecars into immutable view snapshots shared by the runtime writer, Textual TUI, and
+Python-to-Rust `ForeRsiSidebarModel` publisher.
 """
 
 from __future__ import annotations
@@ -37,7 +37,6 @@ __all__ = [
     "ViewGroupSnapshot",
     "ViewInnerSessionSnapshot",
     "ViewMemberSnapshot",
-    "ViewNodeOverlay",
     "ViewStateSnapshot",
     "build_view_state_from_disk",
     "canonical_member_display",
@@ -45,7 +44,6 @@ __all__ = [
     "canonical_workflow_status_display",
     "canonical_workgroup_label",
     "consolidate_member_entries",
-    "is_spot_check_member_entry",
     "member_sort_key",
     "publish_workflow_view_state",
     "read_view_state_snapshot",
@@ -84,9 +82,7 @@ _SIDEBAR_TONE_MAP: dict[str, SidebarTone] = {
     "ready": "ready",
     "subtext": "subtext",
 }
-_ACTIVE_MEMBER_STATES = frozenset(
-    {"queued", "running", "waiting", "sleeping", "pausing", "spot_checking"}
-)
+_ACTIVE_MEMBER_STATES = frozenset({"queued", "running", "waiting", "sleeping", "pausing"})
 _COMPLETED_WORKFLOW_STATES = frozenset({"completed", "stopped_condition"})
 _PAUSED_WORKFLOW_STATES = frozenset(
     {
@@ -142,7 +138,6 @@ _MEMBER_STATE_SPECS: dict[str, tuple[str, str, str, str, SidebarTone, bool]] = {
     "ready": ("ready", "ready", "已就绪", "○", "blue", False),
     "queued": ("queued", "queued", "排队中", "○", "yellow", False),
     "running": ("running", "running", "运行中", "●", "green", False),
-    "spot_checking": ("spot-check", "spot", "抽检中", "●", "teal", False),
     "auth_required": ("sign in required", "sign in", "需登录", "!", "yellow", False),
     "quota_exhausted": ("quota exhausted", "quota out", "待配额", "!", "peach", False),
     "waiting": ("waiting", "waiting", "等待中", "○", "teal", False),
@@ -193,7 +188,6 @@ class ViewMemberSnapshot:
     wait_target: str = ""
     prior_agents: tuple[str, ...] = ()
     item_ids: tuple[str, ...] = ()
-    spot_checking_node_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,17 +215,6 @@ class ViewInnerSessionSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
-class ViewNodeOverlay:
-    """Non-destructive incremental per-node overlay (never mutates SQLite primary status)."""
-
-    node_id: str
-    spot_checking: bool = False
-    checker_agent: str = ""
-    badge_en: str = ""
-    badge_zh: str = ""
-
-
-@dataclass(frozen=True, slots=True)
 class ViewStateSnapshot:
     """Single-writer read-only presentation snapshot persisted to `runtime/view_state.json`."""
 
@@ -247,11 +230,6 @@ class ViewStateSnapshot:
     has_agent_panes: bool
     groups: tuple[ViewGroupSnapshot, ...] = ()
     inner_sessions: tuple[ViewInnerSessionSnapshot, ...] = ()
-    node_overlays: tuple[ViewNodeOverlay, ...] = ()
-
-    def spot_checking_nodes(self) -> dict[str, ViewNodeOverlay]:
-        """Return `{node_id: ViewNodeOverlay}` for nodes currently being spot-checked."""
-        return {ov.node_id: ov for ov in self.node_overlays if ov.spot_checking and ov.node_id}
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -304,11 +282,6 @@ def canonical_wait_target_tiers(wait_target: str) -> tuple[list[str], list[str]]
             ("await {i} close", "{i} close", "{i}cl"),
             ("等 {i} 结项", "等{i}结项", "等{i}结"),
         ),
-        (
-            "spot_check:",
-            ("spot {i}", "spot{i}"),
-            ("抽检 {i}", "抽检{i}"),
-        ),
     ):
         if target.startswith(prefix):
             item = target.removeprefix(prefix).strip()
@@ -321,7 +294,6 @@ def canonical_wait_target_tiers(wait_target: str) -> tuple[list[str], list[str]]
         "inner": (["watch inner", "inner"], ["盯内层"]),
         "curation": (["await curation", "curate"], ["等知识整理", "等整理"]),
         "slot": (["await slot", "slot"], ["等槽位"]),
-        "spot_check": (["spot-check", "spot"], ["抽检中"]),
     }
     return static_map.get(target)
 
@@ -333,25 +305,12 @@ def member_sort_key(member_name: str) -> tuple[int, int, int, str]:
     return (rank, seat, generation, member_name)
 
 
-def is_spot_check_member_entry(entry: Mapping[str, Any]) -> bool:
-    """Return `True` when a member entry represents a live non-blocking Checker spot-check."""
-    role = str(entry.get("role") or "").strip()
-    wg = str(entry.get("workgroup") or "").strip()
-    if role != "Checker" and wg != "checkers":
-        return False
-    if str(entry.get("state") or "").strip() != "running":
-        return False
-    step = str(entry.get("step") or "").strip().lower()
-    return "spot_check" in step or "spot-check" in step
-
-
 def reconcile_member_display_state(
     raw_state: str,
     *,
     workgroup: str,
     workflow_state: str,
     has_live_pane: bool = False,
-    spot_checking: bool = False,
 ) -> str:
     """Reconcile a member's published state against its owning session lifecycle state."""
     state = raw_state.strip() or "ready"
@@ -372,13 +331,11 @@ def reconcile_member_display_state(
         if state in ("quota_exhausted", "auth_required"):
             return state
         return "paused"
-    if spot_checking and state == "running":
-        return "spot_checking"
     return state
 
 
 def _seat_priority(state: str, generation: int, *, has_live_pane: bool) -> tuple[int, int, int]:
-    if state in ("running", "queued", "spot_checking"):
+    if state in ("running", "queued"):
         rank = 5
     elif state in ("waiting", "sleeping", "ready"):
         rank = 4
@@ -437,14 +394,12 @@ def consolidate_member_entries(
                 ag = str(entry.get("agent") or "").strip()
                 if ag and ag not in all_agents:
                     all_agents.append(ag)
-                spot = is_spot_check_member_entry(entry)
                 has_live = (wg, ag) in live_set
                 eff_state = reconcile_member_display_state(
                     str(entry.get("state") or "ready"),
                     workgroup=wg,
                     workflow_state=workflow_state,
                     has_live_pane=has_live,
-                    spot_checking=spot,
                 )
                 prio = _seat_priority(eff_state, gen, has_live_pane=has_live)
                 if prio > best_prio:
@@ -462,10 +417,7 @@ def consolidate_member_entries(
                 if isinstance(raw_ids, list)
                 else ()
             )
-            spot_ids = item_ids if best_state == "spot_checking" else ()
             wt = waits.get((wg, incumbent)) or waits.get((wg, best_seat)) or ""
-            if best_state == "spot_checking" and not wt and spot_ids:
-                wt = f"spot_check:#{spot_ids[0]}"
             en_full, en_compact, zh_3, icon, tone, muted_name = canonical_member_display(best_state)
             consolidated.append(
                 ViewMemberSnapshot(
@@ -483,7 +435,6 @@ def consolidate_member_entries(
                     wait_target=wt,
                     prior_agents=priors,
                     item_ids=item_ids,
-                    spot_checking_node_ids=spot_ids,
                 )
             )
         consolidated.sort(key=lambda m: member_sort_key(m.seat_name))
@@ -500,28 +451,6 @@ def consolidate_member_entries(
     return tuple(groups_out)
 
 
-def _extract_spot_check_overlays(
-    groups: Sequence[ViewGroupSnapshot],
-    inner_sessions: Sequence[ViewInnerSessionSnapshot],
-) -> tuple[ViewNodeOverlay, ...]:
-    overlays: dict[str, ViewNodeOverlay] = {}
-    all_groups = list(groups)
-    for inner in inner_sessions:
-        all_groups.extend(inner.groups)
-    for group in all_groups:
-        for member in group.members:
-            for nid in member.spot_checking_node_ids:
-                if nid and nid not in overlays:
-                    overlays[nid] = ViewNodeOverlay(
-                        node_id=nid,
-                        spot_checking=True,
-                        checker_agent=member.seat_name,
-                        badge_en="Spot-checking",
-                        badge_zh="抽检中",
-                    )
-    return tuple(overlays.values())
-
-
 def _compute_has_active_agents(
     workflow_state: str,
     groups: Sequence[ViewGroupSnapshot],
@@ -530,9 +459,7 @@ def _compute_has_active_agents(
         return True
     if workflow_state in _PAUSED_WORKFLOW_STATES or workflow_state in _COMPLETED_WORKFLOW_STATES:
         return False
-    return any(
-        m.state in (_ACTIVE_MEMBER_STATES | {"spot_checking"}) for g in groups for m in g.members
-    )
+    return any(m.state in _ACTIVE_MEMBER_STATES for g in groups for m in g.members)
 
 
 def _collect_nested_inner_sessions(
@@ -540,15 +467,9 @@ def _collect_nested_inner_sessions(
     *,
     fallback_workflow_state: str,
     max_depth: int = 2,
-) -> tuple[tuple[ViewInnerSessionSnapshot, ...], tuple[ViewInnerSessionSnapshot, ...]]:
-    """Collect up to `max_depth` levels of subworkflows & managed inner sessions.
-
-    Returns `(all_inners, direct_subworkflow_inners)` so the sidebar sees 2-layer RSI nested
-    sidecars (e.g. `rsi-default` -> `outputs/<inner>` -> `subworkflows/sidecar-checker`) while
-    `node_overlays` on `session_dir` only includes direct subworkflows sharing `session_dir`'s pool.
-    """
+) -> tuple[ViewInnerSessionSnapshot, ...]:
+    """Collect up to `max_depth` levels of subworkflows & managed inner sessions."""
     all_inners: list[ViewInnerSessionSnapshot] = []
-    direct_sub_inners: list[ViewInnerSessionSnapshot] = []
     visited: set[Path] = {session_dir.resolve()}
     seen_names: set[str] = set()
 
@@ -604,8 +525,6 @@ def _collect_nested_inner_sessions(
                 if snap is not None:
                     seen_names.add(snap.name)
                     all_inners.append(snap)
-                    if depth == 0:
-                        direct_sub_inners.append(snap)
                 _walk(resolved_child, depth=depth + 1, inherited_wf_state=eff_state)
 
         for managed_dir in find_managed_inner_directories(owner_dir):
@@ -623,7 +542,7 @@ def _collect_nested_inner_sessions(
             _walk(managed_dir, depth=depth + 1, inherited_wf_state=eff_state)
 
     _walk(session_dir, depth=0, inherited_wf_state=fallback_workflow_state)
-    return tuple(all_inners), tuple(direct_sub_inners)
+    return tuple(all_inners)
 
 
 def build_view_state_from_disk(
@@ -657,12 +576,11 @@ def build_view_state_from_disk(
         wait_targets_by_member=wait_targets_by_member,
     )
 
-    inner_tuple, direct_sub_tuple = _collect_nested_inner_sessions(
+    inner_tuple = _collect_nested_inner_sessions(
         resolved,
         fallback_workflow_state=wf_state,
         max_depth=2,
     )
-    overlays = _extract_spot_check_overlays(groups, direct_sub_tuple)
     glyph, lbl_en, lbl_zh, tone, tinted = canonical_workflow_status_display(wf_state)
     has_panes = any(g.members for g in groups) or any(
         g.members for inner in inner_tuple for g in inner.groups
@@ -680,7 +598,6 @@ def build_view_state_from_disk(
         has_agent_panes=has_panes,
         groups=groups,
         inner_sessions=inner_tuple,
-        node_overlays=overlays,
     )
 
 
@@ -766,17 +683,6 @@ def read_view_state_snapshot(session_directory: Path) -> ViewStateSnapshot | Non
             for e in raw.get("inner_sessions") or ()
             if isinstance(e, Mapping) and str(e.get("name") or "")
         )
-        overlays = tuple(
-            ViewNodeOverlay(
-                node_id=str(o.get("node_id") or ""),
-                spot_checking=bool(o.get("spot_checking")),
-                checker_agent=str(o.get("checker_agent") or ""),
-                badge_en=str(o.get("badge_en") or ""),
-                badge_zh=str(o.get("badge_zh") or ""),
-            )
-            for o in raw.get("node_overlays") or ()
-            if isinstance(o, Mapping) and str(o.get("node_id") or "")
-        )
         tone = _SIDEBAR_TONE_MAP.get(str(raw.get("status_tone") or "subtext"), "subtext")
         return ViewStateSnapshot(
             schema_version=VIEW_STATE_SCHEMA_VERSION,
@@ -791,7 +697,6 @@ def read_view_state_snapshot(session_directory: Path) -> ViewStateSnapshot | Non
             has_agent_panes=bool(raw.get("has_agent_panes")),
             groups=groups,
             inner_sessions=inners,
-            node_overlays=overlays,
         )
     return None
 
@@ -819,9 +724,6 @@ def _parse_group(raw: Mapping[str, Any]) -> ViewGroupSnapshot:
                 wait_target=str(m.get("wait_target") or ""),
                 prior_agents=tuple(str(x) for x in m.get("prior_agents") or () if x),
                 item_ids=tuple(str(x) for x in m.get("item_ids") or () if x),
-                spot_checking_node_ids=tuple(
-                    str(x) for x in m.get("spot_checking_node_ids") or () if x
-                ),
             )
         )
     key = str(raw.get("key") or "")

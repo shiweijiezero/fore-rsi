@@ -9,7 +9,6 @@ import json
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from pathlib import Path
 
@@ -161,7 +160,6 @@ def write_exploration_map(
         for it in (*displayed_mature, *displayed_reference, *displayed_settled)
         if it.exploration_id is not None
     }
-    spot_check_ids = _read_active_spot_check_node_ids(directory)
     unbound_study_lines = _read_unbound_study_seats(directory, is_zh=is_zh)
     target_metric_order = _collect_target_metric_priority(resolved)
 
@@ -220,7 +218,6 @@ def write_exploration_map(
         _render_active_lines(
             active,
             is_zh,
-            spot_check_ids=spot_check_ids,
             unbound_study_lines=unbound_study_lines,
         )
     )
@@ -240,23 +237,6 @@ def write_exploration_map(
     rendered = "\n".join(lines).rstrip() + "\n"
     write_private_text(map_path, rendered)
     return map_path
-
-
-def _read_active_spot_check_node_ids(session_dir: Path) -> frozenset[str]:
-    """Return node IDs currently under non-blocking Checker spot-check (read-only projection)."""
-    ids: set[str] = set()
-    for row in read_agent_state_rows(session_dir, include_subworkflows=True):
-        state = str(row.get("state") or "").strip().lower()
-        step = str(row.get("step") or "").strip().lower()
-        if state not in ("running", "queued") or step not in ("spot_check_node", "spot_check"):
-            continue
-        raw_ids = row.get("item_ids")
-        if isinstance(raw_ids, list):
-            for cid in raw_ids:
-                cleaned = str(cid or "").strip().lstrip("#")
-                if cleaned:
-                    ids.add(cleaned)
-    return frozenset(ids)
 
 
 def _read_unbound_study_seats(session_dir: Path, *, is_zh: bool) -> list[str]:
@@ -647,7 +627,6 @@ def _render_active_lines(
     active: Sequence[ExplorationItem],
     is_zh: bool,
     *,
-    spot_check_ids: AbstractSet[str] = frozenset(),
     unbound_study_lines: Sequence[str] = (),
 ) -> list[str]:
     if not active and not unbound_study_lines:
@@ -664,10 +643,9 @@ def _render_active_lines(
         eid = item.exploration_id or ""
         name = _clean_single_line(item.name)
         owner = item.explorer_name or item.workgroup_name or ("未分配" if is_zh else "unassigned")
-        spot_tag = (" (抽检中)" if is_zh else " (spot-checking)") if eid in spot_check_ids else ""
         desc = _clean_single_line(item.description)
         lines.append(
-            f"- `#{eid}` {name} (`{item.status}`{spot_tag}, {owner}, {_parent_clause(item.parent_exploration_ids, is_zh)}): {desc}"
+            f"- `#{eid}` {name} (`{item.status}`, {owner}, {_parent_clause(item.parent_exploration_ids, is_zh)}): {desc}"
         )
     lines.extend(unbound_study_lines)
     lines.append("")

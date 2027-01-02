@@ -1460,12 +1460,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     if it_tag
                     else tr("Analyzing results…")
                 )
-            elif step in ("spot_check_node", "spot_check"):
-                lbl = (
-                    tr("Spot-checking {item}…").format(item=it_tag)
-                    if it_tag
-                    else tr("Spot-checking…")
-                )
             elif step in CHECKER_REVIEW_STEPS:
                 lbl = (
                     tr("Auditing {item} publication…").format(item=it_tag)

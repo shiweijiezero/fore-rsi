@@ -140,7 +140,6 @@ _PREFIXES: tuple[tuple[str, _Fam, str], ...] = (
     ("sidecar-checker", "checker", "checker"),
     ("sidecar-watchdog", "watchdog", "watchdog"),
 )
-_SPOT_CHECK_STEPS = frozenset({"spot_check_node", "spot_check"})
 
 
 def _as_map(v: object) -> Mapping[str, Any]:
@@ -278,7 +277,6 @@ class CompanionSidecarBundle:
     workgroup_deliveries: tuple[tuple[str, int], ...] = ()
     checker_reviews_by_agent: tuple[tuple[str, int], ...] = ()
     active_checker_items_by_agent: tuple[tuple[str, tuple[str, ...]], ...] = ()
-    active_spot_check_items_by_agent: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,7 +400,6 @@ def read_companion_sidecar_bundle(
     workgroup_deliveries: dict[str, int] = {}
     checker_reviews: dict[str, int] = defaultdict(int)
     active_checker_items: dict[str, tuple[str, ...]] = {}
-    active_spot_check_items: dict[str, tuple[str, ...]] = {}
     for item in items:
         if (
             item.checker_name
@@ -466,9 +463,7 @@ def read_companion_sidecar_bundle(
                 and (checked_ids := _strs(_list(entry, "item_ids")))
             ):
                 step_val = str(entry.get("step") or "").strip().lower()
-                if step_val in _SPOT_CHECK_STEPS:
-                    active_spot_check_items[agent] = checked_ids
-                elif step_val not in ("check_knowledge", "check_reference_adoption"):
+                if step_val not in ("check_knowledge", "check_reference_adoption"):
                     active_checker_items[agent] = checked_ids
         for workgroup, agent in sorted((discovered_pairs | live_seat_set) - seen_pairs):
             if workgroup != "global" and workgroup and agent:
@@ -497,14 +492,9 @@ def read_companion_sidecar_bundle(
                 if published
                 else 0,
             )
-            reflect_interval = 5
             workgroup_deliveries["watchdogs"] = len(published)
             if latest_review > 0:
-                workgroup_notes["watchdogs"] = f"#{latest_review}" + (
-                    _bi(is_zh, f"  每{reflect_interval}轮反思", f"  reflect/{reflect_interval}")
-                    if reflect_interval > 0
-                    else ""
-                )
+                workgroup_notes["watchdogs"] = f"#{latest_review}"
         elif family == "knowledge":
             card_count = len(
                 KnowledgeStore(session_directory).list_session(include_companions=False)
@@ -518,11 +508,16 @@ def read_companion_sidecar_bundle(
             )
             workgroup_deliveries["knowledge"] = card_count
             if settled_count:
+                seen_ids = _list(checkpoint, "seen_settled_node_ids")
                 raw_seen = _strict_int(checkpoint.get("last_seen_settled_count"))
                 archived = (
-                    max(0, raw_seen)
-                    if raw_seen is not None
-                    else len(_list(checkpoint, "processed_node_ids"))
+                    len(seen_ids)
+                    if seen_ids
+                    else (
+                        max(0, raw_seen)
+                        if raw_seen is not None
+                        else len(_list(checkpoint, "processed_node_ids"))
+                    )
                 )
                 done_count = min(settled_count, archived)
                 workgroup_notes["knowledge"] = _bi(
@@ -545,7 +540,6 @@ def read_companion_sidecar_bundle(
         tuple(workgroup_deliveries.items()),
         tuple(checker_reviews.items()),
         tuple(active_checker_items.items()),
-        tuple(active_spot_check_items.items()),
     )
 
 
@@ -664,11 +658,16 @@ class SidecarGraphPollCache:
             and it.exploration_id != BASELINE_ID
             and it.status in ("mature", "reference", "retired", "rejected")
         ]
+        seen_ids = _list(ckpt, "seen_settled_node_ids")
         raw_seen = _strict_int(ckpt.get("last_seen_settled_count"))
         proc = (
-            max(0, raw_seen)
-            if raw_seen is not None
-            else sum(1 for x in _list(ckpt, "processed_node_ids") if x is not None)
+            len(seen_ids)
+            if seen_ids
+            else (
+                max(0, raw_seen)
+                if raw_seen is not None
+                else sum(1 for x in _list(ckpt, "processed_node_ids") if x is not None)
+            )
         )
         pend = max(0, len(settled) - proc)
 
@@ -1005,7 +1004,7 @@ class SidecarGraphPollCache:
         )
         intervs, iv = (
             set(_md_list(owner / "watchdog" / "interventions.json")),
-            5,
+            0,
         )
         by_report: dict[str, _CheckinMeta] = {}
         by_rev: dict[int, _CheckinMeta] = {}
@@ -1070,10 +1069,7 @@ class SidecarGraphPollCache:
             str(ckpt.get("last_action_kind") or (nodes[-1].action if nodes else "observe")).strip()
             or "observe"
         )
-        iv_n, nxt_r = (
-            sum(1 for n in nodes if n.is_intervention),
-            ((latest // iv) + 1) * iv if iv > 0 else 0,
-        )
+        iv_n = sum(1 for n in nodes if n.is_intervention)
         if runs:
             q_st, q_col = (
                 _bi(
@@ -1105,17 +1101,14 @@ class SidecarGraphPollCache:
                     f"every {format_seconds(next_check_s)}",
                 )
             )
-        if iv > 0:
-            cad_bits.append(_bi(zh, f"每{iv}轮反思  下次 #{nxt_r}", f"reflect/{iv}  next #{nxt_r}"))
-        else:
-            cad_bits.append(_bi(zh, f"已干预 {iv_n} 次", f"{iv_n} interventions"))
+        cad_bits.append(_bi(zh, f"已干预 {iv_n} 次", f"{iv_n} interventions"))
         cad_st = "  ".join(cad_bits)
         cad_r = _bi(zh, f"干预 {iv_n}/{len(nodes)}", f"act {iv_n}/{len(nodes)}")
         action_label = translate(
             {
                 "pause_session": "Session paused",
                 "repair_pool": "Pool repair",
-                "restart_seat": "Seat restart",
+                "retire_node": "Node retired",
                 "urgent_message": "Urgent steer",
                 "message": "Step steer",
                 "policy_update": "Policy update",
@@ -1129,7 +1122,7 @@ class SidecarGraphPollCache:
             else (
                 action_label
                 if latest > 0
-                else _bi(zh, "战略反思与熔断节律", "Reflection & circuit-breaker cadence")
+                else _bi(zh, "巡检与熔断节律", "Patrol & circuit-breaker cadence")
             )
         )
         cards = (
@@ -1164,7 +1157,7 @@ class SidecarGraphPollCache:
                 "downstream",
                 "Monitored target session",
                 cad_title,
-                translate("Reflection cadence", lang),
+                _bi(zh, "巡检节律", "Patrol cadence"),
                 cad_r,
                 "★" if (nodes and nodes[-1].is_reflection) else "●",
                 cad_st,

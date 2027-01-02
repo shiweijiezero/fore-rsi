@@ -10,7 +10,7 @@ import math
 import os
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -77,10 +77,10 @@ from . import (
     improvement_percent,
     match_active_landmarks_for_key,
     parse_catalog_entries,
-    resolve_catalog_leader_ids,
 )
 from .chart_layout import ResolvedXAxis, build_chart_session_meta, has_meaningful_time_axis
 from .exploration_map import write_exploration_map
+from .number_format import format_report_metric_value
 from .progress_charts import (
     CHART_MANIFEST_FILENAME,
     prepare_chart_pair_jobs,
@@ -102,10 +102,9 @@ __all__ = [
 REPORT_TEMPLATE = Path(__file__).with_name("templates") / "task_report.md.j2"
 REPORT_ASSETS_DIRECTORY = Path("report_assets")
 MAX_REPORT_METRIC_COLUMNS = 6
-MAX_REPORT_EXPLORATIONS_ROWS = 60
-MAX_REPORT_CONDITION_ROWS = 40
 MAX_REPORT_USAGE_NODE_ROWS = 25
 MAX_REPORT_CHART_SERIES = 8
+_MEASUREMENT_STATUS_RANK: dict[str, int] = {"valid": 3, "reference": 2, "failed": 1}
 
 _ZH_STATUS = STATUS_LABELS_ZH
 _EN_STATUS = STATUS_LABELS_EN
@@ -200,10 +199,7 @@ def _write_task_report_with_status(
         catalog = parse_catalog_entries(
             build_comparison_catalog(items, landmarks=reference_landmarks)
         )
-        valid_leaders, ref_leaders = resolve_catalog_leader_ids(catalog)
-        leader_ids = set(valid_leaders | ref_leaders)
-        displayed = _select_bounded_explorations(explorations, items, leader_ids)
-        cond_tables = _build_condition_tables(comparisons, explorations, leader_ids)
+        cond_tables = _build_condition_tables(comparisons, explorations)
         metric_rows = _build_metric_progress_rows(
             [e for e in catalog if e.is_canonical_series], is_zh=is_zh
         )
@@ -252,12 +248,10 @@ def _write_task_report_with_status(
                 "review_snapshot": review_snapshot,
                 "metric_progress": metric_rows,
                 "scoped_ladder_progress": scoped_rows,
-                "has_external_landmarks": any(
-                    bool(r.get("external")) for r in (*metric_rows, *scoped_rows)
-                ),
+                "has_metric_external_landmarks": any(bool(r.get("external")) for r in metric_rows),
+                "has_scoped_external_landmarks": any(bool(r.get("external")) for r in scoped_rows),
                 "efficiency_cost": efficiency,
-                "explorations": displayed,
-                "total_explorations_count": len(explorations),
+                "explorations": explorations,
                 "knowledge_entries": _format_knowledge_entries(
                     directory,
                     list(kb.list_session(include_companions=False)),
@@ -296,35 +290,6 @@ def comparison_asset_stems(keys: Sequence[ComparisonKey]) -> dict[ComparisonKey,
         slugs[slug] += 1
         stems[key] = f"{slug}--{slugs[slug]}" if slugs[slug] > 1 else slug
     return stems
-
-
-def format_report_metric_value(value: object) -> str:
-    """Format numeric metric values cleanly for human-facing `report.md` tables."""
-    if value is None:
-        return "—"
-    if isinstance(value, bool):
-        return str(value)
-    if isinstance(value, int):
-        if abs(value) >= 1_000_000_000:
-            try:
-                return f"{float(value):.4g}"
-            except OverflowError:
-                return str(value)
-        return f"{value:,}"
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            return str(value)
-        if value == 0.0:
-            return "0"
-        av = abs(value)
-        if av >= 1e9:
-            return f"{value:.4g}"
-        if av >= 1000.0:
-            return f"{value:,.2f}".rstrip("0").rstrip(".")
-        if av >= 1.0:
-            return f"{value:.4f}".rstrip("0").rstrip(".")
-        return f"{value:.4g}"
-    return str(value)
 
 
 def build_report_comparison_groups(
@@ -639,6 +604,14 @@ def _render_comparisons(
             if row.stage is not None:
                 continue
             m = row.measurement
+            existing = results.get(row.exploration_id)
+            if existing is not None:
+                existing_m = existing["measurement"]
+                existing_status = getattr(existing_m, "status", "")
+                if _MEASUREMENT_STATUS_RANK.get(m.status, 0) < _MEASUREMENT_STATUS_RANK.get(
+                    existing_status, 0
+                ):
+                    continue
             imp = None if row.exploration_id == BASELINE_ID else improvement_percent(m, baseline)
             results[row.exploration_id] = {
                 "measurement": m,
@@ -875,57 +848,9 @@ def _build_metric_progress_rows(
     return rows
 
 
-def _retain_rows(
-    rows: Sequence[dict[str, object]],
-    limit: int,
-    pinned: set[str],
-    is_priority: Callable[[dict[str, object]], bool],
-) -> list[dict[str, object]]:
-    if len(rows) <= limit:
-        return list(rows)
-    keep = set(pinned)
-    for row in reversed(rows):
-        if len(keep) >= limit:
-            break
-        if str(row["id"]) not in keep and is_priority(row):
-            keep.add(str(row["id"]))
-    for row in reversed(rows):
-        if len(keep) >= limit:
-            break
-        keep.add(str(row["id"]))
-    return [row for row in rows if str(row["id"]) in keep]
-
-
-def _select_bounded_explorations(
-    explorations: Sequence[dict[str, object]],
-    items: Sequence[ExplorationItem],
-    leader_ids: set[str],
-) -> list[dict[str, object]]:
-    status_by_id = {it.exploration_id: it.status for it in items if it.exploration_id}
-    recent_stopped = {
-        str(r["id"]) for r in [r for r in explorations if r.get("branch_stop_reason")][-12:]
-    }
-    pinned = {
-        str(r["id"])
-        for r in explorations
-        if r.get("is_baseline")
-        or r.get("cleanup_pending")
-        or str(r["id"]) in recent_stopped
-        or str(r["id"]) in leader_ids
-        or status_by_id.get(str(r["id"])) in ACTIVE_EXPLORATION_STATUSES
-    }
-    return _retain_rows(
-        explorations,
-        MAX_REPORT_EXPLORATIONS_ROWS,
-        pinned,
-        lambda r: status_by_id.get(str(r["id"])) in ("mature", "reference"),
-    )
-
-
 def _build_condition_tables(
     comparisons: list[dict[str, object]],
     explorations: list[dict[str, object]],
-    leader_ids: set[str],
 ) -> list[dict[str, object]]:
     by_cond: dict[str, list[dict[str, object]]] = {}
     for g in comparisons:
@@ -941,20 +866,11 @@ def _build_condition_tables(
         if not measured:
             continue
         rows = [it for it in explorations if it["is_baseline"] or it["id"] in measured]
-        total = len(rows)
-        rows = _retain_rows(
-            rows,
-            MAX_REPORT_CONDITION_ROWS,
-            {str(r["id"]) for r in rows if r.get("is_baseline") or str(r["id"]) in leader_ids},
-            lambda r: bool(r.get("is_mature") or r.get("is_reference")),
-        )
         chunks = [
             ordered[i : i + MAX_REPORT_METRIC_COLUMNS]
             for i in range(0, len(ordered), MAX_REPORT_METRIC_COLUMNS)
         ]
-        tables.append(
-            {"condition": cond, "group_chunks": chunks, "rows": rows, "total_rows": total}
-        )
+        tables.append({"condition": cond, "group_chunks": chunks, "rows": rows})
     return tables
 
 
@@ -1150,6 +1066,8 @@ def _fmt_status(
 ) -> str:
     if status == "retired":
         lbl = format_node_status_badge(status, branch_stop_reason, is_zh=is_zh)
+    elif branch_stop_reason and status not in ("mature", "reference"):
+        return "被终止" if is_zh else "Terminated"
     else:
         lbl = (
             _ZH_STATUS.get(status, status)

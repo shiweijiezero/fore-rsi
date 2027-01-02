@@ -7,8 +7,6 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   DEFAULT_COMPACTION_SETTINGS,
   getAgentDir,
-  ProjectTrustStore,
-  SettingsManager,
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -64,15 +62,10 @@ export default function configureContextWindow(pi: ExtensionAPI): void {
     type: "string",
     description: "Workflow auto-compaction trigger threshold in tokens",
   });
-  // Interactive entry panes keep Pi's own prompt; background members skip undecided project
-  // resources without recording a decision in the user's profile.
-  pi.on("project_trust", ({ cwd }) => {
+  // Interactive entry panes keep Pi's own prompt; background seats ALWAYS decline project
+  // trust regardless of host ProjectTrustStore so repo-local extensions/settings never leak.
+  pi.on("project_trust", () => {
     if (process.env.FORERSI_PI_INTERACTIVE_ENTRY === "1") return { trusted: "undecided" };
-    const agentDir = getAgentDir();
-    if (new ProjectTrustStore(agentDir).get(cwd) !== null ||
-        SettingsManager.create(cwd, agentDir, { projectTrusted: false }).getDefaultProjectTrust() !== "ask") {
-      return { trusted: "undecided" };
-    }
     return { trusted: "no" };
   });
   const selectWindow = (_event: unknown, context: ExtensionContext) =>

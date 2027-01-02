@@ -2376,11 +2376,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         terminal_stopped = (
             self.task_stop is not None and not self.task_stop.is_budget_limit
         ) or self.effective_viewed_stopping_mode == "finish"
-        spot_ids = (
-            frozenset(self.view_state.spot_checking_nodes())
-            if self.view_state is not None
-            else frozenset()
-        )
         self.node_projection = build_node_status_projection(
             self.items,
             team_snapshot=self.team_snapshot,
@@ -2391,7 +2386,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             completed=self.is_completed_session,
             terminal_stopped=terminal_stopped,
             language=self.language,
-            spot_checking_node_ids=spot_ids,
         )
         self._node_visuals_by_id = self.node_projection.status_map()
 

@@ -115,6 +115,7 @@ async def run_agy_ephemeral_subagent(
     extra_directories: Sequence[Path] = (),
     skill_directories: Sequence[Path] = (),
     read_only: bool = False,
+    max_cost_usd: float | None = None,
     context_scope_root: Path | None = None,
 ) -> EphemeralSubagentResult:
     """Execute `agy --print --output-format json` and remove transient host conversation files.
@@ -279,12 +280,81 @@ async def run_agy_ephemeral_subagent(
             remaining_timeout: float | None = (
                 float(timeout_seconds) if timeout_seconds is not None else None
             )
+            budget_exceeded = False
+            live_cost_usd = 0.0
+            live_model = model
+
+            def _observe_agy_budget(raw_line: str) -> bool:
+                nonlocal budget_exceeded, live_cost_usd, live_model
+                if max_cost_usd is None:
+                    return False
+                stripped = raw_line.strip()
+                if not stripped.startswith("{"):
+                    return False
+                try:
+                    event = json.loads(stripped)
+                except ValueError:
+                    return False
+                if not isinstance(event, dict):
+                    return False
+                kind = event.get("event")
+                if (
+                    kind == "init"
+                    and isinstance(init_obj := event.get("init"), dict)
+                    and isinstance(raw_m := init_obj.get("model"), str)
+                    and raw_m.strip()
+                ):
+                    live_model = raw_m.strip()
+                    return False
+                usage_obj = event.get("usage")
+                if kind == "step_update" and isinstance(step_obj := event.get("step_update"), dict):
+                    if isinstance(step_m := step_obj.get("model"), str) and step_m.strip():
+                        live_model = step_m.strip()
+                    if isinstance(step_usage := step_obj.get("usage"), dict):
+                        usage_obj = step_usage
+                if kind == "result" and isinstance(res_obj := event.get("result"), dict):
+                    if isinstance(res_m := res_obj.get("model"), str) and res_m.strip():
+                        live_model = res_m.strip()
+                    raw_total_usd = float_field(res_obj, "total_cost_usd")
+                    if raw_total_usd > 0.0:
+                        live_cost_usd = max(live_cost_usd, raw_total_usd)
+                        if live_cost_usd > max_cost_usd:
+                            budget_exceeded = True
+                            return True
+                    usage_obj = res_obj.get("usage")
+                if isinstance(usage_obj, dict):
+                    from forersi.agent_runtimes.usage.pricing import estimate_call_cost
+
+                    inp = max(0, int_field(usage_obj, "input_tokens"))
+                    cr = max(0, int_field(usage_obj, "cache_read_tokens"))
+                    cw = max(0, int_field(usage_obj, "cache_write_tokens"))
+                    out = max(0, int_field(usage_obj, "output_tokens"))
+                    if inp + cr + cw + out > 0:
+                        step_cost, priced = estimate_call_cost(
+                            live_model,
+                            input_tokens=inp,
+                            cache_read_tokens=cr,
+                            cache_write_tokens=cw,
+                            output_tokens=out,
+                            peak_input_tokens=inp + cr + cw,
+                        )
+                        if priced:
+                            if kind == "result":
+                                live_cost_usd = max(live_cost_usd, step_cost)
+                            else:
+                                live_cost_usd += step_cost
+                            if live_cost_usd > max_cost_usd:
+                                budget_exceeded = True
+                                return True
+                return False
+
             stdout, stderr, code, timed_out = await run_headless_cli(
                 cmd,
                 cwd=effective_cwd,
                 stdin_text=format_agy_stream_user_input(prompt),
                 env=env,
                 timeout_seconds=remaining_timeout,
+                stop_on_stdout_line=_observe_agy_budget if max_cost_usd is not None else None,
             )
             session_ids.update(read_hook_conversation_id(cid_file))
             parsed, json_cid, error_detail = parse_agy_ephemeral_output(
@@ -303,6 +373,8 @@ async def run_agy_ephemeral_subagent(
             if isolated_home is not None:
                 remove_isolated_agy_home(isolated_home)
 
+    if budget_exceeded:
+        return replace(parsed, budget_exceeded=True)
     if timed_out:
         return replace(parsed, timed_out=True)
     if error_detail is not None:

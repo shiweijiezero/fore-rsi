@@ -57,6 +57,7 @@ __all__ = [
     "assign_unique_skill_slugs",
     "build_isolated_harness_env",
     "collect_leaf_skill_dirs",
+    "cwd_has_repo_local_skills",
     "isolated_harness_cli_flags",
     "isolated_harness_env_unsets",
     "iter_skill_files",
@@ -161,7 +162,9 @@ _HARNESS_OWN_BASE_URL_VARS: dict[str, frozenset[str]] = {
     "claude": frozenset({"ANTHROPIC_BASE_URL"}),
     "pi": frozenset(BASE_URL_OVERRIDE_ENV_VARS),
 }
-_VALID_ENV_MODES: frozenset[str] = frozenset({"oauth", "default", "quota_probe", "api_key"})
+_VALID_ENV_MODES: frozenset[str] = frozenset(
+    {"oauth", "default", "ambient", "quota_probe", "api_key"}
+)
 _LOOPBACK_NO_PROXY_ENTRIES: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 _PLURAL_TO_SINGULAR_KEY_ENV: dict[str, str] = {
     "GEMINI_API_KEYS": "GEMINI_API_KEY",
@@ -303,6 +306,7 @@ _CODEX_ISOLATED_CONFIG_STRIP_KEYS: tuple[str, ...] = (
     "mcp_servers",
     "plugins",
     "apps",
+    "projects",
     "developer_instructions",
     "model_instructions_file",
     "project_doc_fallback_filenames",
@@ -316,6 +320,7 @@ def cwd_has_repo_local_skills(cwd: Path) -> bool:
     for directory in (resolved_cwd, *resolved_cwd.parents):
         agents_dir = directory / ".agents"
         gemini_dir = directory / ".gemini"
+        claude_dir = directory / ".claude"
         if (
             (agents_dir / "skills").is_dir()
             or (agents_dir / "skills.json").is_file()
@@ -324,6 +329,10 @@ def cwd_has_repo_local_skills(cwd: Path) -> bool:
             or (gemini_dir / "skills").is_dir()
             or (gemini_dir / "rules").is_dir()
             or (gemini_dir / "hooks.json").is_file()
+            or (claude_dir / "skills").is_dir()
+            or (directory / "AGENTS.md").is_file()
+            or (directory / "AGENTS.override.md").is_file()
+            or (directory / "GEMINI.md").is_file()
         ):
             return True
         if directory == git_root or not directory.is_relative_to(git_root):
@@ -503,7 +512,7 @@ def isolated_harness_env_unsets(
         )
     own_keys = _HARNESS_OWN_API_KEY_VARS.get(normalized, frozenset())
     own_urls = _HARNESS_OWN_BASE_URL_VARS.get(normalized, frozenset())
-    if clean_mode == "default":
+    if clean_mode in ("default", "ambient"):
         vars_to_unset = [
             *(v for v in PAYG_API_KEY_ENV_VARS if v not in own_keys),
             *(v for v in BASE_URL_OVERRIDE_ENV_VARS if v not in own_urls),
@@ -515,7 +524,7 @@ def isolated_harness_env_unsets(
         ]
     else:
         vars_to_unset = [*PAYG_API_KEY_ENV_VARS, *BASE_URL_OVERRIDE_ENV_VARS]
-    if normalized == "claude" and clean_mode != "default":
+    if normalized == "claude" and clean_mode not in ("default", "ambient"):
         vars_to_unset.extend(_CLAUDE_CLOUD_PROVIDER_ENV_VARS)
     if include_oauth_tokens and normalized == "claude":
         vars_to_unset.extend(_CLAUDE_OAUTH_ENV_VARS)

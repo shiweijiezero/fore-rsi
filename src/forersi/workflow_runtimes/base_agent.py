@@ -64,8 +64,10 @@ from forersi.agent_runtimes.tools.tool_output_folding import (
     fold_oversized_text,
 )
 from forersi.agent_runtimes.usage.saved_transcript import (
+    count_member_tool_breakdown,
     count_member_tool_calls,
     has_substantive_saved_member_work,
+    is_non_mcp_inspection_tool,
     list_saved_member_transcript_files,
 )
 from forersi.agent_runtimes.usage.store import MemberUsage, role_seat_prefix, role_snake_name
@@ -340,6 +342,9 @@ class BaseAgent:
         self.active_step_result: BaseModel | None = None
         self.active_turn_work: TurnActiveWorkTracker | None = None
         self.turn_recorded_intervention: bool = False
+        self._turn_live_tool_calls: int = 0
+        self._turn_live_non_mcp_tool_calls: int = 0
+        self._turn_transcript_baseline: tuple[int, int] = (0, 0)
         self.temporary_bound_node_ids: tuple[str, ...] = ()
         self.accumulated_turn_seconds: float = 0.0
         self.subagent_condition = asyncio.Condition()
@@ -627,27 +632,11 @@ class BaseAgent:
             }
             for kb, sub, focus_dir in slices
         )
-        out: dict[str, Any] = {
+        return {
             "knowledge_store": scoped_store,
             "mounted_knowledge": mounted_kbs,
             "mounted_knowledge_slices": slice_entries,
         }
-        requested = (
-            self.agent_runtime.agent_config.knowledge
-            if hasattr(self, "agent_runtime")
-            else self._allocated_knowledge_names
-        )
-        if not self.mounts_session_knowledge or requested:
-            inf_dir = next(
-                (
-                    focus_dir
-                    for kb, _, focus_dir in slices
-                    if kb.slug == "inference" or kb.name == "inference"
-                ),
-                None,
-            )
-            out["inference_kb_dir"] = inf_dir
-        return out
 
     def active_subagent_count(self) -> int:
         """Return total live ephemeral + native CLI subagents running under this member."""
@@ -659,8 +648,8 @@ class BaseAgent:
         return limit if limit is not None else AgentConfig.DEFAULT_MAX_SUBAGENTS
 
     def enforces_read_only_subagents(self) -> bool:
-        """Return `True` for read-only roles (`Checker`, `Watchdog`, or explicit `read_only_subagents`)."""
-        return bool(self.read_only_subagents or self.role_name in {"Checker", "Watchdog"})
+        """Return `True` for read-only roles (`not self.writable` or explicit `read_only_subagents`)."""
+        return bool((not self.writable) or self.read_only_subagents)
 
     def should_mount_delegate_subagent(self) -> bool:
         """Mount `delegate_subagent` only when subagents are enabled and 2+ model families exist."""
@@ -1092,6 +1081,20 @@ class BaseAgent:
         self.active_step_name = step_label
         self.turn_attempt_generation += 1
         self.last_unexpected_tool_error = None
+        self._turn_live_tool_calls = 0
+        self._turn_live_non_mcp_tool_calls = 0
+        self._turn_transcript_baseline = (
+            await asyncio.to_thread(
+                count_member_tool_breakdown,
+                self.base_workflow.session_directory,
+                self.workgroup.workgroup_name,
+                self.agent_name,
+                active_files=self.agent_runtime.conversation_files(),
+                mcp_tool_names=self._registered_forersi_mcp_tool_names(),
+            )
+            if expected is not None and not self.base_workflow.storage_abandoned
+            else (0, 0)
+        )
         loop_state = _SubmissionLoopState(
             initial_prompt=prompt,
             active_prompt=prompt,
@@ -1954,13 +1957,30 @@ class BaseAgent:
         _ = step, elapsed_seconds, timeout_seconds
         return None
 
+    def _registered_forersi_mcp_tool_names(self) -> frozenset[str]:
+        """Return lowercase names of ForeRSI MCP tools mounted on this seat (excluding `delegate_subagent`)."""
+        runtime = getattr(self, "agent_runtime", None)
+        tool_seq = runtime.tools if runtime is not None else self.core_tools
+        return frozenset(
+            name
+            for tool in tool_seq
+            if (name := getattr(tool, "__name__", "").strip().lower())
+            and name != "delegate_subagent"
+        )
+
     def _on_runtime_tool_call_observed(self, tool_name: str | None) -> None:
-        """Track consecutive status-polling calls during an active turn to catch polling storms."""
+        """Track per-turn live tool counts and consecutive status-polling calls."""
         if not self._in_workflow_turn_wait or not tool_name:
             return
         normalized = tool_name.strip().lower()
         if not normalized:
             return
+        self._turn_live_tool_calls += 1
+        if is_non_mcp_inspection_tool(
+            tool_name,
+            mcp_tool_names=self._registered_forersi_mcp_tool_names(),
+        ):
+            self._turn_live_non_mcp_tool_calls += 1
         if normalized in _STATUS_POLL_TOOL_NAMES:
             self.consecutive_status_poll_calls += 1
             if (
@@ -1971,6 +1991,30 @@ class BaseAgent:
                 self._status_poll_alert_event.set()
         else:
             self.consecutive_status_poll_calls = 0
+
+    def observe_turn_tool_calls_sync(self) -> tuple[int, int]:
+        """Return `(total_calls, non_mcp_calls)` observed during the active submission turn."""
+        base_total, base_non_mcp = self._turn_transcript_baseline
+        delta_total = 0
+        delta_non_mcp = 0
+        if not self.base_workflow.storage_abandoned:
+            cur_total, cur_non_mcp = count_member_tool_breakdown(
+                self.base_workflow.session_directory,
+                self.workgroup.workgroup_name,
+                self.agent_name,
+                active_files=self.agent_runtime.conversation_files(),
+                mcp_tool_names=self._registered_forersi_mcp_tool_names(),
+            )
+            delta_total = max(0, cur_total - base_total)
+            delta_non_mcp = max(0, cur_non_mcp - base_non_mcp)
+        return (
+            max(delta_total, self._turn_live_tool_calls),
+            max(delta_non_mcp, self._turn_live_non_mcp_tool_calls),
+        )
+
+    async def observe_turn_tool_calls(self) -> tuple[int, int]:
+        """Return `(total_calls, non_mcp_calls)` observed during the active submission turn."""
+        return await asyncio.to_thread(self.observe_turn_tool_calls_sync)
 
     async def _record_turn_timeout_diagnostic_safe(
         self,

@@ -6,4 +6,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% block workflow_focus %}
 
 In `task-inference`, push toward the hardware Roofline limits of the fixed `(Model, Chip, Workload)` target. Treat external papers and community serving advances as your starting floor rather than your ceiling. Question generic serving abstractions and combine stage-separation topologies, fast replay foundations, and custom algorithm/memory/kernel co-designs into one clean inference codebase and launch topology.
+- Inference paths: profiling `{{ profiling_dir }}` | compiler/weight cache `{{ inference_cache_dir }}`{% if inference_captures_dir is defined and inference_captures_dir %} | 1-device sublayer captures `{{ inference_captures_dir }}/`{% endif %}.
 {% endblock %}

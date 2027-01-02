@@ -24,11 +24,13 @@ from starlette.responses import Response
 
 from forersi.agent_runtimes.account_profiles import (
     PI_AMBIENT_KEY_ENV_VARS,
+    CredentialMode,
     adapt_pi_google_model_provider,
     apply_harness_profile_environment,
     default_harness_config_dir,
     describe_session_auth,
     harness_launch_environment_overrides,
+    has_explicit_env_credentials,
     has_local_pi_credentials,
     ordered_session_oauth_profiles_for_auth,
     session_key_launch_overrides,
@@ -384,6 +386,14 @@ class PiAgentRuntime(AgentRuntime):
     # Core member lifecycle (launch command, native RPC stdio, prompt dispatch)
     # -------------------------------------------------------------------------
 
+    def _resolve_pi_isolation_mode(self, profile_id: str | None) -> str:
+        """Return explicit `'oauth' | 'api_key' | 'ambient'` mode (never `'default'` in OAuth mode)."""
+        return _pi_isolation_mode(
+            auth_mode=self.session_auth_mode(),
+            has_key_entry=(self.resolve_member_api_key_entry() is not None),
+            profile_id=profile_id,
+        )
+
     def build_launch_command(
         self,
         executable: Path,
@@ -412,12 +422,13 @@ class PiAgentRuntime(AgentRuntime):
         if self.agent_config.max_subagents == 0:
             excluded_tools.append("subagent")
         if self.subagent_read_only:
-            excluded_tools.extend(["edit", "write"])
+            tool_flags = ["--tools", "read,grep,find,ls"]
+        else:
+            tool_flags = ["--exclude-tools", ",".join(excluded_tools)]
         launch_arguments = [
             "--name",
             self.session_display_name,
-            "--exclude-tools",
-            ",".join(excluded_tools),
+            *tool_flags,
             "--extension",
             str(context_extension),
             "--forersi-auto-compact-tokens",
@@ -431,6 +442,7 @@ class PiAgentRuntime(AgentRuntime):
             "pi",
             profile_id=member_profile_id,
             extra_overrides=self.launch_environment(),
+            isolation_mode=self._resolve_pi_isolation_mode(member_profile_id),
         )
         if headless:
             launch_arguments.extend(["--mode", "rpc"])
@@ -484,11 +496,12 @@ class PiAgentRuntime(AgentRuntime):
             system_prompt=self.effective_system_prompt(),
             headless=True,
         )
+        member_profile_id = self.resolve_member_oauth_profile_id()
         environment = apply_harness_profile_environment(
             "pi",
-            profile_id=self.resolve_member_oauth_profile_id(),
+            profile_id=member_profile_id,
             extra_overrides=self.launch_environment(),
-            isolation_mode="default",
+            isolation_mode=self._resolve_pi_isolation_mode(member_profile_id),
         )
         self._launched_playwright_mcp_url = environment.get("FORERSI_PLAYWRIGHT_MCP_URL") or None
         self._reset_rpc_runtime_state()
@@ -1762,20 +1775,28 @@ class PiAgentRuntime(AgentRuntime):
     ) -> str | None:
         """Query offline `pi --mode rpc` `get_state` for the authoritative `provider/id` model."""
         with TemporaryDirectory(prefix="forersi-pi-keyslot-") as keyslot_tmp:
-            _, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
-                "pi",
-                cwd=Path.cwd(),
-                context_scope_root=context_scope_root,
-                extra_directories=(),
-                prompt="resolve_ephemeral_model",
-                model=model,
-                profile_id=None,
-                session_dir=session_dir,
-                slot_root=Path(keyslot_tmp),
+            key_entry, resolved_session_dir, effective_profile, key_overrides = (
+                resolve_ephemeral_subagent_auth(
+                    "pi",
+                    cwd=Path.cwd(),
+                    context_scope_root=context_scope_root,
+                    extra_directories=(),
+                    prompt="resolve_ephemeral_model",
+                    model=model,
+                    profile_id=None,
+                    session_dir=session_dir,
+                    slot_root=Path(keyslot_tmp),
+                )
+            )
+            auth_mode = describe_session_auth("pi", resolved_session_dir, default_model=model).mode
+            pi_mode = _pi_isolation_mode(
+                auth_mode=auth_mode,
+                has_key_entry=(key_entry is not None),
+                profile_id=effective_profile,
             )
             environment = build_isolated_harness_env(
                 "pi",
-                mode="default",
+                mode=pi_mode,
                 base_env=apply_harness_profile_environment(
                     "pi",
                     profile_id=effective_profile,
@@ -1937,20 +1958,28 @@ class PiAgentRuntime(AgentRuntime):
         ]
         scope_root = (context_scope_root or cwd).expanduser().resolve()
         with TemporaryDirectory(prefix="forersi-pi-keyslot-") as keyslot_tmp:
-            _, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
-                "pi",
-                cwd=cwd,
-                context_scope_root=context_scope_root,
-                extra_directories=extra_directories,
-                prompt=prompt,
-                model=model,
-                profile_id=profile_id,
-                session_dir=session_dir,
-                slot_root=Path(keyslot_tmp),
+            key_entry, resolved_session_dir, effective_profile, key_overrides = (
+                resolve_ephemeral_subagent_auth(
+                    "pi",
+                    cwd=cwd,
+                    context_scope_root=context_scope_root,
+                    extra_directories=extra_directories,
+                    prompt=prompt,
+                    model=model,
+                    profile_id=profile_id,
+                    session_dir=session_dir,
+                    slot_root=Path(keyslot_tmp),
+                )
+            )
+            auth_mode = describe_session_auth("pi", resolved_session_dir, default_model=model).mode
+            pi_mode = _pi_isolation_mode(
+                auth_mode=auth_mode,
+                has_key_entry=(key_entry is not None),
+                profile_id=effective_profile,
             )
             environment = build_isolated_harness_env(
                 "pi",
-                mode="default",
+                mode=pi_mode,
                 base_env=apply_harness_profile_environment(
                     "pi",
                     profile_id=effective_profile,
@@ -1993,6 +2022,24 @@ class PiAgentRuntime(AgentRuntime):
                 partial_result=parsed,
             )
         return parsed
+
+
+def _pi_isolation_mode(
+    *,
+    auth_mode: CredentialMode | str,
+    has_key_entry: bool,
+    profile_id: str | None,
+) -> Literal["oauth", "api_key", "ambient"]:
+    """Resolve explicit Pi isolation mode (`'oauth' | 'api_key' | 'ambient'`), never `'default'` in OAuth."""
+    if has_key_entry or auth_mode == CredentialMode.API_KEY:
+        return "api_key"
+    if (
+        auth_mode == CredentialMode.OAUTH_SUBSCRIPTION
+        or (profile_id is not None and profile_id != "default")
+        or not has_explicit_env_credentials("pi")
+    ):
+        return "oauth"
+    return "ambient"
 
 
 def pi_list_models_matches(

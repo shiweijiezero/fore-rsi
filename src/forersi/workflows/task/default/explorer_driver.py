@@ -356,7 +356,7 @@ class ExplorerPoolDriver:
             return False
         if live_item.status != "exploring":
             return False
-        stop_reason = f"Spot-check retirement ({sender}): {reason}"
+        stop_reason = f"Active node retirement ({sender}): {reason}"
         try:
             updated_retired = pool.transition_status(
                 exploration_id,
@@ -365,7 +365,7 @@ class ExplorerPoolDriver:
                 next_status="retired",
                 updates={
                     "branch_stop_reason": stop_reason,
-                    "checker_conclusion": f"Spot-check retired: {reason}",
+                    "checker_conclusion": f"Retired by {sender}: {reason}",
                     "checker_name": sender,
                 },
             )
@@ -373,7 +373,7 @@ class ExplorerPoolDriver:
             return False
         await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, updated_retired)
         notice = (
-            f"Node #{exploration_id} was retired by independent Checker spot-check: "
+            f"Node #{exploration_id} was retired by {sender}: "
             f"{reason}. Move on to a fresh direction."
         )
         matched_slots = [
@@ -403,7 +403,7 @@ class ExplorerPoolDriver:
                 )
             )
             if mid_turn and slot_agent is not None:
-                await slot_agent.abort_cancelled_turn(reason="spot_check_retired")
+                await slot_agent.abort_cancelled_turn(reason="active_node_retired")
 
         self.wake_all()
         wf.notify_knowledge_curation_progress()
@@ -743,18 +743,18 @@ class ExplorerPoolDriver:
 
         verdict = check.verdicts[0]
         raw_out, raw_next = verdict.outcome, verdict.next_step
-        feedback = (verdict.feedback or verdict.reason).strip()
+        feedback = (verdict.feedback or verdict.report).strip()
         is_mature = raw_out == "mature"
         is_reference = not is_base and raw_out == "reference"
         is_ret = not is_base and raw_out == "retire"
         meta: dict[str, Any] = {
             "checker_name": c_name,
             "checker_model": c_model,
-            "checker_conclusion": verdict.reason.strip(),
+            "checker_conclusion": verdict.report.strip(),
         }
         settled = is_mature or is_reference or is_ret
         if settled and not is_base and item.name == f"Node #{eid}":
-            raw_title = (item.analysis_summary or verdict.reason or "").strip()
+            raw_title = (item.analysis_summary or verdict.report or "").strip()
             first_line = next((ln.strip() for ln in raw_title.splitlines() if ln.strip()), "")
             concise = " ".join(first_line.split()).strip(" .:-")
             if concise:
@@ -790,16 +790,15 @@ class ExplorerPoolDriver:
                     + (f" | Checker note: {feedback}" if feedback else "")
                 )
 
-        checker_verified_reusable = verdict.verified_reusable_contributions
-        verified_reusable_list = (
-            [
-                " ".join(str(entry).split())
-                for entry in checker_verified_reusable
-                if str(entry).strip()
-            ]
-            if isinstance(checker_verified_reusable, (list, tuple))
-            else []
-        )
+        preserved_reusable = [
+            " ".join(str(entry).split())
+            for entry in (
+                live_item.reusable_contributions
+                if live_item is not None
+                else item.reusable_contributions
+            )
+            if str(entry).strip()
+        ]
         closeout_item: ExplorationItem | None = None
         if externally_settled:
             live_status = live_item.status if live_item is not None else "retired"
@@ -817,13 +816,13 @@ class ExplorerPoolDriver:
                 next_pool_status: Any = "mature"
                 cas_updates: dict[str, Any] = {
                     **meta,
-                    "reusable_contributions": verified_reusable_list,
+                    "reusable_contributions": preserved_reusable,
                 }
             elif is_reference:
                 next_pool_status = "reference"
                 cas_updates = {
                     **meta,
-                    "reusable_contributions": verified_reusable_list,
+                    "reusable_contributions": preserved_reusable,
                 }
             elif is_ret:
                 next_pool_status = "retired"
@@ -906,31 +905,11 @@ class ExplorerPoolDriver:
                 else:
                     slot.pending_check, slot.feedback = None, feedback
 
-        if not externally_settled:
-            if verdict.falsified_landmark_labels:
-                from forersi.workflow_runtimes.exploration_pool.task_state import (
-                    mark_landmarks_falsified_by_checker,
-                )
-
-                marked = await asyncio.to_thread(
-                    mark_landmarks_falsified_by_checker,
-                    wf.session_directory,
-                    verdict.falsified_landmark_labels,
-                    node_id=eid,
-                )
-                if marked > 0:
-                    wf.request_report_refresh()
-            if verdict.recalibration_targets:
-                targets_str = ", ".join(
-                    f"#{t.strip().lstrip('#')}"
-                    for t in verdict.recalibration_targets
-                    if t.strip().lstrip("#")
-                )
-                if targets_str:
-                    wf.request_watchdog_review(
-                        reason=f"Checker #{eid} ({raw_out}) flagged recalibration targets: {targets_str}",
-                        urgent=True,
-                    )
+        if not externally_settled and verdict.watchdog_alert:
+            wf.request_watchdog_review(
+                reason=f"Checker #{eid} ({raw_out}) alert: {verdict.watchdog_alert}",
+                urgent=True,
+            )
 
         if settled:
             wf.notify_knowledge_curation_progress()
@@ -956,7 +935,7 @@ class ExplorerPoolDriver:
                 closeout_item,
                 is_base=is_base,
                 stop_confirmation=check.stop_confirmation,
-                reason=verdict.reason,
+                reason=verdict.report,
             )
 
     # ------------------------------------------------------------------

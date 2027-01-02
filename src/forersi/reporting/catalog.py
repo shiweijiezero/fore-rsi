@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from forersi.agent_runtimes.account_profiles import QUOTA_RESET_ETA_RE, compact_reset_eta
+from forersi.reporting.number_format import format_catalog_metric_value
 from forersi.utils.math_text import contains_cjk
 from forersi.workflow_runtimes.evaluation.metrics import (
     BASELINE_ID,
@@ -263,13 +264,6 @@ def format_catalog_unbeaten_streak(
         if mature_since_best > 0
         else f"unbeaten for {settled_since_best} nodes"
     )
-
-
-def format_catalog_metric_value(value: object) -> str:
-    """Format a catalog metric scalar cleanly via `format_landmark_number` when numeric."""
-    if isinstance(value, int | float) and not isinstance(value, bool):
-        return format_landmark_number(float(value))
-    return str(value)
 
 
 def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:

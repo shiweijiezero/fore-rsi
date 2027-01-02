@@ -109,6 +109,7 @@ class ActivityLane:
     has_cost: bool = False
     intervention_count: int = 0
     is_configured_idle: bool = False
+    folded_seat_count: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -813,78 +814,158 @@ def _lane_sort_key(lane: ActivityLane) -> tuple[int, str, int, int, str]:
     )
 
 
+_PROTECTED_LANE_KINDS: frozenset[RoleActivityKind] = frozenset({"reviewing", "oversight"})
+
+
+def _fold_lane_group(
+    tail: Sequence[ActivityLane],
+    *,
+    is_zh: bool,
+    all_seats_folded: bool,
+    mixed_roles: bool = False,
+) -> ActivityLane:
+    sample = tail[0]
+    total_seats = sum(max(1, ln.folded_seat_count) for ln in tail)
+    stem = AGENT_NUMBER_SUFFIX_RE.sub("", sample.label) or sample.role.lower()
+    if mixed_roles:
+        label = f"其余 {total_seats} 席" if is_zh else f"other ({total_seats} seats)"
+        lane_id = f"{sample.group_label}:folded-other"
+        role_name = "Other"
+    else:
+        role_zh = localize_role_noun(sample.role or stem, "zh")
+        if all_seats_folded:
+            label = f"{role_zh}（{total_seats} 席）" if is_zh else f"{stem} ({total_seats} seats)"
+        else:
+            label = f"其余 {total_seats} 席{role_zh}" if is_zh else f"{stem} (+{total_seats} seats)"
+        lane_id = f"{sample.group_label}:folded-{sample.role.lower()}"
+        role_name = sample.role
+    folded_bg = _flatten_spans(
+        [
+            ActivitySpan(
+                s.start_seconds,
+                s.end_seconds,
+                s.kind,
+                is_background_compute=True,
+            )
+            for ln in tail
+            for s in ln.spans
+            if s.is_background_compute
+        ]
+    )
+    folded_fg = _flatten_spans(
+        [
+            ActivitySpan(s.start_seconds, s.end_seconds, s.kind)
+            for ln in tail
+            for s in ln.spans
+            if not s.is_background_compute
+        ]
+    )
+    return ActivityLane(
+        lane_id=lane_id,
+        label=label,
+        group_label=sample.group_label,
+        role=role_name,
+        kind=sample.kind,
+        spans=(*folded_bg, *folded_fg),
+        active_work_seconds=round(sum(ln.active_work_seconds for ln in tail), 1),
+        turns=sum(ln.turns for ln in tail),
+        cost_usd=sum(ln.cost_usd for ln in tail),
+        has_cost=any(ln.has_cost for ln in tail),
+        intervention_count=sum(ln.intervention_count for ln in tail),
+        folded_seat_count=total_seats,
+    )
+
+
 def _bound_lanes(
     lanes: Sequence[ActivityLane], *, max_lanes: int, is_zh: bool
 ) -> list[ActivityLane]:
     result = list(lanes)
     if len(result) <= max_lanes:
         return result
-    by_role: dict[tuple[str, str], list[ActivityLane]] = defaultdict(list)
-    for ln in result:
-        by_role[(ln.group_label, ln.role)].append(ln)
-    while len(result) > max_lanes:
-        lkey, grp = max(by_role.items(), key=lambda kv: len(kv[1]))
-        if len(grp) <= 2:
-            break
-        keep_n = min(4, max(1, len(grp) - (len(result) - max_lanes) - 1))
-        kept_ids = {
-            ln.lane_id
-            for ln in sorted(
-                grp, key=lambda x: (x.active_work_seconds, x.cost_usd, x.turns), reverse=True
-            )[:keep_n]
-        }
-        tail = [ln for ln in grp if ln.lane_id not in kept_ids]
-        if len(tail) <= 1:
-            break
-        sample = tail[0]
-        stem = AGENT_NUMBER_SUFFIX_RE.sub("", sample.label) or sample.role.lower()
-        folded_bg = _flatten_spans(
-            [
-                ActivitySpan(
-                    s.start_seconds,
-                    s.end_seconds,
-                    sample.kind,
-                    is_background_compute=True,
-                )
-                for ln in tail
-                for s in ln.spans
-                if s.is_background_compute
-            ]
-        )
-        folded_fg = _flatten_spans(
-            [
-                ActivitySpan(s.start_seconds, s.end_seconds, sample.kind)
-                for ln in tail
-                for s in ln.spans
-                if not s.is_background_compute
-            ]
-        )
-        folded = ActivityLane(
-            lane_id=f"{sample.group_label}:folded-{sample.role.lower()}",
-            label=f"其余 {len(tail)} 名{localize_role_noun(sample.role or stem, 'zh')}"
-            if is_zh
-            else f"{stem} (+{len(tail)})",
-            group_label=sample.group_label,
-            role=sample.role,
-            kind=sample.kind,
-            spans=(*folded_bg, *folded_fg),
-            active_work_seconds=round(sum(ln.active_work_seconds for ln in tail), 1),
-            turns=sum(ln.turns for ln in tail),
-            cost_usd=sum(ln.cost_usd for ln in tail),
-            has_cost=any(ln.has_cost for ln in tail),
-            intervention_count=sum(ln.intervention_count for ln in tail),
-        )
-        by_role[lkey] = [*[ln for ln in grp if ln.lane_id in kept_ids], folded]
-        tail_ids = {ln.lane_id for ln in tail}
-        first_pos = next(i for i, ln in enumerate(result) if ln.lane_id in (kept_ids | tail_ids))
-        result = [ln for ln in result if ln.lane_id not in tail_ids]
-        result.insert(
-            max(
-                (i + 1 for i, ln in enumerate(result) if ln.lane_id in kept_ids), default=first_pos
-            ),
-            folded,
-        )
-    return result[:max_lanes]
+
+    def _fold_pass(*, allow_protected: bool) -> None:
+        nonlocal result
+        while len(result) > max_lanes:
+            by_role: dict[tuple[str, str], list[ActivityLane]] = defaultdict(list)
+            for ln in result:
+                if not allow_protected and ln.kind in _PROTECTED_LANE_KINDS:
+                    continue
+                by_role[(ln.group_label, ln.role)].append(ln)
+            candidates = [(k, grp) for k, grp in by_role.items() if len(grp) >= 2]
+            if not candidates:
+                break
+            _, grp = max(
+                candidates,
+                key=lambda kv: (len(kv[1]), sum(ln.folded_seat_count for ln in kv[1])),
+            )
+            excess = len(result) - max_lanes
+            # Keep up to 3 top individual seats when room permits; fold down to 0 individual
+            # seats (1 summary lane for the whole role) when many distinct roles compete for space.
+            keep_n = min(3, max(0, len(grp) - excess - 1))
+            kept_ids = (
+                {
+                    ln.lane_id
+                    for ln in sorted(
+                        grp,
+                        key=lambda x: (
+                            x.folded_seat_count == 1,
+                            x.active_work_seconds,
+                            x.cost_usd,
+                            x.turns,
+                        ),
+                        reverse=True,
+                    )[:keep_n]
+                }
+                if keep_n > 0
+                else set()
+            )
+            tail = [ln for ln in grp if ln.lane_id not in kept_ids]
+            if len(tail) <= 1:
+                break
+            folded = _fold_lane_group(
+                tail,
+                is_zh=is_zh,
+                all_seats_folded=(keep_n == 0),
+            )
+            tail_ids = {ln.lane_id for ln in tail}
+            first_pos = next(
+                i for i, ln in enumerate(result) if ln.lane_id in (kept_ids | tail_ids)
+            )
+            result = [ln for ln in result if ln.lane_id not in tail_ids]
+            insert_pos = max(
+                (i + 1 for i, ln in enumerate(result) if ln.lane_id in kept_ids),
+                default=first_pos,
+            )
+            result.insert(insert_pos, folded)
+
+    # Fold large homogeneous worker pools first, then multi-seat review/oversight pools if needed.
+    _fold_pass(allow_protected=False)
+    if len(result) > max_lanes:
+        _fold_pass(allow_protected=True)
+
+    # If >max_lanes distinct roles still remain, never silently drop `reviewing` or `oversight`
+    # lanes; fold lowest-activity non-protected lanes into one summary lane instead.
+    if len(result) > max_lanes:
+        non_protected = [ln for ln in result if ln.kind not in _PROTECTED_LANE_KINDS]
+        excess = len(result) - max_lanes
+        fold_count = min(len(non_protected), excess + 1)
+        if fold_count >= 2:
+            tail = sorted(
+                non_protected,
+                key=lambda x: (x.active_work_seconds, x.cost_usd, x.turns),
+            )[:fold_count]
+            tail_ids = {ln.lane_id for ln in tail}
+            first_pos = next(i for i, ln in enumerate(result) if ln.lane_id in tail_ids)
+            folded = _fold_lane_group(
+                tail,
+                is_zh=is_zh,
+                all_seats_folded=True,
+                mixed_roles=True,
+            )
+            result = [ln for ln in result if ln.lane_id not in tail_ids]
+            result.insert(min(first_pos, len(result)), folded)
+
+    return result
 
 
 def _visual_digest(
@@ -922,6 +1003,7 @@ def _visual_digest(
                 ln.label,
                 ln.kind,
                 ln.is_configured_idle,
+                ln.folded_seat_count,
                 ln.intervention_count,
                 round(ln.active_work_seconds / sq),
                 round(ln.cost_usd),
@@ -958,16 +1040,20 @@ def _dir_stat_sig(session_dir: Path) -> tuple[object, ...]:
         session_dir / "explorations" / "lineage.sqlite3",
         session_dir / "explorations" / "lineage.sqlite3-wal",
     )
-    subs: list[tuple[str, tuple[int, int] | None, tuple[int, int] | None]] = []
+    subs: list[
+        tuple[str, tuple[int, int] | None, tuple[int, int] | None, tuple[int, int] | None]
+    ] = []
     if (sr := session_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).is_dir():
         with suppress(OSError):
             for c in sorted(sr.iterdir()):
                 if c.is_dir():
+                    crt = c / WorkflowConfig.RUNTIME_DIR_NAME
                     subs.append(
                         (
                             c.name,
-                            stat_sig(c / WorkflowConfig.RUNTIME_DIR_NAME / ACTIVITY_LOG_FILENAME),
-                            stat_sig(c / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"),
+                            stat_sig(crt / ACTIVITY_LOG_FILENAME),
+                            stat_sig(crt / "agent_states.json"),
+                            stat_sig(crt / "usage.json"),
                         )
                     )
     return (tuple(stat_sig(p) for p in keys), tuple(subs))

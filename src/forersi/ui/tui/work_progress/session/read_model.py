@@ -801,9 +801,6 @@ class SessionReadModel:
             self._view_state_cache = read_view_state_snapshot(session_dir)
             self._view_state_sig = view_state_sig
         view_state = self._view_state_cache
-        spot_checking_ids = (
-            frozenset(view_state.spot_checking_nodes()) if view_state is not None else frozenset()
-        )
         node_projection = _ts.build_node_status_projection(
             self.items,
             team_snapshot=team_snapshot,
@@ -816,7 +813,6 @@ class SessionReadModel:
                 (task_stop and not task_stop.is_budget_limit) or viewed_stopping_mode == "finish"
             ),
             language=language,
-            spot_checking_node_ids=spot_checking_ids,
         )
         root_live = (
             root_state in (None, WorkflowState.RUNNING)

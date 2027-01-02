@@ -163,7 +163,6 @@ class NodeSnapshot:
     branch_stop_reason: str = ""
     active_work_seconds: float | None = None
     experiment_count: int = 0
-    last_spot_check: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,14 +360,6 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
                 pool_error = str(exc)
 
     usage = collect_session_usage(resolved)
-    spot_checks_dir = (
-        resolved
-        / "subworkflows"
-        / "sidecar-checker"
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / "spot_checks"
-    )
     nodes: list[NodeSnapshot] = []
     baseline_settled = False
     live_active_work = summarize_node_active_work_seconds(read_activity_records(resolved))
@@ -408,25 +399,6 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
             active_work_s: float | None = max(float(raw_dur or 0.0), float(activity_dur))
         else:
             active_work_s = float(raw_dur) if raw_dur is not None else None
-        last_spot = ""
-        spot_file = spot_checks_dir / f"node-{eid}.jsonl"
-        if spot_file.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                last_line = ""
-                for raw_ln in spot_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if raw_ln.strip():
-                        last_line = raw_ln.strip()
-                if last_line:
-                    parsed_spot = json.loads(last_line)
-                    if isinstance(parsed_spot, dict):
-                        act = str(parsed_spot.get("action") or "").strip()
-                        rnd = parsed_spot.get("round")
-                        if act:
-                            last_spot = (
-                                f"{act}#r{rnd}"
-                                if isinstance(rnd, int) and not isinstance(rnd, bool)
-                                else act
-                            )
         nodes.append(
             NodeSnapshot(
                 exploration_id=eid,
@@ -439,7 +411,6 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
                 branch_stop_reason=str(it.branch_stop_reason or "").strip(),
                 active_work_seconds=active_work_s,
                 experiment_count=len(it.experiment_results),
-                last_spot_check=last_spot,
             )
         )
 
@@ -992,16 +963,6 @@ def format_session_snapshot(
         lines.append(f"External landmarks file: `{landmarks_path}`")
     if snapshot.checker_review_history_dir is not None:
         lines.append(f"Checker verdict history directory: `{snapshot.checker_review_history_dir}`")
-    spot_checks_dir = (
-        snapshot.session_directory
-        / "subworkflows"
-        / "sidecar-checker"
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / "spot_checks"
-    ).resolve()
-    if spot_checks_dir.is_dir():
-        lines.append(f"Checker spot-check history directory: `{spot_checks_dir}`")
     if snapshot.session_knowledge_dir is not None:
         kb_line = f"Session knowledge dir: `{snapshot.session_knowledge_dir}` ({snapshot.knowledge_card_count} cards"
         if snapshot.recent_knowledge_changes:
@@ -1031,8 +992,7 @@ def format_session_snapshot(
                         else ""
                     )
                     exp_clause = f", {n.experiment_count} exp" if n.experiment_count else ""
-                    spot_clause = f", spot-check {n.last_spot_check}" if n.last_spot_check else ""
-                    item_parts.append(f"#{iid} ({n.status}{work_clause}{exp_clause}{spot_clause})")
+                    item_parts.append(f"#{iid} ({n.status}{work_clause}{exp_clause})")
                 else:
                     item_parts.append(f"#{iid}")
             item_clause = f", working on {', '.join(item_parts)}" if item_parts else ""

@@ -9,11 +9,13 @@ import asyncio
 import os
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
+
+from pydantic import Field
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
@@ -39,9 +41,7 @@ from forersi.workflow_runtimes.knowledge.research_corpus import (
 from forersi.workflow_runtimes.knowledge.session_briefs import (
     resolve_session_brief_path,
 )
-from forersi.workflow_runtimes.monitoring.session_snapshot import (
-    read_pool_items_safe,
-)
+from forersi.workflow_runtimes.monitoring.session_snapshot import read_pool_items_safe
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -60,14 +60,11 @@ __all__ = [
     "LiveWakeEvaluation",
     "SidecarKnowledgeLiveCheckpoint",
     "SidecarKnowledgeLiveWorkflow",
-    "count_positive_settled_nodes",
     "count_research_corpus_entries",
-    "count_settled_nodes",
     "evaluate_live_wake",
     "has_settled_baseline",
     "is_pure_acknowledgement_message",
     "normalize_focus_note",
-    "resolve_last_positive_settled_count",
     "resolve_live_wake_reason",
 ]
 
@@ -107,23 +104,22 @@ def is_pure_acknowledgement_message(text: str | None) -> bool:
 
 
 class SidecarKnowledgeLiveCheckpoint(KnowledgeCheckpointBase):
-    """Durable checkpoint persisted at `<sidecar>/runtime/workflow/checkpoint.json`."""
+    """Monotonic durable checkpoint persisted at `<sidecar>/runtime/workflow/checkpoint.json`."""
 
     opening_pioneer_done: bool = False
-    last_seen_settled_count: int = 0
-    last_positive_settled_count: int | None = None
+    seen_settled_node_ids: list[str] = Field(default_factory=list)
     last_seen_research_entries: int = 0
     last_curation_completed_at_epoch: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class LiveWakeEvaluation:
-    """Settlement, research-delta, and 30m auto-reset cadence evaluation for `sidecar-knowledge-live`."""
+    """Monotonic settlement, research-delta, and 30m auto-reset cadence evaluation for `sidecar-knowledge-live`."""
 
-    settled_count: int
-    positive_settled_count: int
-    settled_delta: int
-    positive_delta: int
+    settled_node_ids: tuple[str, ...]
+    unseen_settled_ids: tuple[str, ...]
+    unseen_positive_count: int
+    unseen_retired_count: int
     milestone_due: bool
     stall_due: bool = False
     first_positive_due: bool = False
@@ -177,57 +173,10 @@ def _active_session_settled_items(items: Sequence[ExplorationItem]) -> list[Expl
     ]
 
 
-def _order_by_settlement_time(items: Sequence[ExplorationItem]) -> list[ExplorationItem]:
-    """Order settled items chronologically by `completed_at_seconds`, preserving list order on ties."""
-    return [
-        item
-        for _, item in sorted(
-            enumerate(items),
-            key=lambda pair: (
-                float(pair[1].completed_at_seconds)
-                if pair[1].completed_at_seconds is not None
-                else -1.0,
-                pair[0],
-            ),
-        )
-    ]
-
-
-def count_settled_nodes(items: Sequence[ExplorationItem]) -> int:
-    """Count non-baseline settled nodes produced in the active session (excluding `--reference` imports)."""
-    return len(_active_session_settled_items(items))
-
-
-def count_positive_settled_nodes(items: Sequence[ExplorationItem]) -> int:
-    """Count non-baseline `mature` and `reference` nodes produced in the active session."""
-    return sum(
-        1
-        for item in _active_session_settled_items(items)
-        if item.status in _POSITIVE_SETTLED_STATUSES
-    )
-
-
-def resolve_last_positive_settled_count(
-    checkpoint: SidecarKnowledgeLiveCheckpoint,
-    items: Sequence[ExplorationItem],
-) -> tuple[int, bool]:
-    """Resolve `last_positive_settled_count`, migrating legacy checkpoints cleanly on first read."""
-    if checkpoint.last_positive_settled_count is not None:
-        return max(0, checkpoint.last_positive_settled_count), False
-    if not checkpoint.opening_pioneer_done and checkpoint.last_seen_settled_count <= 0:
-        return 0, False
-    ordered = _order_by_settlement_time(_active_session_settled_items(items))
-    seen_prefix = ordered[: max(0, checkpoint.last_seen_settled_count)]
-    inferred = sum(1 for item in seen_prefix if item.status in _POSITIVE_SETTLED_STATUSES)
-    checkpoint.last_positive_settled_count = inferred
-    return inferred, True
-
-
 def evaluate_live_wake(
     items: Sequence[ExplorationItem],
     *,
-    last_seen_settled_count: int,
-    last_positive_settled_count: int,
+    seen_settled_node_ids: Collection[str],
     opening_pioneer_done: bool,
     kb_interval: int | None = None,
     last_curation_completed_at: float | None = None,
@@ -236,40 +185,64 @@ def evaluate_live_wake(
     last_seen_research_entries: int = 0,
     now_epoch: float | None = None,
 ) -> LiveWakeEvaluation:
-    """Evaluate 30-minute auto-reset routine cadence + event-driven progress for `sidecar-knowledge-live`.
+    """Evaluate monotonic event-driven + 30-minute auto-reset wake readiness for `sidecar-knowledge-live`.
 
-    Routine cadence rules:
+    Rules:
       - `kb_interval == 0`: routine wakes disabled (message/explicit-flush only).
-      - Once `#0` opening pass has run, routine passes wait until `cadence_seconds` (default 30m)
-        have elapsed since `last_curation_completed_at` — batching high-concurrency settlements
-        into one high-signal pass instead of churning every few minutes.
-      - Once `>= cadence_seconds` have elapsed, ANY new settled progress (`>= 1` settled node or
-        `>= 1` new `runtime/research/` corpus entry) triggers a routine pass immediately
-        (preventing starvation on slow tasks). If zero new progress arrived, stay asleep at $0.
-      - Event-driven wakes (`#0` opening pass, teammate/Watchdog 1-to-1 messages, Coordinator
-        `flush_knowledge_curation=true`) bypass the 30m timer and reset `last_curation_completed_at`
-        when their pass completes.
+      - Monotonic `seen_settled_node_ids` stays immune to Watchdog invalidations.
+      - After `#0` opening pass, wakes immediately on first positive gain over `#0`, every
+        `kb_interval` (default `2`) unseen positive or retired settlements, OR once `cadence_seconds`
+        (default 30m) elapse with any unseen settled node or new `runtime/research/` corpus entry.
+      - Every completed pass (opening, message, flush, or routine) resets `last_curation_completed_at`.
     """
     settled_items = _active_session_settled_items(items)
-    settled_count = len(settled_items)
-    positive_settled_count = sum(
-        1 for item in settled_items if item.status in _POSITIVE_SETTLED_STATUSES
+    settled_ids = tuple(
+        eid for item in settled_items if (eid := (item.exploration_id or "").strip())
     )
-    settled_delta = max(0, settled_count - max(0, last_seen_settled_count))
-    positive_delta = max(0, positive_settled_count - max(0, last_positive_settled_count))
-    retired_delta = max(0, settled_delta - positive_delta)
+    seen_set = {str(raw).strip().lstrip("#") for raw in seen_settled_node_ids if str(raw).strip()}
+    unseen_items = [
+        item
+        for item in settled_items
+        if (eid := (item.exploration_id or "").strip()) and eid not in seen_set
+    ]
+    unseen_ids = tuple(eid for item in unseen_items if (eid := (item.exploration_id or "").strip()))
+    unseen_positive = sum(1 for item in unseen_items if item.status in _POSITIVE_SETTLED_STATUSES)
+    unseen_retired = len(unseen_items) - unseen_positive
+    has_seen_positive = any(
+        (eid := (item.exploration_id or "").strip()) in seen_set
+        and item.status in _POSITIVE_SETTLED_STATUSES
+        for item in settled_items
+    )
     research_delta = max(0, max(0, research_entries_count) - max(0, last_seen_research_entries))
 
     effective_interval = (
         DEFAULT_KNOWLEDGE_CURATION_INTERVAL if kb_interval is None else max(0, int(kb_interval))
     )
-    has_new_progress = settled_delta >= 1 or research_delta >= 1
-    milestone_due = False
+    first_positive_due = (
+        effective_interval > 0
+        and opening_pioneer_done
+        and not has_seen_positive
+        and unseen_positive >= 1
+    )
+    positive_due = (
+        effective_interval > 0 and opening_pioneer_done and unseen_positive >= effective_interval
+    )
+    stall_due = (
+        effective_interval > 0
+        and opening_pioneer_done
+        and not first_positive_due
+        and not positive_due
+        and unseen_retired >= effective_interval
+    )
+    has_new_progress = bool(unseen_ids) or research_delta >= 1
+    cadence_due = False
     next_due_in_seconds: float | None = None
-    first_positive_due = False
-    stall_due = False
-
-    if effective_interval > 0 and opening_pioneer_done and has_new_progress:
+    if (
+        effective_interval > 0
+        and opening_pioneer_done
+        and has_new_progress
+        and not (first_positive_due or positive_due or stall_due)
+    ):
         now = time.time() if now_epoch is None else now_epoch
         effective_cadence = max(0.0, float(cadence_seconds))
         elapsed = (
@@ -278,20 +251,15 @@ def evaluate_live_wake(
             else effective_cadence
         )
         if elapsed >= effective_cadence:
-            milestone_due = True
-            first_positive_due = (
-                max(0, last_positive_settled_count) == 0 and positive_settled_count >= 1
-            )
-            stall_due = positive_delta == 0 and retired_delta >= 1
+            cadence_due = True
         else:
             next_due_in_seconds = max(1.0, effective_cadence - elapsed)
-
     return LiveWakeEvaluation(
-        settled_count=settled_count,
-        positive_settled_count=positive_settled_count,
-        settled_delta=settled_delta,
-        positive_delta=positive_delta,
-        milestone_due=milestone_due,
+        settled_node_ids=settled_ids,
+        unseen_settled_ids=unseen_ids,
+        unseen_positive_count=unseen_positive,
+        unseen_retired_count=unseen_retired,
+        milestone_due=(first_positive_due or positive_due or stall_due or cadence_due),
         stall_due=stall_due,
         first_positive_due=first_positive_due,
         research_entries_count=max(0, research_entries_count),
@@ -328,17 +296,7 @@ def resolve_live_wake_reason(
 class SidecarKnowledgeLiveWorkflow(
     KnowledgeWorkflowBase[SidecarKnowledgeLiveCheckpoint, KnowledgeAgent]
 ):
-    """Curate `<session>/knowledge/` asynchronously on a 30m auto-reset cadence with immediate event bypass.
-
-    Non-blocking lifecycle:
-        sleep at 0 tokens until:
-          (1) immediate event: `#0` opening pass, direct teammate / `Watchdog` / `Coordinator` / operator
-              message, or explicit flush (each resets the 30m timer upon completion), OR
-          (2) routine 30m cadence (`knowledge_curation_interval > 0`): once 30m have elapsed since the
-              last completed pass and `>= 1` new settled node or `runtime/research/` addition exists
-        --> inspect primary workspaces / `artifacts/` / transcripts / `runtime/research/`
-        --> edit target `knowledge/` directly (merge/rewrite/retire first) and rebuild `index.md` atomically
-    """
+    """Curate `<session>/knowledge/` asynchronously on monotonic events and a 30m auto-reset cadence."""
 
     workflow_name = "sidecar-knowledge-live"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, COMMON_PROMPTS_DIR)
@@ -359,7 +317,6 @@ class SidecarKnowledgeLiveWorkflow(
         self.on_operator_interrupt: Callable[[], None] | None = None
 
     def notify_operator_interrupt(self) -> None:
-        """Wake standalone polling or forward attached messages/steers to `AttachedKnowledgeLiveSidecar`."""
         super().notify_operator_interrupt()
         if self.on_operator_interrupt is not None:
             self.on_operator_interrupt()
@@ -470,13 +427,6 @@ class SidecarKnowledgeLiveWorkflow(
                 items = await asyncio.to_thread(
                     lambda: ExplorationPool(target_dir, read_only=True).list()
                 )
-            async with self._steering_lock:
-                baseline_positive, migrated = resolve_last_positive_settled_count(
-                    self.checkpoint,
-                    items,
-                )
-                if migrated:
-                    self.save_checkpoint()
             rev = self.task.current_task
             raw_kb_interval = (
                 rev.task_submission.constraints.knowledge_curation_interval
@@ -491,8 +441,7 @@ class SidecarKnowledgeLiveWorkflow(
             research_count = await asyncio.to_thread(count_research_corpus_entries, target_dir)
             wake_eval = evaluate_live_wake(
                 items,
-                last_seen_settled_count=self.checkpoint.last_seen_settled_count,
-                last_positive_settled_count=baseline_positive,
+                seen_settled_node_ids=self.checkpoint.seen_settled_node_ids,
                 opening_pioneer_done=self.checkpoint.opening_pioneer_done,
                 kb_interval=kb_interval,
                 last_curation_completed_at=self.checkpoint.last_curation_completed_at_epoch,
@@ -509,7 +458,7 @@ class SidecarKnowledgeLiveWorkflow(
             milestone_due = (
                 wake_eval.milestone_due
                 if target_live
-                else (self.checkpoint.opening_pioneer_done and wake_eval.settled_delta > 0)
+                else (self.checkpoint.opening_pioneer_done and bool(wake_eval.unseen_settled_ids))
             )
             if has_message or opening_due or milestone_due:
                 wake_reason = resolve_live_wake_reason(
@@ -523,8 +472,7 @@ class SidecarKnowledgeLiveWorkflow(
                     workspace_id,
                     wake_reason=wake_reason,
                     focuses=tuple(self.list_pending_focuses()),
-                    settled_count=wake_eval.settled_count,
-                    positive_settled_count=wake_eval.positive_settled_count,
+                    settled_node_ids=wake_eval.settled_node_ids,
                     research_entries_count=wake_eval.research_entries_count,
                     baseline_settled=baseline_settled,
                 )
@@ -539,8 +487,7 @@ class SidecarKnowledgeLiveWorkflow(
                     workspace_id,
                     wake_reason="standalone_reference_pass",
                     focuses=tuple(self.list_pending_focuses()),
-                    settled_count=wake_eval.settled_count,
-                    positive_settled_count=wake_eval.positive_settled_count,
+                    settled_node_ids=wake_eval.settled_node_ids,
                     research_entries_count=wake_eval.research_entries_count,
                     baseline_settled=baseline_settled,
                 )
@@ -561,13 +508,12 @@ class SidecarKnowledgeLiveWorkflow(
         *,
         wake_reason: str = "settled_milestone",
         focuses: Sequence[str] = (),
-        settled_count: int = 0,
-        positive_settled_count: int = 0,
+        settled_node_ids: Sequence[str] = (),
         research_entries_count: int | None = None,
         network_reachability: str | None = None,
         baseline_settled: bool | None = None,
     ) -> KnowledgeTurnOutcome:
-        """Execute one live `knowledge-1` turn editing `target_dir` directly with atomic index rebuilds."""
+        """Execute one live `knowledge-1` turn editing `target_dir` directly with monotonic watermark update."""
         target_session = self.resolve_target_session_dir()
         baseline_ready = (
             baseline_settled
@@ -639,8 +585,14 @@ class SidecarKnowledgeLiveWorkflow(
                 self.enqueue_lead_wake_reason("team_message_received")
             if baseline_ready:
                 self.checkpoint.opening_pioneer_done = True
-            self.checkpoint.last_seen_settled_count = settled_count
-            self.checkpoint.last_positive_settled_count = positive_settled_count
+            seen_ordered = list(self.checkpoint.seen_settled_node_ids)
+            seen_set = set(seen_ordered)
+            for raw_nid in settled_node_ids:
+                nid = str(raw_nid).strip().lstrip("#")
+                if nid and nid not in seen_set:
+                    seen_ordered.append(nid)
+                    seen_set.add(nid)
+            self.checkpoint.seen_settled_node_ids = seen_ordered
             self.checkpoint.last_seen_research_entries = max(
                 self.checkpoint.last_seen_research_entries,
                 completed_research_count,

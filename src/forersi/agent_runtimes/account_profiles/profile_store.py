@@ -1,19 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Lock-free profile discovery, explicit provisioning, and single-cache storage across 4 harnesses.
-
-Single state owner for `<state_root>/account_profiles/<harness>/` (`active.json`, `profiles/*`,
-`homes/*`, `locks/*`) and read-only credential/endpoint inspection across Antigravity, Codex,
-Claude Code, and Pi. All read-only queries are 100% lock-free and side-effect-free; creation,
-symlink provisioning, activation, Desktop import, and deletion live strictly in explicit mutators.
-"""
+"""Lock-free profile discovery, explicit provisioning, and single-cache storage across 4 harnesses."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import json
 import os
 import re
@@ -59,6 +52,13 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .adapters import HARNESS_ORDER, adapter_for_harness, canonical_harness_or_none
+from .state_store import (
+    account_state_db_path,
+    get_active_profile,
+    immediate_account_tx,
+    load_exhaustion_rows,
+    set_active_profile,
+)
 
 __all__ = [
     "AUTH_PROBE_CACHE_FILENAME",
@@ -118,15 +118,17 @@ AUTH_PROBE_CACHE_FILENAME = "auth_probe_cache.json"
 PROFILE_METADATA_FILENAME = ".forersi-profile.json"
 SIGNED_OUT_PROFILE_ID = "none"
 ISOLATED_PROFILE_HARNESSES: frozenset[str] = frozenset({"antigravity", "codex", "claude", "pi"})
+CLAUDE_SECRET_SETTINGS = frozenset({"apiKeyHelper", "awsAuthRefresh", "gcpAuthRefresh"})
+SINGLETON_PREFIXES = frozenset({"coordinator", "lead"})
+
 _AGY_FORCE_FILE_TOKEN_ENV = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 _AGY_FILE_TOKEN_FILENAME = "antigravity-oauth-token"
 _AGY_UNIFIED_TOKEN_FILENAME = "antigravity-oauth-token-unified"
-_HARNESS_DIR_ENV_VAR: dict[str, str] = {
+_PROVISION_STAMP_FILENAME = ".provisioned.sha256"
+_HARNESS_DIR_ENV_VAR = {
     str(h): env_var for h in HARNESS_ORDER if (env_var := adapter_for_harness(h).config_env_var)
 }
-_HARNESS_SUBPATHS: dict[str, tuple[str, ...]] = {
-    str(h): adapter_for_harness(h).default_subpath for h in HARNESS_ORDER
-}
+_HARNESS_SUBPATHS = {str(h): adapter_for_harness(h).default_subpath for h in HARNESS_ORDER}
 _PI_ENV_TO_PROVIDER = {
     "OPENAI_API_KEY": "openai",
     "ANTHROPIC_API_KEY": "anthropic",
@@ -139,7 +141,6 @@ _PI_ENV_TO_PROVIDER = {
     "DEEPSEEK_API_KEY": "deepseek",
     "MOONSHOT_API_KEY": "moonshot",
 }
-SINGLETON_PREFIXES = frozenset({"coordinator", "lead"})
 _VOLATILE_PI_KEYS = frozenset(
     {"access", "expires", "dpopNonce", "availableModelIds", "availableClassifierModelIds"}
 )
@@ -149,8 +150,6 @@ _CLAUDE_CLOUD_FLAGS = (
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
 )
-CLAUDE_SECRET_SETTINGS = frozenset({"apiKeyHelper", "awsAuthRefresh", "gcpAuthRefresh"})
-_CLAUDE_SECRET_SETTINGS = CLAUDE_SECRET_SETTINGS
 _ENDPOINT_FALLBACK_ENV = {
     "anthropic": "ANTHROPIC_BASE_URL",
     "google": "GEMINI_API_BASE_URL",
@@ -182,7 +181,6 @@ _AGY_LOG_EMAIL_RE = re.compile(
     r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"
 )
 
-# Single bounded (inode, mtime_ns, ctime_ns, size) JSON cache shared across all 4 modules.
 _STAT_LOCK = threading.Lock()
 _STAT_CACHE: OrderedDict[
     Path, tuple[int, int, int, int, dict[str, object] | list[object] | None]
@@ -250,29 +248,28 @@ class DesktopAgyAccountStatus:
 def read_stat_cached_json(path: Path) -> dict[str, object] | list[object] | None:
     """Read a JSON object or list via the single bounded `(ino, mtime_ns, ctime_ns, size)` cache."""
     try:
-        stat = path.stat()
+        st = path.stat()
     except OSError:
         invalidate_stat_cached_json(path)
         return None
-    signature = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+    sig = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
     with _STAT_LOCK:
-        if (cached := _STAT_CACHE.get(path)) and cached[:4] == signature:
+        if (cached := _STAT_CACHE.get(path)) and cached[:4] == sig:
             _STAT_CACHE.move_to_end(path)
             return cached[4]
+    parsed: dict[str, object] | list[object] | None = None
     try:
         raw_text = path.read_text(encoding="utf-8")
     except OSError:
         return None
     except UnicodeError:
         raw_text = None
-    parsed: dict[str, object] | list[object] | None = None
     if raw_text is not None:
         with suppress(json.JSONDecodeError):
-            loaded = json.loads(raw_text)
-            if isinstance(loaded, dict | list):
+            if isinstance(loaded := json.loads(raw_text), dict | list):
                 parsed = loaded
     with _STAT_LOCK:
-        _STAT_CACHE[path] = (*signature, parsed)
+        _STAT_CACHE[path] = (*sig, parsed)
         _STAT_CACHE.move_to_end(path)
         while len(_STAT_CACHE) > 256:
             _STAT_CACHE.popitem(last=False)
@@ -289,10 +286,26 @@ def _read_cached_mapping(path: Path) -> Mapping[str, object]:
     return raw if isinstance(raw, Mapping) else {}
 
 
+def _str_val(mapping: Mapping[str, object], *keys: str) -> str:
+    for key in keys:
+        if val := str(mapping.get(key) or "").strip():
+            return val
+    return ""
+
+
+def _has_truthy_flag(mapping: Mapping[str, object], keys: Sequence[str]) -> bool:
+    return any(
+        str(mapping.get(k) or "").strip().lower() not in ("", "0", "false", "no", "off")
+        for k in keys
+    )
+
+
 def _parse_positive_epoch(value: object) -> float | None:
-    if isinstance(value, int | float) and not isinstance(value, bool) and value > 0:
-        return float(value)
-    return None
+    return (
+        float(value)
+        if isinstance(value, int | float) and not isinstance(value, bool) and value > 0
+        else None
+    )
 
 
 def resolve_host_home(home: Path | None = None) -> Path:
@@ -318,7 +331,6 @@ def resolve_host_home(home: Path | None = None) -> Path:
 
 
 def state_root_for_home(home: Path | None = None) -> Path:
-    """Return `<user_state_dir>` for the active host home, or `home`'s isolated state directory."""
     if home is None:
         return user_state_dir()
     resolved_home, host_home = resolve_host_home(home), resolve_host_home(None)
@@ -341,10 +353,6 @@ def isolated_profiles_directory(harness_key: str, *, home: Path | None = None) -
     return harness_profiles_root(harness_key, home=home) / "profiles"
 
 
-def quota_state_path(harness_key: str, *, home: Path | None = None) -> Path:
-    return harness_profiles_root(harness_key, home=home) / "quota_state.json"
-
-
 def account_profile_lock_path(
     harness_key: str,
     profile_id: str | None = None,
@@ -352,7 +360,6 @@ def account_profile_lock_path(
     scope: str = "account",
     home: Path | None = None,
 ) -> Path:
-    """Return a per-account sharded lock path so contention on one profile never blocks siblings."""
     normalized = normalize_budget_harness_key(harness_key)
     clean_id = (profile_id or "default").strip() or "default"
     shard = sha256(f"{normalized}:{scope}:{clean_id}".encode()).hexdigest()[:16]
@@ -360,12 +367,8 @@ def account_profile_lock_path(
 
 
 def default_harness_config_dir(
-    harness_key: str,
-    *,
-    home: Path | None = None,
-    env: Mapping[str, str] | None = None,
+    harness_key: str, *, home: Path | None = None, env: Mapping[str, str] | None = None
 ) -> Path:
-    """Return the baseline host configuration directory for `harness_key` without profile overrides."""
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = resolve_host_home(home)
     environ = os.environ if env is None else env
@@ -387,9 +390,7 @@ def default_harness_config_dir(
 
 
 def default_agy_installed_path(
-    home: Path | None = None,
-    *,
-    env: Mapping[str, str] | None = None,
+    home: Path | None = None, *, env: Mapping[str, str] | None = None
 ) -> Path:
     host_home = resolve_host_home(home)
     if os.name == "nt":
@@ -398,8 +399,9 @@ def default_agy_installed_path(
             if env is not None
             else (os.environ.get("LOCALAPPDATA", "").strip() if home is None else "")
         )
-        base = Path(local_app_data) if local_app_data else (host_home / "AppData/Local")
-        return base / "agy/bin/agy.exe"
+        return (
+            Path(local_app_data) if local_app_data else (host_home / "AppData/Local")
+        ) / "agy/bin/agy.exe"
     return host_home / ".local/bin/agy"
 
 
@@ -423,14 +425,14 @@ def find_claude_cli(
     environ = os.environ if env is None else env
     if launcher := environ.get("FORERSI_CLAUDE_EXECUTABLE", "").strip():
         return resolve_cli_executable(os.path.expanduser(launcher))
-    exe_name = "claude.exe" if os.name == "nt" else "claude"
-    return _find_cli_in_env("claude", resolve_host_home(home) / ".local/bin" / exe_name, env=env)
+    exe = "claude.exe" if os.name == "nt" else "claude"
+    return _find_cli_in_env("claude", resolve_host_home(home) / ".local/bin" / exe, env=env)
 
 
 def find_pi_cli(home: Path | None = None, *, env: Mapping[str, str] | None = None) -> Path | None:
-    exe_name = "pi.cmd" if os.name == "nt" else "pi"
+    exe = "pi.cmd" if os.name == "nt" else "pi"
     return _find_cli_in_env(
-        "pi", default_harness_config_dir("pi", home=home, env=env) / "bin" / exe_name, env=env
+        "pi", default_harness_config_dir("pi", home=home, env=env) / "bin" / exe, env=env
     )
 
 
@@ -438,19 +440,25 @@ def _is_harness_cli_installed(
     normalized: str, *, home: Path | None = None, env: Mapping[str, str] | None = None
 ) -> bool:
     if normalized == "antigravity":
-        target = default_agy_installed_path(home=home, env=env)
-        return _find_cli_in_env("agy", target, env=env) is not None
+        return (
+            _find_cli_in_env("agy", default_agy_installed_path(home=home, env=env), env=env)
+            is not None
+        )
     if normalized == "codex":
         from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
 
         if home is None and env is None:
             return CodexAgentRuntime.find_executable() is not None
-        exe_name = "codex.exe" if os.name == "nt" else "codex"
-        codex_fallback = CodexAgentRuntime.default_bin_directory(home=home, env=env) / exe_name
-        return _find_cli_in_env("codex", codex_fallback, env=env) is not None
-    if normalized == "claude":
-        return find_claude_cli(home, env=env) is not None
-    return find_pi_cli(home, env=env) is not None
+        exe = "codex.exe" if os.name == "nt" else "codex"
+        return (
+            _find_cli_in_env(
+                "codex", CodexAgentRuntime.default_bin_directory(home=home, env=env) / exe, env=env
+            )
+            is not None
+        )
+    return (
+        find_claude_cli(home, env=env) if normalized == "claude" else find_pi_cli(home, env=env)
+    ) is not None
 
 
 def split_member_reference(raw_name: str | None) -> tuple[str, str]:
@@ -458,23 +466,21 @@ def split_member_reference(raw_name: str | None) -> tuple[str, str]:
     if not cleaned or "/" not in cleaned:
         return ("", cleaned)
     parts = [part.strip() for part in cleaned.split("/") if part.strip()]
-    if len(parts) <= 1:
-        return ("", parts[0] if parts else "")
-    return (parts[-2], parts[-1])
+    return ("", parts[0] if parts else "") if len(parts) <= 1 else (parts[-2], parts[-1])
 
 
 def parse_member_seat_and_generation(agent_name: str) -> tuple[str, int, int]:
-    _, bare = split_member_reference(agent_name)
-    cleaned = bare or agent_name.strip()
+    cleaned = split_member_reference(agent_name)[1] or agent_name.strip()
     parts = cleaned.split("-")
-    if len(parts) >= 3 and parts[-2].isdecimal() and parts[-1].isdecimal():
-        prefix = "-".join(parts[:-2])
-        if prefix:
-            return (prefix, int(parts[-2]), int(parts[-1]))
-    if len(parts) >= 2 and parts[-1].isdecimal():
-        prefix = "-".join(parts[:-1])
-        if prefix:
-            return (prefix, int(parts[-1]), 1)
+    if (
+        len(parts) >= 3
+        and parts[-2].isdecimal()
+        and parts[-1].isdecimal()
+        and (prefix := "-".join(parts[:-2]))
+    ):
+        return (prefix, int(parts[-2]), int(parts[-1]))
+    if len(parts) >= 2 and parts[-1].isdecimal() and (prefix := "-".join(parts[:-1])):
+        return (prefix, int(parts[-1]), 1)
     return (cleaned, 0, 1)
 
 
@@ -489,8 +495,12 @@ def normalize_member_base_seat(workgroup_name: str, agent_name: str) -> tuple[st
         base_agent = f"{prefix}-{seat_num}"
     else:
         base_agent = clean_agent
-    base_full = f"{clean_group}/{base_agent}" if clean_group else base_agent
-    return (clean_group, clean_agent, base_agent, base_full)
+    return (
+        clean_group,
+        clean_agent,
+        base_agent,
+        f"{clean_group}/{base_agent}" if clean_group else base_agent,
+    )
 
 
 def is_promoted_profile_dir(profile_dir: Path) -> bool:
@@ -517,9 +527,11 @@ def is_known_local_claude_profile(profile_path: str | Path, *, home: Path | None
 
 def agy_profile_credential_paths(config_dir: Path, *, is_default: bool) -> tuple[Path, ...]:
     file_token = config_dir / _AGY_FILE_TOKEN_FILENAME
-    if is_default and not file_token.is_file():
-        return (file_token, config_dir / _AGY_UNIFIED_TOKEN_FILENAME)
-    return (file_token,)
+    return (
+        (file_token, config_dir / _AGY_UNIFIED_TOKEN_FILENAME)
+        if (is_default and not file_token.is_file())
+        else (file_token,)
+    )
 
 
 def _claude_account_file(home: Path, config_dir: Path, *, is_default: bool) -> Path:
@@ -544,27 +556,19 @@ def profile_config(path: Path) -> dict[str, Any] | None:
 
 
 def _claude_uses_gateway(
-    profile_dir: Path,
-    *,
-    include_ambient: bool,
-    ambient_env: Mapping[str, str] | None = None,
+    profile_dir: Path, *, include_ambient: bool, ambient_env: Mapping[str, str] | None = None
 ) -> bool:
     settings = profile_config(profile_dir / "settings.json")
-    if settings is None or any(settings.get(key) for key in _CLAUDE_SECRET_SETTINGS):
+    if settings is None or any(settings.get(key) for key in CLAUDE_SECRET_SETTINGS):
         return True
-    config_env = settings.get("env", {})
-    if not isinstance(config_env, dict):
+    if not isinstance(config_env := settings.get("env", {}), dict):
         return True
     ambient = os.environ if ambient_env is None else ambient_env
-    for env_map in (ambient, config_env) if include_ambient else (config_env,):
-        if any(str(env_map.get(key) or "").strip() for key in _CLAUDE_GATEWAY_VARS):
-            return True
-        if any(
-            str(env_map.get(flag) or "").strip().lower() not in ("", "0", "false", "no", "off")
-            for flag in _CLAUDE_CLOUD_FLAGS
-        ):
-            return True
-    return False
+    return any(
+        bool(_str_val(env_map, *_CLAUDE_GATEWAY_VARS))
+        or _has_truthy_flag(env_map, _CLAUDE_CLOUD_FLAGS)
+        for env_map in ((ambient, config_env) if include_ambient else (config_env,))
+    )
 
 
 def _read_jwt_email(raw_token: object) -> str:
@@ -576,30 +580,29 @@ def _read_jwt_email(raw_token: object) -> str:
             base64.urlsafe_b64decode(parts[1] + ("=" * (-len(parts[1]) % 4))).decode()
         )
         if isinstance(claims, Mapping):
-            if "@" in (email := str(claims.get("email") or "").strip()):
+            if "@" in (email := _str_val(claims, "email")):
                 return email
             if isinstance(profile := claims.get("https://api.openai.com/profile"), Mapping) and (
-                "@" in (nested_email := str(profile.get("email") or "").strip())
+                "@" in (nested := _str_val(profile, "email"))
             ):
-                return nested_email
+                return nested
     return ""
 
 
 def _parse_agy_oauth_token(token_data: Mapping[str, object]) -> tuple[bool, str, str, str]:
-    nested_raw = token_data.get("token")
-    nested: Mapping[str, object] = nested_raw if isinstance(nested_raw, Mapping) else {}
-    access_token = str(nested.get("access_token") or token_data.get("access_token") or "").strip()
-    refresh_token = str(
-        nested.get("refresh_token") or token_data.get("refresh_token") or ""
-    ).strip()
+    nested: Mapping[str, object] = (
+        raw if isinstance(raw := token_data.get("token"), Mapping) else {}
+    )
+    access_token = _str_val(nested, "access_token") or _str_val(token_data, "access_token")
+    refresh_token = _str_val(nested, "refresh_token") or _str_val(token_data, "refresh_token")
     if not access_token and not refresh_token:
         return (False, "", "", "")
     email = next(
         (
             cand
-            for source in (token_data, nested)
+            for src in (token_data, nested)
             for field in ("id_token_email", "email", "user_email")
-            if "@" in (cand := str(source.get(field) or "").strip())
+            if "@" in (cand := _str_val(src, field))
         ),
         "",
     )
@@ -609,14 +612,15 @@ def _parse_agy_oauth_token(token_data: Mapping[str, object]) -> tuple[bool, str,
 
 
 def _compute_agy_oauth_digest(email: str, refresh_token: str, access_token: str) -> tuple[str, str]:
-    if "@" in email:
-        seed = f"agy-oauth:{email.lower()}"
-    elif refresh_token:
-        seed = f"agy-oauth-rt:{refresh_token}"
-    elif access_token:
-        seed = f"agy-oauth-at:{access_token}"
-    else:
-        seed = "agy-oauth:verified"
+    seed = (
+        f"agy-oauth:{email.lower()}"
+        if "@" in email
+        else f"agy-oauth-rt:{refresh_token}"
+        if refresh_token
+        else f"agy-oauth-at:{access_token}"
+        if access_token
+        else "agy-oauth:verified"
+    )
     digest = sha256(seed.encode()).hexdigest()
     return (digest, email.lower() if "@" in email else digest)
 
@@ -643,16 +647,131 @@ def _read_desktop_agy_oauth_payload(
     return None
 
 
-def _desktop_agy_identity_fingerprint(*, home: Path | None = None) -> tuple[str, str]:
-    """Return `(fingerprint, lower_email)` for local Desktop `Antigravity.app` in O(1)."""
-    payload = _read_desktop_agy_oauth_payload(home=home, use_cache=True)
-    if payload is None:
-        return ("", "")
-    valid, email, access_token, refresh_token = _parse_agy_oauth_token(payload[1])
-    if not valid:
-        return ("", "")
-    fingerprint, _ = _compute_agy_oauth_digest(email, refresh_token, access_token)
-    return (fingerprint, email.strip().lower() if "@" in email else "")
+def _profile_dir_for_id(normalized: str, profile_id: str, *, home: Path | None = None) -> Path:
+    if profile_id == "default":
+        return default_harness_config_dir(normalized, home=home)
+    return isolated_profiles_directory(normalized, home=home) / profile_id
+
+
+def _inspect_codex_directory(
+    config_dir: Path, *, is_default: bool, ambient: Mapping[str, str]
+) -> ProfileDirectoryInspection:
+    auth = _read_cached_mapping(config_dir / "auth.json")
+    tokens: Mapping[str, object] = raw if isinstance(raw := auth.get("tokens"), Mapping) else {}
+    has_oauth = str(auth.get("auth_mode") or "").lower() == "chatgpt" or bool(
+        _str_val(tokens, "access_token", "refresh_token", "id_token")
+    )
+    file_key = _str_val(auth, "OPENAI_API_KEY")
+    custom_provider = ""
+    if (config_toml := config_dir / "config.toml").is_file():
+        with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
+            cfg = tomllib.loads(config_toml.read_text(encoding="utf-8"))
+            if (
+                isinstance(cfg, Mapping)
+                and (pname := _str_val(cfg, "model_provider"))
+                and pname != "openai"
+                and isinstance(provs := cfg.get("model_providers"), Mapping)
+                and isinstance(pcfg := provs.get(pname), Mapping)
+            ):
+                env_key = _str_val(pcfg, "env_key")
+                if (env_key and ambient.get(env_key, "").strip()) or (
+                    not env_key and pcfg.get("requires_openai_auth") is False
+                ):
+                    custom_provider = pname
+    has_api_key = bool(
+        file_key
+        or custom_provider
+        or (is_default and _str_val(ambient, "OPENAI_API_KEY", "OPENAI_API_KEYS"))
+    )
+    email = _read_jwt_email(tokens.get("id_token")) if has_oauth else ""
+    account_id = _str_val(tokens, "account_id")
+    access_token = _str_val(tokens, "access_token")
+    if has_oauth:
+        seed = (
+            f"codex-oauth:{account_id}:{email.lower()}"
+            if (account_id or email)
+            else f"codex-oauth:{json.dumps(dict(tokens), sort_keys=True)}"
+        )
+        identity = email
+        if account_id or email:
+            quota_seed = json.dumps([account_id or None, email.lower() or None])
+        else:
+            quota_seed = json.dumps([None, access_token]) if access_token else ""
+    else:
+        seed = (
+            f"codex-key:{file_key}"
+            if file_key
+            else (f"codex-provider:{custom_provider}" if custom_provider else "")
+        )
+        identity = custom_provider or ("api-key" if file_key and not is_default else "")
+        quota_seed = ""
+    return ProfileDirectoryInspection(
+        has_oauth or has_api_key,
+        has_oauth,
+        has_api_key,
+        identity,
+        sha256(seed.encode()).hexdigest() if seed else "",
+        quota_seed,
+        account_id or (email.lower() if "@" in email else ""),
+    )
+
+
+def _inspect_claude_directory(
+    config_dir: Path, *, is_default: bool, resolved_home: Path, ambient: Mapping[str, str]
+) -> ProfileDirectoryInspection:
+    doc = _read_cached_mapping(
+        _claude_account_file(resolved_home, config_dir, is_default=is_default)
+    )
+    oauth: Mapping[str, object] = raw if isinstance(raw := doc.get("oauthAccount"), Mapping) else {}
+    account_uuid = _str_val(oauth, "accountUuid")
+    email = _str_val(oauth, "emailAddress")
+    org_uuid = _str_val(oauth, "organizationUuid")
+    settings = _read_cached_mapping(config_dir / "settings.json")
+    senv: Mapping[str, object] = raw if isinstance(raw := settings.get("env"), Mapping) else {}
+    settings_oauth = _str_val(senv, "ANTHROPIC_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+    ambient_oauth = (
+        _str_val(ambient, "ANTHROPIC_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN") if is_default else ""
+    )
+    key_vars = ("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEYS", "ANTHROPIC_AUTH_TOKEN")
+    has_settings_key = (
+        any(bool(_str_val(settings, k)) for k in CLAUDE_SECRET_SETTINGS)
+        or bool(_str_val(senv, *key_vars))
+        or _has_truthy_flag(senv, _CLAUDE_CLOUD_FLAGS)
+    )
+    has_account_oauth = bool(account_uuid or email)
+    has_oauth = bool(has_account_oauth or settings_oauth or ambient_oauth)
+    has_api_key = bool(
+        has_settings_key
+        or (
+            is_default
+            and (
+                bool(_str_val(ambient, *key_vars)) or _has_truthy_flag(ambient, _CLAUDE_CLOUD_FLAGS)
+            )
+        )
+    )
+    if has_account_oauth:
+        seed = f"claude-oauth:{org_uuid}:{account_uuid or email.lower()}"
+    elif settings_oauth:
+        seed = f"claude-settings-oauth:{settings_oauth}"
+    elif ambient_oauth:
+        seed = f"claude-ambient-oauth:{ambient_oauth}"
+    else:
+        seed = ""
+    uses_gateway = not has_account_oauth or _claude_uses_gateway(
+        config_dir, include_ambient=is_default, ambient_env=ambient
+    )
+    quota_seed = (
+        "" if uses_gateway else json.dumps([oauth.get("organizationUuid"), account_uuid or email])
+    )
+    return ProfileDirectoryInspection(
+        has_oauth or has_api_key,
+        has_oauth,
+        has_api_key,
+        email,
+        sha256(seed.encode()).hexdigest() if seed else "",
+        quota_seed,
+        org_uuid or account_uuid or email.lower(),
+    )
 
 
 def inspect_profile_directory(
@@ -667,7 +786,6 @@ def inspect_profile_directory(
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = resolve_host_home(home)
     ambient = os.environ if ambient_env is None else ambient_env
-
     if normalized == "antigravity":
         return _inspect_agy_directory(
             config_dir,
@@ -677,175 +795,10 @@ def inspect_profile_directory(
             ambient=ambient,
         )
     if normalized == "codex":
-        auth = _read_cached_mapping(config_dir / "auth.json")
-        raw_tokens = auth.get("tokens")
-        tokens: Mapping[str, object] = raw_tokens if isinstance(raw_tokens, Mapping) else {}
-        has_file_oauth = str(auth.get("auth_mode") or "").lower() == "chatgpt" or any(
-            str(tokens.get(k) or "").strip() for k in ("access_token", "refresh_token", "id_token")
-        )
-        file_key = str(auth.get("OPENAI_API_KEY") or "").strip()
-        codex_cfg: Mapping[str, object] = {}
-        config_toml = config_dir / "config.toml"
-        if config_toml.is_file():
-            with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
-                loaded_toml = tomllib.loads(config_toml.read_text(encoding="utf-8"))
-                if isinstance(loaded_toml, Mapping):
-                    codex_cfg = loaded_toml
-        has_custom_provider = False
-        custom_provider_label = ""
-        provider_name = codex_cfg.get("model_provider")
-        if (
-            isinstance(provider_name, str)
-            and provider_name.strip()
-            and provider_name.strip() != "openai"
-        ):
-            providers = codex_cfg.get("model_providers")
-            provider_cfg = (
-                providers.get(provider_name.strip()) if isinstance(providers, Mapping) else None
-            )
-            if isinstance(provider_cfg, Mapping):
-                env_key = provider_cfg.get("env_key")
-                if isinstance(env_key, str) and env_key.strip():
-                    if ambient.get(env_key.strip(), "").strip():
-                        has_custom_provider = True
-                        custom_provider_label = provider_name.strip()
-                elif provider_cfg.get("requires_openai_auth") is False:
-                    has_custom_provider = True
-                    custom_provider_label = provider_name.strip()
-        has_oauth = has_file_oauth
-        has_api_key = bool(
-            file_key
-            or has_custom_provider
-            or (
-                is_default
-                and (
-                    ambient.get("OPENAI_API_KEY", "").strip()
-                    or ambient.get("OPENAI_API_KEYS", "").strip()
-                )
-            )
-        )
-        email = _read_jwt_email(tokens.get("id_token")) if has_file_oauth else ""
-        account_id = str(tokens.get("account_id") or "").strip()
-        access_token = str(tokens.get("access_token") or "").strip()
-        oauth_seed = (
-            f"codex-oauth:{account_id}:{email.lower()}"
-            if (account_id or email)
-            else f"codex-oauth:{json.dumps(dict(tokens), sort_keys=True)}"
-        )
-        seed = (
-            oauth_seed
-            if has_file_oauth
-            else (
-                f"codex-key:{file_key}"
-                if file_key
-                else (f"codex-provider:{custom_provider_label}" if has_custom_provider else "")
-            )
-        )
-        identity = (
-            email
-            if has_file_oauth
-            else (
-                custom_provider_label
-                if has_custom_provider
-                else ("api-key" if file_key and not is_default else "")
-            )
-        )
-        quota_seed = (
-            json.dumps([account_id or None, email.lower() or None])
-            if (has_oauth and (account_id or email))
-            else (json.dumps([None, access_token]) if (has_oauth and access_token) else "")
-        )
-        return ProfileDirectoryInspection(
-            has_oauth or has_api_key,
-            has_oauth,
-            has_api_key,
-            identity,
-            sha256(seed.encode()).hexdigest() if seed else "",
-            quota_seed,
-            account_id or (email.lower() if "@" in email else ""),
-        )
+        return _inspect_codex_directory(config_dir, is_default=is_default, ambient=ambient)
     if normalized == "claude":
-        doc = _read_cached_mapping(
-            _claude_account_file(resolved_home, config_dir, is_default=is_default)
-        )
-        raw_oauth = doc.get("oauthAccount")
-        oauth: Mapping[str, object] = raw_oauth if isinstance(raw_oauth, Mapping) else {}
-        account_uuid, email, org_uuid = (
-            str(oauth.get("accountUuid") or "").strip(),
-            str(oauth.get("emailAddress") or "").strip(),
-            str(oauth.get("organizationUuid") or "").strip(),
-        )
-        claude_settings = _read_cached_mapping(config_dir / "settings.json")
-        raw_settings_env = claude_settings.get("env")
-        settings_env: Mapping[str, object] = (
-            raw_settings_env if isinstance(raw_settings_env, Mapping) else {}
-        )
-        has_settings_helper = any(
-            bool(str(claude_settings.get(key) or "").strip()) for key in _CLAUDE_SECRET_SETTINGS
-        )
-        settings_oauth_token = (
-            str(settings_env.get("ANTHROPIC_OAUTH_TOKEN") or "").strip()
-            or str(settings_env.get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip()
-        )
-        ambient_oauth_token = (
-            ambient.get("ANTHROPIC_OAUTH_TOKEN", "").strip()
-            or ambient.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
-            if is_default
-            else ""
-        )
-        has_settings_api_key = bool(
-            has_settings_helper
-            or str(settings_env.get("ANTHROPIC_API_KEY") or "").strip()
-            or str(settings_env.get("ANTHROPIC_API_KEYS") or "").strip()
-            or str(settings_env.get("ANTHROPIC_AUTH_TOKEN") or "").strip()
-            or any(
-                str(settings_env.get(flag) or "").strip().lower()
-                not in ("", "0", "false", "no", "off")
-                for flag in _CLAUDE_CLOUD_FLAGS
-            )
-        )
-        has_account_oauth = bool(account_uuid or email)
-        has_oauth = bool(has_account_oauth or settings_oauth_token or ambient_oauth_token)
-        has_api_key = bool(
-            has_settings_api_key
-            or (
-                is_default
-                and (
-                    ambient.get("ANTHROPIC_API_KEY", "").strip()
-                    or ambient.get("ANTHROPIC_API_KEYS", "").strip()
-                    or ambient.get("ANTHROPIC_AUTH_TOKEN", "").strip()
-                    or any(
-                        str(ambient.get(flag) or "").strip().lower()
-                        not in ("", "0", "false", "no", "off")
-                        for flag in _CLAUDE_CLOUD_FLAGS
-                    )
-                )
-            )
-        )
-        if has_account_oauth:
-            seed = f"claude-oauth:{org_uuid}:{account_uuid or email.lower()}"
-        elif settings_oauth_token:
-            seed = f"claude-settings-oauth:{settings_oauth_token}"
-        elif ambient_oauth_token:
-            seed = f"claude-ambient-oauth:{ambient_oauth_token}"
-        else:
-            seed = ""
-        quota_seed = (
-            ""
-            if (
-                not has_account_oauth
-                or _claude_uses_gateway(config_dir, include_ambient=is_default, ambient_env=ambient)
-            )
-            else json.dumps([oauth.get("organizationUuid"), account_uuid or email])
-        )
-        return ProfileDirectoryInspection(
-            has_oauth or has_api_key,
-            has_oauth,
-            has_api_key,
-            email,
-            sha256(seed.encode()).hexdigest() if seed else "",
-            quota_seed,
-            org_uuid or account_uuid or email.lower(),
+        return _inspect_claude_directory(
+            config_dir, is_default=is_default, resolved_home=resolved_home, ambient=ambient
         )
     has_ambient = bool(
         is_default
@@ -861,8 +814,7 @@ def active_account_profile_stamp(
     harness_key: str, *, profile_id: str | None = None, home: Path | None = None
 ) -> tuple[str, int, int]:
     """Return `(profile_id, generation, stamp_ns)` lock-free without non-auth mtime noise."""
-    normalized = normalize_budget_harness_key(harness_key)
-    resolved_home = resolve_host_home(home)
+    normalized, resolved_home = normalize_budget_harness_key(harness_key), resolve_host_home(home)
     if profile_id is not None:
         clean_id = profile_id.strip() or "default"
         if clean_id == SIGNED_OUT_PROFILE_ID:
@@ -872,20 +824,12 @@ def active_account_profile_stamp(
         ):
             stamp_ns = _observed_fingerprint_ns(normalized, clean_id, 0, home=resolved_home)
             return (clean_id, 1 if stamp_ns > 0 else 0, stamp_ns)
-
-    marker = harness_profiles_root(normalized, home=home) / "active.json"
-    try:
-        marker_stat = marker.stat()
-    except OSError:
+    active_row = get_active_profile(normalized, home=home)
+    if active_row is None:
         stamp_ns = _observed_fingerprint_ns(normalized, "default", 0, home=resolved_home)
         return ("default", 1 if stamp_ns > 0 else 0, stamp_ns)
-
-    data = _read_cached_mapping(marker)
-    raw_id = str(data.get("profile_id") or "default").strip() or "default"
-    raw_gen = data.get("generation")
-    generation = raw_gen if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else 1
-    updated = _parse_positive_epoch(data.get("updated_at"))
-    marker_ns = int(updated * 1_000_000_000) if updated else marker_stat.st_mtime_ns
+    raw_id, generation, updated = active_row[0].strip() or "default", active_row[1], active_row[2]
+    marker_ns = int(updated * 1_000_000_000) if updated > 0.0 else 0
     if raw_id not in ("default", SIGNED_OUT_PROFILE_ID) and not is_promoted_profile_dir(
         isolated_profiles_directory(normalized, home=home) / raw_id
     ):
@@ -912,7 +856,6 @@ def resolve_effective_profile_id(normalized: str, profile_id: str | None, home: 
 def resolve_profile_config_dir(
     harness_key: str, profile_id: str | None = None, *, home: Path | None = None
 ) -> Path:
-    """Return concrete config directory for `profile_id` (100% lock-free, zero writes)."""
     normalized = normalize_budget_harness_key(harness_key)
     default_dir = default_harness_config_dir(normalized, home=resolve_host_home(home))
     if normalized in ISOLATED_PROFILE_HARNESSES:
@@ -954,17 +897,13 @@ def inspect_local_harness_account(
     signed_in = (
         (installed and info.signed_in) if normalized in ("antigravity", "pi") else info.signed_in
     )
-    explicit_label = str(
-        _read_cached_mapping(config_dir / PROFILE_METADATA_FILENAME).get("label") or ""
-    ).strip()
+    explicit_label = _str_val(_read_cached_mapping(config_dir / PROFILE_METADATA_FILENAME), "label")
     label = (
         info.identity
         if "@" in info.identity
-        else (
-            (explicit_label or info.identity or effective)
-            if (effective != "default" and signed_in)
-            else info.identity
-        )
+        else (explicit_label or info.identity or effective)
+        if (effective != "default" and signed_in)
+        else info.identity
     )
     return LocalHarnessAccountSnapshot(
         normalized,
@@ -999,15 +938,10 @@ def profile_credential_mtime_ns(
     normalized: str, profile_id: str, *, home: Path | None = None
 ) -> int:
     resolved_home = resolve_host_home(home)
-    is_default = profile_id == "default"
-    config_dir = (
-        default_harness_config_dir(normalized, home=resolved_home)
-        if is_default
-        else isolated_profiles_directory(normalized, home=home) / profile_id
-    )
+    config_dir = _profile_dir_for_id(normalized, profile_id, home=resolved_home)
     latest = 0
     for cred_path in _credential_files(
-        normalized, config_dir, is_default=is_default, home=resolved_home
+        normalized, config_dir, is_default=(profile_id == "default"), home=resolved_home
     ):
         with suppress(OSError):
             latest = max(latest, cred_path.stat().st_mtime_ns)
@@ -1027,56 +961,46 @@ def current_default_profile_identity(normalized: str, *, home: Path | None = Non
     return (info.fingerprint or info.identity).strip().lower() if info.signed_in else ""
 
 
-def _load_pruned_quota_ledger(
-    normalized: str, *, now: float, grace_seconds: float = 0.0, home: Path | None = None
-) -> tuple[dict[str, dict[str, dict[str, object]]], bool]:
-    """Single shared `quota_state.json` pruner for both `profile_store` and `quota_ledger`."""
-    profiles_map = _read_cached_mapping(quota_state_path(normalized, home=home)).get("profiles")
-    if not isinstance(profiles_map, Mapping):
-        return {}, False
-    cleaned: dict[str, dict[str, dict[str, object]]] = {}
-    mutated = False
+def load_active_exhaustion_rows(
+    normalized: str,
+    *,
+    profile_id: str | None = None,
+    now: float,
+    grace_seconds: float = 0.0,
+    home: Path | None = None,
+) -> list[dict[str, object]]:
+    """Filter live hard-quota exhaustion rows from `account_state.db` without taking write locks."""
+    rows = load_exhaustion_rows(normalized, profile_id=profile_id, home=home)
+    kept: list[dict[str, object]] = []
     live_default: str | None = None
-    for profile_id, bucket in profiles_map.items():
-        if not isinstance(profile_id, str) or not isinstance(bucket, Mapping):
-            mutated = True
+    for row in rows:
+        row_pid, model_key = _str_val(row, "profile_id"), _str_val(row, "model_key")
+        if not row_pid or not model_key:
             continue
-        kept: dict[str, dict[str, object]] = {}
-        for model_key, entry in bucket.items():
-            if not isinstance(model_key, str) or not isinstance(entry, Mapping):
-                mutated = True
+        reset_at = _parse_positive_epoch(row.get("resets_at"))
+        if reset_at is not None:
+            if reset_at + grace_seconds <= now:
                 continue
-            reset_at = _parse_positive_epoch(entry.get("resets_at"))
-            if reset_at is not None:
-                if reset_at + grace_seconds <= now:
-                    mutated = True
-                    continue
-            else:
-                exhausted_at = _parse_positive_epoch(entry.get("exhausted_at"))
-                if exhausted_at is None or exhausted_at + 86400.0 <= now:
-                    mutated = True
-                    continue
-            rec_mtime = entry.get("cred_mtime_ns")
-            if (
-                (entry.get("auth_expired") is True or entry.get("account_forbidden") is True)
-                and isinstance(rec_mtime, int)
-                and not isinstance(rec_mtime, bool)
-                and profile_credential_mtime_ns(normalized, profile_id, home=home) > rec_mtime
-            ):
-                mutated = True
+        else:
+            exhausted_at = _parse_positive_epoch(row.get("exhausted_at"))
+            if exhausted_at is None or exhausted_at + 86400.0 <= now:
                 continue
-            if profile_id == "default" and (
-                recorded_id := str(entry.get("identity") or "").strip().lower()
-            ):
-                if live_default is None:
-                    live_default = current_default_profile_identity(normalized, home=home)
-                if live_default and live_default != recorded_id:
-                    mutated = True
-                    continue
-            kept[model_key] = dict(entry)
-        if kept:
-            cleaned[profile_id] = kept
-    return cleaned, mutated
+        rec_mtime = row.get("cred_mtime_ns")
+        if (
+            (bool(row.get("auth_expired")) or bool(row.get("account_forbidden")))
+            and isinstance(rec_mtime, int)
+            and not isinstance(rec_mtime, bool)
+            and rec_mtime > 0
+            and profile_credential_mtime_ns(normalized, row_pid, home=home) > rec_mtime
+        ):
+            continue
+        if row_pid == "default" and (recorded_id := _str_val(row, "identity").lower()):
+            if live_default is None:
+                live_default = current_default_profile_identity(normalized, home=home)
+            if live_default and live_default != recorded_id:
+                continue
+        kept.append(row)
+    return kept
 
 
 def read_profile_exhausted_tuples(
@@ -1088,44 +1012,39 @@ def read_profile_exhausted_tuples(
     home: Path | None = None,
 ) -> tuple[tuple[str, float | None], ...]:
     normalized = normalize_budget_harness_key(harness_key)
-    ledger, _ = _load_pruned_quota_ledger(
-        normalized, now=time.time() if now is None else now, home=home
+    rows = load_active_exhaustion_rows(
+        normalized,
+        profile_id=(profile_id.strip() or "default"),
+        now=time.time() if now is None else now,
+        home=home,
     )
-    bucket = ledger.get(profile_id.strip() or "default")
-    if not bucket:
-        return ()
-    return tuple(
-        (model_key, _parse_positive_epoch(bucket[model_key].get("resets_at")))
-        for model_key in sorted(bucket)
-        if include_auth_expired or bucket[model_key].get("auth_expired") is not True
-    )
-
-
-def _merge_exhausted_models(
-    *groups: tuple[tuple[str, float | None], ...],
-) -> tuple[tuple[str, float | None], ...]:
-    merged: dict[str, float | None] = {}
-    for group in groups:
-        for model_key, reset_at in group:
-            prev = merged.get(model_key)
-            merged[model_key] = (
-                reset_at
-                if model_key not in merged
-                else (None if (prev is None or reset_at is None) else max(prev, reset_at))
-            )
-    return tuple((key, merged[key]) for key in sorted(merged))
+    entries = [
+        (str(row["model_key"]), _parse_positive_epoch(row.get("resets_at")))
+        for row in rows
+        if include_auth_expired or not bool(row.get("auth_expired"))
+    ]
+    entries.sort(key=lambda pair: pair[0])
+    return tuple(entries)
 
 
 def list_account_profiles(
     harness_key: str, *, home: Path | None = None, now: float | None = None
 ) -> tuple[SavedAccountProfile, ...]:
     """List deduplicated promoted profiles (`default` + isolated) lock-free for `harness_key`."""
-
     normalized = normalize_budget_harness_key(harness_key)
     base_now = time.time() if now is None else now
     active_id = active_account_profile_id(normalized, home=home)
     default_dir = default_harness_config_dir(normalized, home=home)
     default_info = inspect_profile_directory(normalized, default_dir, is_default=True, home=home)
+
+    ex_by_pid: dict[str, list[tuple[str, float | None]]] = {}
+    for row in load_active_exhaustion_rows(normalized, now=base_now, home=home):
+        ex_by_pid.setdefault(str(row["profile_id"]), []).append(
+            (str(row["model_key"]), _parse_positive_epoch(row.get("resets_at")))
+        )
+
+    def _exhausted_for(pid: str) -> tuple[tuple[str, float | None], ...]:
+        return tuple(sorted(ex_by_pid.get(pid, ()), key=lambda pair: pair[0]))
 
     isolated: list[tuple[SavedAccountProfile, str]] = []
     if (profiles_dir := isolated_profiles_directory(normalized, home=home)).is_dir():
@@ -1143,21 +1062,25 @@ def list_account_profiles(
             info = inspect_profile_directory(normalized, resolved_dir, is_default=False, home=home)
             if not info.signed_in:
                 continue
-            metadata = _read_cached_mapping(resolved_dir / PROFILE_METADATA_FILENAME)
-            profile = SavedAccountProfile(
-                normalized,
-                entry_dir.name,
-                str(metadata.get("label") or info.identity or entry_dir.name).strip(),
-                _parse_positive_epoch(metadata.get("saved_at")) or 0.0,
-                active_id == entry_dir.name,
-                resolved_dir,
-                read_profile_exhausted_tuples(normalized, entry_dir.name, now=base_now, home=home),
-                info.fingerprint,
-                _quota_key_from_seed(normalized, info.quota_account_seed),
-                _parse_positive_epoch(metadata.get("membership_expires_at")),
-                info.organization_id,
+            meta = _read_cached_mapping(resolved_dir / PROFILE_METADATA_FILENAME)
+            isolated.append(
+                (
+                    SavedAccountProfile(
+                        normalized,
+                        entry_dir.name,
+                        _str_val(meta, "label") or info.identity or entry_dir.name,
+                        _parse_positive_epoch(meta.get("saved_at")) or 0.0,
+                        active_id == entry_dir.name,
+                        resolved_dir,
+                        _exhausted_for(entry_dir.name),
+                        info.fingerprint,
+                        _quota_key_from_seed(normalized, info.quota_account_seed),
+                        _parse_positive_epoch(meta.get("membership_expires_at")),
+                        info.organization_id,
+                    ),
+                    info.fingerprint,
+                )
             )
-            isolated.append((profile, info.fingerprint))
 
     if normalized == "pi":
         isolated.sort(
@@ -1173,10 +1096,15 @@ def list_account_profiles(
     matches = [
         p for p, fp in isolated if default_info.fingerprint and fp == default_info.fingerprint
     ]
-    shared_exhausted = _merge_exhausted_models(
-        read_profile_exhausted_tuples(normalized, "default", now=base_now, home=home),
-        *(p.exhausted_models for p in matches),
-    )
+    merged_ex: dict[str, float | None] = {}
+    for group in (_exhausted_for("default"), *(p.exhausted_models for p in matches)):
+        for k, r in group:
+            prev = merged_ex.get(k)
+            merged_ex[k] = (
+                r if k not in merged_ex else (None if (prev is None or r is None) else max(prev, r))
+            )
+    shared_exhausted = tuple((k, merged_ex[k]) for k in sorted(merged_ex))
+
     duplicate = matches[0] if matches else None
     default_qkey = _quota_key_from_seed(normalized, default_info.quota_account_seed) or (
         duplicate.quota_account_key if duplicate else ""
@@ -1184,18 +1112,18 @@ def list_account_profiles(
     default_expiry = _parse_positive_epoch(
         _read_cached_mapping(default_dir / PROFILE_METADATA_FILENAME).get("membership_expires_at")
     ) or (duplicate.membership_expires_at if duplicate else None)
+
     results: list[SavedAccountProfile] = []
     if default_info.signed_in and (duplicate is None or active_id == "default"):
-        label = (
-            duplicate.label
-            if (duplicate and duplicate.label)
-            else (default_info.identity or "default")
-        )
         results.append(
             SavedAccountProfile(
                 normalized,
                 "default",
-                label,
+                (
+                    duplicate.label
+                    if (duplicate and duplicate.label)
+                    else (default_info.identity or "default")
+                ),
                 0.0,
                 active_id == "default",
                 default_dir,
@@ -1221,21 +1149,38 @@ def list_account_profiles(
     return tuple(results)
 
 
-def inspect_desktop_agy_account(
-    *, home: Path | None = None, now: float | None = None
-) -> DesktopAgyAccountStatus:
-    fingerprint, email_lower = _desktop_agy_identity_fingerprint(home=home)
-    if not fingerprint:
-        return DesktopAgyAccountStatus(False, "", "")
+def _match_desktop_agy_account(
+    *, home: Path | None = None, use_cache: bool = True, now: float | None = None
+) -> tuple[bytes, str, str, SavedAccountProfile | None] | None:
+    payload = _read_desktop_agy_oauth_payload(home=home, use_cache=use_cache)
+    if payload is None:
+        return None
+    raw_bytes, token_data = payload
+    valid, email, access_token, refresh_token = _parse_agy_oauth_token(token_data)
+    if not valid:
+        return None
+    fingerprint, _ = _compute_agy_oauth_digest(email, refresh_token, access_token)
+    email_lower = email.strip().lower() if "@" in email else ""
     matched = next(
         (
-            prof
-            for prof in list_account_profiles("antigravity", home=home, now=now)
-            if (fingerprint and prof.fingerprint == fingerprint)
-            or (email_lower and prof.label.strip().lower() == email_lower)
+            p
+            for p in list_account_profiles("antigravity", home=home, now=now)
+            if (fingerprint and p.fingerprint == fingerprint)
+            or (email_lower and p.label.strip().lower() == email_lower)
         ),
         None,
     )
+    return (raw_bytes, email, fingerprint, matched)
+
+
+def inspect_desktop_agy_account(
+    *, home: Path | None = None, now: float | None = None
+) -> DesktopAgyAccountStatus:
+    found = _match_desktop_agy_account(home=home, use_cache=True, now=now)
+    if found is None:
+        return DesktopAgyAccountStatus(False, "", "")
+    _, email, fingerprint, matched = found
+    email_lower = email.strip().lower() if "@" in email else ""
     return DesktopAgyAccountStatus(
         True,
         email_lower or (matched.label if matched else "Desktop OAuth"),
@@ -1246,34 +1191,28 @@ def inspect_desktop_agy_account(
     )
 
 
+def _pi_auth_entry_kind(raw_config: object) -> str | None:
+    if isinstance(raw_config, str):
+        return "api_key" if raw_config.strip() else None
+    if not isinstance(raw_config, Mapping):
+        return None
+    cred_type = _str_val(raw_config, "type").lower()
+    if cred_type == "oauth":
+        return "oauth" if _str_val(raw_config, "access", "refresh") else None
+    if cred_type == "api_key":
+        return "api_key" if _str_val(raw_config, "key") else None
+    return "other" if any(bool(v) for k, v in raw_config.items() if str(k) != "type") else None
+
+
 def configured_pi_providers(
     config_dir: Path, *, environment: Mapping[str, str] | None = None, include_ambient: bool = False
 ) -> frozenset[str]:
-    found: set[str] = set()
-    for raw_provider, raw_config in _read_cached_mapping(config_dir / "auth.json").items():
-        if not (provider := str(raw_provider).strip().lower()) or not raw_config:
-            continue
-        if isinstance(raw_config, str):
-            if raw_config.strip():
-                found.add(provider)
-        elif isinstance(raw_config, Mapping):
-            cred_type = str(raw_config.get("type") or "").strip().lower()
-            has_cred = (
-                (
-                    cred_type == "oauth"
-                    and bool(
-                        str(raw_config.get("access") or "").strip()
-                        or str(raw_config.get("refresh") or "").strip()
-                    )
-                )
-                or (cred_type == "api_key" and bool(str(raw_config.get("key") or "").strip()))
-                or (
-                    cred_type not in ("oauth", "api_key")
-                    and any(bool(v) for k, v in raw_config.items() if str(k) != "type")
-                )
-            )
-            if has_cred:
-                found.add(provider)
+    found = {
+        prov
+        for raw_provider, raw_config in _read_cached_mapping(config_dir / "auth.json").items()
+        if (prov := str(raw_provider).strip().lower())
+        and _pi_auth_entry_kind(raw_config) is not None
+    }
     env_source = environment if environment is not None else (os.environ if include_ambient else {})
     found.update(
         prov
@@ -1288,11 +1227,11 @@ def has_local_pi_credentials(environment: Mapping[str, str], *, home: Path | Non
     effective_env = dict(environment) if "PATH" in environment else (os.environ | dict(environment))
     override_dir = effective_env.get("PI_CODING_AGENT_DIR")
     profile_dir = Path(override_dir).expanduser().absolute() if override_dir else default_dir
-    is_default = True
+    is_def = True
     with suppress(OSError):
-        is_default = profile_dir.resolve() == default_dir.resolve()
+        is_def = profile_dir.resolve() == default_dir.resolve()
     return inspect_profile_directory(
-        "pi", profile_dir, is_default=is_default, home=home, ambient_env=effective_env
+        "pi", profile_dir, is_default=is_def, home=home, ambient_env=effective_env
     ).signed_in
 
 
@@ -1322,9 +1261,11 @@ def adapt_pi_google_model_provider(
         effective_dir, environment=environment, include_ambient=(environment is None)
     )
     alternate = "google" if prov_lower == "google-gemini-cli" else "google-gemini-cli"
-    if prov_lower not in providers and alternate in providers:
-        return f"{alternate}/{slug}"
-    return cleaned
+    return (
+        f"{alternate}/{slug}"
+        if (prov_lower not in providers and alternate in providers)
+        else cleaned
+    )
 
 
 def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None) -> int | None:
@@ -1336,28 +1277,22 @@ def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None
     if not providers:
         return 0
     raw = (target_model or "").strip()
-    if "/" in raw:
-        requested = raw.split("/", 1)[0].strip().lower()
-    elif not raw:
-        requested = (
-            str(
-                _read_cached_mapping(profile.config_directory / "settings.json").get(
-                    "defaultProvider"
-                )
-                or ""
-            )
-            .strip()
-            .lower()
+    requested = (
+        raw.split("/", 1)[0].strip().lower()
+        if "/" in raw
+        else (
+            _str_val(
+                _read_cached_mapping(profile.config_directory / "settings.json"), "defaultProvider"
+            ).lower()
+            if not raw
+            else ""
         )
-    else:
-        requested = ""
-    if not requested:
+    )
+    if not requested or requested in providers:
         return 0
-    if requested in providers:
-        return 0
-    if requested == "google-gemini-cli" and "google" in providers:
-        return 1
-    if requested == "google" and "google-gemini-cli" in providers:
+    if (requested == "google-gemini-cli" and "google" in providers) or (
+        requested == "google" and "google-gemini-cli" in providers
+    ):
         return 1
     return None
 
@@ -1394,6 +1329,63 @@ def infer_harnesses_from_quota_text(
     return tuple(ordered or [fallback_harness])
 
 
+def _first_config_mapping(dirs: Sequence[Path], filename: str) -> Mapping[str, object]:
+    for d in dirs:
+        if (path := d / filename).is_file():
+            return _read_cached_mapping(path)
+    return {}
+
+
+def _select_pi_endpoint(
+    dirs: Sequence[Path],
+    explicit_provider: str | None,
+    key_provider: str | None,
+    bare_model: str,
+    environ: Mapping[str, str],
+) -> tuple[str | None, str | None, None]:
+    settings = _first_config_mapping(dirs, "settings.json")
+    def_prov = _str_val(settings, "defaultProvider").lower() or None
+    def_model = _str_val(settings, "defaultModel").lower()
+    catalog: dict[str, tuple[str, frozenset[str]]] = {}
+    if isinstance(
+        providers_map := _first_config_mapping(dirs, "models.json").get("providers"), Mapping
+    ):
+        for pname, pcfg in providers_map.items():
+            if not (isinstance(pname, str) and isinstance(pcfg, Mapping)):
+                continue
+            base_url = _str_val(pcfg, "baseUrl", "base_url")
+            raw_models = pcfg.get("models")
+            mids = frozenset(
+                mid
+                for item in (raw_models if isinstance(raw_models, list) else ())
+                if isinstance(item, Mapping) and (mid := _str_val(item, "id").lower())
+            )
+            if base_url or mids:
+                catalog[pname.strip().lower()] = (base_url, mids)
+    resolved_prov = explicit_provider or key_provider
+    if not resolved_prov and not bare_model:
+        resolved_prov = def_prov or (
+            def_model.split("/", 1)[0].strip() if "/" in def_model else None
+        )
+        bare_model = def_model.rsplit("/", 1)[-1] if def_model else bare_model
+    if resolved_prov == "moonshot":
+        lookup: str | None = "moonshotai-cn" if def_prov == "moonshotai-cn" else "moonshotai"
+    else:
+        lookup = resolved_prov
+    url = catalog[lookup][0] or None if (lookup and lookup in catalog) else None
+    if not lookup and bare_model:
+        hits = [(pn, pu) for pn, (pu, mids) in catalog.items() if bare_model in mids]
+        if len(hits) == 1:
+            lookup, url = hits[0][0], hits[0][1] or None
+    if not url and lookup:
+        url = (
+            environ.get(f"{lookup.upper().replace('-', '_')}_BASE_URL", "").strip()
+            or (environ.get(ek, "").strip() if (ek := _ENDPOINT_FALLBACK_ENV.get(lookup)) else "")
+            or None
+        )
+    return lookup, url, None
+
+
 def resolve_runtime_endpoint_hints(
     harness: str,
     model: str | None = None,
@@ -1406,20 +1398,13 @@ def resolve_runtime_endpoint_hints(
 ) -> tuple[str | None, str | None, str | None]:
     """Resolve `(provider_name, base_url, cache_tier_hint)` lock-free across all 4 CLI harnesses."""
     environ = os.environ if env is None else env
-    raw_harness = harness.strip().lower()
-    alias = (
-        "antigravity"
-        if raw_harness in ("agy", "antigravity")
-        else ("claude" if raw_harness in ("claude", "claude_code") else raw_harness)
-    )
-    normalized = normalize_budget_harness_key(alias)
+    normalized = normalize_budget_harness_key(harness)
     clean_model = (model or "").strip()
-    explicit_provider = (
-        clean_model.split("/", 1)[0].strip().lower() or None if "/" in clean_model else None
-    )
-    bare_model = (
-        clean_model.split("/", 1)[1].strip().lower() if "/" in clean_model else clean_model.lower()
-    )
+    if "/" in clean_model:
+        head, tail = clean_model.split("/", 1)
+        explicit_provider, bare_model = head.strip().lower() or None, tail.strip().lower()
+    else:
+        explicit_provider, bare_model = None, clean_model.lower()
 
     key_provider: str | None = None
     if member_key_entry is not None and (
@@ -1433,15 +1418,12 @@ def resolve_runtime_endpoint_hints(
         pool_raw = read_stat_cached_json(
             session_directory / "runtime/harnesses" / subdir / "api_keys.json"
         )
-        raw_keys = (
-            pool_raw
-            if isinstance(pool_raw, list)
-            else (
-                pool_raw.get("keys")
-                if isinstance(pool_raw, Mapping) and str(pool_raw.get("mode") or "") != "oauth"
-                else None
-            )
-        )
+        if isinstance(pool_raw, list):
+            raw_keys: object = pool_raw
+        elif isinstance(pool_raw, Mapping) and str(pool_raw.get("mode") or "") != "oauth":
+            raw_keys = pool_raw.get("keys")
+        else:
+            raw_keys = None
         if isinstance(raw_keys, list):
             providers = {
                 t.split(":", 1)[0].strip().lower()
@@ -1452,48 +1434,25 @@ def resolve_runtime_endpoint_hints(
                 key_provider = next(iter(providers))
 
     if normalized == "antigravity":
-        url = (
-            environ.get("GEMINI_API_BASE_URL", "").strip()
-            or environ.get("GOOGLE_GEMINI_BASE_URL", "").strip()
-            or None
-        )
+        url = _str_val(environ, "GEMINI_API_BASE_URL", "GOOGLE_GEMINI_BASE_URL") or None
         return (explicit_provider or key_provider or "antigravity"), url, None
 
     dirs = _candidate_config_dirs(
         normalized, environ.get(_HARNESS_DIR_ENV_VAR.get(normalized, ""), ""), profile_dir, home
     )
     if normalized == "claude":
-        settings = next(
-            (
-                _read_cached_mapping(d / "settings.json")
-                for d in dirs
-                if (d / "settings.json").is_file()
-            ),
-            {},
-        )
+        settings = _first_config_mapping(dirs, "settings.json")
         cfg_env: Mapping[str, object] = (
-            raw_env if isinstance(raw_env := settings.get("env"), Mapping) else {}
+            raw if isinstance(raw := settings.get("env"), Mapping) else {}
         )
         url = (
-            environ.get("ANTHROPIC_BASE_URL", "").strip()
-            or str(
-                cfg_env.get("ANTHROPIC_BASE_URL")
-                or settings.get("apiBaseUrl")
-                or settings.get("baseUrl")
-                or ""
-            ).strip()
+            _str_val(environ, "ANTHROPIC_BASE_URL")
+            or _str_val(cfg_env, "ANTHROPIC_BASE_URL")
+            or _str_val(settings, "apiBaseUrl", "baseUrl")
             or None
         )
         ttl_keys = ("ANTHROPIC_CACHE_TTL", "CLAUDE_CODE_CACHE_TTL", "FORERSI_ANTHROPIC_CACHE_TTL")
-        ttl = next(
-            (
-                v.strip().lower()
-                for src in (environ, cfg_env)
-                for k in ttl_keys
-                if isinstance(v := src.get(k), str) and v.strip()
-            ),
-            None,
-        )
+        ttl = (_str_val(environ, *ttl_keys) or _str_val(cfg_env, *ttl_keys)).lower() or None
         return (explicit_provider or key_provider or "anthropic"), url, ttl
 
     if normalized == "codex":
@@ -1503,85 +1462,26 @@ def resolve_runtime_endpoint_hints(
         ):
             with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
                 parsed = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
-                toml_url = (
-                    str(parsed.get("openai_base_url") or parsed.get("base_url") or "").strip()
-                    or None
-                )
-                toml_retention = (
-                    str(parsed.get("prompt_cache_retention") or "").strip().lower() or None
-                )
-                if raw_mp := str(parsed.get("model_provider") or "").strip():
+                toml_url = _str_val(parsed, "openai_base_url", "base_url") or None
+                toml_retention = _str_val(parsed, "prompt_cache_retention").lower() or None
+                if raw_mp := _str_val(parsed, "model_provider"):
                     toml_provider = raw_mp.lower()
-                    providers_map = parsed.get("model_providers")
-                    if isinstance(providers_map, Mapping) and isinstance(
-                        prov_cfg := (providers_map.get(raw_mp) or providers_map.get(toml_provider)),
-                        Mapping,
+                    if isinstance(pmap := parsed.get("model_providers"), Mapping) and isinstance(
+                        pcfg := (pmap.get(raw_mp) or pmap.get(toml_provider)), Mapping
                     ):
-                        toml_url = (
-                            str(prov_cfg.get("base_url") or prov_cfg.get("baseUrl") or "").strip()
-                            or toml_url
-                        )
+                        toml_url = _str_val(pcfg, "base_url", "baseUrl") or toml_url
                         toml_retention = toml_retention or (
-                            str(prov_cfg.get("prompt_cache_retention") or "").strip().lower()
-                            or None
+                            _str_val(pcfg, "prompt_cache_retention").lower() or None
                         )
-        url = environ.get("OPENAI_BASE_URL", "").strip() or toml_url or None
+        url = _str_val(environ, "OPENAI_BASE_URL") or toml_url or None
         retention = (
-            environ.get("OPENAI_PROMPT_CACHE_RETENTION")
-            or environ.get("CODEX_PROMPT_CACHE_RETENTION")
+            _str_val(environ, "OPENAI_PROMPT_CACHE_RETENTION", "CODEX_PROMPT_CACHE_RETENTION")
             or toml_retention
             or ""
-        ).strip().lower() or None
+        ).lower() or None
         return (explicit_provider or toml_provider or key_provider or "openai"), url, retention
 
-    settings = next(
-        (
-            _read_cached_mapping(d / "settings.json")
-            for d in dirs
-            if (d / "settings.json").is_file()
-        ),
-        {},
-    )
-    def_prov = str(settings.get("defaultProvider") or "").strip().lower() or None
-    def_model = str(settings.get("defaultModel") or "").strip().lower()
-    models_doc = next(
-        (_read_cached_mapping(d / "models.json") for d in dirs if (d / "models.json").is_file()), {}
-    )
-    catalog: dict[str, tuple[str, frozenset[str]]] = {}
-    if isinstance(providers_map := models_doc.get("providers"), Mapping):
-        for prov_name, prov_cfg in providers_map.items():
-            if isinstance(prov_name, str) and isinstance(prov_cfg, Mapping):
-                base_url = str(prov_cfg.get("baseUrl") or prov_cfg.get("base_url") or "").strip()
-                raw_models = prov_cfg.get("models")
-                model_ids = frozenset(
-                    mid
-                    for item in (raw_models if isinstance(raw_models, list) else ())
-                    if isinstance(item, Mapping)
-                    and (mid := str(item.get("id") or "").strip().lower())
-                )
-                if base_url or model_ids:
-                    catalog[prov_name.strip().lower()] = (base_url, model_ids)
-    resolved_prov = explicit_provider or key_provider
-    if not resolved_prov and not bare_model:
-        resolved_prov = def_prov or (
-            def_model.split("/", 1)[0].strip() if "/" in def_model else None
-        )
-        bare_model = def_model.rsplit("/", 1)[-1] if def_model else bare_model
-    lookup = (
-        "moonshotai-cn"
-        if (resolved_prov == "moonshot" and def_prov == "moonshotai-cn")
-        else ("moonshotai" if resolved_prov == "moonshot" else resolved_prov)
-    )
-    url = catalog[lookup][0] or None if (lookup and lookup in catalog) else None
-    if not lookup and bare_model:
-        hits = [(pn, pu) for pn, (pu, mids) in catalog.items() if bare_model in mids]
-        if len(hits) == 1:
-            lookup, url = hits[0][0], hits[0][1] or None
-    if not url and lookup:
-        url = environ.get(f"{lookup.upper().replace('-', '_')}_BASE_URL", "").strip() or None
-    if not url and lookup and (env_key := _ENDPOINT_FALLBACK_ENV.get(lookup)):
-        url = environ.get(env_key, "").strip() or None
-    return lookup, url, None
+    return _select_pi_endpoint(dirs, explicit_provider, key_provider, bare_model, environ)
 
 
 # -------------------------------------------------------------------------
@@ -1626,8 +1526,10 @@ def harness_launch_environment_overrides(
     if (env_var := _HARNESS_DIR_ENV_VAR.get(normalized)) is None:
         return {}
     if staging_dir is not None:
-        unsets = isolated_harness_env_unsets(normalized, mode="oauth", include_oauth_tokens=True)
-        return {**unsets, env_var: str(staging_dir.resolve())}
+        return {
+            **isolated_harness_env_unsets(normalized, mode="oauth", include_oauth_tokens=True),
+            env_var: str(staging_dir.resolve()),
+        }
     effective = resolve_effective_profile_id(normalized, profile_id, home)
     if effective == "default":
         unsets = isolated_harness_env_unsets(normalized, mode="default")
@@ -1635,18 +1537,16 @@ def harness_launch_environment_overrides(
         ambient = os.environ.get(env_var, "").strip()
         if ambient and default_dir == Path(ambient).expanduser():
             return {**unsets, env_var: ambient}
-        return (
-            {**unsets, env_var: None}
-            if normalized == "claude"
-            else {**unsets, env_var: str(default_dir)}
-        )
+        return {**unsets, env_var: None if normalized == "claude" else str(default_dir)}
     target_dir = (
         _ensure_signed_out_dir(normalized, home=resolved_home)
         if effective == SIGNED_OUT_PROFILE_ID
         else provision_profile_directory(normalized, effective, home=resolved_home)
     )
-    unsets = isolated_harness_env_unsets(normalized, mode="oauth", include_oauth_tokens=True)
-    return {**unsets, env_var: str(target_dir)}
+    return {
+        **isolated_harness_env_unsets(normalized, mode="oauth", include_oauth_tokens=True),
+        env_var: str(target_dir),
+    }
 
 
 def apply_harness_profile_environment(
@@ -1659,7 +1559,6 @@ def apply_harness_profile_environment(
     extra_overrides: Mapping[str, str | None] | None = None,
     isolation_mode: str | None = None,
 ) -> dict[str, str]:
-    """Build a child CLI environment with profile overrides and optional single-pass isolation."""
     env = dict(os.environ if base_environment is None else base_environment)
     combined = harness_launch_environment_overrides(
         harness_key, profile_id=profile_id, staging_dir=staging_dir, home=home
@@ -1672,35 +1571,21 @@ def apply_harness_profile_environment(
         else:
             env[key] = value
     apply_loopback_no_proxy(env)
-    if isolation_mode is not None:
-        return build_isolated_harness_env(harness_key, mode=isolation_mode, base_env=env)
-    return env
+    return (
+        build_isolated_harness_env(harness_key, mode=isolation_mode, base_env=env)
+        if isolation_mode is not None
+        else env
+    )
 
 
 def write_active_profile_marker(
     normalized_harness: str, profile_id: str, *, home: Path | None = None
 ) -> None:
-    with exclusive_file_lock(
-        harness_profiles_root(normalized_harness, home=home) / ".provisioning.lock"
-    ):
-        marker = harness_profiles_root(normalized_harness, home=home) / "active.json"
-        raw_gen = (read_json_object(marker) or {}).get("generation")
-        generation = (
-            int(raw_gen) + 1 if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else 1
-        )
-        write_private_text(
-            marker,
-            json.dumps(
-                {"profile_id": profile_id, "generation": generation, "updated_at": time.time()},
-                separators=(",", ":"),
-            )
-            + "\n",
-        )
-        invalidate_stat_cached_json(marker)
-        state_dir = state_root_for_home(home)
-        for filename in (AUTH_PROBE_CACHE_FILENAME, "agy_headless_auth.json"):
-            with suppress(OSError):
-                (state_dir / filename).unlink(missing_ok=True)
+    set_active_profile(normalized_harness, profile_id, home=home)
+    state_dir = state_root_for_home(home)
+    for filename in (AUTH_PROBE_CACHE_FILENAME, "agy_headless_auth.json"):
+        with suppress(OSError):
+            (state_dir / filename).unlink(missing_ok=True)
 
 
 def set_profile_membership_expiry(
@@ -1709,11 +1594,7 @@ def set_profile_membership_expiry(
     normalized, clean_id = normalize_budget_harness_key(harness_key), profile_id.strip()
     if not clean_id or clean_id == SIGNED_OUT_PROFILE_ID:
         return False
-    target_dir = (
-        default_harness_config_dir(normalized, home=home)
-        if clean_id == "default"
-        else isolated_profiles_directory(normalized, home=home) / clean_id
-    )
+    target_dir = _profile_dir_for_id(normalized, clean_id, home=home)
     if not target_dir.is_dir():
         return False
     meta_path = target_dir / PROFILE_METADATA_FILENAME
@@ -1731,8 +1612,7 @@ def set_profile_membership_expiry(
 
 
 def prepare_staged_login_directory(harness_key: str, *, home: Path | None = None) -> Path:
-    normalized = normalize_budget_harness_key(harness_key)
-    resolved_home = resolve_host_home(home)
+    normalized, resolved_home = normalize_budget_harness_key(harness_key), resolve_host_home(home)
     profiles_dir = isolated_profiles_directory(normalized, home=resolved_home)
     profiles_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     resolved_root = profiles_dir.resolve()
@@ -1797,9 +1677,7 @@ def finalize_staged_account_profile(
             (
                 d
                 for d in others
-                if str(_read_cached_mapping(d / PROFILE_METADATA_FILENAME).get("label") or "")
-                .strip()
-                .lower()
+                if _str_val(_read_cached_mapping(d / PROFILE_METADATA_FILENAME), "label").lower()
                 == explicit_label.lower()
             ),
             None,
@@ -1807,7 +1685,7 @@ def finalize_staged_account_profile(
 
     prior_meta = _read_cached_mapping(matched / PROFILE_METADATA_FILENAME) if matched else {}
     prior_label, prior_expiry = (
-        str(prior_meta.get("label") or "").strip(),
+        _str_val(prior_meta, "label"),
         _parse_positive_epoch(prior_meta.get("membership_expires_at")),
     )
     was_active = (
@@ -1824,8 +1702,7 @@ def finalize_staged_account_profile(
         label = f"acct-{len(others) + 1}"
     if not explicit_label and not prior_label and "@" not in label:
         used_labels = {
-            str(_read_cached_mapping(d / PROFILE_METADATA_FILENAME).get("label") or "").strip()
-            for d in others
+            _str_val(_read_cached_mapping(d / PROFILE_METADATA_FILENAME), "label") for d in others
         }
         if default_info.signed_in and not same_as_default and default_info.identity:
             used_labels.add(default_info.identity)
@@ -1864,24 +1741,10 @@ def finalize_staged_account_profile(
 def import_desktop_agy_account(
     *, activate: bool = True, custom_label: str | None = None, home: Path | None = None
 ) -> SavedAccountProfile | None:
-    payload = _read_desktop_agy_oauth_payload(home=home, use_cache=False)
-    if payload is None:
+    found = _match_desktop_agy_account(home=home, use_cache=False)
+    if found is None:
         return None
-    raw_bytes, token_data = payload
-    valid, email, access_token, refresh_token = _parse_agy_oauth_token(token_data)
-    if not valid:
-        return None
-    fingerprint, _ = _compute_agy_oauth_digest(email, refresh_token, access_token)
-    email_lower = email.strip().lower() if "@" in email else ""
-    matched = next(
-        (
-            p
-            for p in list_account_profiles("antigravity", home=home)
-            if (fingerprint and p.fingerprint == fingerprint)
-            or (email_lower and p.label.strip().lower() == email_lower)
-        ),
-        None,
-    )
+    raw_bytes, email, _, matched = found
     if matched is not None:
         target_dir = (
             default_harness_config_dir("antigravity", home=home)
@@ -1913,9 +1776,12 @@ def import_desktop_agy_account(
     except OSError:
         remove_isolated_profile_storage("antigravity", staging_dir, home=home)
         return None
-    label = (custom_label or "").strip() or (email if "@" in email else None)
     return finalize_staged_account_profile(
-        "antigravity", staging_dir, custom_label=label, activate=activate, home=home
+        "antigravity",
+        staging_dir,
+        custom_label=(custom_label or "").strip() or (email if "@" in email else None),
+        activate=activate,
+        home=home,
     )
 
 
@@ -2008,17 +1874,104 @@ def remove_isolated_profile_storage(
 
 
 # -------------------------------------------------------------------------
-# Internal storage, wrapper home, and keychain helpers
+# Internal storage, `.provisioned.sha256` fast path, wrapper home & keychain
 # -------------------------------------------------------------------------
 
 
-def _ensure_agy_onboarding_complete(profile_dir: Path) -> None:
-    onboarding = profile_dir / "cache/onboarding.json"
-    if not (onboarding.is_file() and not onboarding.is_symlink()):
-        with suppress(OSError):
-            write_private_text(
-                onboarding, json.dumps({"onboardingComplete": True}, indent=2) + "\n"
+def _link_target_token(path: Path) -> str:
+    if not is_link_or_junction(path):
+        return ""
+    with suppress(OSError):
+        return os.readlink(path)
+    with suppress(OSError):
+        return str(path.resolve())
+    return "<link>"
+
+
+def _stat_token(path: Path) -> tuple[bool, bool, int, int, str]:
+    """Stat target (following symlinks so target edits invalidate `.provisioned.sha256`)."""
+    link_target = _link_target_token(path)
+    try:
+        st = path.stat()
+        return (True, path.is_dir(), st.st_mtime_ns, st.st_size, link_target)
+    except OSError:
+        try:
+            st = path.lstat()
+            return (False, False, st.st_mtime_ns, st.st_size, link_target)
+        except OSError:
+            return (False, False, 0, 0, link_target)
+
+
+def _read_provision_stamp(directory: Path) -> str:
+    with suppress(OSError):
+        return (
+            (directory / _PROVISION_STAMP_FILENAME)
+            .read_text(encoding="utf-8", errors="replace")
+            .strip()
+        )
+    return ""
+
+
+def _compute_profile_provision_hash(
+    normalized: str, profile_dir: Path, default_dir: Path, *, is_alt_home: bool, primary_home: Path
+) -> str:
+    layout = (
+        adapter_for_harness(normalized).shared_layout
+        if canonical_harness_or_none(normalized)
+        else None
+    )
+    parts: list[object] = [
+        "v2",
+        normalized,
+        str(default_dir),
+        is_alt_home,
+        str(primary_home),
+        profile_dir.is_dir(),
+    ]
+    if layout is not None:
+        parts.extend(
+            ("sub", s, is_link_or_junction(profile_dir / s), (profile_dir / s).is_dir())
+            for s in layout.local_dirs
+        )
+        parts.extend(
+            (
+                "sdir",
+                n,
+                (default_dir / n).is_dir(),
+                (profile_dir / n).exists(),
+                _link_target_token(profile_dir / n),
             )
+            for n in layout.shared_dirs
+        )
+        parts.extend(
+            (
+                "sfile",
+                n,
+                _stat_token(default_dir / n),
+                (profile_dir / n).exists(),
+                _link_target_token(profile_dir / n),
+            )
+            for n in layout.shared_files
+        )
+    if normalized in ("antigravity", "claude"):
+        parts.append(
+            (
+                "settings",
+                _stat_token(default_dir / "settings.json"),
+                (profile_dir / "settings.json").is_file(),
+            )
+        )
+        if normalized == "antigravity":
+            parts.append(("onboarding", (profile_dir / "cache/onboarding.json").is_file()))
+    elif normalized == "codex":
+        parts.append(
+            (
+                "toml",
+                _stat_token(default_dir / "config.toml"),
+                (profile_dir / "config.toml").is_file(),
+            )
+        )
+    return sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
 
 def _ensure_agy_wrapper_home(
@@ -2026,18 +1979,41 @@ def _ensure_agy_wrapper_home(
 ) -> Path:
     resolved_home = resolve_host_home(home).resolve()
     signed_out = profile_id == SIGNED_OUT_PROFILE_ID
+    default_dir = default_harness_config_dir("antigravity", home=resolved_home)
+    if not signed_out:
+        sync_isolated_profile_links("antigravity", profile_dir, default_dir)
+
+    def _wrapper_hash(wh: Path) -> str:
+        cli_link = wh / ".gemini" / "antigravity-cli"
+        parts: list[object] = [
+            "agy-wrapper-v2",
+            profile_id,
+            str(profile_dir.resolve()),
+            str(resolved_home),
+            signed_out,
+            _stat_token(resolved_home / ".gemini"),
+            wh.is_dir(),
+            cli_link.exists(),
+            _link_target_token(cli_link),
+            "" if signed_out else _read_provision_stamp(profile_dir),
+        ]
+        return sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+    wrapper_home = _agy_wrapper_path(profile_id, resolved_home=resolved_home, persist=False)
+    if wrapper_home.is_dir() and _read_provision_stamp(wrapper_home) == _wrapper_hash(wrapper_home):
+        return wrapper_home
     with exclusive_file_lock(
         harness_profiles_root("antigravity", home=resolved_home) / ".provisioning.lock"
     ):
         wrapper_home = _agy_wrapper_path(profile_id, resolved_home=resolved_home, persist=True)
+        if wrapper_home.is_dir() and _read_provision_stamp(wrapper_home) == _wrapper_hash(
+            wrapper_home
+        ):
+            return wrapper_home
         profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not signed_out:
-            sync_isolated_profile_links(
-                "antigravity",
-                profile_dir,
-                default_harness_config_dir("antigravity", home=resolved_home),
-            )
-        return stage_isolated_agy_home(
+            sync_isolated_profile_links("antigravity", profile_dir, default_dir)
+        staged = stage_isolated_agy_home(
             resolved_home,
             wrapper_home.parent,
             cli_dir=profile_dir,
@@ -2045,38 +2021,65 @@ def _ensure_agy_wrapper_home(
             isolate_host_config=False,
             signed_out=signed_out,
         )
+        with suppress(OSError):
+            write_private_text(staged / _PROVISION_STAMP_FILENAME, _wrapper_hash(staged) + "\n")
+        return staged
 
 
 def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir: Path) -> None:
-    """Share non-auth settings, skills, and conversation dirs while preserving `.primary-home` (#414)."""
+    """Share non-auth settings, skills, and conversation dirs with a lock-free `.provisioned.sha256` fast path."""
     with suppress(OSError):
         if profile_dir.resolve() == default_dir.resolve():
             return
     normalized = normalize_budget_harness_key(harness_key)
-    resolved_profile = profile_dir.expanduser().resolve()
+    resolved_profile, resolved_default = (
+        profile_dir.expanduser().resolve(),
+        default_dir.expanduser().resolve(),
+    )
     is_pool_profile = resolved_profile.parent.name == "profiles"
     owner_root = resolved_profile.parent.parent if is_pool_profile else resolved_profile.parent
     default_home = (
-        default_dir.parent.parent if normalized in ("antigravity", "pi") else default_dir.parent
+        resolved_default.parent.parent
+        if normalized in ("antigravity", "pi")
+        else resolved_default.parent
     )
-    with exclusive_file_lock(owner_root / f".forersi-{normalized}-profile-links.lock"):
-        primary_home = (
-            _resolve_primary_home(default_home, owner_root, harness=normalized, persist=True)
+
+    def _home_ctx(*, persist: bool) -> tuple[Path, bool, str]:
+        primary = (
+            _resolve_primary_home(default_home, owner_root, harness=normalized, persist=persist)
             if is_pool_profile
             else default_home.expanduser().resolve()
         )
-        is_alt_home = is_pool_profile and primary_home != default_home.expanduser().resolve()
+        alt = is_pool_profile and primary != default_home.expanduser().resolve()
+        return (
+            primary,
+            alt,
+            _compute_profile_provision_hash(
+                normalized,
+                resolved_profile,
+                resolved_default,
+                is_alt_home=alt,
+                primary_home=primary,
+            ),
+        )
+
+    if (
+        resolved_profile.is_dir()
+        and _read_provision_stamp(resolved_profile) == _home_ctx(persist=False)[2]
+    ):
+        return
+
+    with exclusive_file_lock(owner_root / f".forersi-{normalized}-profile-links.lock"):
+        primary_home, is_alt_home, locked_digest = _home_ctx(persist=True)
+        if resolved_profile.is_dir() and _read_provision_stamp(resolved_profile) == locked_digest:
+            return
         profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         layout = (
             adapter_for_harness(normalized).shared_layout
-            if canonical_harness_or_none(normalized) is not None
+            if canonical_harness_or_none(normalized)
             else None
         )
-        shared_subs = layout.local_dirs if layout is not None else ()
-        shared_dirs = layout.shared_dirs if layout is not None else ()
-        shared_files = layout.shared_files if layout is not None else ()
-
-        for subdir in shared_subs:
+        for subdir in layout.local_dirs if layout else ():
             profile_sub = profile_dir / subdir
             if is_alt_home and is_link_or_junction(profile_sub) and profile_sub.is_dir():
                 continue
@@ -2090,44 +2093,59 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
             with suppress(OSError):
                 merge_and_link_shared_subdir(profile_sub, target)
 
-        def should_sync(filename: str) -> bool:
+        def _should_sync(fn: str) -> bool:
             return not is_alt_home or (
-                not (profile_dir / filename).is_file() and (default_dir / filename).is_file()
+                not (profile_dir / fn).is_file() and (default_dir / fn).is_file()
             )
 
         if normalized == "antigravity":
-            if should_sync("settings.json"):
+            if _should_sync("settings.json"):
                 _sync_sanitized_json(
                     profile_dir / "settings.json",
                     default_dir / "settings.json",
                     drop_agy_gemini=True,
                 )
-            _ensure_agy_onboarding_complete(profile_dir)
+            onboarding = profile_dir / "cache/onboarding.json"
+            if not (onboarding.is_file() and not onboarding.is_symlink()):
+                with suppress(OSError):
+                    write_private_text(
+                        onboarding, json.dumps({"onboardingComplete": True}, indent=2) + "\n"
+                    )
         elif normalized == "codex" and (
             not is_alt_home or not (profile_dir / "config.toml").is_file()
         ):
             _sync_codex_toml(profile_dir / "config.toml", default_dir / "config.toml")
-        elif normalized == "claude" and should_sync("settings.json"):
+        elif normalized == "claude" and _should_sync("settings.json"):
             _sync_sanitized_json(
                 profile_dir / "settings.json",
                 default_dir / "settings.json",
                 drop_claude_secrets=True,
             )
 
-        for name in shared_dirs:
+        for name in layout.shared_dirs if layout else ():
             if (
                 not (is_alt_home and (profile_dir / name).exists())
                 and (default_dir / name).is_dir()
             ):
                 with suppress(OSError):
                     link_directory(profile_dir / name, default_dir / name, replace_stale=True)
-        for name in shared_files:
+        for name in layout.shared_files if layout else ():
             if (
                 not (is_alt_home and (profile_dir / name).exists())
                 and (default_dir / name).is_file()
             ):
                 with suppress(OSError):
                     link_or_copy_shared_file(profile_dir / name, default_dir / name)
+
+        post_digest = _compute_profile_provision_hash(
+            normalized,
+            resolved_profile,
+            resolved_default,
+            is_alt_home=is_alt_home,
+            primary_home=primary_home,
+        )
+        with suppress(OSError):
+            write_private_text(resolved_profile / _PROVISION_STAMP_FILENAME, post_digest + "\n")
 
 
 def _quota_key_from_seed(normalized: str, seed: str) -> str:
@@ -2178,18 +2196,11 @@ def _observed_fingerprint_ns(
 ) -> int:
     if profile_id == SIGNED_OUT_PROFILE_ID:
         return marker_ns
-    is_default = profile_id == "default"
-    config_dir = (
-        default_harness_config_dir(normalized, home=home)
-        if is_default
-        else isolated_profiles_directory(normalized, home=home) / profile_id
-    )
-    latest_mtime = 0
-    for cred_path in _credential_files(normalized, config_dir, is_default=is_default, home=home):
-        with suppress(OSError):
-            latest_mtime = max(latest_mtime, cred_path.stat().st_mtime_ns)
+    is_def = profile_id == "default"
+    config_dir = _profile_dir_for_id(normalized, profile_id, home=home)
+    latest_mtime = profile_credential_mtime_ns(normalized, profile_id, home=home)
     fingerprint = inspect_profile_directory(
-        normalized, config_dir, is_default=is_default, home=home
+        normalized, config_dir, is_default=is_def, home=home
     ).fingerprint
     cache_key = (normalized, os.path.normcase(str(config_dir)))
     with _STAT_LOCK:
@@ -2204,119 +2215,29 @@ def _observed_fingerprint_ns(
         return changed
 
 
-def write_quota_state_payload(
-    normalized: str,
-    *,
-    profiles_map: Mapping[str, Mapping[str, Mapping[str, object]]],
-    burst_cooldowns: Mapping[str, Mapping[str, Mapping[str, object]]] = {},
-    model_incompatible: Mapping[str, Mapping[str, Mapping[str, object]]] | None = None,
-    home: Path | None = None,
-) -> None:
-    """Single-owner atomic writer for `quota_state.json`, preserving `profiles`, `burst_cooldowns`, and `model_incompatible`."""
-    path = quota_state_path(normalized, home=home)
-    clean_profiles = {p: dict(b) for p, b in profiles_map.items() if b}
-    clean_bursts = {p: dict(b) for p, b in burst_cooldowns.items() if b}
-    if model_incompatible is None:
-        existing_raw = read_json_object(path)
-        existing_incompat = (
-            existing_raw.get("model_incompatible") if isinstance(existing_raw, Mapping) else None
-        )
-        clean_incompat = (
-            {
-                p: {mk: dict(entry) for mk, entry in b.items() if isinstance(entry, Mapping)}
-                for p, b in existing_incompat.items()
-                if isinstance(p, str) and isinstance(b, Mapping) and b
-            }
-            if isinstance(existing_incompat, Mapping)
-            else {}
-        )
-    else:
-        clean_incompat = {p: dict(b) for p, b in model_incompatible.items() if b}
-    try:
-        if not clean_profiles and not clean_bursts and not clean_incompat:
-            path.unlink(missing_ok=True)
-        else:
-            payload: dict[str, object] = {}
-            if clean_profiles:
-                payload["profiles"] = clean_profiles
-            if clean_bursts:
-                payload["burst_cooldowns"] = clean_bursts
-            if clean_incompat:
-                payload["model_incompatible"] = clean_incompat
-            write_private_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
-    finally:
-        invalidate_stat_cached_json(path)
-
-
 def _clear_raw_quota_entry(
     normalized: str, profile_id: str, *, exact_key: str | None = None, home: Path | None = None
 ) -> None:
-    path = quota_state_path(normalized, home=home)
-    if not path.is_file():
+    if not account_state_db_path(home).is_file():
         return
-    with exclusive_file_lock(
-        account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
-    ):
-        raw = read_json_object(path)
-        if not isinstance(raw, dict):
-            return
-        raw_profiles = raw.get("profiles")
-        profiles_map: dict[str, dict[str, dict[str, object]]] = (
-            {
-                pid: {mk: dict(entry) for mk, entry in bucket.items() if isinstance(entry, Mapping)}
-                for pid, bucket in raw_profiles.items()
-                if isinstance(pid, str) and isinstance(bucket, Mapping)
-            }
-            if isinstance(raw_profiles, Mapping)
-            else {}
-        )
-        raw_bursts = raw.get("burst_cooldowns")
-        burst_map: dict[str, dict[str, dict[str, object]]] = (
-            {
-                pid: {mk: dict(entry) for mk, entry in bucket.items() if isinstance(entry, Mapping)}
-                for pid, bucket in raw_bursts.items()
-                if isinstance(pid, str) and isinstance(bucket, Mapping)
-            }
-            if isinstance(raw_bursts, Mapping)
-            else {}
-        )
-        raw_incompat = raw.get("model_incompatible")
-        incompat_map: dict[str, dict[str, dict[str, object]]] = (
-            {
-                pid: {mk: dict(entry) for mk, entry in bucket.items() if isinstance(entry, Mapping)}
-                for pid, bucket in raw_incompat.items()
-                if isinstance(pid, str) and isinstance(bucket, Mapping)
-            }
-            if isinstance(raw_incompat, Mapping)
-            else {}
-        )
-        mutated = False
+    with immediate_account_tx(home=home) as conn:
         if exact_key is None:
-            if profile_id in profiles_map:
-                profiles_map.pop(profile_id, None)
-                mutated = True
-            if profile_id in burst_map:
-                burst_map.pop(profile_id, None)
-                mutated = True
-            if profile_id in incompat_map:
-                incompat_map.pop(profile_id, None)
-                mutated = True
+            conn.execute(
+                "DELETE FROM quota_exhaustions WHERE harness = ? AND profile_id = ?",
+                (normalized, profile_id),
+            )
+            conn.execute(
+                "DELETE FROM burst_cooldowns WHERE harness = ? AND profile_id = ?",
+                (normalized, profile_id),
+            )
+            conn.execute(
+                "DELETE FROM model_incompatibilities WHERE harness = ? AND profile_id = ?",
+                (normalized, profile_id),
+            )
         else:
-            bucket = profiles_map.get(profile_id)
-            if bucket is not None and exact_key in bucket:
-                bucket.pop(exact_key, None)
-                if not bucket:
-                    profiles_map.pop(profile_id, None)
-                mutated = True
-        if mutated:
-            write_quota_state_payload(
-                normalized,
-                profiles_map=profiles_map,
-                burst_cooldowns=burst_map,
-                model_incompatible=incompat_map,
-                home=home,
+            conn.execute(
+                "DELETE FROM quota_exhaustions WHERE harness = ? AND profile_id = ? AND model_key = ?",
+                (normalized, profile_id, exact_key),
             )
 
 
@@ -2375,32 +2296,30 @@ def _macos_host_home(resolved_home: Path) -> Path | None:
     return None
 
 
-def _in_running_event_loop() -> bool:
-    try:
-        asyncio.get_running_loop()
-        return True
-    except RuntimeError:
-        return False
-
-
 def _read_macos_keychain(
     real_host: Path, *, use_cache: bool, allow_subprocess: bool = True
 ) -> tuple[bytes, dict[str, object]] | None:
     global _KEYCHAIN_CACHE
     now_monotonic = time.monotonic()
     with _STAT_LOCK:
-        cached_keychain = _KEYCHAIN_CACHE
-    if use_cache and cached_keychain is not None:
-        cached_at, cached_payload = cached_keychain
+        cached = _KEYCHAIN_CACHE
+    if use_cache and cached is not None:
         ttl = (
             _KEYCHAIN_POS_CACHE_TTL_SECONDS
-            if cached_payload is not None
+            if cached[1] is not None
             else _KEYCHAIN_NEG_CACHE_TTL_SECONDS
         )
-        if (now_monotonic - cached_at) < ttl:
-            return cached_payload
-    if not allow_subprocess or _in_running_event_loop():
-        return cached_keychain[1] if (use_cache and cached_keychain is not None) else None
+        if (now_monotonic - cached[0]) < ttl:
+            return cached[1]
+    in_loop = False
+    try:
+        asyncio.get_running_loop()
+        in_loop = True
+    except RuntimeError:
+        pass
+    if not allow_subprocess or in_loop:
+        return cached[1] if (use_cache and cached is not None) else None
+
     security = "/usr/bin/security" if Path("/usr/bin/security").is_file() else "security"
     base_cmd = [
         security,
@@ -2419,7 +2338,7 @@ def _read_macos_keychain(
     payload: tuple[bytes, dict[str, object]] | None = None
     for cmd in [*keychain_cmds[:1], base_cmd]:
         with suppress(OSError, subprocess.SubprocessError):
-            result = subprocess.run(
+            res = subprocess.run(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -2430,19 +2349,18 @@ def _read_macos_keychain(
                 timeout=1.5,
                 check=False,
             )
-            if result.returncode == 0 and (secret_text := result.stdout.strip()):
-                cleaned = secret_text.strip()
+            if res.returncode == 0 and (cleaned := res.stdout.strip()):
                 if (
                     not cleaned.startswith(("{", "go-keyring-base64:"))
                     and len(cleaned) % 2 == 0
-                    and all(ch in "0123456789abcdefABCDEF" for ch in cleaned)
+                    and all(c in "0123456789abcdefABCDEF" for c in cleaned)
                 ):
                     with suppress(ValueError, UnicodeError):
                         cleaned = bytes.fromhex(cleaned).decode("utf-8").strip()
                 with suppress(ValueError, UnicodeError, json.JSONDecodeError):
                     if cleaned.startswith("go-keyring-base64:"):
-                        encoded = cleaned.removeprefix("go-keyring-base64:").strip()
-                        raw_bytes = base64.b64decode(encoded + ("=" * (-len(encoded) % 4)))
+                        enc = cleaned.removeprefix("go-keyring-base64:").strip()
+                        raw_bytes = base64.b64decode(enc + ("=" * (-len(enc) % 4)))
                     else:
                         raw_bytes = cleaned.encode("utf-8")
                     parsed = json.loads(raw_bytes.decode("utf-8"))
@@ -2452,30 +2370,13 @@ def _read_macos_keychain(
                             parsed,
                         )
                         break
-    finished_monotonic = time.monotonic()
     with _STAT_LOCK:
-        _KEYCHAIN_CACHE = (finished_monotonic, payload)
+        _KEYCHAIN_CACHE = (time.monotonic(), payload)
     return payload
 
 
-def _agy_cred_signature(config_dir: Path, *, is_default: bool) -> list[list[object]]:
-    sig: list[list[object]] = []
-    for path in (
-        *agy_profile_credential_paths(config_dir, is_default=is_default),
-        config_dir / "settings.json",
-    ):
-        with suppress(OSError):
-            st = path.stat()
-            sig.append([os.path.normcase(str(path)), st.st_mtime_ns, st.st_size])
-    return sig
-
-
-def _agy_stamp_entry_is_fresh_ok(
-    entry: Mapping[str, object],
-    *,
-    config_dir: Path,
-    is_default: bool,
-    now: float,
+def _agy_stamp_is_fresh(
+    entry: Mapping[str, object], *, config_dir: Path, is_default: bool, now: float
 ) -> bool:
     if entry.get("status") != "ok":
         return False
@@ -2483,36 +2384,37 @@ def _agy_stamp_entry_is_fresh_ok(
     if verified_at is None or verified_at > now + 5.0:
         return False
     expires_at = _parse_positive_epoch(entry.get("expires_at"))
-    if expires_at is not None:
-        if now > expires_at:
-            return False
-    elif (now - verified_at) > _AGY_STAMP_TTL_SECONDS:
+    if (expires_at is not None and now > expires_at) or (
+        expires_at is None and (now - verified_at) > _AGY_STAMP_TTL_SECONDS
+    ):
         return False
-    recorded_sig = entry.get("cred_sig")
-    return not (
-        isinstance(recorded_sig, list)
-        and _agy_cred_signature(config_dir, is_default=is_default) != recorded_sig
-    )
+    if isinstance(recorded_sig := entry.get("cred_sig"), list):
+        sig: list[list[object]] = []
+        for p in (
+            *agy_profile_credential_paths(config_dir, is_default=is_default),
+            config_dir / "settings.json",
+        ):
+            with suppress(OSError):
+                st = p.stat()
+                sig.append([os.path.normcase(str(p)), st.st_mtime_ns, st.st_size])
+        if sig != recorded_sig:
+            return False
+    return True
 
 
-def _agy_probe_cache_entry_is_fresh_ok(
-    entry: Mapping[str, object],
-    *,
-    now: float,
-) -> bool:
+def _agy_probe_is_fresh(entry: Mapping[str, object], *, now: float) -> bool:
     verified_at = _parse_positive_epoch(entry.get("verified_at"))
     if verified_at is None or not (0.0 <= now - verified_at <= _AUTH_PROBE_TTL_SECONDS):
         return False
-    watched = entry.get("watched_mtimes")
-    if isinstance(watched, Mapping):
+    if isinstance(watched := entry.get("watched_mtimes"), Mapping):
         for raw_path, recorded_mtime in watched.items():
             if not isinstance(raw_path, str):
                 continue
             try:
-                actual_mtime = Path(raw_path).expanduser().stat().st_mtime_ns
+                actual = Path(raw_path).expanduser().stat().st_mtime_ns
             except OSError:
-                actual_mtime = -1
-            if actual_mtime != recorded_mtime:
+                actual = -1
+            if actual != recorded_mtime:
                 return False
     return True
 
@@ -2545,42 +2447,36 @@ def _inspect_agy_directory(
     if is_default and not has_oauth:
         now = time.time()
         state_dir = state_root_for_home(resolved_home if explicit_home else None)
-        stamp_doc, probe_doc = (
-            _read_cached_mapping(state_dir / "agy_headless_auth.json"),
-            _read_cached_mapping(state_dir / AUTH_PROBE_CACHE_FILENAME),
-        )
+        stamp_doc = _read_cached_mapping(state_dir / "agy_headless_auth.json")
+        probe_doc = _read_cached_mapping(state_dir / AUTH_PROBE_CACHE_FILENAME)
         resolved_cfg = config_dir.expanduser()
         with suppress(OSError):
             resolved_cfg = resolved_cfg.resolve()
         norm_cfg = os.path.normcase(str(resolved_cfg))
-        matching_stamps = [
-            entry
-            for key, entry in stamp_doc.items()
-            if isinstance(entry, Mapping)
-            and ("::" not in str(key) or str(key).endswith(f"::{norm_cfg}"))
+        stamps = [
+            e
+            for k, e in stamp_doc.items()
+            if isinstance(e, Mapping) and ("::" not in str(k) or str(k).endswith(f"::{norm_cfg}"))
         ]
-        has_unauth = any(entry.get("status") == "unauthenticated" for entry in matching_stamps)
-        has_fresh_stamp = any(
-            _agy_stamp_entry_is_fresh_ok(
-                entry, config_dir=resolved_cfg, is_default=is_default, now=now
+        if not any(e.get("status") == "unauthenticated" for e in stamps) and (
+            any(
+                _agy_stamp_is_fresh(e, config_dir=resolved_cfg, is_default=is_default, now=now)
+                for e in stamps
             )
-            for entry in matching_stamps
-        )
-        has_fresh_probe = any(
-            str(key).startswith(("agy:default:", "agy:/", "agy:\\"))
-            and isinstance(entry, Mapping)
-            and _agy_probe_cache_entry_is_fresh_ok(entry, now=now)
-            for key, entry in probe_doc.items()
-        )
-        if not has_unauth and (has_fresh_stamp or has_fresh_probe):
+            or any(
+                str(k).startswith(("agy:default:", "agy:/", "agy:\\"))
+                and isinstance(e, Mapping)
+                and _agy_probe_is_fresh(e, now=now)
+                for k, e in probe_doc.items()
+            )
+        ):
             has_oauth = True
             email = email if "@" in email else _read_agy_log_email(config_dir)
     has_api_key = bool(
         is_default
         and (
             str(ambient.get("AGY_ADC_AUTH") or "").strip().lower() == "true"
-            or str(ambient.get("GEMINI_API_KEY") or "").strip()
-            or str(ambient.get("GEMINI_API_KEYS") or "").strip()
+            or bool(_str_val(ambient, "GEMINI_API_KEY", "GEMINI_API_KEYS"))
         )
     )
     digest, quota_seed = (
@@ -2610,20 +2506,18 @@ def _read_agy_log_email(config_dir: Path) -> str:
             else []
         )
         candidates = [
-            (path.stat().st_mtime_ns, path)
-            for path in (config_dir / "cli.log", *rotated)
-            if path.is_file()
+            (p.stat().st_mtime_ns, p) for p in (config_dir / "cli.log", *rotated) if p.is_file()
         ]
     for _, log_path in sorted(candidates, reverse=True):
-        with suppress(OSError), log_path.open("rb") as handle:
-            size = handle.seek(0, os.SEEK_END)
-            handle.seek(0)
+        with suppress(OSError), log_path.open("rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(0)
             if size <= 98304:
-                text = handle.read().decode("utf-8", errors="ignore")
+                text = fh.read().decode("utf-8", errors="ignore")
             else:
-                head = handle.read(32768).decode("utf-8", errors="ignore")
-                handle.seek(max(32768, size - 65536))
-                text = head + "\n" + handle.read().decode("utf-8", errors="ignore")
+                head = fh.read(32768).decode("utf-8", errors="ignore")
+                fh.seek(max(32768, size - 65536))
+                text = head + "\n" + fh.read().decode("utf-8", errors="ignore")
             matches, logged_out = (
                 list(_AGY_LOG_EMAIL_RE.finditer(text)),
                 text.rfind("You are not logged into Antigravity"),
@@ -2645,58 +2539,49 @@ def _inspect_pi_auth(
     parsed: Mapping[str, object], *, has_ambient: bool
 ) -> ProfileDirectoryInspection:
     has_oauth = has_file_key = False
-    providers, emails, orgs, canonical = [], [], [], {}
+    providers: list[str] = []
+    emails: list[str] = []
+    orgs: list[str] = []
+    canonical: dict[str, object] = {}
     for raw_provider, raw_config in sorted(parsed.items(), key=lambda pair: str(pair[0])):
-        if not (provider := str(raw_provider).strip()) or not raw_config:
+        provider = str(raw_provider).strip()
+        kind = _pi_auth_entry_kind(raw_config) if provider else None
+        if kind is None:
             continue
-        if isinstance(raw_config, str) and (clean_key := raw_config.strip()):
+        providers.append(provider)
+        if kind == "oauth" and isinstance(raw_config, Mapping):
+            has_oauth = True
+            email = _str_val(raw_config, "email")
+            if "@" not in email:
+                email = _read_jwt_email(raw_config.get("id_token")) or _read_jwt_email(
+                    raw_config.get("access")
+                )
+            if "@" in email and email not in emails:
+                emails.append(email)
+            if account_id := _str_val(raw_config, "accountId"):
+                canonical[provider] = {"type": "oauth", "accountId": account_id}
+                orgs.append(f"{provider}:{account_id}")
+            elif "@" in email:
+                canonical[provider] = {"type": "oauth", "email": email.lower()}
+                orgs.append(f"{provider}:{email.lower()}")
+            else:
+                durable = {
+                    str(k): v
+                    for k, v in raw_config.items()
+                    if str(k) not in _VOLATILE_PI_KEYS and v not in ("", None)
+                }
+                canonical[provider] = (
+                    durable
+                    if any(k != "type" for k in durable)
+                    else {"type": "oauth", "access": _str_val(raw_config, "access")}
+                )
+        else:
             has_file_key = True
-            providers.append(provider)
-            canonical[provider] = {"type": "api_key", "key": clean_key}
-        elif isinstance(raw_config, Mapping):
-            cred_type = str(raw_config.get("type") or "").strip().lower()
-            if cred_type == "oauth" and (
-                str(raw_config.get("access") or "").strip()
-                or str(raw_config.get("refresh") or "").strip()
-            ):
-                has_oauth = True
-                providers.append(provider)
-                email = str(raw_config.get("email") or "").strip()
-                if "@" not in email:
-                    email = _read_jwt_email(raw_config.get("id_token")) or _read_jwt_email(
-                        raw_config.get("access")
-                    )
-                if "@" in email and email not in emails:
-                    emails.append(email)
-                if account_id := str(raw_config.get("accountId") or "").strip():
-                    canonical[provider] = {"type": "oauth", "accountId": account_id}
-                    orgs.append(f"{provider}:{account_id}")
-                elif "@" in email:
-                    canonical[provider] = {"type": "oauth", "email": email.lower()}
-                    orgs.append(f"{provider}:{email.lower()}")
-                else:
-                    durable = {
-                        str(k): v
-                        for k, v in raw_config.items()
-                        if str(k) not in _VOLATILE_PI_KEYS and v not in ("", None)
-                    }
-                    canonical[provider] = (
-                        durable
-                        if any(k != "type" for k in durable)
-                        else {
-                            "type": "oauth",
-                            "access": str(raw_config.get("access") or "").strip(),
-                        }
-                    )
-            elif cred_type == "api_key" and (clean_key := str(raw_config.get("key") or "").strip()):
-                has_file_key = True
-                providers.append(provider)
-                canonical[provider] = {"type": "api_key", "key": clean_key}
-            elif cred_type not in ("oauth", "api_key") and any(
-                bool(v) for k, v in raw_config.items() if str(k) != "type"
-            ):
-                has_file_key = True
-                providers.append(provider)
+            if isinstance(raw_config, str):
+                canonical[provider] = {"type": "api_key", "key": raw_config.strip()}
+            elif kind == "api_key" and isinstance(raw_config, Mapping):
+                canonical[provider] = {"type": "api_key", "key": _str_val(raw_config, "key")}
+            elif isinstance(raw_config, Mapping):
                 canonical[provider] = {str(k): v for k, v in raw_config.items()}
     has_api_key = has_file_key or has_ambient
     signed_in = has_oauth or has_api_key
@@ -2724,10 +2609,10 @@ def _resolve_primary_home(
     with suppress(OSError):
         if (
             marker.is_file()
-            and (recorded := marker.read_text(encoding="utf-8", errors="replace").strip())
-            and (recorded_path := Path(recorded).expanduser()).is_dir()
+            and (rec := marker.read_text(encoding="utf-8", errors="replace").strip())
+            and (p := Path(rec).expanduser()).is_dir()
         ):
-            return recorded_path.resolve()
+            return p.resolve()
     inferred: Path | None = None
     if (profiles_dir := profiles_root / "profiles").is_dir() and harness in (
         "antigravity",
@@ -2782,7 +2667,7 @@ def _agy_wrapper_path(profile_id: str, *, resolved_home: Path, persist: bool = F
         == resolved_home
     ):
         return (profiles_root / "homes" / profile_id).resolve()
-    tag = hashlib.sha256(str(resolved_home).encode()).hexdigest()[:12]
+    tag = sha256(str(resolved_home).encode()).hexdigest()[:12]
     return (profiles_root / "homes" / f"alt-{tag}" / profile_id).resolve()
 
 
@@ -2800,12 +2685,12 @@ def _sync_sanitized_json(
             if not (k == "modelProvider" and str(v).strip().lower() == "gemini")
         }
     elif drop_claude_secrets:
-        stripped_env_keys = frozenset((*_CLAUDE_GATEWAY_VARS, *_CLAUDE_CLOUD_FLAGS))
-        sanitized = {k: v for k, v in parsed.items() if k not in _CLAUDE_SECRET_SETTINGS}
+        stripped = frozenset((*_CLAUDE_GATEWAY_VARS, *_CLAUDE_CLOUD_FLAGS))
+        sanitized = {k: v for k, v in parsed.items() if k not in CLAUDE_SECRET_SETTINGS}
         if isinstance(raw_env := sanitized.get("env"), Mapping):
-            cleaned_env = {str(k): v for k, v in raw_env.items() if str(k) not in stripped_env_keys}
-            if cleaned_env:
-                sanitized["env"] = cleaned_env
+            cleaned = {str(k): v for k, v in raw_env.items() if str(k) not in stripped}
+            if cleaned:
+                sanitized["env"] = cleaned
             else:
                 sanitized.pop("env", None)
     else:
@@ -2821,25 +2706,35 @@ def _sync_sanitized_json(
 
 
 def _sync_codex_toml(target: Path, source: Path) -> None:
-    """Write a private isolated `config.toml` unconditionally pinning `cli_auth_credentials_store = "file"`."""
+    """Write an isolated `config.toml` pinning top-level `cli_auth_credentials_store = "file"`."""
     raw = ""
     if source.is_file():
         with suppress(OSError, UnicodeError):
-            raw = source.read_text(encoding="utf-8")
+            raw = source.read_text(encoding="utf-8-sig")
     if not raw.strip():
         desired = 'cli_auth_credentials_store = "file"\n'
-    elif re.search(r"(?m)^\s*cli_auth_credentials_store\s*=", raw):
-        desired = re.sub(
-            r"(?m)^(\s*cli_auth_credentials_store\s*=\s*)[^\r\n#]+",
-            r'\1"file"',
-            raw,
-        )
-        if not desired.endswith("\n"):
-            desired += "\n"
     else:
-        desired = 'cli_auth_credentials_store = "file"\n' + raw
-        if not desired.endswith("\n"):
-            desired += "\n"
+        table_match = re.search(r"(?m)^\s*\[", raw)
+        root_part = raw[: table_match.start()] if table_match is not None else raw
+        subtable_part = raw[table_match.start() :] if table_match is not None else ""
+        if re.search(r"(?m)^\s*cli_auth_credentials_store\s*=", root_part):
+            updated_root = re.sub(
+                r"(?m)^(\s*cli_auth_credentials_store\s*=\s*)[^\r\n#]+",
+                r'\1"file"',
+                root_part,
+                count=1,
+            )
+        else:
+            updated_root = 'cli_auth_credentials_store = "file"\n' + root_part
+        desired = (
+            updated_root
+            + subtable_part
+            + ("" if (updated_root + subtable_part).endswith("\n") else "\n")
+        )
+        try:
+            tomllib.loads(desired)
+        except tomllib.TOMLDecodeError:
+            desired = 'cli_auth_credentials_store = "file"\n'
     with suppress(OSError):
         if is_link_or_junction(target):
             unlink_link_or_junction(target)

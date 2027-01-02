@@ -261,6 +261,18 @@ class SidecarWatchdogWorkflow(
             "operator_intent_path": intent_path,
             "operator_intent_exists": intent_path.is_file(),
             "raw_task_declaration_path": raw_decl_path,
+            "infra_dir": inherited.get(
+                "infra_dir",
+                (target_root / WorkflowConfig.RUNTIME_DIR_NAME / "infra").resolve(),
+            ),
+            "profiling_dir": inherited.get(
+                "profiling_dir",
+                (target_root / WorkflowConfig.RUNTIME_DIR_NAME / "profiling").resolve(),
+            ),
+            "resources_dir": inherited.get(
+                "resources_dir",
+                (target_root / WorkflowConfig.RUNTIME_DIR_NAME / "resources").resolve(),
+            ),
             "exploration_map_path": (
                 target_root / EXPLORATIONS_DIR_NAME / EXPLORATION_MAP_FILENAME
             ).resolve(),

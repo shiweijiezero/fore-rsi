@@ -21,7 +21,7 @@ from time import monotonic, time
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.usage.pricing import (
@@ -75,7 +75,6 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 DEFAULT_WATCHDOG_INTERVAL_SECONDS = 1800
-DEFAULT_CHECKER_SPOT_CHECK_INTERVAL_SECONDS = 1800
 MAX_ACTIVE_CLOCK_WINDOWS = 512
 _ACTIVE_CLOCK_COALESCE_TOLERANCE_SECONDS = 1.0
 
@@ -127,7 +126,6 @@ class ActiveClockWindow:
 
 _LOW_LEVEL_CONSTRAINT_SCHEMA_KEYS: tuple[str, ...] = (
     "max_concurrent_direction_selections",
-    "watchdog_reflection_interval",
     "work_checkin_interval_seconds",
 )
 
@@ -175,7 +173,7 @@ class HarnessBudget(BaseModel):
 class TaskConstraints(BaseModel):
     """Task constraints, resource budgets, whole-task stop conditions, and time/token/cost budgets."""
 
-    model_config = ConfigDict(json_schema_extra=_prune_low_level_constraint_schema)
+    model_config = ConfigDict(extra="ignore", json_schema_extra=_prune_low_level_constraint_schema)
     common_constraints: dict[str, object] = Field(default_factory=dict)
     resources: Resource = Field(default_factory=Resource)
     stop_conditions: list[RequiredText] = Field(
@@ -205,28 +203,14 @@ class TaskConstraints(BaseModel):
     knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] | None = Field(
         default=None,
         description=(
-            "Controls routine `sidecar-knowledge-live` curation cadence: any positive value enables "
-            "the 30-minute auto-reset routine cadence (batching new settlements and research entries "
-            "into one pass once 30m have elapsed since the previous curation pass, while `#0` opening "
-            "scouting, direct 1-to-1 messages, and explicit flushes wake immediately and reset the "
-            "30m timer). Set to `0` to disable routine wakes and respond only to messages/flushes."
+            "Number of newly settled positive exploration outcomes (`mature` / `reference`) between "
+            "routine `sidecar-knowledge-live` curation wakes (defaults to `2`, also auto-waking on "
+            "the 30-minute auto-reset timer whenever new settlements or research entries accumulate; "
+            "`#0` opening scouting, direct 1-to-1 messages, and explicit flushes always wake "
+            "immediately and reset the timer). Set to `0` to disable routine wakes and respond "
+            "only to messages/flushes."
         ),
     )
-    checker_spot_check_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
-        default=DEFAULT_CHECKER_SPOT_CHECK_INTERVAL_SECONDS,
-    )
-
-    @model_validator(mode="before")
-    @classmethod
-    def _migrate_legacy_spot_check_alias(cls, data: object) -> object:
-        """Fold retired `work_checkin_interval_seconds` into `checker_spot_check_interval_seconds` once."""
-        if not isinstance(data, Mapping) or "work_checkin_interval_seconds" not in data:
-            return data
-        updated = dict(data)
-        legacy_val = updated.pop("work_checkin_interval_seconds")
-        if "checker_spot_check_interval_seconds" not in updated and legacy_val is not None:
-            updated["checker_spot_check_interval_seconds"] = legacy_val
-        return updated
 
     def normalized_harness_budgets(self) -> dict[str, HarnessBudgetSpec]:
         """Return `{canonical_harness: HarnessBudgetSpec}`, conservatively merging colliding aliases."""

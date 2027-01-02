@@ -121,6 +121,7 @@ class CodexAgentRuntime(AgentRuntime):
     harness_name = "codex"
     has_native_web_fetch: ClassVar[bool] = True
     supports_ephemeral_subagent = True
+    supports_ephemeral_budget = True
     DISPATCH_TIMEOUT_SECONDS = 30.0
     NON_INTERACTIVE_SETTINGS = (
         "-c",
@@ -788,6 +789,7 @@ class CodexAgentRuntime(AgentRuntime):
         """Register and submit a queue, advisory steer, or preemptive steer over `self.app_server`."""
         _ = sender, claim_token
         if delivery is DeliveryMode.STEER_PREEMPT:
+            needs_restart = False
             async with self.preempt_lock:
                 server = self.app_server
                 if (
@@ -807,12 +809,16 @@ class CodexAgentRuntime(AgentRuntime):
                         and "turn/interrupt did not settle" in str(error).lower()
                     ):
                         raise
-                # Fallback for wedged foreground tools that ignored `turn/interrupt`: restart
-                # `app_server` on the same saved Codex thread with recovery notice under `message_lock`.
+                    needs_restart = True
+            if needs_restart:
+                # Fallback for wedged foreground tools that ignored `turn/interrupt`: release
+                # `preempt_lock` first, then acquire canonical `lifecycle -> preempt_lock -> message_lock`.
                 restart_gate = asyncio.Event()
-                self.preempt_restart_event = restart_gate
-                try:
-                    async with self.message_lock:
+                async with self.lifecycle, self.preempt_lock, self.message_lock:
+                    if self.closed or not self.headless_active or self.app_server is not server:
+                        raise RuntimeError("Codex member closed or restarted during preemption.")
+                    self.preempt_restart_event = restart_gate
+                    try:
                         await self.close_app_server()
                         if self.closed or not self.headless_active:
                             raise RuntimeError("Codex member closed during preemption.")
@@ -825,9 +831,9 @@ class CodexAgentRuntime(AgentRuntime):
                         recovery_message = append_preempt_process_recovery_notice(message)
                         async with reopened.register_input() as client_id:
                             await reopened.submit_message(client_id, recovery_message, "start")
-                finally:
-                    self.preempt_restart_event = None
-                    restart_gate.set()
+                    finally:
+                        self.preempt_restart_event = None
+                        restart_gate.set()
             return
         mode: MessageDeliveryMode = "queue" if delivery is DeliveryMode.QUEUE else "steer"
         if self.dormant and mode == "steer":
@@ -1318,6 +1324,24 @@ class CodexAgentRuntime(AgentRuntime):
             await server.close()
 
     @classmethod
+    async def resolve_ephemeral_model(
+        cls,
+        executable: Path,
+        *,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
+        context_scope_root: Path | None = None,
+        session_dir: Path | None = None,
+    ) -> str | None:
+        """Resolve effective Codex model from explicit argument or isolated `CODEX_HOME/config.toml`."""
+        _ = executable, timeout_seconds, context_scope_root, session_dir
+        if model and model.strip():
+            return model.strip()
+        codex_home = resolve_profile_config_dir("codex")
+        native = read_codex_config_toml(codex_home, ignore_project_config=True)
+        return configured_codex_model(native, model)
+
+    @classmethod
     async def run_ephemeral_subagent(
         cls,
         executable: Path,
@@ -1330,6 +1354,7 @@ class CodexAgentRuntime(AgentRuntime):
         extra_directories: Sequence[Path] = (),
         skill_directories: Sequence[Path] = (),
         read_only: bool = False,
+        max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
@@ -1394,11 +1419,12 @@ class CodexAgentRuntime(AgentRuntime):
                 cwd=resolved_cwd,
             )
             env_overrides["CODEX_HOME"] = str(merged_home)
-            native = read_codex_config_toml(merged_home, cwd=resolved_cwd)
+            native = read_codex_config_toml(merged_home, ignore_project_config=True)
+            effective_model = configured_codex_model(native, model)
             context_overrides = codex_context_config_overrides(
                 native,
                 merged_home,
-                configured_codex_model(native, model),
+                effective_model,
                 auto_compact_tokens=auto_compact_tokens,
             )
             context_args: list[str] = []
@@ -1437,6 +1463,49 @@ class CodexAgentRuntime(AgentRuntime):
             if effort is not None:
                 cmd.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
             cmd.append("-")
+            budget_exceeded = False
+            live_cost_usd = 0.0
+            live_model = effective_model
+
+            def _observe_codex_budget(raw_line: str) -> bool:
+                nonlocal budget_exceeded, live_cost_usd, live_model
+                if max_cost_usd is None:
+                    return False
+                stripped = raw_line.strip()
+                if not stripped.startswith("{"):
+                    return False
+                try:
+                    event = json.loads(stripped)
+                except ValueError:
+                    return False
+                if not isinstance(event, dict):
+                    return False
+                if isinstance(raw_m := event.get("model"), str) and raw_m.strip():
+                    live_model = raw_m.strip()
+                if event.get("type") == "turn.completed" and isinstance(
+                    usage := event.get("usage"), dict
+                ):
+                    raw_in = int_field(usage, "input_tokens")
+                    cr = max(0, int_field(usage, "cached_input_tokens"))
+                    cw = max(0, int_field(usage, "cache_write_input_tokens"))
+                    turn_in = max(0, raw_in - cr - cw)
+                    turn_out = max(0, int_field(usage, "output_tokens"))
+                    if turn_in + cr + cw + turn_out > 0:
+                        turn_cost, priced = estimate_call_cost(
+                            live_model,
+                            input_tokens=turn_in,
+                            cache_read_tokens=cr,
+                            cache_write_tokens=cw,
+                            output_tokens=turn_out,
+                            peak_input_tokens=turn_in + cr + cw,
+                        )
+                        if priced:
+                            live_cost_usd += turn_cost
+                            if live_cost_usd > max_cost_usd:
+                                budget_exceeded = True
+                                return True
+                return False
+
             stdout, stderr, code, timed_out = await run_headless_cli(
                 cmd,
                 cwd=cwd,
@@ -1447,13 +1516,18 @@ class CodexAgentRuntime(AgentRuntime):
                     extra_overrides=env_overrides,
                 ),
                 timeout_seconds=timeout_seconds,
+                stop_on_stdout_line=_observe_codex_budget if max_cost_usd is not None else None,
             )
             last_msg = (
                 last_msg_file.read_text(encoding="utf-8", errors="replace").strip()
                 if last_msg_file.is_file()
                 else ""
             )
-        parsed = parse_codex_ephemeral_jsonl(stdout, fallback_model=model, fallback_text=last_msg)
+        parsed = parse_codex_ephemeral_jsonl(
+            stdout, fallback_model=effective_model, fallback_text=last_msg
+        )
+        if budget_exceeded:
+            return replace(parsed, budget_exceeded=True)
         if timed_out:
             return replace(parsed, timed_out=True)
         if parsed.error_message or code != 0:

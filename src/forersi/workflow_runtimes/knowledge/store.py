@@ -55,18 +55,24 @@ __all__ = [
     "IGNORED_KNOWLEDGE_ASSET_NAMES",
     "INDEX_FILENAME",
     "KNOWLEDGE_DIR_NAME",
+    "LOCAL_OVERLAY_SNAPSHOT_PREFIX",
+    "MAX_KNOWLEDGE_CARD_CHARS",
     "CompanionAsset",
     "KnowledgeEntry",
     "KnowledgeStore",
     "KnowledgeTurnDiff",
+    "card_bundle_dir_rel",
     "cleanup_knowledge_bytecode_artifacts",
     "diff_knowledge_snapshots",
     "discover_effective_session_knowledge_roots",
     "discover_persisted_session_knowledge_roots",
+    "drop_rejected_knowledge_cards",
     "extract_lead_summary",
     "find_enclosing_companion_card",
+    "find_oversized_knowledge_cards",
     "infer_knowledge_tree_visibility",
     "initialize_empty_knowledge_tree",
+    "is_bundle_card_rel",
     "is_companion_overlay_only_dir",
     "is_multi_package_collection_dir",
     "knowledge_template_path",
@@ -75,10 +81,13 @@ __all__ = [
     "prune_orphan_companion_overlays",
     "read_snapshot_package_provenance",
     "rebuild_knowledge_index",
+    "resolve_owning_card_rel",
     "resolve_session_knowledge_directory",
     "resolve_sibling_local_overlay_dir",
     "resolve_sibling_local_overlay_path",
     "restore_knowledge_files",
+    "restore_subtree_from_snapshot",
+    "sanitize_broken_relative_links_in_tree",
     "snapshot_knowledge_files",
     "stat_knowledge_files",
     "validate_companion_overlay_tree",
@@ -88,6 +97,8 @@ __all__ = [
 
 KNOWLEDGE_DIR_NAME = "knowledge"
 INDEX_FILENAME = "index.md"
+LOCAL_OVERLAY_SNAPSHOT_PREFIX = "__local_overlay__/"
+MAX_KNOWLEDGE_CARD_CHARS = 32_000
 _TEMPLATES_DIR = (Path(__file__).resolve().parent / "templates").resolve()
 
 IGNORED_KNOWLEDGE_ASSET_NAMES: frozenset[str] = frozenset(
@@ -2909,3 +2920,333 @@ def _is_ignored_asset_parts(parts: Sequence[str]) -> bool:
     return any(
         part in IGNORED_KNOWLEDGE_ASSET_NAMES or part.endswith((".pyc", ".pyo")) for part in parts
     )
+
+
+# ------------------------------------------------------------------
+# Single-owner dual-form card ownership, rollback, link repair, and size checks
+# ------------------------------------------------------------------
+
+
+def is_bundle_card_rel(rel_posix: str) -> bool:
+    """Return `True` when `rel_posix` is a `<topic/...>/<slug>/<slug>.md` page-bundle card."""
+    parts = rel_posix.split("/")
+    return (
+        len(parts) >= 3
+        and parts[-1].endswith(".md")
+        and parts[-1] != INDEX_FILENAME
+        and parts[-2] == parts[-1].removesuffix(".md")
+    )
+
+
+def card_bundle_dir_rel(rel_posix: str, *, is_bundle: bool | None = None) -> str:
+    """Return `<topic/...>/<slug>` directory relpath for either a bundle or single-file card."""
+    effective_bundle = is_bundle_card_rel(rel_posix) if is_bundle is None else is_bundle
+    if effective_bundle:
+        return "/".join(rel_posix.split("/")[:-1])
+    return rel_posix.removesuffix(".md")
+
+
+def find_oversized_knowledge_cards(
+    kb_dir: Path,
+    dirty_kb_rels: Sequence[str],
+    *,
+    max_chars: int = MAX_KNOWLEDGE_CARD_CHARS,
+) -> list[tuple[str, int]]:
+    """Return `(rel_path, char_count)` for any touched main card `.md` exceeding `max_chars` (companions exempt)."""
+    resolved_root = kb_dir.expanduser().resolve()
+    oversized: list[tuple[str, int]] = []
+    for rel in dirty_kb_rels:
+        if not rel.endswith(".md") or _is_auto_index_rel(rel):
+            continue
+        candidate = (resolved_root / rel).resolve(strict=False)
+        if not candidate.is_file():
+            continue
+        if find_enclosing_companion_card(candidate, resolved_root) is not None:
+            continue
+        try:
+            char_count = len(candidate.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        if char_count > max_chars:
+            oversized.append((rel, char_count))
+    return oversized
+
+
+def resolve_owning_card_rel(
+    rel_posix: str,
+    *,
+    all_known_paths: set[str],
+    topic_dir_prefixes: set[str] | None = None,
+) -> str | None:
+    """Map any single-file card, bundle card, companion file, or overlay path to its owning card relpath."""
+    if not rel_posix or _is_auto_index_rel(rel_posix):
+        return None
+    topic_dirs = topic_dir_prefixes or set()
+    if rel_posix.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX):
+        inner = rel_posix.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX).strip("/")
+        if not inner or "/" not in inner:
+            return None
+        parts = inner.split("/")
+        for depth in range(2, len(parts) + 1):
+            prefix = "/".join(parts[:depth])
+            single_cand = f"{prefix}.md"
+            if single_cand in all_known_paths:
+                return single_cand
+            bundle_cand = f"{prefix}/{parts[depth - 1]}.md"
+            if prefix not in topic_dirs and bundle_cand in all_known_paths:
+                return bundle_cand
+        return None
+    paths_with_topics = (
+        all_known_paths | {f"{pfx}/{INDEX_FILENAME}" for pfx in topic_dirs}
+        if topic_dirs
+        else all_known_paths
+    )
+    if _is_card_rel(rel_posix, paths_with_topics):
+        return rel_posix
+    if "/" in rel_posix:
+        parts = rel_posix.split("/")
+        for depth in range(2, len(parts)):
+            prefix = "/".join(parts[:depth])
+            single_cand = f"{prefix}.md"
+            if single_cand in all_known_paths:
+                return single_cand
+            bundle_cand = f"{prefix}/{parts[depth - 1]}.md"
+            if prefix not in topic_dirs and bundle_cand in all_known_paths:
+                return bundle_cand
+    return None
+
+
+def restore_subtree_from_snapshot(
+    root_dir: Path,
+    subtree_rel_prefix: str,
+    expected_files: Mapping[str, bytes],
+) -> None:
+    """Synchronize `root_dir / subtree_rel_prefix` atomically to `expected_files`."""
+    resolved_root = root_dir.expanduser().resolve()
+    sub_dir = (resolved_root / subtree_rel_prefix.rstrip("/")).resolve(strict=False)
+    if not sub_dir.is_relative_to(resolved_root):
+        return
+    if sub_dir.is_symlink():
+        sub_dir.unlink(missing_ok=True)
+    elif sub_dir.is_dir():
+        for dirpath, _dirnames, filenames in os.walk(sub_dir, topdown=False, followlinks=False):
+            cur = Path(dirpath)
+            for fname in filenames:
+                fpath = cur / fname
+                with suppress(ValueError):
+                    rel = fpath.relative_to(resolved_root).as_posix()
+                    if fpath.is_symlink() or rel not in expected_files:
+                        fpath.unlink(missing_ok=True)
+            with suppress(OSError):
+                if cur != resolved_root and not any(cur.iterdir()):
+                    cur.rmdir()
+    for rel, raw_bytes in sorted(expected_files.items()):
+        dest = (resolved_root / rel).resolve(strict=False)
+        if not dest.is_relative_to(resolved_root):
+            continue
+        write_private_bytes(
+            dest,
+            raw_bytes,
+            mode=0o644,
+            dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+        )
+    if not expected_files and sub_dir.is_dir() and not sub_dir.is_symlink():
+        remove_directory_tree(sub_dir, ignore_errors=True)
+    cur_parent = sub_dir.parent
+    while cur_parent != resolved_root and cur_parent.is_relative_to(resolved_root):
+        try:
+            if any(cur_parent.iterdir()):
+                break
+            cur_parent.rmdir()
+        except OSError:
+            break
+        cur_parent = cur_parent.parent
+
+
+def sanitize_broken_relative_links_in_tree(resolved_root: Path) -> list[str]:
+    """Neutralize relative links in surviving cards that broke after dropping rejected cards."""
+    md_link_re = re.compile(r"(!?)\[([^\[\]\n]*)\]\(([^()\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
+
+    def _is_broken_relative_target(raw_target: str, article_dir: Path) -> bool:
+        if not raw_target or raw_target.startswith(
+            ("http://", "https://", "mailto:", "#", "file://")
+        ):
+            return False
+        path_part = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
+        if not path_part or any(ch in path_part for ch in "<>{"):
+            return False
+        resolved_target = (article_dir / path_part).resolve(strict=False)
+        if not resolved_target.is_relative_to(resolved_root):
+            return False
+        exists = (
+            resolved_target.is_dir() if path_part.endswith("/") else resolved_target.is_file()
+        ) and not resolved_target.is_symlink()
+        return not exists
+
+    all_stats = stat_knowledge_files(resolved_root)
+    updated_rels: list[str] = []
+    for rel in sorted(all_stats):
+        if not _is_card_rel(rel, all_stats):
+            continue
+        card_path = resolved_root / rel
+        if not card_path.is_file() or card_path.is_symlink():
+            continue
+        try:
+            original = card_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        article_dir = card_path.parent.resolve()
+        companion_prefix = f"./{card_path.stem}/"
+        out_lines: list[str] = []
+        active_fence: str | None = None
+        changed = False
+
+        def _replace_md_link(
+            match: re.Match[str],
+            *,
+            _article_dir: Path = article_dir,
+        ) -> str:
+            nonlocal changed
+            _bang, label, target = match.group(1), match.group(2), match.group(3).strip()
+            if _is_broken_relative_target(target, _article_dir):
+                changed = True
+                return label or Path(target.split("#", 1)[0]).stem
+            return match.group(0)
+
+        def _replace_inline_rel(
+            match: re.Match[str],
+            *,
+            _article_dir: Path = article_dir,
+            _companion_prefix: str = companion_prefix,
+        ) -> str:
+            nonlocal changed
+            inline_target = match.group(1).strip()
+            clean_target = inline_target.split("#", 1)[0].split("?", 1)[0]
+            is_checked = inline_target.startswith(_companion_prefix) or (
+                inline_target.startswith("../") and clean_target.endswith(".md")
+            )
+            if is_checked and _is_broken_relative_target(inline_target, _article_dir):
+                changed = True
+                return Path(clean_target).name
+            return match.group(0)
+
+        for raw_line in original.splitlines(keepends=True):
+            stripped = raw_line.strip()
+            if m_fence := FENCE_RE.match(stripped):
+                marker = m_fence.group(1)
+                if active_fence is None:
+                    active_fence = marker[0] * len(marker)
+                elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                    active_fence = None
+                out_lines.append(raw_line)
+                continue
+            if active_fence is not None:
+                out_lines.append(raw_line)
+                continue
+
+            new_line = md_link_re.sub(_replace_md_link, raw_line)
+            new_line = _INLINE_REL_LINK_RE.sub(_replace_inline_rel, new_line)
+            out_lines.append(new_line)
+
+        if changed:
+            write_private_text(card_path, "".join(out_lines))
+            updated_rels.append(rel)
+    return updated_rels
+
+
+def drop_rejected_knowledge_cards(
+    *,
+    target_kb_dir: Path,
+    paired_overlay_dir: Path | None,
+    cards_to_drop: Sequence[str],
+    pre_run_bytes: Mapping[str, bytes],
+) -> tuple[list[str], list[str]]:
+    """Roll back or delete rejected single/bundle cards, repair links, and rebuild indexes.
+
+    Returns `(dropped_card_rels, dirty_search_paths)`.
+    """
+    dropped: list[str] = []
+    dirty_fts_paths: list[str] = []
+    resolved_target = target_kb_dir.expanduser().resolve()
+    for rel in cards_to_drop:
+        if not rel or _is_auto_index_rel(rel):
+            continue
+        card_path = (resolved_target / rel).resolve(strict=False)
+        if not card_path.is_relative_to(resolved_target):
+            continue
+        parent_index = card_path.parent / INDEX_FILENAME
+        is_bundle = (
+            is_bundle_card_rel(rel) and not parent_index.exists() and not parent_index.is_symlink()
+        )
+        comp_dir_rel = card_bundle_dir_rel(rel, is_bundle=is_bundle)
+        comp_prefix = f"{comp_dir_rel}/"
+        overlay_prefix = f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{comp_dir_rel}/"
+        prior_comp_files = {k: v for k, v in pre_run_bytes.items() if k.startswith(comp_prefix)}
+        prior_overlay_files = {
+            k.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX): v
+            for k, v in pre_run_bytes.items()
+            if k.startswith(overlay_prefix)
+        }
+        if is_bundle:
+            bundle_dir = (resolved_target / comp_dir_rel).resolve(strict=False)
+            existed_now = bundle_dir.exists() or bundle_dir.is_symlink() or card_path.is_file()
+            restore_subtree_from_snapshot(resolved_target, comp_prefix, prior_comp_files)
+            prior_legacy_single_rel = f"{comp_dir_rel}.md"
+            if (prior_single := pre_run_bytes.get(prior_legacy_single_rel)) is not None:
+                single_dest = (resolved_target / prior_legacy_single_rel).resolve(strict=False)
+                if single_dest.is_relative_to(resolved_target):
+                    write_private_bytes(
+                        single_dest,
+                        prior_single,
+                        mode=0o644,
+                        dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+                    )
+                    dirty_fts_paths.append(prior_legacy_single_rel)
+            if paired_overlay_dir is not None and (
+                paired_overlay_dir.is_dir() or prior_overlay_files
+            ):
+                restore_subtree_from_snapshot(paired_overlay_dir, comp_prefix, prior_overlay_files)
+            if existed_now or rel in pre_run_bytes:
+                dropped.append(rel)
+                dirty_fts_paths.extend((rel, comp_dir_rel))
+            continue
+
+        prior_content = pre_run_bytes.get(rel)
+        if prior_content is not None:
+            write_private_bytes(
+                card_path,
+                prior_content,
+                mode=0o644,
+                dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
+            )
+            restore_subtree_from_snapshot(resolved_target, comp_prefix, prior_comp_files)
+            if paired_overlay_dir is not None and (
+                paired_overlay_dir.is_dir() or prior_overlay_files
+            ):
+                restore_subtree_from_snapshot(paired_overlay_dir, comp_prefix, prior_overlay_files)
+            dropped.append(rel)
+            dirty_fts_paths.extend((rel, comp_dir_rel))
+        else:
+            if card_path.is_file() or card_path.is_symlink():
+                card_path.unlink(missing_ok=True)
+                dropped.append(rel)
+                dirty_fts_paths.extend((rel, comp_dir_rel))
+            restore_subtree_from_snapshot(resolved_target, comp_prefix, prior_comp_files)
+            if paired_overlay_dir is not None and (
+                paired_overlay_dir.is_dir() or prior_overlay_files
+            ):
+                restore_subtree_from_snapshot(paired_overlay_dir, comp_prefix, prior_overlay_files)
+            cur_parent = card_path.parent
+            while cur_parent != resolved_target and cur_parent.is_relative_to(resolved_target):
+                try:
+                    if any(cur_parent.iterdir()):
+                        break
+                    cur_parent.rmdir()
+                except OSError:
+                    break
+                cur_parent = cur_parent.parent
+    sanitized_rels: list[str] = []
+    if dropped:
+        sanitized_rels = sanitize_broken_relative_links_in_tree(resolved_target)
+        rebuild_knowledge_index(resolved_target)
+    return dropped, list(dict.fromkeys((*dirty_fts_paths, *sanitized_rels)))

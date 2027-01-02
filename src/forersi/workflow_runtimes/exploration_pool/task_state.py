@@ -84,7 +84,6 @@ __all__ = [
     "TaskStop",
     "clear_task_stop",
     "compute_cost_budget_remaining",
-    "mark_landmarks_falsified_by_checker",
     "merge_harness_budget_spec",
     "normalize_budget_harness_key",
     "parse_task_budgets",
@@ -294,62 +293,6 @@ def write_discovered_landmarks(
             json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
         )
     return landmarks_path
-
-
-def mark_landmarks_falsified_by_checker(
-    session_directory: Path,
-    labels: Sequence[str],
-    *,
-    node_id: str,
-) -> int:
-    """Mark matching external landmarks in `reference_landmarks.json` as `falsified_by_checker=True`."""
-    cleaned_labels = {raw.strip().lower() for raw in labels if isinstance(raw, str) and raw.strip()}
-    if not cleaned_labels:
-        return 0
-    resolved_session = session_directory.expanduser().resolve()
-    landmarks_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
-    lock_path = landmarks_path.with_suffix(".lock")
-    marked = 0
-    with exclusive_file_lock(lock_path, timeout_seconds=15.0):
-        existing_landmarks, existing_superseded, existing_no_benchmarks = (
-            read_discovered_landmarks_state(landmarks_path)
-        )
-        if not existing_landmarks:
-            return 0
-        updated_landmarks: list[ReferenceLandmark] = []
-        clean_nid = node_id.strip().lstrip("#")
-        for lm in existing_landmarks:
-            lm_keys = {lm.label.strip().lower(), f"{lm.condition}/{lm.label}".strip().lower()}
-            if (lm_keys & cleaned_labels) and not lm.falsified_by_checker:
-                updated_landmarks.append(
-                    ReferenceLandmark(
-                        condition=lm.condition,
-                        metric=lm.metric,
-                        label=lm.label,
-                        value=lm.value,
-                        unit=lm.unit,
-                        direction=lm.direction,
-                        kind=lm.kind,
-                        source_ref=lm.source_ref,
-                        reproducible_in_env=lm.reproducible_in_env,
-                        falsified_by_checker=True,
-                        falsified_by_node_id=clean_nid,
-                    )
-                )
-                marked += 1
-            else:
-                updated_landmarks.append(lm)
-        if marked > 0:
-            payload: dict[str, object] = {
-                "landmarks": [lm.to_dict() for lm in updated_landmarks],
-                "superseded_labels": sorted(existing_superseded),
-                "no_external_benchmarks": existing_no_benchmarks,
-            }
-            write_private_text(
-                landmarks_path,
-                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-            )
-    return marked
 
 
 def read_reference_landmarks(
