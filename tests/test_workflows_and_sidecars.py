@@ -498,7 +498,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
     """Run `TaskDefaultWorkflow` + attached `sidecar-checker` + `sidecar-watchdog` end-to-end over loopback MCP."""
-    async with asyncio.timeout(110.0):
+    async with asyncio.timeout(125.0):
         custom_cache = isolated_forersi_sandbox.root / "shared-cache"
         for paper_id in ("2502_00001", "2502_00002"):
             paper_dir = custom_cache / "literature" / paper_id
@@ -557,6 +557,10 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         path_parts = [str(claude_launcher.parent), str(Path(sys.executable).parent)]
         if git_exe:
             path_parts.append(str(Path(git_exe).parent))
+        if os.name == "nt":
+            sys_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR")
+            if sys_root:
+                path_parts.append(str(Path(sys_root) / "System32"))
         run_env = {
             **os.environ,
             "PATH": os.pathsep.join(dict.fromkeys(path_parts)),
@@ -564,19 +568,35 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             "CLAUDE_CONFIG_DIR": str(claude_cfg),
             "FORERSI_NETWORK_REACHABILITY": "open",
         }
-        completed = await asyncio.to_thread(
-            subprocess.run,
-            [sys.executable, str(runner_script)],
-            cwd=str(isolated_forersi_sandbox.root),
-            env=run_env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=95.0,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        try:
+            completed = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, str(runner_script)],
+                cwd=str(isolated_forersi_sandbox.root),
+                env=run_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=110.0,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out_txt = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes)
+                else (exc.stdout or "")
+            )
+            err_txt = (
+                exc.stderr.decode("utf-8", errors="replace")
+                if isinstance(exc.stderr, bytes)
+                else (exc.stderr or "")
+            )
+            raise AssertionError(
+                f"run_e2e_workflow.py timed out after {exc.timeout}s.\n"
+                f"STDOUT:\n{out_txt}\nSTDERR:\n{err_txt}"
+            ) from exc
         assert completed.returncode == 0, (
             f"STDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
         )

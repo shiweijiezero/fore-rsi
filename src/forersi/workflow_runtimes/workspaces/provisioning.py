@@ -1019,58 +1019,129 @@ def compute_workspace_fingerprint(checkout: Path) -> str | None:
         return None
 
 
+def _resolve_git_index_path(resolved: Path) -> Path | None:
+    """Resolve the active Git index file for `resolved` in pure Python without spawning `git`."""
+    dot_git = resolved / ".git"
+    with suppress(OSError):
+        if dot_git.is_dir():
+            return (dot_git / "index").resolve()
+        if dot_git.is_file():
+            lines = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()
+            first = lines[0].strip() if lines else ""
+            if first.startswith("gitdir:"):
+                gitdir_raw = first[len("gitdir:") :].strip()
+                if gitdir_raw:
+                    gitdir_path = Path(gitdir_raw)
+                    if not gitdir_path.is_absolute():
+                        gitdir_path = resolved / gitdir_path
+                    return (gitdir_path.resolve() / "index").resolve()
+    return None
+
+
+def _scan_porcelain_z_changes(raw_status: bytes) -> tuple[bool, bool]:
+    """Return `(has_unstaged_tracked, has_untracked)` from `git status --porcelain=v1 -z` bytes."""
+    has_unstaged_tracked = False
+    has_untracked = False
+    tokens = raw_status.split(b"\x00")
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        entry = tokens[idx]
+        idx += 1
+        if len(entry) < 3:
+            continue
+        x_code = entry[0:1]
+        y_code = entry[1:2]
+        if x_code == b"?" and y_code == b"?":
+            has_untracked = True
+        else:
+            if y_code != b" ":
+                has_unstaged_tracked = True
+            if x_code in (b"R", b"C"):
+                # Rename/copy emits a second NUL-terminated original path token.
+                idx += 1
+    return has_unstaged_tracked, has_untracked
+
+
 def _compute_git_tree_oid(resolved: Path, *, base_env: Mapping[str, str]) -> str | None:
     """Compute `git-tree:<oid>` over tracked, staged, and non-ignored untracked files read-only."""
-    common_dir = resolve_git_common_dir(resolved)
-    index_proc = run_git(resolved, ["rev-parse", "--git-path", "index"], env=base_env, timeout=15)
-    raw_index = index_proc.stdout.strip() if index_proc.returncode == 0 else ""
-    source_index = (
-        (Path(raw_index) if Path(raw_index).is_absolute() else (resolved / raw_index)).resolve()
-        if raw_index
-        else None
-    )
-    untracked_proc = run_git(
+    status_proc = run_git(
         resolved,
-        ["ls-files", "--others", "--exclude-standard", "-z"],
+        ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
         env=base_env,
         timeout=30,
-        check=True,
         binary=True,
     )
+    has_unstaged_tracked = True
+    has_untracked = True
+    if status_proc.returncode == 0:
+        if not status_proc.stdout:
+            head_tree = run_git(
+                resolved,
+                ["rev-parse", "--verify", "HEAD^{tree}"],
+                env=base_env,
+                timeout=15,
+            )
+            if head_tree.returncode == 0 and (clean_oid := head_tree.stdout.strip()):
+                return f"git-tree:{clean_oid}"
+        else:
+            has_unstaged_tracked, has_untracked = _scan_porcelain_z_changes(status_proc.stdout)
+
+    common_dir = resolve_git_common_dir(resolved)
+    source_index = _resolve_git_index_path(resolved)
+    if source_index is None:
+        index_proc = run_git(
+            resolved, ["rev-parse", "--git-path", "index"], env=base_env, timeout=15
+        )
+        raw_index = index_proc.stdout.strip() if index_proc.returncode == 0 else ""
+        source_index = (
+            (Path(raw_index) if Path(raw_index).is_absolute() else (resolved / raw_index)).resolve()
+            if raw_index
+            else None
+        )
     untracked_paths: list[str] = []
     nested_untracked_files: list[tuple[str, Path]] = []
-    for raw_entry in untracked_proc.stdout.split(b"\x00"):
-        if not raw_entry:
-            continue
-        decoded = raw_entry.decode("utf-8", errors="surrogateescape")
-        if decoded.endswith("/"):
-            dir_rel = Path(decoded.rstrip("/")).as_posix()
-            if is_ignored_fingerprint_rel_path(dir_rel, untracked=True):
+    if has_untracked:
+        untracked_proc = run_git(
+            resolved,
+            ["ls-files", "--others", "--exclude-standard", "-z"],
+            env=base_env,
+            timeout=30,
+            check=True,
+            binary=True,
+        )
+        for raw_entry in untracked_proc.stdout.split(b"\x00"):
+            if not raw_entry:
                 continue
-            sub_dir = safe_checkout_entry(resolved, dir_rel)
-            if sub_dir is None or sub_dir.is_symlink() or not sub_dir.is_dir():
-                continue
-            sub_files = list_non_ignored_workspace_files(
-                sub_dir,
-                skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
-                ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
-                use_git_ls_files=(sub_dir / ".git").exists(),
-                skip_egg_info=True,
-            )
-            for sub_rel in sub_files:
-                full_rel = f"{dir_rel}/{sub_rel}"
-                if is_ignored_fingerprint_rel_path(full_rel, untracked=True):
+            decoded = raw_entry.decode("utf-8", errors="surrogateescape")
+            if decoded.endswith("/"):
+                dir_rel = Path(decoded.rstrip("/")).as_posix()
+                if is_ignored_fingerprint_rel_path(dir_rel, untracked=True):
                     continue
-                sub_file = safe_regular_checkout_file(resolved, full_rel)
-                if sub_file is not None:
-                    nested_untracked_files.append((full_rel, sub_file))
-            continue
-        rel_posix = Path(decoded).as_posix()
-        if is_ignored_fingerprint_rel_path(rel_posix, untracked=True):
-            continue
-        entry = safe_checkout_entry(resolved, rel_posix)
-        if entry is not None and (entry.is_file() or entry.is_symlink()):
-            untracked_paths.append(rel_posix)
+                sub_dir = safe_checkout_entry(resolved, dir_rel)
+                if sub_dir is None or sub_dir.is_symlink() or not sub_dir.is_dir():
+                    continue
+                sub_files = list_non_ignored_workspace_files(
+                    sub_dir,
+                    skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+                    ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+                    use_git_ls_files=(sub_dir / ".git").exists(),
+                    skip_egg_info=True,
+                )
+                for sub_rel in sub_files:
+                    full_rel = f"{dir_rel}/{sub_rel}"
+                    if is_ignored_fingerprint_rel_path(full_rel, untracked=True):
+                        continue
+                    sub_file = safe_regular_checkout_file(resolved, full_rel)
+                    if sub_file is not None:
+                        nested_untracked_files.append((full_rel, sub_file))
+                continue
+            rel_posix = Path(decoded).as_posix()
+            if is_ignored_fingerprint_rel_path(rel_posix, untracked=True):
+                continue
+            entry = safe_checkout_entry(resolved, rel_posix)
+            if entry is not None and (entry.is_file() or entry.is_symlink()):
+                untracked_paths.append(rel_posix)
 
     with tempfile.TemporaryDirectory(prefix="forersi-git-tree-") as temp_dir:
         temp_root = Path(temp_dir)
@@ -1092,14 +1163,15 @@ def _compute_git_tree_oid(resolved: Path, *, base_env: Mapping[str, str]) -> str
                 run_git(resolved, ["read-tree", head_rev], env=index_env, timeout=30, check=True)
             else:
                 run_git(resolved, ["read-tree", "--empty"], env=index_env, timeout=15, check=True)
-        run_git(
-            resolved,
-            ["add", "-u"],
-            git_flags=("-c", "core.autocrlf=false"),
-            env=index_env,
-            timeout=60,
-            check=True,
-        )
+        if has_unstaged_tracked:
+            run_git(
+                resolved,
+                ["add", "-u"],
+                git_flags=("-c", "core.autocrlf=false"),
+                env=index_env,
+                timeout=60,
+                check=True,
+            )
         if untracked_paths:
             encoded_paths = b"\x00".join(
                 rel_path.encode("utf-8", errors="surrogateescape") for rel_path in untracked_paths
