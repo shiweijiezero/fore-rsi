@@ -44,6 +44,7 @@ from forersi.workflow_runtimes.subworkflows import (
     stop_attached_subworkflow_task,
     subworkflows_directory,
 )
+from forersi.workflow_runtimes.workspaces.git_repo import SessionGitStore
 from forersi.workflow_runtimes.workspaces.provisioning import remove_provisioned_workspace
 
 from .checker import (
@@ -491,6 +492,8 @@ class AttachedCheckerSidecar:
                                     Path(item.code_workspace_path),
                                     sequence_number=seq_num,
                                     exploration_id=spec.exploration_id,
+                                    target_session_dir=self.parent.session_directory,
+                                    allow_transient_snapshot=True,
                                 )
                             )
                             try:
@@ -542,11 +545,18 @@ class AttachedCheckerSidecar:
             )
             return check, checker.get_full_name(), resolved_model
         finally:
+            git_store = SessionGitStore(self.parent.session_directory)
+            use_git_store = git_store.exists()
             for verify_dir in provisioned_dirs:
                 with suppress(OSError, subprocess.SubprocessError):
-                    await asyncio.shield(
-                        asyncio.to_thread(remove_provisioned_workspace, verify_dir)
-                    )
+                    if use_git_store:
+                        await asyncio.shield(
+                            asyncio.to_thread(git_store.remove_worktree, verify_dir)
+                        )
+                    else:
+                        await asyncio.shield(
+                            asyncio.to_thread(remove_provisioned_workspace, verify_dir)
+                        )
 
     def _classify_publication_priority(
         self,

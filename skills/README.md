@@ -69,3 +69,11 @@ ForeRSI ships five zero-dependency inference experiment-acceleration skills unde
 | `inference/replay-layer-in-seconds` | Snapshot Rank-0 target and draft sublayer activations, physical strides, and live sparse routing indices, check kernel correctness rules, and replay candidate kernels on 1 accelerator in under 5 seconds. | `scripts/layer_capture_replay.py` |
 | `inference/hot-reload-live-server` | Hot-rebind modified Python, Triton, TileLang, and precompiled C++ callables across live SGLang and vLLM/vLLM-Ascend worker ranks in 2-8 seconds with process-state guards and atomic rollback. | `scripts/sglang_hot_hook.py`, `scripts/vllm_hot_extension.py`, `scripts/ast_hot_rebind.py` |
 | `inference/fast-screen-and-kl-verify` | Run 2-second greedy, teacher-forced probability, and `k3` KL parity checks across flushed and prefix-cached states, stop clear losers early via confidence sequences, and run remote SSH sweeps in detached `tmux` sessions. | `scripts/fast_eval_gates.py` |
+
+## Packaged benchmark diagnostics skills
+
+ForeRSI also ships a domain-agnostic multi-case diagnostics skill under `skills/benchmark/` for any evaluation structured across repeatable cases, items, slices, workloads, or scenarios (mount via `--skill benchmark/per-case-diagnostics` or on role allocations):
+
+| Skill | Purpose | Bundled Assets |
+| --- | --- | --- |
+| `benchmark/per-case-diagnostics` | Compare raw public per-case artifacts (CSV, TSV, or JSONL) with strict `case_id` parity, surface dominant tail error/cost contributors, compute Virtual-Best Oracle headroom and pairwise prediction correlations, and spot specialist reference leads and shared blind spots. | `scripts/compare_runs.py` |

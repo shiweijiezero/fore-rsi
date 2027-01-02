@@ -349,6 +349,8 @@ class SidecarCheckerWorkflow(
                                         Path(item.code_workspace_path),
                                         sequence_number=seq_num,
                                         exploration_id=item.exploration_id,
+                                        target_session_dir=target_dir,
+                                        allow_transient_snapshot=False,
                                     )
                                 )
                                 try:

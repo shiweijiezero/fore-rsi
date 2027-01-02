@@ -21,6 +21,7 @@ from forersi.sessions.location import (
     PORTABLE_BASELINE_WORKSPACE_NAME,
     is_inside,
     open_session_sqlite,
+    repair_session_git_worktrees,
     resolve_session_path,
     win_long_path,
 )
@@ -43,6 +44,7 @@ _REPOS_WORKTREE_RE = re.compile(r"[/\\]repos[/\\]([^/\\]+)[/\\]\.git[/\\]worktre
 _SESSION_WORKTREE_RE = re.compile(
     r"[/\\]workspaces[/\\]([^/\\]+)[/\\]\.git[/\\]worktrees[/\\]([^/\\]+)$"
 )
+_RUNTIME_REPO_WORKTREE_RE = re.compile(r"[/\\]runtime[/\\]repo\.git[/\\]worktrees[/\\]([^/\\]+)$")
 # Only pure cache/venv directories are skipped when materializing an unanchored standalone repo;
 # never blindly skip `build/`, `target/`, or `dist/` because tracked source files may live there (#35).
 _STANDALONE_SKIP_DIRS = frozenset(
@@ -83,7 +85,7 @@ def repair_relocated_git_workspaces(
     lineage_rows = _read_sqlite_exploration_lineage(session_root)
     topology = _build_workspace_topology(lineage_rows)
     dangling_workspaces: list[Path] = []
-    repair_ok = True
+    repair_ok = repair_session_git_worktrees(session_root)
 
     for workspace_dir in sorted(workspaces_root.iterdir()):
         if not workspace_dir.is_dir() or workspace_dir.is_symlink():
@@ -102,6 +104,21 @@ def repair_relocated_git_workspaces(
         old_target = raw_pointer.removeprefix("gitdir:").strip()
         resolved_dot_git = dot_git.resolve()
         normalized_target = old_target.replace("\\", "/")
+
+        runtime_repo_wt_root = (
+            session_root / WorkflowConfig.RUNTIME_DIR_NAME / "repo.git" / "worktrees"
+        ).resolve()
+        if runtime_repo_wt_root.is_dir():
+            cand_runtime_admin: Path | None = None
+            if (rt_match := _RUNTIME_REPO_WORKTREE_RE.search(normalized_target)) is not None:
+                cand_runtime_admin = (runtime_repo_wt_root / rt_match.group(1)).resolve()
+            elif not Path(old_target).is_absolute():
+                resolved_rel = (workspace_dir / old_target).resolve()
+                if resolved_rel.parent == runtime_repo_wt_root:
+                    cand_runtime_admin = resolved_rel
+            if cand_runtime_admin is not None and cand_runtime_admin.is_dir():
+                # Already repaired (preserving relative paths when supported) by `repair_session_git_worktrees`.
+                continue
 
         if (session_match := _SESSION_WORKTREE_RE.search(normalized_target)) is not None:
             local_wt = (
@@ -284,7 +301,15 @@ def _build_workspace_topology(
 
 
 def _select_primary_standalone_common_dir(session_root: Path, workspaces_root: Path) -> Path | None:
-    """Return the primary standalone `.git` directory (`#0` / `0-portable` / first local repo)."""
+    """Return the primary local Git common dir (`runtime/repo.git`, `#0`, `0-portable`, or first local repo)."""
+    runtime_repo = session_root / WorkflowConfig.RUNTIME_DIR_NAME / "repo.git"
+    if (
+        runtime_repo.is_dir()
+        and not runtime_repo.is_symlink()
+        and (runtime_repo / "HEAD").is_file()
+        and (runtime_repo / "objects").is_dir()
+    ):
+        return runtime_repo.resolve()
     database_path = session_root / "explorations" / "lineage.sqlite3"
     if database_path.is_file():
         with (
@@ -350,7 +375,7 @@ def _materialize_standalone_git_workspace(
         if (
             parent_workspace is not None
             and parent_workspace != workspace_dir
-            and (parent_workspace / ".git").is_dir()
+            and (parent_workspace / ".git").exists()
             and run_git(
                 workspace_dir,
                 ["fetch", "-q", str(parent_workspace), "HEAD"],

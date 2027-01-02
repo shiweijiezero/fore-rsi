@@ -405,6 +405,21 @@ def resolve_node_snapshot_ref(
     except (FileNotFoundError, KeyError):
         return None
 
+    from forersi.workflow_runtimes.workspaces.git_repo import SessionGitStore
+
+    store = SessionGitStore(pool.workspace)
+    if store.exists():
+        with suppress(ValueError):
+            node_ref = store.node_ref(clean_id)
+            if (commit_sha := store.resolve_ref(node_ref)) is not None:
+                return NodeSnapshotRef(
+                    common_dir=store.repo_dir,
+                    ref_name=node_ref,
+                    commit_sha=commit_sha,
+                    repo_checkout=None,
+                    bundle_path=None,
+                )
+
     session_ns = read_session_snapshot_namespace(pool, fallback_item_id=clean_id)
     candidate_refs: list[str] = []
     if session_ns is not None:
@@ -663,6 +678,8 @@ def snapshot_portable_git_lineage(session_root: Path) -> bool:
         return True
 
     from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+    from forersi.workflow_runtimes.workspaces.git_repo import SessionGitStore
+    from forersi.workflow_runtimes.workspaces.reclamation import archive_pool_item_workspace
 
     with acquire_session_lineage_lock(resolved_session):
         try:
@@ -676,6 +693,21 @@ def snapshot_portable_git_lineage(session_root: Path) -> bool:
             )
             return False
         if not items:
+            return True
+        store = SessionGitStore(resolved_session)
+        if store.exists():
+            # Self-contained `<session>/runtime/repo.git` stores every node ref locally; ensure
+            # any settled live checkouts are committed without exporting redundant external bundles.
+            for item in sort_items_topologically(
+                items, {it.exploration_id: it for it in items if it.exploration_id is not None}
+            ):
+                if (
+                    item.exploration_id is not None
+                    and item.status in SETTLED_EXPLORATION_STATUSES
+                    and not item.cleanup_pending
+                ):
+                    with suppress(OSError, ValueError, subprocess.SubprocessError):
+                        archive_pool_item_workspace(pool, item)
             return True
         try:
             existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)

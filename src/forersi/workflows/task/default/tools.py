@@ -61,10 +61,16 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     probe_network_reachability,
 )
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspaces.git_repo import (
+    SessionGitStore,
+    WorktreeCheckoutResult,
+)
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     ensure_git_repo_initialized,
     inside_directory,
+    is_populated_checkout_directory,
+    preserve_gitignored_symlinks,
     remove_provisioned_workspace,
     resolve_git_head,
 )
@@ -72,6 +78,7 @@ from forersi.workflow_runtimes.workspaces.reclamation import (
     ensure_pool_item_workspace_git_metadata,
     provision_workspace_from_parent,
     resolve_parent_checkout_source,
+    session_store_parent_refs,
 )
 
 from .checkpoint import EvaluationMode
@@ -1156,43 +1163,107 @@ class ExplorerAgent(BaseAgent):
             created_workspace_dir = False
             target_ws: Path | None = None
             restored_reclaimed_parent = False
+            merge_result: WorktreeCheckoutResult | None = None
+            ordered_parent_ids: list[str] = (
+                list(dict.fromkeys([chosen_parent, *parents])) if chosen_parent is not None else []
+            )
+            git_store = SessionGitStore(self.workflow.session_directory)
             should_queue = bool(queue_experiment and self.workflow.has_team_experimenter())
             try:
                 if is_baseline and explicit_ws is not None:
                     target_ws = explicit_ws
-                    if inside_directory(target_ws, self.workflow.workspaces_directory):
-                        await asyncio.to_thread(ensure_git_repo_initialized, target_ws)
+                    await asyncio.to_thread(git_store.ensure_start_ref, target_ws)
                 elif chosen_parent is None:
                     target_ws = (self.workflow.workspaces_directory / str(eid)).resolve()
                     created_workspace_dir = not target_ws.exists()
-                    target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
-                    await asyncio.to_thread(ensure_git_repo_initialized, target_ws)
+                    resolved_target_ws = target_ws
+
+                    def _provision_root_workspace() -> None:
+                        if is_populated_checkout_directory(resolved_target_ws):
+                            git_store.ensure_start_ref(resolved_target_ws)
+                            return
+                        git_store.ensure_start_ref(None)
+                        git_store.checkout_node_worktree(resolved_target_ws, [git_store.START_REF])
+
+                    await asyncio.to_thread(_provision_root_workspace)
                 else:
                     target_ws = (self.workflow.workspaces_directory / str(eid)).resolve()
                     created_workspace_dir = not target_ws.exists()
                     primary_parent_id_resolved = chosen_parent
                     resolved_target_ws = target_ws
 
-                    def _provision_child_workspace() -> bool:
+                    def _provision_child_workspace() -> tuple[bool, WorktreeCheckoutResult | None]:
                         if resolved_target_ws.is_dir() and any(resolved_target_ws.iterdir()):
                             if resolve_git_head(resolved_target_ws) is None:
                                 ensure_git_repo_initialized(resolved_target_ws)
-                            return False
+                            return False, None
                         try:
-                            parent_item = self.workflow.exploration_pool.get(
+                            primary_item = self.workflow.exploration_pool.get(
                                 primary_parent_id_resolved
                             )
                         except FileNotFoundError as error:
                             raise ToolError(str(error)) from error
-                        parent_ws_path = (
-                            Path(parent_item.code_workspace_path).resolve()
-                            if parent_item.code_workspace_path
+                        primary_ws_path = (
+                            Path(primary_item.code_workspace_path).resolve()
+                            if primary_item.code_workspace_path
                             else None
                         )
+                        primary_had_live_dir = bool(
+                            primary_ws_path is not None and primary_ws_path.is_dir()
+                        )
+
+                        # Seed/resolve every requested parent ref inside `<session>/runtime/repo.git`.
+                        parent_refs: list[str] = []
+                        all_parents_in_store = True
+                        for pid in ordered_parent_ids:
+                            try:
+                                p_item = self.workflow.exploration_pool.get(pid)
+                            except FileNotFoundError as error:
+                                raise ToolError(str(error)) from error
+                            p_ref = git_store.node_ref(pid)
+                            if git_store.resolve_ref(p_ref) is not None:
+                                parent_refs.append(p_ref)
+                                continue
+                            p_ws = (
+                                Path(p_item.code_workspace_path).resolve()
+                                if p_item.code_workspace_path
+                                else None
+                            )
+                            if p_ws is not None and is_populated_checkout_directory(p_ws):
+                                if pid == BASELINE_ID and not git_store.exists():
+                                    git_store.ensure_start_ref(p_ws)
+                                elif not git_store.exists():
+                                    git_store.ensure_start_ref(None)
+                                target_ref = (
+                                    git_store.pending_ref(pid)
+                                    if p_item.status not in SETTLED_EXPLORATION_STATUSES
+                                    else p_ref
+                                )
+                                git_store.commit_node_ref(
+                                    p_ws,
+                                    target_ref,
+                                    parent_refs=session_store_parent_refs(git_store, p_item),
+                                    message=f"ForeRSI parent #{pid}: {p_item.name or 'snapshot'}",
+                                )
+                                parent_refs.append(target_ref)
+                            else:
+                                all_parents_in_store = False
+                                break
+
+                        if all_parents_in_store and parent_refs:
+                            checkout_res = git_store.checkout_node_worktree(
+                                resolved_target_ws,
+                                parent_refs,
+                            )
+                            if primary_ws_path is not None and primary_ws_path.is_dir():
+                                preserve_gitignored_symlinks(primary_ws_path, resolved_target_ws)
+                            return (not primary_had_live_dir), checkout_res
+
+                        # Historical pre-`repo.git` fallback (e.g., reclaimed legacy bundle parent).
                         parent_is_external = bool(
-                            parent_ws_path is not None
+                            primary_ws_path is not None
                             and not inside_directory(
-                                parent_ws_path, self.workflow.session_directory
+                                primary_ws_path, self.workflow.session_directory
                             )
                         )
                         parent_source = resolve_parent_checkout_source(
@@ -1201,12 +1272,11 @@ class ExplorerAgent(BaseAgent):
                             exclude_workspace=resolved_target_ws,
                         )
                         if parent_source is None:
-                            resolved_target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
-                            ensure_git_repo_initialized(resolved_target_ws)
-                            return False
-                        parent_had_live_dir = bool(
-                            parent_ws_path is not None and parent_ws_path.is_dir()
-                        )
+                            git_store.ensure_start_ref(None)
+                            checkout_res = git_store.checkout_node_worktree(
+                                resolved_target_ws, [git_store.START_REF]
+                            )
+                            return False, checkout_res
                         provisioned = provision_workspace_from_parent(
                             self.workflow.exploration_pool,
                             primary_parent_id_resolved,
@@ -1222,9 +1292,11 @@ class ExplorerAgent(BaseAgent):
                             )
                         if resolve_git_head(resolved_target_ws) is None:
                             ensure_git_repo_initialized(resolved_target_ws)
-                        return not parent_had_live_dir
+                        return (not primary_had_live_dir), None
 
-                    restored_reclaimed_parent = await asyncio.to_thread(_provision_child_workspace)
+                    restored_reclaimed_parent, merge_result = await asyncio.to_thread(
+                        _provision_child_workspace
+                    )
 
                 self.workflow.exploration_pool.update(eid, code_workspace_path=str(target_ws))
 
@@ -1255,8 +1327,11 @@ class ExplorerAgent(BaseAgent):
                     and target_ws is not None
                     and inside_directory(target_ws, self.workflow.workspaces_directory)
                 ):
-                    with suppress(OSError):
-                        remove_provisioned_workspace(target_ws)
+                    with suppress(OSError, subprocess.SubprocessError):
+                        if git_store.exists():
+                            await asyncio.to_thread(git_store.remove_worktree, target_ws)
+                        else:
+                            remove_provisioned_workspace(target_ws)
                 raise
 
         study_started_at, prenode_work_s = self.workflow.explorers.consume_slot_prenode_timing(slot)
@@ -1285,8 +1360,41 @@ class ExplorerAgent(BaseAgent):
         ):
             self.workflow.checkpoint.requested_directions.remove(slot.suggested_direction)
             consumed_direction = True
+        merge_status: str | None = None
+        if (
+            merge_result is not None
+            and (merge_result.merged_refs or not merge_result.merged_cleanly)
+            and len(ordered_parent_ids) > 1
+        ):
+            base_pid = ordered_parent_ids[0]
+            if merge_result.merged_cleanly:
+                merged_labels = ", ".join(
+                    f"#{pid}" for pid in ordered_parent_ids[1 : 1 + len(merge_result.merged_refs)]
+                )
+                merge_status = f"Base #{base_pid} checked out and merged {merged_labels} cleanly."
+            else:
+                clean_count = len(merge_result.merged_refs)
+                clean_labels = ", ".join(
+                    f"#{pid}" for pid in ordered_parent_ids[1 : 1 + clean_count]
+                )
+                conflict_pid = (
+                    ordered_parent_ids[1 + clean_count]
+                    if 1 + clean_count < len(ordered_parent_ids)
+                    else ordered_parent_ids[-1]
+                )
+                conflicts_list = list(merge_result.conflict_files)
+                prefix = (
+                    f"Base #{base_pid} merged {clean_labels} cleanly, then hit conflicts merging "
+                    f"#{conflict_pid}"
+                    if clean_labels
+                    else f"Base #{base_pid} merged #{conflict_pid} with conflicts"
+                )
+                merge_status = (
+                    f"{prefix} in {conflicts_list} — resolve conflicts, adapt compatibility, "
+                    "and keep building."
+                )
         slot.suggested_direction = None
-        slot.feedback = None
+        slot.feedback = merge_status if (merge_result and not merge_result.merged_cleanly) else None
 
         recent_siblings: list[str] = []
         if not is_baseline:
@@ -1328,6 +1436,10 @@ class ExplorerAgent(BaseAgent):
             }
             if restored_reclaimed_parent:
                 out_queued["restored_reclaimed_parent_workspace"] = True
+            if merge_status:
+                out_queued["git_merge_status"] = merge_status
+            if merge_result is not None and merge_result.conflict_files:
+                out_queued["git_merge_conflicts"] = list(merge_result.conflict_files)
             if recent_siblings:
                 out_queued["recent_siblings"] = recent_siblings
             return out_queued
@@ -1344,6 +1456,10 @@ class ExplorerAgent(BaseAgent):
         }
         if restored_reclaimed_parent:
             out_work["restored_reclaimed_parent_workspace"] = True
+        if merge_status:
+            out_work["git_merge_status"] = merge_status
+        if merge_result is not None and merge_result.conflict_files:
+            out_work["git_merge_conflicts"] = list(merge_result.conflict_files)
         if recent_siblings:
             out_work["recent_siblings"] = recent_siblings
         return out_work
@@ -1700,9 +1816,13 @@ class ExplorerAgent(BaseAgent):
                     ]
                 )
             )
+        ws_path: Path | None = (
+            Path(item.code_workspace_path).resolve()
+            if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
+            else None
+        )
         live_fp: str | None = None
-        if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-            ws_path = Path(item.code_workspace_path)
+        if ws_path is not None:
             if not for_retirement:
                 parent_commit: str | None = None
                 if item.provisioned_from_parent_id:
@@ -1778,6 +1898,99 @@ class ExplorerAgent(BaseAgent):
                 f"Exploration `#{eid}` has status `{latest_item.status}`; only `exploring` nodes "
                 "can be submitted for check."
             )
+
+        git_store = SessionGitStore(self.workflow.session_directory)
+
+        # Strict 5-condition $0 / <50ms host fast-retire:
+        # 1) non-#0, 2) for_retirement=True, 3) empty reusable_contributions,
+        # 4) exact 0-byte tree diff vs immutable parent ref in SessionGitStore,
+        # 5) zero passing canonical measurements or results on the node.
+        no_reusable = not clean_reusable and (
+            reusable_contributions is not None or not latest_item.reusable_contributions
+        )
+        no_passing_canonical = not any(
+            m.status == "valid" and m.value is not None for m in latest_item.measurements
+        ) and not any(
+            r.kind == "canonical"
+            and not r.workspace_drifted
+            and (not r.checks or all(r.checks.values()))
+            for r in latest_item.experiment_results
+        )
+        if eid != BASELINE_ID and for_retirement and no_reusable and no_passing_canonical:
+            fast_parent_ref: str | None = None
+            if git_store.exists():
+                if latest_item.provisioned_from_parent_id:
+                    cand_ref = git_store.node_ref(latest_item.provisioned_from_parent_id)
+                    if git_store.resolve_ref(cand_ref) is not None:
+                        fast_parent_ref = cand_ref
+                    elif latest_item.provisioned_from_parent_id == BASELINE_ID:
+                        pend_base = git_store.pending_ref(BASELINE_ID)
+                        if git_store.resolve_ref(pend_base) is not None:
+                            fast_parent_ref = pend_base
+                elif len(latest_item.parent_exploration_ids) == 1:
+                    cand_ref = git_store.node_ref(latest_item.parent_exploration_ids[0])
+                    if git_store.resolve_ref(cand_ref) is not None:
+                        fast_parent_ref = cand_ref
+                elif not latest_item.parent_exploration_ids:
+                    if git_store.resolve_ref(git_store.START_REF) is not None:
+                        fast_parent_ref = git_store.START_REF
+            if (
+                ws_path is not None
+                and fast_parent_ref is not None
+                and await asyncio.to_thread(git_store.is_exact_zero_diff, ws_path, fast_parent_ref)
+            ):
+                fast_reason = (
+                    cleaned_summary
+                    or "Retired at zero code diff with no reusable contributions or passing canonical results."
+                )
+                updates.update(
+                    {
+                        "status": "retired",
+                        "reusable_contributions": [],
+                        "branch_stop_reason": fast_reason,
+                        "checker_conclusion": f"Host fast-retired (zero code diff): {fast_reason}",
+                        "checker_name": "host/fast-retire",
+                    }
+                )
+                try:
+                    self.workflow.exploration_pool.update(eid, updates)
+                except DOMAIN_TOOL_ERRORS as error:
+                    raise ToolError(str(error)) from error
+                await self.workflow.checker_sidecar.cancel_spot_check_for_nodes((eid,))
+                self.workflow.experiments.remove_from_queue(eid)
+                if inside_directory(ws_path, self.workflow.workspaces_directory):
+                    await asyncio.to_thread(git_store.remove_worktree, ws_path)
+                with suppress(OSError, ValueError, subprocess.SubprocessError):
+                    await asyncio.to_thread(git_store.delete_ref, git_store.pending_ref(eid))
+                reset_step = self.workflow.explorers.default_reset_origin()
+                slot.active_item_id = None
+                slot.pending_check = None
+                slot.experiment_return_step = None
+                slot.consecutive_local_isolations = 0
+                slot.state = reset_step
+                slot.feedback = f"Node #{eid} fast-retired (zero code diff): {fast_reason}"
+                self.step_next_state = reset_step
+                self.workflow.notify_knowledge_curation_progress()
+                self.workflow.request_report_refresh()
+                self.workflow.save_checkpoint()
+                self.workflow.explorers.wake_all()
+                return {
+                    "exploration_id": eid,
+                    "status": "retired",
+                    "fast_retired": True,
+                    "next_step": str(reset_step),
+                }
+
+        # Freeze candidate snapshot into `refs/forersi/pending/<id>` for isolated BLIND_CHECK review.
+        if ws_path is not None and git_store.exists():
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                await asyncio.to_thread(
+                    git_store.commit_node_ref,
+                    ws_path,
+                    git_store.pending_ref(eid),
+                    session_store_parent_refs(git_store, latest_item),
+                    f"ForeRSI pending #{eid}: {latest_item.name or 'submission'}",
+                )
 
         updates["status"] = "pending_confirmation"
         try:
