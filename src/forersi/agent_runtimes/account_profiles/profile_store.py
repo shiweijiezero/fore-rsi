@@ -36,9 +36,9 @@ from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_
 from forersi.agent_runtimes.isolation import (
     CLAUDE_SECRET_ENV_KEYS,
     PI_AMBIENT_KEY_ENV_VARS,
+    apply_loopback_no_proxy,
     build_isolated_harness_env,
     isolated_harness_env_unsets,
-    loopback_no_proxy_overrides,
     remove_isolated_agy_home,
     stage_isolated_agy_home,
 )
@@ -1664,13 +1664,7 @@ def apply_harness_profile_environment(
             env.pop(key, None)
         else:
             env[key] = value
-    no_proxy_updates = loopback_no_proxy_overrides(env)
-    if no_proxy_updates:
-        if os.name == "nt":
-            for key in tuple(env):
-                if key != "NO_PROXY" and key.lower() == "no_proxy":
-                    env.pop(key, None)
-        env.update(no_proxy_updates)
+    apply_loopback_no_proxy(env)
     if isolation_mode is not None:
         return build_isolated_harness_env(harness_key, mode=isolation_mode, base_env=env)
     return env

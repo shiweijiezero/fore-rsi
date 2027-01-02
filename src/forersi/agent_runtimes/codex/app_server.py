@@ -23,7 +23,10 @@ from websockets.exceptions import WebSocketException
 from forersi.agent_runtimes.account_profiles import resolve_profile_config_dir
 from forersi.agent_runtimes.codex.threads import CodexThread
 from forersi.agent_runtimes.ephemeral import spawn_headless_tree
-from forersi.agent_runtimes.isolation import build_isolated_harness_env
+from forersi.agent_runtimes.isolation import (
+    apply_loopback_no_proxy,
+    build_isolated_harness_env,
+)
 from forersi.agent_runtimes.lifecycle.context_window import infer_model_context_capacity
 from forersi.config import AgentConfig
 from forersi.utils.process import (
@@ -91,10 +94,11 @@ class CodexAppServer:
         on_model_selection: Callable[[object, object], None] | None = None,
         on_subagent_changed: Callable[[], None] | None = None,
         on_subagent_thread: Callable[[str], None] | None = None,
-        on_tool_call_started: Callable[[], None] | None = None,
+        on_tool_call_started: Callable[[str | None, str | None], None] | None = None,
         on_compaction_completed: Callable[[], None] | None = None,
         on_prompt_usage: Callable[[int], None] | None = None,
         writable_roots: Sequence[str] = (),
+        read_only: bool = False,
     ) -> None:
         """Allocate a fresh capability token and empty RPC/turn tracking tables."""
         self.codex_home: Path
@@ -107,6 +111,7 @@ class CodexAppServer:
         self.on_compaction_completed = on_compaction_completed
         self.on_prompt_usage = on_prompt_usage
         self.writable_roots: tuple[str, ...] = tuple(dict.fromkeys(writable_roots))
+        self.read_only = read_only
         self.token = token_urlsafe(32)
         self.url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
@@ -217,6 +222,7 @@ class CodexAppServer:
                     child_env.pop(key, None)
                 else:
                     child_env[key] = value
+        apply_loopback_no_proxy(child_env)
         self.process, self.job = await spawn_headless_tree(
             [
                 str(executable),
@@ -352,7 +358,10 @@ class CodexAppServer:
         # Keep role prompts out of the Windows process command line, including on resume.
         if developer_instructions is not None:
             parameters["developerInstructions"] = developer_instructions
-        if self.writable_roots:
+        if self.read_only:
+            overrides["sandbox_mode"] = "read-only"
+            parameters["sandbox"] = "read-only"
+        elif self.writable_roots:
             native_sandbox_write = native.get("sandbox_workspace_write")
             workspace_write = (
                 dict(native_sandbox_write) if isinstance(native_sandbox_write, dict) else {}
@@ -1007,7 +1016,12 @@ class CodexAppServer:
                 not in (None, "userMessage", "agentMessage", "reasoning", "contextCompaction")
                 and self.on_tool_call_started is not None
             ):
-                self.on_tool_call_started()
+                started_tool_name = (
+                    str(item.get("tool") or item.get("name") or item.get("toolName") or "").strip()
+                    or None
+                )
+                started_tool_id = str(item.get("id") or "").strip() or None
+                self.on_tool_call_started(started_tool_name, started_tool_id)
             client_id = item.get("clientId")
             if item_type == "userMessage" and client_id in self.pending_inputs:
                 self.bind_input(client_id, parameters["turnId"])

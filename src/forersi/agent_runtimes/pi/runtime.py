@@ -814,6 +814,9 @@ class PiAgentRuntime(AgentRuntime):
                 str(self.subagent_session_directory) if max_subagents > 0 else None
             ),
             "FORERSI_SUBAGENT_READ_ONLY": "1" if self.subagent_read_only else None,
+            "FORERSI_PI_ALLOW_OPUS": (
+                "1" if "opus" in (self.agent_config.model or "").lower() else None
+            ),
         }
 
     def native_active_subagents(self) -> int:

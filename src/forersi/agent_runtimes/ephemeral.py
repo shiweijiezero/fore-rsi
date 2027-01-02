@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 import psutil
 from mcp.server.mcpserver.exceptions import ToolError
 
+from forersi.agent_runtimes.isolation import apply_loopback_no_proxy
 from forersi.config import user_pricing_path
 from forersi.utils.process import (
     BACKGROUND_PROCESS_FLAGS,
@@ -404,7 +405,7 @@ async def spawn_headless_tree(
 
         job = windows_job.WindowsProcessJob()
         creationflags |= windows_job.CREATE_SUSPENDED
-    child_env = dict(os.environ if env is None else env)
+    child_env = apply_loopback_no_proxy(dict(os.environ if env is None else env))
     try:
         if limit is not None:
             process = await asyncio.create_subprocess_exec(

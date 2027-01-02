@@ -10,12 +10,16 @@ let roleInstructions;
 let steeredTurn;
 let completedTurn;
 let workflowPrompt = false;
+let subagentReadOnly = false;
 let modelTimer;
+
+const SUBAGENT_MUTATING_TOOLS = new Set(['Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 
 /** Connect workflow input and native turn events to this visible conversation. */
 export function register(on) {
   on('session.start', async ($, e, next) => {
     const started = await next(e);
+    subagentReadOnly = (await $.env.get('FORERSI_SUBAGENT_READ_ONLY')) === '1';
     roleFile = await $.env.get('FORERSI_ROLE_FILE');
     if (roleFile) {
       try { roleInstructions = await $.fs.read(roleFile); } catch { roleInstructions = undefined; }
@@ -95,9 +99,19 @@ export function register(on) {
   on('classic.Elicitation', ($, e, next) => activeTurn?.workflow
     ? { block: 'No operator is available to answer this request.' } : next(e));
   on('classic.PreToolUse', async ($, e, next) => {
+    const toolName = String(e?.toolName || e?.tool_name || e?.name || '');
+    const toolUseId = String(e?.toolUseId || e?.tool_use_id || e?.id || '');
+    if (subagentReadOnly && e?.agentId && SUBAGENT_MUTATING_TOOLS.has(toolName)) {
+      return {
+        decision: {
+          behavior: 'deny',
+          message: `Read-only seat subagents cannot execute mutating tool '${toolName}'.`,
+        },
+      };
+    }
     if (!e?.agentId && activeTurn?.workflow) {
       try {
-        await report($, { event: 'tool_start', turnId: activeTurn.id });
+        await report($, { event: 'tool_start', turnId: activeTurn.id, toolName, toolUseId });
       } catch {
         // Ignore transient loopback reporting failures so tool execution proceeds.
       }

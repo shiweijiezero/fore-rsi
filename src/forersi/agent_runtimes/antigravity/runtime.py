@@ -72,6 +72,7 @@ from forersi.agent_runtimes.antigravity.telemetry.webhook_events import (
 from forersi.agent_runtimes.isolation import (
     agy_isolated_workflow_homes_root,
     agy_member_workspace_path,
+    cwd_has_repo_local_skills,
     stage_isolated_agy_home,
 )
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
@@ -224,6 +225,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         self._seen_headless_checkpoint_keys: set[str] = set()
         self.headless_stop_error: str | None = None
         self.headless_steer_preempted = False
+        self.headless_awaiting_background = False
+        self._read_only_defined_subagents: set[str] = set()
         self.abort_in_progress = False
         self.tui_preempt_cancelled = False
         self.active_process_started_wall: float = 0.0
@@ -304,8 +307,10 @@ class AntigravityAgentRuntime(AgentRuntime):
         return super().effective_auto_compact_tokens()
 
     def effective_working_directory(self) -> Path:
-        """Keep the member's real `agent_working_directory` as `cwd`, using `.workspace` only under empty `session-cwds/`."""
-        if is_isolated_session_cwd(self.agent_working_directory):
+        """Isolate member `cwd` to `.workspace` whenever under `session-cwds/` or repo-local `.agents/skills/`."""
+        if is_isolated_session_cwd(self.agent_working_directory) or cwd_has_repo_local_skills(
+            self.agent_working_directory
+        ):
             self.member_workspace.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
             return self.member_workspace.resolve()
         return self.agent_working_directory
@@ -792,8 +797,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                         if has_live_proc
                         else message
                     )
-                    self.enqueue_prompt(delivered_message, "steer", sender)
+                    self.enqueue_prompt(delivered_message, "steer", sender, preempt=True)
                     if has_live_proc:
+                        self.headless_awaiting_background = False
                         self.headless_steer_preempted = True
                         preempt_proc = self.headless_process
                         preempt_job = self.headless_job

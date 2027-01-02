@@ -38,6 +38,7 @@ from forersi.agent_runtimes.usage.summary import (
     format_usd,
 )
 from forersi.config import WorkflowConfig
+from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, read_json_object, write_private_text
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.utils.terminal import run_terminal
@@ -70,6 +71,7 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     TaskStop,
     check_team_backends_ready,
 )
+from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.handoffs.briefing import HandoffSection
 from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
 from forersi.workflow_runtimes.knowledge.shared_docs import (
@@ -124,23 +126,69 @@ __all__ = [
 
 
 type _SettledChartSignature = tuple[
-    tuple[str, str, int, tuple[tuple[str, str, float | None, str], ...]],
-    ...,
+    str,
+    tuple[
+        tuple[
+            str,
+            str,
+            int,
+            tuple[tuple[str, str, float | None, str], ...],
+            tuple[tuple[str, str, tuple[tuple[str, float | int], ...]], ...],
+        ],
+        ...,
+    ],
+    tuple[tuple[str, str, str, float, str, str | None, str, bool], ...],
 ]
 
 
-def _settled_chart_signature(items: Sequence[ExplorationItem]) -> _SettledChartSignature:
-    """Return a deterministic signature over `mature`/`reference` nodes for settlement-only chart renders."""
-    return tuple(
+def _settled_chart_signature(
+    items: Sequence[ExplorationItem],
+    *,
+    session_directory: Path | None = None,
+    goal: str = "",
+) -> _SettledChartSignature:
+    """Return a deterministic signature over measured nodes, reference landmarks, and language."""
+    lang = "zh" if contains_cjk(goal) else "en"
+    node_sig = tuple(
         (
             it.exploration_id or "",
             it.status,
             len(it.experiment_results),
             tuple((m.condition, m.metric, m.value, m.status) for m in it.measurements),
+            tuple(
+                (
+                    r.label,
+                    r.kind,
+                    tuple(sorted(r.metrics.items())),
+                )
+                for r in it.experiment_results
+            ),
         )
         for it in items
         if it.status in ("mature", "reference")
+        or (
+            it.status in ("retired", "rejected")
+            and (bool(it.measurements) or any(bool(r.metrics) for r in it.experiment_results))
+        )
     )
+    landmark_sig = (
+        tuple(
+            (
+                lm.condition,
+                lm.metric,
+                lm.label,
+                lm.value,
+                lm.unit,
+                lm.direction,
+                lm.kind,
+                lm.falsified_by_checker,
+            )
+            for lm in read_reference_landmarks(session_directory)
+        )
+        if session_directory is not None
+        else ()
+    )
+    return (lang, node_sig, landmark_sig)
 
 
 class TaskPoolWorkflow(BaseWorkflow):
@@ -1703,11 +1751,27 @@ class TaskPoolWorkflow(BaseWorkflow):
             return
         await super().handle_forersi_command(command, target)
 
+    def _has_active_running_turn(self) -> bool:
+        """Return whether any local seat or active subworkflow seat currently has a turn in flight."""
+
+        def _workflow_has_running(wf: BaseWorkflow) -> bool:
+            for workgroup in tuple(wf.workgroups.values()):
+                for member in tuple(workgroup.agents.values()):
+                    if member.state == AgentState.RUNNING or member.agent_runtime.turn_active:
+                        return True
+            for child in tuple(wf.active_subworkflows.values()):
+                if _workflow_has_running(child):
+                    return True
+            return False
+
+        return _workflow_has_running(self)
+
     async def watch_session_maintenance(self) -> None:
-        """Poll external task revisions, coupled budgets, quota recovery, and coordinator events."""
+        """Poll external task revisions, live mid-turn usage/budgets, quota recovery, and coordinator events."""
         is_attached = getattr(self, "attached_parent", None) is not None
         poll_interval = 1.0 if is_attached else 0.5
         last_budget_check_mono = 0.0
+        last_usage_refresh_mono = 0.0
         self._event_loop = asyncio.get_running_loop()
         while not self.shutting_down:
             await self._poll_external_task_revision()
@@ -1715,6 +1779,29 @@ class TaskPoolWorkflow(BaseWorkflow):
                 if not is_attached:
                     await self.reconcile_live_quota_recovery()
                 now_mono = time.monotonic()
+                if (
+                    not is_attached
+                    and not self.storage_abandoned
+                    and (now_mono - last_usage_refresh_mono) >= 10.0
+                    and self._has_active_running_turn()
+                ):
+                    last_usage_refresh_mono = now_mono
+                    try:
+                        refreshed_usage = await asyncio.to_thread(
+                            self.collect_usage,
+                            active_seconds=self.task.elapsed_seconds,
+                        )
+                    except (OSError, ValueError, sqlite3.Error) as usage_err:
+                        logger.debug(
+                            "Periodic mid-turn usage refresh failed for {}: {}",
+                            self.session_directory,
+                            usage_err,
+                        )
+                    else:
+                        if not self.shutting_down and not self.storage_abandoned:
+                            if not refreshed_usage.is_empty:
+                                self.persist_usage_coalesced(refreshed_usage)
+                            self.notify_usage_listeners(refreshed_usage)
                 if (now_mono - last_budget_check_mono) >= 2.0:
                     last_budget_check_mono = now_mono
                     eff = await asyncio.to_thread(
@@ -2167,11 +2254,16 @@ class TaskPoolWorkflow(BaseWorkflow):
                     experiment_unit_seconds=exp_unit_secs,
                     commit_native_members=commit_native,
                 )
-                settled_sig = _settled_chart_signature(items)
+                settled_sig = _settled_chart_signature(
+                    items,
+                    session_directory=self.session_directory,
+                    goal=revision.task_submission.goal,
+                )
+                has_chartable_content = bool(settled_sig[1] or settled_sig[2])
                 settlement_changed = (
                     settled_sig != prev_settled_sig
                     if prev_settled_sig is not None
-                    else bool(settled_sig)
+                    else has_chartable_content
                 )
                 should_render_charts = is_terminal_boundary or settlement_changed
                 charts_ok = self.render_session_report(

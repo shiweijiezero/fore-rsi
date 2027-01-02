@@ -1615,6 +1615,7 @@ class WorkflowRunner:
                         terminate_local_pid_tree_sync,
                         pid,
                         grace_seconds=0.0,
+                        expected_create_time=created_at,
                     )
                     killed = True
                     deadline = monotonic() + 5.0
